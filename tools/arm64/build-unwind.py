@@ -107,7 +107,7 @@ def main():
     disasm = run([toolchain / "bin/llvm-objdump", "-d", "--x86-asm-syntax=intel",
                   out / "thunks.obj"], "thunks-disassembly.txt")
     assert "SET_FPREG reg=RBP, offset=0xC0" in unwind
-    assert "SET_FPREG reg=RBP, offset=0xA0" in unwind
+    assert "SET_FPREG reg=RBP, offset=0xF0" in unwind
     assert unwind.count("SAVE_XMM128") == 10
     for register in range(6, 16):
         assert f"SAVE_XMM128 reg=XMM{register}, offset=0x{(register-6)*16:X}" in unwind

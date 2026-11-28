@@ -24,10 +24,11 @@ extern "C" __attribute__((returns_twice)) int CleanupSave(Checkpoint*);
 extern "C" [[noreturn]] void CleanupRestore(Checkpoint*);
 
 struct EntryFrame {
-  uint64_t gpr[8], xmm[8];
+  uint64_t gpr[8], xmm[8][2];
   const uint64_t* stack;
-  uint64_t out_rdx, out_xmm0;
+  uint64_t out_rdx, out_xmm0[2], out_xmm1[2];
 };
+static_assert(sizeof(EntryFrame) == 240);
 extern "C" uint64_t gesher_call_host_sysv(HostCall*);
 extern "C" __attribute__((sysv_abi)) uint64_t CleanupGuestEntry(
     CleanupLink*, uint64_t, uint64_t, uint64_t, uint64_t,
@@ -262,9 +263,9 @@ uint64_t CleanupSysvTarget(CleanupLink* link, uint64_t, uint64_t, uint64_t,
 __declspec(noinline) static uint64_t InvokeHost(CleanupLink* link) {
   Resource resource(link, link->level * 100 + 45);
   const uint64_t gpr[6] = {reinterpret_cast<uint64_t>(link), 0, 0, 0, 0, 0};
-  const uint64_t xmm[8] = {};
+  const uint64_t xmm[16] = {};  // eight 16-byte vector registers
   const uint64_t stack[3] = {};
-  HostCall call{reinterpret_cast<void*>(&CleanupSysvTarget), gpr, xmm, stack, 3, 0, 0, 0};
+  HostCall call{reinterpret_cast<void*>(&CleanupSysvTarget), gpr, xmm, stack, 3, 0, 0, 0, {0, 0}};
   return gesher_call_host_sysv(&call);
 }
 

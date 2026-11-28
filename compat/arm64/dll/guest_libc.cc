@@ -990,6 +990,36 @@ const VaFn kVaFunctions[] = {
     {"vwprintf", 1},         {"vfwprintf", 2},        {"gzvprintf", 2},
 };
 
+// printf-like functions and the va_list forms the shim exports for them. The
+// guest's variable arguments are read where AAPCS64 put them (X registers, V
+// registers, stack), not from a System V layout the registers and stack were
+// copied into: there the ninth floating-point argument would be read from the
+// slot of the seventh integer one, a long double would have lost its high
+// half, and only the first stack words would be there at all.
+struct VariadicFn {
+  const char* name;
+  const char* va_name;
+  int fixed;  // named arguments, all integers or pointers
+};
+const VariadicFn kVariadicFunctions[] = {
+    {"printf", "vprintf", 1},
+    {"fprintf", "vfprintf", 2},
+    {"sprintf", "vsprintf", 2},
+    {"snprintf", "vsnprintf", 3},
+    {"dprintf", "vdprintf", 2},
+    {"asprintf", "vasprintf", 2},
+    {"__sprintf_chk", "__vsprintf_chk", 4},
+    {"__snprintf_chk", "__vsnprintf_chk", 5},
+    {"wprintf", "vwprintf", 1},
+    {"fwprintf", "vfwprintf", 2},
+    {"swprintf", "vswprintf", 3},
+    {"syslog", "vsyslog", 2},
+    {"__android_log_print", "__android_log_vprint", 3},
+    {"__android_log_buf_print", "__android_log_buf_vprint", 4},
+    {"__android_log_assert", "__android_log_vassert", 3},
+    {"gzprintf", "gzvprintf", 2},
+};
+
 void Override(const char* name, void* host_wrapper) {
   if (host_wrapper != nullptr) g_overrides[name] = BindHost(host_wrapper, -1);
 }
@@ -1028,6 +1058,10 @@ int64_t GuestRawSyscall(uint64_t nr, const uint64_t args[6]) {
 bool InitGuestLibc() {
   for (const VaFn& v : kVaFunctions) AddVaListFunction(Host(v.name), v.index);
 
+  // A function the shim has no va_list form for keeps the generic call.
+  for (const VariadicFn& v : kVariadicFunctions) {
+    AddVariadicFunction(Host(v.name), Host(v.va_name), v.fixed);
+  }
   AddPointerVariadicFunction(Host("sscanf"), Host("vsscanf"), 2);
   AddPointerVariadicFunction(Host("fscanf"), Host("vfscanf"), 2);
   AddPointerVariadicFunction(Host("scanf"), Host("vscanf"), 1);

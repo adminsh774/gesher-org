@@ -138,7 +138,7 @@ def main():
         elif obj == "thunks":
             require(info.count("RuntimeFunction {") == 2 and
                     "SET_FPREG reg=RBP, offset=0xC0" in info and
-                    "SET_FPREG reg=RBP, offset=0xA0" in info and
+                    "SET_FPREG reg=RBP, offset=0xF0" in info and
                     info.count("SAVE_XMM128") == 10,
                     "exact production thunks lack the qualified unwind prerequisite")
     binaries = {

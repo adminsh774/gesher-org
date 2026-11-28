@@ -36,8 +36,61 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   (`gesher_guest_entry_shim`) that enters the guest on the calling thread with a
   per-thread, per-nesting-depth `dynarmic::A64::Jit`, maps the System V
   arguments to AAPCS64, runs the guest until it returns to a sentinel X30, and
-  returns X0/X1/V0. A host call straight to a guest pointer faults (guest code
-  is not executable) and the vectored handler resumes it at that stub.
+  returns X0/X1/V0/V1. A host call straight to a guest pointer faults (guest
+  code is not executable) and the vectored handler resumes it at that stub.
+
+- **Procedure call standard (AAPCS64 ↔ System V)**. The two bridges above do
+  not know the signature of the function they call. They are exact for what
+  the two conventions place alike once X0–X5 are rdi–r9, X6/X7 the first two
+  System V stack words, and V0–V7 are xmm0–xmm7:
+  - integer and pointer arguments (any number: the guest's stack arguments
+    follow X6/X7), `float`/`double` arguments up to eight;
+  - 128-bit values in a V register, all 128 bits both ways: bionic's
+    `long double` (IEEE binary128 on both ABIs) and vectors, as arguments
+    and as results;
+  - results in X0, X0:X1 (a struct of two integers: `ldiv_t`), V0, and
+    V0:V1 ↔ xmm0:xmm1 (two doubles: a `double complex`, a struct of two);
+  - a struct of up to 16 bytes of integers passed by value in registers.
+
+  Where the conventions differ, a function needs its own entry:
+  - printf-like functions called directly (`printf`, `fprintf`, `sprintf`,
+    `snprintf`, `dprintf`, `asprintf`, the `__*_chk` forms, `wprintf`,
+    `fwprintf`, `swprintf`, `syslog`, `__android_log_print`, `gzprintf`; the
+    table in `guest_libc.cc`) are called as their `va_list` forms with a list
+    over the guest's own X registers, V registers and stack
+    (`AddVariadicFunction`): AAPCS64 overflows each register bank to the
+    stack on its own, so the ninth `double` is on the stack while integer
+    registers are free, where System V would read the seventh integer; a
+    `long double` is a whole V register or a 16-byte-aligned stack slot; and
+    any number of stack arguments is read in place. A guest `va_list` passed
+    to a `v*` function is converted the same way, and `scanf`/`execl` take
+    their pointer arguments from the list too;
+  - an indirect result (x8): `mallinfo` has a guest stub that moves x8 to x0;
+  - a struct of more than 16 bytes by value (AAPCS64: a pointer to a copy;
+    System V: on the stack): `AMediaCodec_setAsyncNotifyCallback` has a shim
+    entry taking the pointer;
+  - `struct stat`, `epoll_event`, `jmp_buf` and the other layouts that differ:
+    the guest versions in `guest_libc.cc`.
+
+  **Not handled** (no function the shim exports has such a signature today
+  except the ones bridged above; each needs a signature-aware entry when one
+  appears): a homogeneous aggregate of floats, or of three or four doubles or
+  vectors, as an argument or result (AAPCS64: one V register per member;
+  System V: packed, or in memory); a struct mixing integers and
+  floating-point; any other indirect result or large struct by value;
+  `__int128` arguments after an odd number of integer arguments (AAPCS64
+  starts them at an even register); more than eight floating-point named
+  arguments, or floating-point stack arguments before X6/X7 are used, in a
+  function that is not in the printf table (`__android_log_buf_print` and
+  `__android_log_assert`, whose `va_list` forms the shim does not export,
+  and JNI's variadic
+  `Call<Type>Method(env, obj, id, ...)` with more than eight `double`/`float`
+  arguments, and a native method taking that many); and bionic's complex
+  math functions, which the shim does not export at all.
+  `arm64_smoke_test` section 5b sends 128-bit values, a pair of doubles, a
+  pair of integers and twelve integers from the host through a guest function
+  and back; `arm64_abi_test`'s `test_call_abi` calls the shim's functions of
+  each handled class from compiled AAPCS64 code.
 - **Faults** in guest code end the process with an Android-style
   `Fatal signal` report and exit status 128 + signal, never a hang.
 - **Signals** are the shim's (`signal_bionic.cc`, docs/native-libs.md). A
@@ -305,7 +358,9 @@ getrusage, sched params), bound only when the shim has no such name.
   ci 40307919084 attempt 2); the remaining shim gaps above belong to the
   shim (compat/bionic) so x86_64 apps get them too.
 - Guest JIT code (RWX pages the guest writes), LSE atomics (dynarmic does not decode them; HWCAP hides
-  them), HFAs by value.
+  them), and the signatures listed as not handled under "Procedure call
+  standard" above (float HFAs, mixed and large aggregates, more than eight
+  floating-point arguments outside the printf table).
 
 ### Dead ends ruled out
 
