@@ -828,6 +828,7 @@ jobs:
         if: matrix.group == 'java'
         run: |
           python3 tools/test_package_enabled_store.py --java-home "$JAVA_HOME"
+          python3 tools/test_package_choice_store.py --java-home "$JAVA_HOME"
           python3 tools/test_device_admin_store.py --java-home "$JAVA_HOME"
           python3 tools/test_device_admin_requests.py --java-home "$JAVA_HOME"
           python3 tools/test_zygote_child_lifetime.py --sanitize

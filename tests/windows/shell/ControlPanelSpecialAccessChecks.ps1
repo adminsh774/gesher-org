@@ -41,9 +41,11 @@ foreach ($variable in '$script:SpecialAccessLabels', '$script:SpecialAccessTimeo
     . ([scriptblock]::Create($assignments[0].Extent.Text))
 }
 
-# The switches the device can answer (SpecialAccess.KINDS), each with both translations.
+# The switches the device can answer (SpecialAccess.KINDS), each with both translations:
+# app-ops, then the Settings choices that are not app-ops (settings:).
 $expected = 'android:system_alert_window', 'android:request_install_packages',
-    'android:write_settings', 'android:get_usage_stats', 'android:manage_external_storage'
+    'android:write_settings', 'android:get_usage_stats', 'android:manage_external_storage',
+    'settings:ignore_battery_optimizations'
 Assert-Access ((@($script:SpecialAccessLabels.Keys) -join ',') -eq ($expected -join ',')) 'The panel knows exactly the device''s switches, in Settings'' order'
 $catalog = Get-Content -LiteralPath $UiMessagesPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $source = [IO.File]::ReadAllText([IO.Path]::GetFullPath(
@@ -52,8 +54,12 @@ foreach ($op in $expected) {
     $key = $script:SpecialAccessLabels[$op]
     $entry = $catalog.messages.$key
     Assert-Access ($null -ne $entry -and $entry.en -and $entry.he -and $entry.en -ne $entry.he) "Both languages label $op"
-    $constant = 'OPSTR_' + $op.Substring('android:'.Length).ToUpperInvariant()
-    Assert-Access ($source.Contains("AppOpsManager.$constant,")) "The device lists $op"
+    if ($op.StartsWith('android:')) {
+        $constant = 'OPSTR_' + $op.Substring('android:'.Length).ToUpperInvariant()
+        Assert-Access ($source.Contains("AppOpsManager.$constant,")) "The device lists $op"
+    } else {
+        Assert-Access ($source.Contains("= `"$op`";")) "The device names $op"
+    }
 }
 foreach ($key in 'cp_access_title', 'cp_access_unavailable', 'cp_access_failed', 'cp_access_loading', 'cp_access_fixed') {
     Assert-Access ($null -ne $catalog.messages.$key -and $catalog.messages.$key.he) "Both languages have $key"
@@ -73,9 +79,15 @@ $parsed = @(ConvertFrom-SpecialAccessOutput @(
     "special-access${tab}android:manage_media${tab}allowed${tab}extra",
     "xspecial-access${tab}android:manage_media${tab}allowed",
     "special-access${tab}android:request_install_packages${tab}allowed${tab}fixed",
+    "special-access${tab}settings:open_supported_links${tab}denied",
+    "special-access${tab}settings:unknown_choice${tab}allowed",
+    "special-access${tab}gesher:ignore_battery_optimizations${tab}allowed",
+    "special-access${tab}android:ignore_battery_optimizations${tab}allowed",
+    "special-access${tab}settings:ignore_battery_optimizations${tab}allowed",
     ''))
-Assert-Access ($parsed.Count -eq 4) "Only well-formed rows of known switches are read ($($parsed.Count))"
+Assert-Access ($parsed.Count -eq 5) "Only well-formed rows of known switches are read ($($parsed.Count))"
 Assert-Access (-not $parsed[0].Fixed -and $parsed[3].Op -eq 'android:request_install_packages' -and $parsed[3].Allowed -and $parsed[3].Fixed) 'A fixed switch is read as fixed'
+Assert-Access ($parsed[4].Op -eq 'settings:ignore_battery_optimizations' -and $parsed[4].Allowed -and -not $parsed[4].Fixed) 'The battery optimization choice, not an app-op, reads allowed'
 Assert-Access ($parsed[0].Op -eq 'android:get_usage_stats' -and $parsed[0].Allowed -eq $true) 'An allowed row reads allowed'
 Assert-Access ($parsed[1].Op -eq 'android:system_alert_window' -and $parsed[1].Allowed -eq $false) 'A denied row (CRLF) reads denied'
 
@@ -94,7 +106,8 @@ foreach ($bad in '', 'a', 'com', 'bad name.app', 'com.example.app;calc', 'com.ex
     Assert-Access ($null -eq (Set-AppSpecialAccess $bad 'android:get_usage_stats' $true)) "An invalid package is not changed: $bad"
 }
 foreach ($op in 'android:camera', 'android:get_usage_stats ', 'ANDROID:GET_USAGE_STATS', '', 'allow',
-        'android:manage_media') {
+        'android:manage_media', 'settings:camera', 'settings:open_supported_links', 'SETTINGS:IGNORE_BATTERY_OPTIMIZATIONS',
+        'android:open_supported_links', 'settings:ignore_battery_optimizations;calc') {
     Assert-Access ($null -eq (Set-AppSpecialAccess 'com.example.app' $op $true)) "An unknown switch is refused: '$op'"
     Assert-Access ($null -eq (Set-AppSpecialAccess 'com.example.app' $op $false)) "An unknown switch cannot be revoked through this interface: '$op'"
 }

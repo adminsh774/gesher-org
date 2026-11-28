@@ -1070,13 +1070,15 @@ function Get-AppInstallTimes([string] $pkg) {
 }
 
 # Android Settings' special app access switches the App info shows (SpecialAccess.java):
-# the app-op's public name and its label. The device lists only those the app requests.
+# the app-op's public name, or a settings: choice that is not an app-op (battery
+# optimization), and its label. The device lists only those the app requests.
 $script:SpecialAccessLabels = [ordered]@{
     'android:system_alert_window' = 'cp_access_overlay'
     'android:request_install_packages' = 'cp_access_install'
     'android:write_settings' = 'cp_access_write_settings'
     'android:get_usage_stats' = 'cp_access_usage'
     'android:manage_external_storage' = 'cp_access_all_files'
+    'settings:ignore_battery_optimizations' = 'cp_access_battery'
 }
 $script:SpecialAccessTimeoutMs = 120000
 # Background queries whose dialog closed before they answered; the live timer disposes them.
@@ -1088,7 +1090,7 @@ $script:OrphanSpecialAccessWorkers = [Collections.Generic.List[object]]::new()
 function ConvertFrom-SpecialAccessOutput([string[]] $lines) {
     $switches = [Collections.Generic.List[object]]::new()
     foreach ($line in $lines) {
-        if ($line -cmatch '^special-access\t(android:[a-z_]+)\t(allowed|denied)(\tfixed)?\s*$' -and
+        if ($line -cmatch '^special-access\t((?:android|settings):[a-z_]+)\t(allowed|denied)(\tfixed)?\s*$' -and
                 @($script:SpecialAccessLabels.Keys) -ccontains $Matches[1]) {
             $switches.Add([PSCustomObject]@{ Op = $Matches[1]; Allowed = ($Matches[2] -eq 'allowed'); Fixed = [bool]$Matches[3] })
         }

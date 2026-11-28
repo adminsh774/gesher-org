@@ -19,10 +19,13 @@ final class ExactAlarmAccess {
         return pkg != null && pkg.parsed.getTargetSdkVersion() >= 31;
     }
 
-    static boolean exempt(ApkPackage pkg) {
-        // DeviceIdleController currently has no configured power allowlists.
-        // A Windows process without Doze restrictions is not an allowlist member.
-        return pkg != null && UserHandle.isCore(pkg.uid());
+    static boolean exempt(PackageManagerService pm, ApkPackage pkg) {
+        // AOSP isExemptFromExactAlarmPermissionNoLock: core uids, and the app ids on the
+        // device idle allowlist (isAppOnWhitelist). Gesher has no system allowlist; the
+        // user's is the Control Center's battery optimization switch (PowerAllowlist).
+        // A Windows process without Doze restrictions is not thereby a member.
+        return pkg != null && (UserHandle.isCore(pkg.uid())
+                || pm.powerAllowlist().containsAppId(pkg.uid()));
     }
 
     static boolean hasUse(PackageManagerService pm, ApkPackage pkg) {
@@ -57,13 +60,13 @@ final class ExactAlarmAccess {
     }
 
     static boolean canSchedule(PackageManagerService pm, ApkPackage pkg) {
-        return pkg != null && (!requiresPermission(pkg) || exempt(pkg)
+        return pkg != null && (!requiresPermission(pkg) || exempt(pm, pkg)
                 || hasUse(pm, pkg) || hasSchedule(pm, pkg));
     }
 
     static boolean editable(PackageManagerService pm, ApkPackage pkg) {
         return requiresPermission(pkg) && pkg.parsed.getRequestedPermissions().contains(SCHEDULE)
                 && !(pkg.parsed.getTargetSdkVersion() >= 33
-                    && pkg.parsed.getRequestedPermissions().contains(USE)) && !exempt(pkg);
+                    && pkg.parsed.getRequestedPermissions().contains(USE)) && !exempt(pm, pkg);
     }
 }
