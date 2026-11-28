@@ -121,12 +121,30 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   translations of those that were writable or not executable before (an
   inline hook written RWX, then mapped R-X); a range that stays R-X keeps
   them. An executable `mmap` drops its whole range (a reused address).
+  A translation does not outlive the mapping it came from: `munmap`, the
+  tail of a shrinking `mremap`, the source of a moving one and a `mmap` that
+  is not executable (a `MAP_FIXED` data mapping, a `PROT_NONE` decommit) take
+  their pages out of the guest code regions and drop every Jit's translations
+  of them, so a call there is SIGSEGV as on a device, and whatever is mapped
+  at the address next is run as what it is: host code as a host function, a
+  library the loader maps there (`add_code` drops the range's translations
+  too: a load into address space the guest reserved) as that library. A
+  moved mapping keeps its protection: executable at its new address if it was
+  at the old one. `host_entry` stubs name an address, not its contents, and
+  stay valid across such changes (ART keeps a registered native method's).
+  Only the affected pages' translations go; other code keeps its cache.
   The guest's `mprotect`/`mmap`/`munmap`/`mremap` change the host mapping
   and this record as one step (one lock), so racing calls on the same pages
   cannot leave a writable page recorded as clean R-X.
-  `arm64_abi_test`'s `test_rewritten_code` and
-  `test_rewritten_code_other_thread`; `GESHER_ARM64_ABI_CRASH=ic-iallu` runs
-  the SIGILL case.
+  `arm64_abi_test`'s `test_rewritten_code`,
+  `test_rewritten_code_other_thread` and `test_code_patched_under_callers`
+  (a function rewritten version after version under three calling threads);
+  `arm64_smoke_test`'s section 10 (address reuse by the loader, by host code
+  and by the guest, with the host's mapping calls stood in by whole Windows
+  allocations); `GESHER_ARM64_ABI_CRASH=ic-iallu` runs the SIGILL case and
+  `unmapped-code` the SIGSEGV one. Not covered: `madvise(MADV_DONTNEED)`
+  zeroing executable pages (their translations stay until an `IC IVAU` or a
+  protection change), and the DSB-without-ISB case above.
 
 - **Thread reuse**: the Env of an exited guest thread (its Jits with their
   translated code, guest stack and TLS block) is pooled, at most 8

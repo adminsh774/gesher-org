@@ -41,7 +41,7 @@ def main() -> None:
         "@REGISTRY@": section(source, "struct CodeRegion {", "// --- guest TLS"),
         "@TLS@": section(source, "constexpr size_t kTcbSize =", "// --- the exclusive monitor"),
         "@ENTRIES@": section(source, "std::mutex g_entry_mutex;", "// --- acquire loads"),
-        "@RETIRE@": section(source, "void ApiRemoveCode(", "uint64_t ApiCall("),
+        "@RETIRE@": section(source, "void ApiAddCode(", "uint64_t ApiCall("),
         "@CLASSIFY@": section(source, "bool InGuestCode(uintptr_t addr) {", "uint32_t GuestFpcr()"),
         "@BINDINGS@": section(source, "void AddVaListFunction(const void* fn, int index) {", "bool InTranslatorCode("),
         "@PROTECTION@": section(source, "void GuestProtectionChanged(const void* start,", "void* EmitGuestCode("),

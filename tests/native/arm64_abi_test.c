@@ -18,7 +18,10 @@
 //  - code moved over code that already ran (mremap, MREMAP_FIXED);
 //  - code rewritten after it ran (an in-place hook, IC IVAU), also while
 //    another thread spins in it, and in code only another thread translated;
-//    IC IALLU is SIGILL (GESHER_ARM64_ABI_CRASH).
+//    IC IALLU is SIGILL (GESHER_ARM64_ABI_CRASH);
+//  - a writable, executable mapping moved by mremap; a function another
+//    thread rewrites version after version while several threads call it;
+//    a call of unmapped code is SIGSEGV (GESHER_ARM64_ABI_CRASH).
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -420,6 +423,29 @@ static void test_moved_code(void) {
   check("mremap of an unmapped range fails with EFAULT",
         moved == spare && syscall(SYS_mremap, code, page, page, 0) == -1 && errno == EFAULT);
   munmap(moved == spare ? moved : code, page);
+
+  // A mapping keeps its protection when it moves: a JIT's writable,
+  // executable buffer is executable at its new address, and a rewrite there
+  // (IC IVAU) runs.
+  uint32_t* jit = mmap(NULL, page, PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  spare = mmap(NULL, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ok = jit != MAP_FAILED && spare != MAP_FAILED;
+  if (ok) {
+    jit[0] = 0x52800120;  // mov w0, #9
+    jit[1] = 0xD65F03C0;  // ret
+    __builtin___clear_cache((char*)jit, (char*)(jit + 2));
+    ok = call_code(jit) == 9;
+  }
+  moved = ok ? mremap(jit, page, page, MREMAP_MAYMOVE | MREMAP_FIXED, spare) : MAP_FAILED;
+  check("moved code: a writable, executable mapping runs after a move",
+        moved == spare && call_code(moved) == 9);
+  if (moved == spare) {
+    moved[0] = 0x52800140;  // mov w0, #10
+    __builtin___clear_cache((char*)moved, (char*)(moved + 1));
+    check("moved code: a rewrite at the new address runs", call_code(moved) == 10);
+    munmap(moved, page);
+  }
 }
 
 // Another thread rewrites code this one is running in a loop that never
@@ -510,13 +536,93 @@ static void test_rewritten_code_translated_by_other_thread(void) {
   munmap(routed_code, page);
 }
 
+// A JIT that keeps patching a function (store, IC IVAU, ISB: version after
+// version) while other threads call it. A caller that reads the published
+// version (stored after that version's __builtin___clear_cache returned) and
+// then synchronizes (ISB) must run that version or a later one, and never go
+// back to an older one: IC IVAU reached every thread's translations.
+enum { kJitVersions = 2000, kJitCallers = 3 };
+static uint32_t* jit_code;
+static atomic_uint jit_published;
+static atomic_int jit_stop, jit_stale;
+static atomic_ulong jit_calls;
+
+static void* jit_caller(void* arg) {
+  (void)arg;
+  unsigned last = 1;
+  while (!atomic_load(&jit_stop)) {
+    unsigned expected = atomic_load(&jit_published);
+    __asm__ volatile("isb" ::: "memory");
+    unsigned r = (unsigned)call_code(jit_code);
+    if (r < expected || r < last || r > kJitVersions) atomic_fetch_add(&jit_stale, 1);
+    last = r;
+    atomic_fetch_add(&jit_calls, 1);
+  }
+  return NULL;
+}
+
+static void test_code_patched_under_callers(void) {
+  long page = sysconf(_SC_PAGESIZE);
+  jit_code = mmap(NULL, page, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  check("mmap for code patched under its callers", jit_code != MAP_FAILED);
+  if (jit_code == MAP_FAILED) return;
+  jit_code[0] = 0x52800020;  // mov w0, #1
+  jit_code[1] = 0xD65F03C0;  // ret
+  __builtin___clear_cache((char*)jit_code, (char*)(jit_code + 2));
+  atomic_store(&jit_published, 1);
+  pthread_t callers[kJitCallers];
+  int started = 0;
+  for (; started < kJitCallers; ++started) {
+    if (pthread_create(&callers[started], NULL, jit_caller, NULL) != 0) break;
+  }
+  struct timespec ms = {0, 1000000};
+  for (int i = 0; i < 20000 && atomic_load(&jit_calls) < 1000; ++i) nanosleep(&ms, NULL);
+  for (unsigned version = 2; version <= kJitVersions; ++version) {
+    jit_code[0] = 0x52800000 | (version << 5);  // mov w0, #version
+    __builtin___clear_cache((char*)jit_code, (char*)(jit_code + 1));
+    atomic_store(&jit_published, version);
+    if ((version & 0x7F) == 0) nanosleep(&ms, NULL);  // callers run between versions too
+  }
+  atomic_store(&jit_stop, 1);
+  for (int i = 0; i < started; ++i) pthread_join(callers[i], NULL);
+  check("patched code: every caller thread ran", started == kJitCallers && atomic_load(&jit_calls) >= 1000);
+  check("patched code: no caller ran a version older than the published one",
+        atomic_load(&jit_stale) == 0 && call_code(jit_code) == kJitVersions);
+  munmap(jit_code, page);
+}
+
 // IC IALLU is an EL1 instruction, UNDEFINED at EL0: the process gets SIGILL
 // (GESHER_ARM64_ABI_CRASH=ic-iallu: a run that must end with that report).
+// A call of code the guest unmapped is SIGSEGV, as a jump to any address with
+// nothing mapped: its translation does not outlive the mapping
+// (GESHER_ARM64_ABI_CRASH=unmapped-code).
 static void crash_mode(void) {
   const char* mode = getenv("GESHER_ARM64_ABI_CRASH");
   if (mode != NULL && strcmp(mode, "ic-iallu") == 0) {
     __asm__ volatile("ic iallu" ::: "memory");
     printf("ic iallu: no SIGILL\n");
+    exit(1);
+  }
+  if (mode != NULL && strcmp(mode, "unmapped-code") == 0) {
+    long page = sysconf(_SC_PAGESIZE);
+    uint32_t* code =
+        mmap(NULL, page, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (code == MAP_FAILED) {
+      printf("unmapped code: mmap failed\n");
+      exit(2);
+    }
+    code[0] = 0x52800020;  // mov w0, #1
+    code[1] = 0xD65F03C0;  // ret
+    __builtin___clear_cache((char*)code, (char*)(code + 2));
+    int before = call_code(code);
+    if (before != 1 || munmap(code, page) != 0) {
+      printf("unmapped code: setup failed (%d)\n", before);
+      exit(2);
+    }
+    printf("unmapped code: calling %p\n", (void*)code);
+    fflush(stdout);
+    int after = call_code(code);
+    printf("unmapped code: no SIGSEGV (ran %d)\n", after);
     exit(1);
   }
 }
@@ -589,6 +695,7 @@ int gesher_selftest(const char* dir) {
   test_moved_code();
   test_rewritten_code_other_thread();
   test_rewritten_code_translated_by_other_thread();
+  test_code_patched_under_callers();
   failures += Arm64FpcrContracts();
   failures += Arm64FpsrContracts();
   printf(failures == 0 ? "arm64_abi_test: all passed\n" : "arm64_abi_test: %d failed\n", failures);

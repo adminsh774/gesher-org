@@ -70,6 +70,8 @@ Source: "{#BuildDir}\dalvikvm.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\libgesher_account_crypto.so"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\libgesher_install_pipe.so"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\libgesher_webview_bridge.so"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\webview-auth-extension\manifest.json"; DestDir: "{app}\webview-auth-extension"; Flags: ignoreversion
+Source: "{#BuildDir}\webview-auth-extension\worker.js"; DestDir: "{app}\webview-auth-extension"; Flags: ignoreversion
 Source: "{#BuildDir}\core-oj.jar"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\core-libart.jar"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\core-icu4j.jar"; DestDir: "{app}"; Flags: ignoreversion
@@ -103,6 +105,7 @@ Source: "{#BuildDir}\gesher-exec.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; gesher-launch (compat/shell/gesher_launch.cc): what the apps' shortcuts, a
 ; double-clicked .apk and a toast click start: gesher-app with no console window.
 Source: "{#BuildDir}\gesher-launch.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\gesher-app.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; The .apk file type's icon handler (compat/shell/gesher_shellext.cc): an APK
 ; shows its app's icon in Explorer, which keeps it loaded: an update renames the
 ; loaded copy (PrepareToInstall) and writes the new one beside it.

@@ -165,6 +165,18 @@ try {
   Remove-Item Env:GESHER_ARM64_ABI_CRASH -ErrorAction SilentlyContinue
 }
 
+# Code the guest unmapped is gone (N13): a call of it is SIGSEGV, as a jump to
+# any unmapped address is on a device, never a run of the translation made
+# while it was mapped.
+$env:GESHER_ARM64_ABI_CRASH = 'unmapped-code'
+try {
+  A64Crash 'arm64: a guest call of code it unmapped is a SIGSEGV crash report' "$a64/arm64_elf_test.exe" `
+    @((NoDrive "$a64/arm64_abi_test.so"), (NoDrive "$a64")) `
+    @('unmapped code: calling', 'Fatal signal 11 (SIGSEGV)') 139
+} finally {
+  Remove-Item Env:GESHER_ARM64_ABI_CRASH -ErrorAction SilentlyContinue
+}
+
 # ADR 0086: the arm64 stand-in libart.so and libdexfile.so for NetEase Yidun's
 # libnesec.so, loaded by LoadArtShimArm64 (their imports bound to recording
 # host fakes, Runtime::instance_ set) and run by the translator: the OpenCommon

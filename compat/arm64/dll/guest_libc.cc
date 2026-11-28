@@ -621,15 +621,19 @@ void* GESHER_SYSV GuestMmap(void* addr, size_t len, int prot, int flags, int fd,
   // New contents: an executable mapping may reuse an address (MAP_FIXED, or
   // one an unmapped library or JIT buffer had) whose old code was translated.
   GuestProtectionChanged(p, len, (prot & kProtExec) != 0, (prot & kProtWrite) != 0, true);
+  // A mapping that is not executable replaces whatever code was there (a
+  // MAP_FIXED over a JIT buffer or a library's text): data until an mprotect.
   if ((prot & kProtExec) != 0) AddGuestCode(p, len);
+  else GuestCodeUnmapped(p, len);
   return p;
 }
 
-// The pages' last guest protection no longer describes their contents.
+// The pages are gone: no longer guest code, and no translation of them stays
+// for whatever is mapped at their addresses next.
 int GESHER_SYSV GuestMunmap(void* addr, size_t len) {
   GuestMappingLock lock(g_guest_mapping_mutex);
   int r = reinterpret_cast<int(GESHER_SYSV*)(void*, size_t)>(g_munmap)(addr, len);
-  if (r == 0) ForgetGuestProtection(addr, len);
+  if (r == 0) GuestCodeUnmapped(addr, len);
   return r;
 }
 
@@ -639,6 +643,7 @@ int GESHER_SYSV GuestMunmap(void* addr, size_t len) {
 // guest may move a buffer of new code over pages that ran older code and then
 // make it R-X. Shrinking in place unmaps the tail.
 constexpr int kMremapFixed = 2;
+constexpr int kMremapDontUnmap = 4;
 void* g_mremap = nullptr;
 
 void* GESHER_SYSV GuestMremap(void* addr, size_t old_size, size_t new_size, int flags,
@@ -649,11 +654,11 @@ void* GESHER_SYSV GuestMremap(void* addr, size_t old_size, size_t new_size, int 
   if (p == reinterpret_cast<void*>(-1)) return p;
   if (p == addr) {
     if (new_size < old_size) {
-      ForgetGuestProtection(static_cast<uint8_t*>(addr) + new_size, old_size - new_size);
+      GuestCodeUnmapped(static_cast<uint8_t*>(addr) + new_size, old_size - new_size);
     }
     return p;
   }
-  GuestMappingMoved(addr, old_size, p, new_size);
+  GuestMappingMoved(addr, old_size, p, new_size, (flags & kMremapDontUnmap) == 0);
   return p;
 }
 
