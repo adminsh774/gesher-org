@@ -783,6 +783,119 @@ void TestPreparedAttach() {
   std::puts("PASS ARM64 pending rollback: owner Attach sees private prepared TLS, foreign threads see only committed images");
 }
 
+// A translation does not outlive the mapping it came from (roadmap N13):
+// munmap, a loader mapping in a guest reservation, a data mapping over code
+// and mremap. The calls are the ones GuestMunmap, GuestMmap and GuestMremap
+// make after the host mapping changed (guest_libc.cc) and the loader's
+// add_code. Only the pages concerned lose their translations, and only in
+// the Jits that have any.
+void TestUnmappedGuestCode() {
+  constexpr size_t kWords = kPage / sizeof(uint32_t);
+  auto* image = static_cast<uint32_t*>(
+      VirtualAlloc(nullptr, 6 * kPage, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+  REQUIRE(image != nullptr);
+  const uintptr_t base = reinterpret_cast<uintptr_t>(image);
+  const auto page = [&](size_t index) { return image + index * kWords; };
+  const auto address = [&](size_t index) { return base + index * kPage; };
+  const auto guest_code = [&](size_t index) { return InGuestCode(address(index) + 8); };
+  for (size_t i = 0; i < 6; ++i) *page(i) = 100 + static_cast<uint32_t>(i);
+  // The guest maps three pages writable and executable (GuestMmap).
+  GuestProtectionChanged(image, 3 * kPage, true, true, true);
+  AddGuestCode(image, 3 * kPage);
+  REQUIRE(guest_code(0) && guest_code(1) && guest_code(2) && !guest_code(3));
+
+  Env env, idle;
+  const auto runs = [&](Env& thread, const uint32_t* at, uint32_t value) {
+    thread.Dispatch(0, [&](A64::Jit& jit) { REQUIRE(jit.Instruction(at) == value); });
+    REQUIRE(thread.jits_[0]->QueuedRanges() == 0);
+  };
+  const auto drain = [&](Env& thread) {
+    thread.Dispatch(0, [](A64::Jit&) {});
+    REQUIRE(thread.jits_[0]->QueuedRanges() == 0);
+  };
+  runs(env, page(0), 100);
+  runs(env, page(1), 101);
+  runs(idle, page(2), 102);  // idle translated only the third page
+  A64::Jit* outer = env.jits_[0].get();
+  A64::Jit* idle_jit = idle.jits_[0].get();
+  const uint64_t generation = g_code_generation.load();
+  const unsigned clears = outer->clear_count;
+  void* entry = MakeHostEntry(page(1));
+  REQUIRE(entry != nullptr);
+
+  // munmap of the second page: no longer guest code (a branch there is a
+  // fault, or a call of the host code mapped there next), its translations
+  // dropped where there are any, the neighbours and every other cache kept.
+  GuestCodeUnmapped(page(1), kPage);
+  REQUIRE(guest_code(0) && !guest_code(1) && guest_code(2));
+  REQUIRE(outer->QueuedRanges() == 1 && Halted(outer, HaltReason::CacheInvalidation));
+  REQUIRE(idle_jit->QueuedRanges() == 0 && idle_jit->halt.load() == 0);
+  *page(0) = 300;  // written without IC IVAU: a kept translation still reads 100
+  runs(env, page(0), 100);
+  REQUIRE(outer->code.count(address(1)) == 0 && outer->code.count(address(0)) == 1);
+  REQUIRE(g_code_generation.load() == generation && outer->clear_count == clears);
+  // A host_entry stub names the address, not its contents: it stays.
+  REQUIRE(g_entries.count(page(1)) == 1 && g_entries.at(page(1)) == entry);
+  GuestCodeUnmapped(page(1), kPage);  // again: nothing left to drop
+  REQUIRE(outer->QueuedRanges() == 0 && !Halted(outer, HaltReason::CacheInvalidation));
+
+  // The loader maps an object's code into pages the guest keeps as a
+  // PROT_NONE reservation (android_dlopen_ext): add_code drops what the Jits
+  // translated from the code that was there.
+  GuestProtectionChanged(page(2), kPage, false, false, false);
+  REQUIRE(guest_code(2) && idle_jit->QueuedRanges() == 0);
+  *page(2) = 202;
+  ApiAddCode(page(2), kPage, "library");
+  REQUIRE(guest_code(2) && idle_jit->QueuedRanges() == 1 && outer->QueuedRanges() == 0);
+  runs(idle, page(2), 202);
+
+  // A mapping that is not executable replaces code (MAP_FIXED): data until
+  // the guest makes it executable again.
+  GuestProtectionChanged(page(2), kPage, false, true, true);
+  GuestCodeUnmapped(page(2), kPage);
+  REQUIRE(!guest_code(2) && idle_jit->QueuedRanges() == 1);
+  drain(idle);
+  REQUIRE(idle_jit->code.count(address(2)) == 0);
+  *page(2) = 302;
+  GuestProtectionChanged(page(2), kPage, true, false, false);
+  AddGuestCode(page(2), kPage);
+  REQUIRE(guest_code(2));
+  runs(idle, page(2), 302);
+
+  // mremap moves the first page (writable and executable, never clean R-X)
+  // to the fourth: guest code there, gone here.
+  *page(3) = *page(0);
+  GuestMappingMoved(page(0), kPage, page(3), kPage, true);
+  REQUIRE(!guest_code(0) && guest_code(3) && outer->QueuedRanges() >= 1);
+  runs(env, page(3), 300);
+  REQUIRE(outer->code.count(address(0)) == 0);
+  // Data moved over that code: the destination is data, as the source was.
+  *page(3) = *page(4);
+  GuestMappingMoved(page(4), kPage, page(3), kPage, true);
+  REQUIRE(!guest_code(3) && !guest_code(4) && outer->QueuedRanges() >= 1);
+  drain(env);
+  REQUIRE(outer->code.count(address(3)) == 0);
+  // MREMAP_DONTUNMAP: the source stays mapped with its protection.
+  GuestProtectionChanged(page(5), kPage, true, true, true);
+  AddGuestCode(page(5), kPage);
+  GuestMappingMoved(page(5), kPage, page(4), kPage, false);
+  REQUIRE(guest_code(5) && guest_code(4));
+
+  // The translator's own pages are not the guest's to unmap.
+  auto* trampoline = static_cast<uint32_t*>(BindHost(reinterpret_cast<void*>(&NestedHost), -1));
+  REQUIRE(trampoline != nullptr && InGuestCode(reinterpret_cast<uintptr_t>(trampoline)));
+  GuestCodeUnmapped(trampoline, kTrampWords * sizeof(uint32_t));
+  REQUIRE(InGuestCode(reinterpret_cast<uintptr_t>(trampoline)));
+  REQUIRE(g_code_generation.load() == generation && outer->clear_count == clears);
+
+  ApiUnbindHostFunction(reinterpret_cast<void*>(&NestedHost));
+  ApiRemoveCode(image, 6 * kPage);
+  REQUIRE(g_clean_exec.empty() && g_entries.count(page(1)) == 0);
+  for (size_t i = 0; i < 6; ++i) REQUIRE(!guest_code(i));
+  REQUIRE(VirtualFree(image, 0, MEM_RELEASE));
+  std::puts("PASS ARM64 pending rollback: unmapped, replaced and moved guest code loses its region and only its translations; add_code drops a reused range");
+}
+
 void Cleanup() {
   REQUIRE(g_tls_blocks.empty());
   REQUIRE(g_live_jits.empty() && g_clean_exec.empty());
@@ -820,6 +933,7 @@ int main() {
   fixture::TestTlsPreparation();
   deny_tls_decommit = false;
   fixture::TestPreparedAttach();
+  fixture::TestUnmappedGuestCode();
   fixture::Cleanup();
   std::puts("ARM64 pending rollback host contracts passed (verbatim production methods; Win32/Jit adapter, no guest execution)");
 }

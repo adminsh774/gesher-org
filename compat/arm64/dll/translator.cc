@@ -99,6 +99,11 @@ std::shared_mutex g_regions_mutex;
 std::vector<CodeRegion> g_regions;
 // Each classifier and Jit independently observes pending-load retirement.
 std::atomic<uint64_t> g_code_generation{1};
+// Advances, under g_regions_mutex, whenever a region is removed or shortened:
+// InGuestCode's per-thread copy of the last region it matched is then stale.
+// (Not g_code_generation: that one costs every Jit its whole cache, and a
+// guest unmapping a JIT buffer drops only that buffer's translations.)
+std::atomic<uint64_t> g_regions_epoch{1};
 
 // --- guest instruction cache maintenance -----------------------------------
 // A guest that writes instructions (an inline hook a packer places on a
@@ -369,6 +374,38 @@ void AddRegion(uintptr_t start, size_t size) {
   if (size == 0 || start > UINTPTR_MAX - size) return;
   std::unique_lock<std::shared_mutex> lock(g_regions_mutex);
   g_regions.push_back({start, start + size});
+}
+
+// Takes [first, end) out of the guest code regions, keeping the parts of a
+// region outside it. False if no region reached into it.
+bool RemoveRegions(uintptr_t first, uintptr_t end) {
+  if (end <= first) return false;
+  auto overlaps = [=](const CodeRegion& region) {
+    return region.start < end && first < region.end;
+  };
+  {
+    // Most guest mappings were never code: no exclusive lock for those.
+    std::shared_lock<std::shared_mutex> lock(g_regions_mutex);
+    if (std::none_of(g_regions.begin(), g_regions.end(), overlaps)) return false;
+  }
+  std::unique_lock<std::shared_mutex> lock(g_regions_mutex);
+  std::vector<CodeRegion> survivors;
+  survivors.reserve(g_regions.size() + 1);
+  bool removed = false;
+  for (const CodeRegion& region : g_regions) {
+    if (!overlaps(region)) {
+      survivors.push_back(region);
+      continue;
+    }
+    removed = true;
+    if (region.start < first) survivors.push_back({region.start, first});
+    if (region.end > end) survivors.push_back({end, region.end});
+  }
+  if (removed) {
+    g_regions.swap(survivors);
+    g_regions_epoch.fetch_add(1, std::memory_order_release);
+  }
+  return removed;
 }
 
 // --- guest code pages for trampolines and guest-side helpers ------------------
@@ -2520,6 +2557,11 @@ LONG CALLBACK VectoredHandler(EXCEPTION_POINTERS* info) {
 void ApiAddCode(const void* start, size_t size, const char* /*name*/) {
   ForgetGuestProtection(start, size);  // the loader's mapping, not the guest's
   AddRegion(reinterpret_cast<uintptr_t>(start), size);
+  // The loader mapped this code now. Its address may be one that held other
+  // guest code (a library loaded into address space the guest reserved, or
+  // where an earlier mapping was): no Jit keeps a translation of that.
+  uintptr_t first, end;
+  if (PageRange(start, size, &first, &end)) InvalidateEveryJit(first, end);
 }
 
 void ApiRemoveCode(const void* mapping_base, size_t mapping_size) {
@@ -2527,21 +2569,9 @@ void ApiRemoveCode(const void* mapping_base, size_t mapping_size) {
   if (mapping_size == 0 || first > UINTPTR_MAX - mapping_size) return;
   const uintptr_t end = first + mapping_size;
   ForgetGuestProtection(mapping_base, mapping_size);
-  {
-    std::unique_lock<std::shared_mutex> lock(g_regions_mutex);
-    // A guest mprotect registration may span more than the aborted mapping.
-    // Keep outside prefixes/suffixes without retaining a stale overlap.
-    std::vector<CodeRegion> survivors;
-    survivors.reserve(g_regions.size() + 1);
-    for (const CodeRegion& region : g_regions) {
-      if (region.end <= first || region.start >= end) survivors.push_back(region);
-      else {
-        if (region.start < first) survivors.push_back({region.start, first});
-        if (region.end > end) survivors.push_back({end, region.end});
-      }
-    }
-    g_regions.swap(survivors);
-  }
+  // A guest mprotect registration may span more than the aborted mapping.
+  // Keep outside prefixes/suffixes without retaining a stale overlap.
+  RemoveRegions(first, end);
   {
     std::lock_guard<std::mutex> lock(g_entry_mutex);
     for (auto entry = g_entries.begin(); entry != g_entries.end();) {
@@ -2776,11 +2806,11 @@ void GESHER_SYSV ForkChild() {
 bool InGuestCode(uintptr_t addr) {
   static thread_local CodeRegion last{0, 0};
   static thread_local uint64_t seen = 0;
-  const uint64_t generation = g_code_generation.load(std::memory_order_acquire);
-  if (seen == generation && addr >= last.start && addr < last.end) return true;
+  const uint64_t epoch = g_regions_epoch.load(std::memory_order_acquire);
+  if (seen == epoch && addr >= last.start && addr < last.end) return true;
   std::shared_lock<std::shared_mutex> lock(g_regions_mutex);
   last = {0, 0};
-  seen = g_code_generation.load(std::memory_order_relaxed);
+  seen = g_regions_epoch.load(std::memory_order_relaxed);
   for (const CodeRegion& r : g_regions) {
     if (addr >= r.start && addr < r.end) {
       last = r;
@@ -2894,10 +2924,57 @@ void ForgetGuestProtection(const void* start, size_t size) {
   EraseCleanExec(first, end);
 }
 
-void GuestMappingMoved(const void* from, size_t from_size, const void* to, size_t to_size) {
+void GuestCodeUnmapped(const void* start, size_t size) {
+  uintptr_t first, end;
+  if (!PageRange(start, size, &first, &end)) return;
+  {
+    std::lock_guard<std::mutex> lock(g_clean_exec_mutex);
+    EraseCleanExec(first, end);
+  }
+  {
+    // Nearly every guest mapping (the allocator's) never held code: those
+    // cost one shared pass over the regions and nothing else.
+    std::shared_lock<std::shared_mutex> lock(g_regions_mutex);
+    if (std::none_of(g_regions.begin(), g_regions.end(), [=](const CodeRegion& region) {
+          return region.start < end && first < region.end;
+        })) {
+      return;
+    }
+  }
+  // The translator's own pages (trampolines, guest-side helpers) are not the
+  // guest's to unmap: they stay guest code, whatever the guest asked for.
+  std::vector<CodeRegion> gone{{first, end}};
+  {
+    std::lock_guard<std::mutex> lock(g_code_mutex);
+    for (const uint8_t* page : g_code_pages) {
+      const uintptr_t own = reinterpret_cast<uintptr_t>(page), own_end = own + kCodePage;
+      std::vector<CodeRegion> rest;
+      for (const CodeRegion& part : gone) {
+        if (part.end <= own || own_end <= part.start) {
+          rest.push_back(part);
+          continue;
+        }
+        if (part.start < own) rest.push_back({part.start, own});
+        if (part.end > own_end) rest.push_back({own_end, part.end});
+      }
+      gone.swap(rest);
+    }
+  }
+  // The regions first: from then on no Jit reads code there (MemoryReadCode),
+  // so what the broadcast drops is not translated again from a dead mapping.
+  for (const CodeRegion& part : gone) {
+    if (RemoveRegions(part.start, part.end)) InvalidateEveryJit(part.start, part.end);
+  }
+}
+
+void GuestMappingMoved(const void* from, size_t from_size, const void* to, size_t to_size,
+                       bool source_unmapped) {
   uintptr_t from_first, from_end, to_first, to_end;
   const bool has_from = PageRange(from, from_size, &from_first, &from_end);
   if (!PageRange(to, to_size, &to_first, &to_end)) return;
+  // A mapping keeps its protection when it moves: executable there,
+  // executable here (one mapping, so its first page speaks for all of it).
+  const bool source_code = has_from && InGuestCode(from_first);
   bool clean_source = false;
   {
     std::lock_guard<std::mutex> lock(g_clean_exec_mutex);
@@ -2918,9 +2995,13 @@ void GuestMappingMoved(const void* from, size_t from_size, const void* to, size_
       return true;
     });
   }
+  // The source is unmapped and the destination holds what the source did:
+  // neither stays guest code because of what was mapped there before.
+  if (has_from && source_unmapped) GuestCodeUnmapped(from, from_size);
+  if (!source_code) GuestCodeUnmapped(to, to_size);
   for (const CodeRegion& r : stale) InvalidateEveryJit(r.start, r.end);
-  // Code moved from R-X pages stays guest code at its new address.
-  if (clean_source) AddGuestCode(to, to_size);
+  // Code moved from executable pages stays guest code at its new address.
+  if (source_code) AddGuestCode(to, to_size);
 }
 
 void AddGuestCode(const void* start, size_t size) {

@@ -77,8 +77,72 @@ void* GuestPageNX(const uint32_t* code, size_t n) {
 
 int g_test_errno = 0;
 extern "C" __attribute__((sysv_abi)) int* test_errno() { return &g_test_errno; }
+
+// The host side of the guest's mapping calls, which the translator wraps
+// (guest_libc.cc: GuestMmap, GuestMunmap, GuestMprotect, GuestMremap) to keep
+// its record of guest code current. In Gesher these are the bionic shim's;
+// this standalone test has no shim, so whole Windows allocations stand in for
+// them: every mapping below is one 64 KiB allocation, mapped, moved and
+// unmapped as a unit. The translator never asks for an executable host page.
+constexpr int kProtWrite = 2, kProtExec = 4;
+constexpr int kMapPrivate = 2, kMapFixed = 0x10, kMapAnonymous = 0x20;
+constexpr int kMremapMayMove = 1, kMremapFixed = 2;
+constexpr size_t kMapSize = 0x10000;
+DWORD HostProtection(int prot) {
+  return prot == 0 ? PAGE_NOACCESS : (prot & kProtWrite) != 0 ? PAGE_READWRITE : PAGE_READONLY;
+}
+extern "C" __attribute__((sysv_abi)) void* test_mmap(void* addr, size_t len, int prot, int flags,
+                                                     int, int64_t) {
+  if ((flags & kMapFixed) != 0) VirtualFree(addr, 0, MEM_RELEASE);
+  void* p = VirtualAlloc(addr, len, MEM_COMMIT | MEM_RESERVE, HostProtection(prot));
+  if (p == nullptr && addr != nullptr && (flags & kMapFixed) == 0) {
+    p = VirtualAlloc(nullptr, len, MEM_COMMIT | MEM_RESERVE, HostProtection(prot));
+  }
+  if (p == nullptr) {
+    g_test_errno = 12;  // ENOMEM
+    return reinterpret_cast<void*>(-1);
+  }
+  return p;
+}
+extern "C" __attribute__((sysv_abi)) int test_munmap(void* addr, size_t) {
+  if (VirtualFree(addr, 0, MEM_RELEASE)) return 0;
+  g_test_errno = 22;  // EINVAL
+  return -1;
+}
+extern "C" __attribute__((sysv_abi)) int test_mprotect(void* addr, size_t len, int prot) {
+  DWORD old;
+  if (VirtualProtect(addr, len, HostProtection(prot), &old)) return 0;
+  g_test_errno = 12;
+  return -1;
+}
+extern "C" __attribute__((sysv_abi)) void* test_mremap(void* addr, size_t old_size, size_t new_size,
+                                                       int flags, void* target) {
+  MEMORY_BASIC_INFORMATION info;
+  if ((flags & kMremapMayMove) == 0 || VirtualQuery(addr, &info, sizeof(info)) == 0) {
+    g_test_errno = 22;
+    return reinterpret_cast<void*>(-1);
+  }
+  if ((flags & kMremapFixed) != 0) VirtualFree(target, 0, MEM_RELEASE);
+  void* p = VirtualAlloc((flags & kMremapFixed) != 0 ? target : nullptr, new_size,
+                         MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+  if (p == nullptr) {
+    g_test_errno = 12;
+    return reinterpret_cast<void*>(-1);
+  }
+  std::memcpy(p, addr, old_size < new_size ? old_size : new_size);
+  DWORD old;
+  VirtualProtect(p, new_size, info.Protect, &old);
+  VirtualFree(addr, 0, MEM_RELEASE);
+  return p;
+}
+
 void* g_resolve(const char* name) {
-  return std::strcmp(name, "__errno") == 0 ? reinterpret_cast<void*>(&test_errno) : nullptr;
+  if (std::strcmp(name, "__errno") == 0) return reinterpret_cast<void*>(&test_errno);
+  if (std::strcmp(name, "mmap") == 0) return reinterpret_cast<void*>(&test_mmap);
+  if (std::strcmp(name, "munmap") == 0) return reinterpret_cast<void*>(&test_munmap);
+  if (std::strcmp(name, "mprotect") == 0) return reinterpret_cast<void*>(&test_mprotect);
+  if (std::strcmp(name, "mremap") == 0) return reinterpret_cast<void*>(&test_mremap);
+  return nullptr;
 }
 int g_describe(const void*, const char**, const void**, const char**, const void**) { return 0; }
 
@@ -425,6 +489,246 @@ int main(int argc, char** argv) {
     std::printf("INFO  WFE wait: %.0f ms elapsed, %.0f ms CPU\n", ms, cpu_ms);
     Check("WFE spin-wait ends on a plain store (returns 7)", r == 7 && ms < 5000);
     Check("WFE spin-wait mostly sleeps (CPU < half the wait)", cpu_ms < ms / 2);
+  }
+
+  // 10. Translation cache coherence (roadmap N13). The guest maps, unmaps,
+  //     re-protects and moves memory through its own mmap/munmap/mprotect/
+  //     mremap (the translator's wrappers around the host's). A translation
+  //     must not outlive the mapping it was made from: code that runs at an
+  //     address is the code that is there now.
+  {
+    void* guest_mmap = api->guest_symbol("mmap");
+    void* guest_munmap = api->guest_symbol("munmap");
+    void* guest_mprotect = api->guest_symbol("mprotect");
+    void* guest_mremap = api->guest_symbol("mremap");
+    RequireHarness(guest_mmap && guest_munmap && guest_mprotect && guest_mremap,
+                   "the translator wraps the host's mapping calls");
+    auto map = [&](void* addr, int prot, int flags) {
+      uint64_t args[6] = {reinterpret_cast<uint64_t>(addr), kMapSize, static_cast<uint64_t>(prot),
+                          static_cast<uint64_t>(flags | kMapPrivate | kMapAnonymous),
+                          ~uint64_t{0}, 0};
+      auto* p = reinterpret_cast<uint32_t*>(api->call(guest_mmap, args, 6));
+      RequireHarness(p != reinterpret_cast<uint32_t*>(-1), "guest mmap");
+      return p;
+    };
+    auto unmap = [&](void* addr) {
+      uint64_t args[2] = {reinterpret_cast<uint64_t>(addr), kMapSize};
+      RequireHarness(api->call(guest_munmap, args, 2) == 0, "guest munmap");
+    };
+    auto protect = [&](void* addr, int prot) {
+      uint64_t args[3] = {reinterpret_cast<uint64_t>(addr), kMapSize, static_cast<uint64_t>(prot)};
+      RequireHarness(api->call(guest_mprotect, args, 3) == 0, "guest mprotect");
+    };
+    auto returns = [](uint32_t* code, uint16_t value) {
+      code[0] = MovzX(0, value);
+      code[1] = kRet;
+    };
+    const int rwx = 1 | kProtWrite | kProtExec;
+    const int rw = 1 | kProtWrite;
+
+    // 10a. munmap. The address is free for anything else afterwards; what is
+    //      mapped there next is not the guest's old code.
+    uint32_t* jit = map(nullptr, rwx, 0);
+    returns(jit, 1);
+    Check("code in a guest PROT_EXEC mapping runs", api->is_guest_code(jit) == 1 &&
+                                                    api->call(jit, nullptr, 0) == 1);
+    unmap(jit);
+    Check("an unmapped guest mapping is no longer guest code", api->is_guest_code(jit) == 0);
+
+    // 10b. The loader maps an object's code where the guest's unmapped code
+    //      was (a library loaded at a reused or reserved address): add_code.
+    RequireHarness(VirtualAlloc(jit, kMapSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) == jit,
+                   "reuse the unmapped guest address for loader-mapped code");
+    returns(jit, 2);
+    api->add_code(jit, 8, "reused_by_loader");
+    {
+      const uint64_t r = api->call(jit, nullptr, 0);
+      Check("loader code at a reused address runs, not the old translation", r == 2,
+            r == 1 ? "ran the unmapped mapping's translation" : "");
+    }
+
+    //      The same without an munmap: the guest keeps the address space as a
+    //      PROT_NONE reservation (android_dlopen_ext's reserved address) and
+    //      the loader maps the object's segments into it itself.
+    {
+      uint32_t* reserved = map(nullptr, rwx, 0);
+      returns(reserved, 1);
+      Check("code runs before its pages become a reservation", api->call(reserved, nullptr, 0) == 1);
+      protect(reserved, 0);
+      DWORD old;
+      RequireHarness(VirtualProtect(reserved, kMapSize, PAGE_READWRITE, &old) != 0,
+                     "the loader maps a segment into the reservation");
+      returns(reserved, 2);
+      api->add_code(reserved, 8, "loaded_into_reservation");
+      const uint64_t r = api->call(reserved, nullptr, 0);
+      Check("loader code in a guest reservation runs, not the old translation", r == 2,
+            r == 1 ? "ran the translation of the code the reservation replaced" : "");
+    }
+
+    // 10c. Host code is mapped where the guest's unmapped code was (another
+    //      DLL, the host's own executable memory): a guest call of a pointer
+    //      into it is a host call, as for any host function pointer.
+    {
+      uint32_t* old_code = map(nullptr, rwx, 0);
+      returns(old_code, 1);
+      uint32_t caller[] = {0xD10043FFu, 0xF90003FEu, 0xAA0203F0u, kBlrX16,
+                           0xF94003FEu, 0x910043FFu, kRet};  // calls the pointer in x2
+      void* call_pointer = GuestPage(caller, 7);
+      api->add_code(call_pointer, sizeof(caller), "call_pointer");
+      uint64_t args[3] = {0, 0, reinterpret_cast<uint64_t>(old_code)};
+      Check("guest calls guest code through a pointer", api->call(call_pointer, args, 3) == 1);
+      unmap(old_code);
+      RequireHarness(VirtualAlloc(old_code, kMapSize, MEM_COMMIT | MEM_RESERVE,
+                                  PAGE_EXECUTE_READWRITE) == old_code,
+                     "reuse the unmapped guest address for host code");
+      const uint8_t host_seven[] = {0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};  // mov eax, 7; ret
+      std::memcpy(old_code, host_seven, sizeof(host_seven));
+      FlushInstructionCache(GetCurrentProcess(), old_code, sizeof(host_seven));
+      const uint64_t r = api->call(call_pointer, args, 3);
+      Check("host code at a reused address is called as host code", r == 7,
+            r == 1 ? "ran the unmapped mapping's translation" : "");
+    }
+
+    // 10d. A host_entry stub and the DEP redirect follow the address: the
+    //      guest's new mapping there runs its own code.
+    {
+      uint32_t twice[] = {0xD37FF800u /* lsl x0, x0, #1 */, kRet};
+      uint32_t four_times[] = {0xD37EF400u /* lsl x0, x0, #2 */, kRet};
+      uint32_t* callback = map(nullptr, rwx, 0);
+      std::memcpy(callback, twice, sizeof(twice));
+      using Entry = uint64_t(__attribute__((sysv_abi))*)(uint64_t);
+      auto stub = reinterpret_cast<Entry>(api->host_entry(callback));
+      Check("host_entry of code in a guest mapping (21*2)", stub != nullptr && stub(21) == 42 &&
+            host_apply(reinterpret_cast<Callback>(callback), 21) == 42);
+      unmap(callback);
+      RequireHarness(map(callback, rwx, 0) == callback, "map new guest code at the same address");
+      std::memcpy(callback, four_times, sizeof(four_times));
+      // A stub names an address, not its contents: one the host kept (a
+      // registered native method's entry) enters whatever the guest has there.
+      Check("a kept host_entry stub runs the new code at its address (21*4)", stub(21) == 84);
+      stub = reinterpret_cast<Entry>(api->host_entry(callback));
+      Check("host_entry of new code at a reused address (21*4)", stub != nullptr && stub(21) == 84);
+      Check("DEP redirect into new code at a reused address (21*4)",
+            host_apply(reinterpret_cast<Callback>(callback), 21) == 84);
+    }
+
+    // 10e. A non-executable MAP_FIXED mapping replaces executable code: the
+    //      pages are data until the guest makes them executable again.
+    {
+      uint32_t* code = map(nullptr, rwx, 0);
+      returns(code, 1);
+      Check("code runs before it is replaced by a data mapping", api->call(code, nullptr, 0) == 1);
+      RequireHarness(map(code, rw, kMapFixed) == code, "MAP_FIXED data mapping over guest code");
+      Check("a data mapping over guest code is not guest code", api->is_guest_code(code) == 0);
+      returns(code, 2);
+      protect(code, 1 | kProtExec);
+      Check("the replacement runs once the guest makes it executable",
+            api->is_guest_code(code) == 1 && api->call(code, nullptr, 0) == 2);
+    }
+
+    // 10f. mremap moves a writable, executable mapping (a JIT growing its
+    //      buffer): it is executable at its new address and gone from the old.
+    {
+      uint32_t* code = map(nullptr, rwx, 0);
+      returns(code, 5);
+      Check("code runs before its mapping moves", api->call(code, nullptr, 0) == 5);
+      uint64_t args[5] = {reinterpret_cast<uint64_t>(code), kMapSize, kMapSize, kMremapMayMove, 0};
+      auto* moved = reinterpret_cast<uint32_t*>(api->call(guest_mremap, args, 5));
+      RequireHarness(moved != reinterpret_cast<uint32_t*>(-1) && moved != code, "guest mremap moved");
+      const bool executable = api->is_guest_code(moved) == 1;
+      Check("a moved PROT_EXEC mapping is guest code at its new address", executable);
+      Check("a moved PROT_EXEC mapping runs at its new address",
+            executable && api->call(moved, nullptr, 0) == 5);
+      Check("the address a mapping moved from is no longer guest code",
+            api->is_guest_code(code) == 0);
+    }
+
+    // 10g. One thread rewrites a function (store, IC IVAU, ISB) while others
+    //      call it. A caller that starts after a version was published (after
+    //      its IC IVAU and ISB) must run that version or a later one, and
+    //      never go back to an older one.
+    {
+      static uint32_t* s_patched = map(nullptr, rwx, 0);
+      returns(s_patched, 1);
+      uint32_t flush_code[] = {0xD50B7520u /* ic ivau, x0 */, 0xD5033FDFu /* isb */, kRet};
+      void* flush = GuestPage(flush_code, 3);
+      api->add_code(flush, sizeof(flush_code), "flush");
+      static const gesher_arm64_api* s_api = api;
+      static std::atomic<uint32_t> published{1};
+      static std::atomic<uint32_t> stale{0}, calls{0};
+      static std::atomic<bool> stop{false};
+      constexpr uint32_t kVersions = 4000;
+      auto executor = [](void*) -> DWORD {
+        uint64_t last = 1;
+        while (!stop.load()) {
+          const uint32_t expected = published.load();
+          const uint64_t r = s_api->call(s_patched, nullptr, 0);
+          if (r < expected || r < last || r > kVersions) stale.fetch_add(1);
+          last = r;
+          calls.fetch_add(1);
+        }
+        return 0;
+      };
+      HANDLE executors[3];
+      for (HANDLE& h : executors) {
+        h = CreateThread(nullptr, 0, executor, nullptr, 0, nullptr);
+        RequireHarness(h != nullptr, "create a thread that runs the patched code");
+      }
+      const ULONGLONG deadline = GetTickCount64() + 120000;
+      while (calls.load() < 100) {
+        RequireHarness(GetTickCount64() < deadline, "the patched code ran on other threads");
+        Sleep(1);
+      }
+      for (uint32_t version = 2; version <= kVersions; ++version) {
+        __atomic_store_n(&s_patched[0], MovzX(0, static_cast<uint16_t>(version)), __ATOMIC_SEQ_CST);
+        uint64_t args[1] = {reinterpret_cast<uint64_t>(s_patched)};
+        api->call(flush, args, 1);
+        published.store(version);
+        if ((version & 0xFF) == 0) Sleep(1);  // let the callers run between versions
+      }
+      stop.store(true);
+      RequireHarness(WaitForMultipleObjects(3, executors, TRUE, 120000) == WAIT_OBJECT_0,
+                     "the threads running the patched code ended");
+      for (HANDLE h : executors) CloseHandle(h);
+      std::printf("INFO  %u versions patched under %u concurrent calls\n", kVersions, calls.load());
+      Check("concurrent callers never run a version older than the published one",
+            stale.load() == 0 && api->call(s_patched, nullptr, 0) == kVersions);
+    }
+
+    // 10h. A thread that never leaves guest code (no ISB, hint, host call or
+    //      syscall of its own) is stopped by another thread's IC IVAU; ISB.
+    {
+      //   stp x29,x30,[sp,#-32]!; str x19,[sp,#16]; mov x19,x0;
+      //   L: blr x19; cmp x0,#1; b.eq L; ldr x19,[sp,#16]; ldp x29,x30,[sp],#32; ret
+      uint32_t spin_code[] = {0xA9BE7BFDu, 0xF9000BF3u, 0xAA0003F3u, 0xD63F0260u, 0xF100041Fu,
+                              0x54FFFFC0u, 0xF9400BF3u, 0xA8C27BFDu, kRet};
+      static void* s_spin = GuestPage(spin_code, 9);
+      api->add_code(s_spin, sizeof(spin_code), "spin");
+      static uint32_t* s_target = map(nullptr, rwx, 0);
+      returns(s_target, 1);
+      uint32_t flush_code[] = {0xD50B7520u, 0xD5033FDFu, kRet};
+      void* flush = GuestPage(flush_code, 3);
+      api->add_code(flush, sizeof(flush_code), "flush_spin");
+      static const gesher_arm64_api* s_api = api;
+      static std::atomic<uint64_t> saw{0};
+      HANDLE spinner = CreateThread(
+          nullptr, 0,
+          [](void*) -> DWORD {
+            uint64_t args[1] = {reinterpret_cast<uint64_t>(s_target)};
+            saw.store(s_api->call(s_spin, args, 1));
+            return 0;
+          },
+          nullptr, 0, nullptr);
+      RequireHarness(spinner != nullptr, "create the spinning guest thread");
+      Sleep(200);  // it is inside the guest loop (or reaches it: either order must end)
+      __atomic_store_n(&s_target[0], MovzX(0, 2), __ATOMIC_SEQ_CST);
+      uint64_t args[1] = {reinterpret_cast<uint64_t>(s_target)};
+      api->call(flush, args, 1);
+      RequireHarness(WaitForSingleObject(spinner, 60000) == WAIT_OBJECT_0,
+                     "a thread spinning in guest code ran the rewritten function within 60 seconds");
+      CloseHandle(spinner);
+      Check("a thread spinning in guest code runs another thread's rewrite", saw.load() == 2);
+    }
   }
 
   std::printf("\n");

@@ -48,10 +48,20 @@ void GuestProtectionChanged(const void* start, size_t size, bool exec, bool writ
 // [start, start + size) was unmapped or mapped by the loader: its protection
 // is no longer the guest's last mprotect/mmap of it.
 void ForgetGuestProtection(const void* start, size_t size);
+// [start, start + size) no longer holds what the guest ran there: it was
+// unmapped (munmap, the tail of a shrinking mremap), or a mapping that is not
+// executable replaced it. Its pages stop being guest code and every Jit drops
+// its translations of them, so whatever is mapped at those addresses next
+// (the guest's, the loader's or the host's) is not run as the old code. A
+// later executable mapping or mprotect makes them guest code again.
+void GuestCodeUnmapped(const void* start, size_t size);
 // mremap moved [from, from + from_size) to [to, to + to_size): both ranges
-// have new contents, so every Jit drops its translations of them; the
-// destination is clean guest code only if the whole source was.
-void GuestMappingMoved(const void* from, size_t from_size, const void* to, size_t to_size);
+// have new contents, so every Jit drops its translations of them. The
+// destination is guest code if the source was (clean only if the whole source
+// was), and the source stops being guest code unless it stays mapped
+// (MREMAP_DONTUNMAP: `source_unmapped` false).
+void GuestMappingMoved(const void* from, size_t from_size, const void* to, size_t to_size,
+                       bool source_unmapped);
 
 // Does [start, start + size) touch the translator's own code pages (the
 // trampolines and guest-side helpers it writes)?
