@@ -121,7 +121,9 @@
     "helpers": {
       "50-services.ps1": [
         "CheckTimed",
-        "RunTimed"
+        "RunTimed",
+        "StartTimed",
+        "WaitTimed"
       ],
       "61-aot2.ps1": [
         "Aot2Run"

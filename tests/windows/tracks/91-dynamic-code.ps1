@@ -43,3 +43,40 @@ Check 'dynamic code: standalone launch stages writable code once, read-only and 
   $global:LASTEXITCODE = 0
   $apkCodeOut
 } @('ApkCodeContractTest all passed:')
+
+# Leases are per process and survive the sweep: while one process holds copy A and has
+# staged copy B (sweeping), another process must not get an exclusive lock on A's lock file.
+$leaseData = Join-Path $dynamicRoot 'lease-profile'
+$leaseFlags = Join-Path $dynamicRoot 'lease-flags'
+New-Item -ItemType Directory -Force $leaseData, $leaseFlags | Out-Null
+$holder = $null
+$probeOut = ''
+$probeExit = -1
+$holderOut = ''
+$holderExit = -1
+try {
+  $env:ANDROID_DATA = NoDrive $leaseData
+  $holder = StartTimed "$Dir/dalvikvm.exe" ($dvmDynamic + @('gesher.services.ApkCodeContractTest', 'hold', (NoDrive $leaseFlags)))
+  $env:ANDROID_DATA = $previousAndroidData
+  $swept = Join-Path $leaseFlags 'swept.flag'
+  for ($i = 0; $i -lt 600 -and -not (Test-Path -LiteralPath $swept) -and -not $holder.Process.HasExited; $i++) { Start-Sleep -Milliseconds 100 }
+  if (Test-Path -LiteralPath $swept) {
+    $leasedName = (Get-Content -LiteralPath $swept -Raw).Trim()
+    $probeOut = RunTimed "$Dir/dalvikvm.exe" ($dvmDynamic + @('gesher.services.ApkCodeContractTest', 'probe',
+      (NoDrive (Join-Path $leaseData "standalone-code/$leasedName.lock")))) 120
+    $probeExit = $LASTEXITCODE
+  }
+} finally {
+  $env:ANDROID_DATA = $previousAndroidData
+  [IO.File]::WriteAllText((Join-Path $leaseFlags 'release.flag'), 'done')
+  if ($holder) {
+    $holderOut = WaitTimed $holder 120
+    $holderExit = $LASTEXITCODE
+  }
+}
+Check 'dynamic code: a leased standalone copy survives another process and another launch sweeping' {
+  if ($probeExit -ne 0) { throw "Lease probe failed ($probeExit): $probeOut`nholder: $holderOut" }
+  if ($holderExit -ne 0) { throw "Lease holder failed ($holderExit): $holderOut" }
+  $global:LASTEXITCODE = 0
+  $probeOut + $holderOut
+} @('lease probe refused the exclusive lock', 'lease holder passed:')

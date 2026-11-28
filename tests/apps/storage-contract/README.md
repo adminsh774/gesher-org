@@ -142,30 +142,38 @@ Windows ART now checks the writable-file contract at file-backed DEX admission.
 The default target boundary is Android 14, matching the pinned
 [libcore change](https://android.googlesource.com/platform/libcore/+/refs/tags/android-16.0.0_r4/dalvik/src/main/java/dalvik/system/DexFile.java#66).
 Managed installs publish read-only base and split APKs and record a SHA-256 of each
-at install. Once, at the first boot after this change, previously installed code is
-checked against that record (code from older releases has none, so the code that
-parses and passes admission becomes the baseline), then marked read-only. A package
-whose files differ from the record is reported as corrupted and is not marked.
+at install, in `data/system/packages.list`. At every boot, each installed package whose
+APKs are writable (code an older release left writable, or a file whose read-only
+attribute was lost to a restore or a sync tool) is checked against that record and made
+read-only again; nothing is hashed when every APK is already read-only. Code from older
+releases has no record, so the code that just parsed and passed admission becomes its
+baseline. A package whose files differ from the record (including an added or removed
+split) is reported as corrupted, is not loaded and is not marked read-only. A package
+whose files cannot be read at that moment is kept and checked at the next boot. An
+unchanged reinstall of the same APK restores the attribute and records a current digest.
 Standalone launch uses a source that is already read-only in place, with its own path.
-A writable source is never modified: its bytes are published once, atomically and
-read-only, as `data/standalone-code/<SHA-256>.apk` and that copy is reused by later
-launches of the same content. Copies no live process holds a lock on are swept when a
-later launch publishes one.
+A writable source is never modified: its bytes are published atomically and read-only
+as `data/standalone-code/<SHA-256>.apk`, the digest being computed while copying, and
+that copy is reused by later launches of the same content after its content is hashed
+again. Every launch that stages a writable source removes the copies no live process
+leases (a shared lock held for the life of the launching process).
 
-What the read-only state guarantees: it is the Windows read-only attribute, checked
-when a file is opened. It stops ART and other programs that honour it from writing the
-file. It does not protect against the profile's owner, who can clear the attribute,
-and reuse of a content-named copy checks that it exists, is read-only and has the
-source's length rather than hashing it again.
+What the read-only state and the digests guarantee: the read-only state is the Windows
+attribute, checked when a file is opened. It stops ART and other programs that honour it
+from writing the file. It is not a security boundary: any process of the Windows user,
+including the apps Gesher runs, can clear the attribute and rewrite installed code, the
+recorded digests in `packages.list` and the content-named copies. The digests detect
+accidental damage to installed code, not tampering.
 
 Evidence that predates the integration change: everything in this section from the
 34-check runs down to the retained-build notes was measured with the build whose
 standalone launch copied the source to a new, randomly named file on every launch and
-removed it on normal exit (`launch-*.apk`). The content-addressed reuse, the one-time
-migration with digest verification and the sweep described above are covered by the
+removed it on normal exit (`launch-*.apk`). The content-addressed reuse, the per-boot
+repair with digest verification and the sweep described above are covered by the
 Windows CI tracks `91-dynamic-code.ps1` (real ART at target 33, 34 and 36, and
-`ApkCode`) and `61-aot2.ps1` (writable and read-only standalone sources), not by
-those hand runs.
+`ApkCode`, including a second process refusing an exclusive lock on a leased copy) and
+`61-aot2.ps1` (writable and read-only standalone sources), and by the split-package
+contract's repair, adoption and corrupted-digest cases, not by those hand runs.
 
 The same target 33 and 36 APKs listed above passed all 34 checks each in both
 managed and standalone Windows launches. Each run used two distinct app
@@ -173,11 +181,11 @@ processes and retained its own CE/DE contents. The target 33 APK loaded the
 writable control archive, and the target 36 APK received `SecurityException`
 on both starts. Read-only file loads and in-memory loads succeeded in both
 profiles. Before the second managed launch the test cleared the read-only
-attribute on the installed base. Startup restored it and loaded the original
-code. The standalone launches preserved the writable source and its SHA-256.
+attribute on the installed base. Startup restored it (every boot does, for any
+installed package that has a writable APK) and loaded the original code. The standalone launches preserved the writable source and its SHA-256.
 
 The focused split-package contract also passed 630 checks on Windows ART,
-including writable-to-read-only migration of the base and both splits and
+including writable-to-read-only repair of the base and both splits and
 loading the feature's actual classes afterward. The retained original build
 failed at the first installed base write-access assertion.
 

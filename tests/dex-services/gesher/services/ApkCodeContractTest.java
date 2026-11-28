@@ -31,7 +31,44 @@ public final class ApkCodeContractTest {
         return file;
     }
 
+    /**
+     * The launching process of a cross-process lease check: leases copy A, then stages
+     * copy B (whose sweep must not touch A's lock), signals and waits for the other process.
+     */
+    private static void hold(File flags) throws Exception {
+        File sources = new File(flags, "sources");
+        check(sources.isDirectory() || sources.mkdirs(), "Cannot create " + sources);
+        File a = ApkCode.snapshot(apk(sources, "a.apk", "lease holder A").getPath());
+        File orphan = new File(a.getParentFile(), "2".repeat(64) + ".apk");
+        Files.write(orphan.toPath(), new byte[] {9});
+        File b = ApkCode.snapshot(apk(sources, "b.apk", "lease holder B").getPath());
+        check(b.isFile() && !orphan.exists(), "The sweep did not remove an unleased copy");
+        Files.write(new File(flags, "swept.flag").toPath(), a.getName().getBytes(StandardCharsets.UTF_8));
+        File release = new File(flags, "release.flag");
+        for (int i = 0; i < 600 && !release.exists(); i++) Thread.sleep(100);
+        check(release.exists(), "The other process never finished");
+        check(a.isFile(), "Copy A was removed while this process leased it");
+        System.out.println("ApkCodeContractTest lease holder passed: " + checks + " checks");
+    }
+
+    /** The other process: it must not be able to take an exclusive lock on the leased copy. */
+    private static void probe(File lockFile) throws Exception {
+        try (FileChannel channel = FileChannel.open(lockFile.toPath(), StandardOpenOption.CREATE,
+                StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            FileLock lock = null;
+            try {
+                lock = channel.tryLock(0, Long.MAX_VALUE, false);
+            } catch (java.nio.channels.OverlappingFileLockException ignored) {
+                // Not the case between processes.
+            }
+            check(lock == null, "The lease was dropped: another process took an exclusive lock");
+        }
+        System.out.println("ApkCodeContractTest lease probe refused the exclusive lock");
+    }
+
     public static void main(String[] args) throws Exception {
+        if (args.length == 2 && args[0].equals("hold")) { hold(new File(args[1])); return; }
+        if (args.length == 2 && args[0].equals("probe")) { probe(new File(args[1])); return; }
         File data = new File(Device.dataDir());
         File root = new File(data.getCanonicalFile(), "standalone-code");
         File sources = new File(data, "sources");
@@ -55,6 +92,19 @@ public final class ApkCodeContractTest {
         check(first.lastModified() == published, "A second launch republished the copy");
         File moved = apk(sources, "renamed.apk", "writable launch code");
         check(ApkCode.snapshot(moved.getPath()).equals(first), "The same content got another copy");
+
+        // A content-named copy is trusted only after its content is hashed: a damaged copy
+        // of the same length is replaced, and stays read-only.
+        byte[] original = Files.readAllBytes(first.toPath());
+        check(first.setWritable(true), "Cannot damage the copy");
+        byte[] damaged = original.clone();
+        damaged[0] ^= 1;
+        Files.write(first.toPath(), damaged);
+        check(first.setReadOnly(), "Cannot restore the read-only attribute");
+        File repaired = ApkCode.snapshot(writable.getPath());
+        check(repaired.equals(first) && Arrays.equals(Files.readAllBytes(repaired.toPath()), original),
+                "A damaged copy was reused");
+        check(!repaired.canWrite(), "The repaired copy is writable");
 
         // A read-only source is kept in place, with its own path.
         File readOnly = apk(sources, "readonly.apk", "read-only launch code");

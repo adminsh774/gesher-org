@@ -84,13 +84,12 @@ final class Installer {
     private record Attribution(String owner, PackageInstallSource source) { }
     private final Map<String, Attribution> mAttributions;
     // Content digests of the APKs published at install: "# code-digest", package, code
-    // directory name, then "file=SHA-256" pairs. "# code-readonly" records that the one-time
-    // migration of code older releases left writable has finished.
+    // directory name, then "file=SHA-256" pairs. They detect accidental corruption of
+    // installed code (a damaged or half-restored file, an added or removed split). They are
+    // not a security boundary: the registry and the code are files of the Windows user's
+    // profile, which any process of that user, including the apps Gesher runs, can rewrite.
     private static final String CODE_DIGEST = "# code-digest\t";
-    private static final String CODE_READ_ONLY = "# code-readonly\t1";
-    private record CodeRows(Map<String, String[]> digests, boolean readOnlyMigrated) { }
     private final Map<String, String[]> mCodeDigests;
-    private final boolean mCodeReadOnlyMigrated;
     private boolean mRemovalActive;
 
     private Installer(PackageManagerService pm, ActivityTaskManagerService atm,
@@ -99,25 +98,20 @@ final class Installer {
         mAtm = atm;
         mEntries = entries;
         mAttributions = readAttributions();
-        CodeRows code = readCodeRows();
-        mCodeDigests = code.digests();
-        mCodeReadOnlyMigrated = code.readOnlyMigrated();
+        mCodeDigests = readCodeRows();
     }
 
-    private static CodeRows readCodeRows() throws IOException {
+    private static Map<String, String[]> readCodeRows() throws IOException {
         Map<String, String[]> digests = new LinkedHashMap<>();
-        boolean migrated = false;
         File file = registry();
-        if (!file.isFile()) return new CodeRows(digests, false);
+        if (!file.isFile()) return digests;
         for (String line : Files.readAllLines(file.toPath(), StandardCharsets.UTF_8)) {
-            if (line.equals(CODE_READ_ONLY)) {
-                migrated = true;
-            } else if (line.startsWith(CODE_DIGEST)) {
+            if (line.startsWith(CODE_DIGEST)) {
                 String[] fields = line.substring(CODE_DIGEST.length()).split("\t", -1);
                 if (fields.length == 3) digests.put(fields[0], new String[] {fields[1], fields[2]});
             }
         }
-        return new CodeRows(digests, migrated);
+        return digests;
     }
 
     /** "base.apk=SHA-256;split_x.apk=SHA-256" over the APKs a package runs from. */
@@ -214,12 +208,12 @@ final class Installer {
     }
 
     private void writeRegistry() throws IOException {
-        writeRegistry(mEntries, mAttributions, mCodeDigests, mCodeReadOnlyMigrated);
+        writeRegistry(mEntries, mAttributions, mCodeDigests);
     }
 
     private static void writeRegistry(Map<String, Entry> entries,
-            Map<String, Attribution> attributions, Map<String, String[]> codeDigests,
-            boolean codeReadOnlyMigrated) throws IOException {
+            Map<String, Attribution> attributions, Map<String, String[]> codeDigests)
+            throws IOException {
         File f = registry();
         Files.createDirectories(f.toPath().getParent());
         File tmp = new File(f.getPath() + ".tmp");
@@ -245,7 +239,6 @@ final class Installer {
                     w.write(CODE_DIGEST + row.getKey() + "\t" + row.getValue()[0] + "\t"
                             + row.getValue()[1] + "\n");
                 }
-                if (codeReadOnlyMigrated) w.write(CODE_READ_ONLY + "\n");
                 w.flush(); out.getFD().sync();
             }
             // A failed atomic replacement must not publish either metadata or a partial registry.
@@ -322,23 +315,21 @@ final class Installer {
                 }
             }
         }
-        // Older releases left their installed code writable. The migration runs once (a
-        // registry marker) and only on code that still matches what was installed.
-        CodeRows codeRows = readCodeRows();
-        boolean migrating = !codeRows.readOnlyMigrated();
-        Map<String, String[]> digests = new LinkedHashMap<>(codeRows.digests());
-        boolean digestsChanged = false, integrityFailure = false;
+        // Installed code is published read-only (Android 14's dynamic-code rule). Code an
+        // older release left writable, or whose attribute was lost since (a restore, a sync
+        // tool), is verified against its recorded digest and made read-only again at every
+        // boot; a package whose code cannot be checked now is kept and tried again.
+        Map<String, String[]> digests = readCodeRows();
+        boolean digestsChanged = false;
         for (Entry e : entries.values()) {
             try {
                 ApkPackage installedPackage = open(e);
                 ContactsProviderSupport.checkPackageAdmission(installedPackage);
-                if (migrating) {
-                    try {
-                        digestsChanged |= migrateCodeToReadOnly(e, digests);
-                    } catch (SecurityException corrupted) {
-                        integrityFailure = true;
-                        throw corrupted;
-                    }
+                try {
+                    digestsChanged |= repairCodeReadOnly(e, digests);
+                } catch (IOException cannotVerify) {
+                    SystemServer.log("cannot verify the installed code of " + e.packageName
+                            + " now: " + cannotVerify);
                 }
                 result.add(installedPackage);
             } catch (Exception ex) {
@@ -346,24 +337,24 @@ final class Installer {
                         + " could not be loaded: " + ex);
             }
         }
-        // A package that failed verification must not be skipped by a later boot's
-        // normal path: the migration (and its verification) repeats until all pass.
-        if (migrating && !integrityFailure) {
-            writeRegistry(entries, readAttributions(), digests, true);
-        } else if (digestsChanged) {
-            writeRegistry(entries, readAttributions(), digests, false);
-        }
+        if (digestsChanged) writeRegistry(entries, readAttributions(), digests);
         return result;
     }
 
     /**
-     * Verifies {@code e}'s APKs against the digest recorded at install (the first migration
-     * records one for code installed by a release that did not), then marks them read-only.
-     * Returns whether a digest was recorded. A mismatch, or an APK that was added or
-     * removed, is corrupted code and is never marked read-only.
+     * Makes {@code e}'s writable APKs read-only after checking them against the digest
+     * recorded at install; code installed by a release that recorded none gets the code
+     * that just parsed and passed admission as its baseline. Nothing is hashed when every
+     * APK is already read-only. A mismatch, or an APK that was added or removed, is corrupted
+     * code: {@link SecurityException}, and nothing is marked. An {@link IOException} means
+     * the files could not be read now. Returns whether a digest was recorded.
      */
-    private static boolean migrateCodeToReadOnly(Entry e, Map<String, String[]> digests)
+    private static boolean repairCodeReadOnly(Entry e, Map<String, String[]> digests)
             throws IOException {
+        String[] apks = apksOf(e.codePath);
+        boolean writable = false;
+        for (String path : apks) writable |= new File(path).canWrite();
+        if (!writable) return false;
         String directory = new File(e.codePath).getName();
         String actual = codeManifest(e.codePath);
         String[] recorded = digests.get(e.packageName);
@@ -374,12 +365,10 @@ final class Installer {
                         + " in " + e.codePath + " differ from the ones installed");
             }
         } else {
-            // Nothing was recorded for this generation (installed by an older release):
-            // the code that just parsed and passed admission becomes the baseline.
             digests.put(e.packageName, new String[] {directory, actual});
             record = true;
         }
-        for (String path : apksOf(e.codePath)) {
+        for (String path : apks) {
             File file = new File(path);
             if (file.canWrite() && !file.setReadOnly()) {
                 // Not fatal: the runtime refuses to load it where Android would.
@@ -927,6 +916,11 @@ final class Installer {
             Entry entry = old.withInstallSource(installSource);
             SystemServer.log("install " + apk + ": " + pkg + " is installed, unchanged ("
                     + old.codePath + ")");
+            // The incoming bytes equal the installed ones, which makes them the baseline:
+            // restore a lost read-only attribute and record a current digest.
+            String[] savedDigest = mCodeDigests.remove(pkg);
+            if (repairCodeReadOnly(old, mCodeDigests)) writeRegistry();
+            else if (savedDigest != null) mCodeDigests.put(pkg, savedDigest);
             // A byte-identical APK can depend on changed XML, jar bytes or loader policy.
             boolean libraryChange = !parsed.sharedLibraries.matchesArtifacts(Dexopt.oatDir(old.codePath));
             boolean recompile = libraryChange || !new File(Dexopt.oatDir(old.codePath), "base.odex").isFile();
