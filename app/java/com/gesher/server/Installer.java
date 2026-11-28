@@ -862,6 +862,10 @@ final class Installer {
     }
 
     /** Owner creation can fail; finish it before committing the installed registry. */
+    private void publishInstalled(Entry entry, ApkPackage installed) throws IOException {
+        publishInstalled(entry, installed, null);
+    }
+
     private void publishInstalled(Entry entry, ApkPackage installed, String[] codeDigest)
             throws IOException {
         synchronized (mPm) {
