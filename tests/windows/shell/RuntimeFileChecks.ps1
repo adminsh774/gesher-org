@@ -110,6 +110,27 @@ try {
     Assert-RuntimeFile ([IO.File]::ReadAllText($readOnlyDestination) -ceq 'new data') 'Read-only runtime code was not replaced'
     Assert-RuntimeFile (Get-Item -LiteralPath $readOnlyDestination).IsReadOnly 'Read-only runtime code lost its read-only attribute'
     (Get-Item -LiteralPath $readOnlyDestination).IsReadOnly = $false
+    # An unchanged, writable file (older releases' layout) is marked read-only without
+    # a copy, and a timestamp-only difference is repaired even when the file is read-only.
+    $unchangedDestination = Join-Path $profile 'system/unchanged-code.jar'
+    [IO.File]::WriteAllText($unchangedDestination, 'new data')
+    $sourceStamp = (Get-Item -LiteralPath $source).LastWriteTimeUtc
+    [IO.File]::SetLastWriteTimeUtc($unchangedDestination, $sourceStamp.AddHours(1))
+    $copiesBefore = $script:CopyCalls
+    $unchangedState = New-GesherRuntimeSync $install $profile app
+    Sync-GesherRuntimeFile $source $unchangedDestination $unchangedState -ReadOnly
+    Complete-GesherRuntimeSync $unchangedState
+    Assert-RuntimeFile ($script:CopyCalls -eq $copiesBefore) 'Unchanged writable file was copied to mark it read-only'
+    Assert-RuntimeFile (Get-Item -LiteralPath $unchangedDestination).IsReadOnly 'Unchanged writable file was not marked read-only'
+    Assert-RuntimeFile ((Get-Item -LiteralPath $unchangedDestination).LastWriteTimeUtc -eq $sourceStamp) 'Timestamp was not updated on the writable file'
+    (Get-Item -LiteralPath $unchangedDestination).IsReadOnly = $false
+    [IO.File]::SetLastWriteTimeUtc($unchangedDestination, $sourceStamp.AddHours(2))
+    (Get-Item -LiteralPath $unchangedDestination).IsReadOnly = $true
+    Sync-GesherRuntimeFile $source $unchangedDestination (New-GesherRuntimeSync $install $profile app) -ReadOnly
+    Assert-RuntimeFile ($script:CopyCalls -eq $copiesBefore) 'Read-only timestamp repair copied identical bytes'
+    Assert-RuntimeFile ((Get-Item -LiteralPath $unchangedDestination).LastWriteTimeUtc -eq $sourceStamp) 'Read-only destination timestamp was not repaired'
+    Assert-RuntimeFile (Get-Item -LiteralPath $unchangedDestination).IsReadOnly 'Timestamp repair dropped the read-only attribute'
+    (Get-Item -LiteralPath $unchangedDestination).IsReadOnly = $false
 
     $dex = New-GesherRuntimeSync $install $profile dex
     Assert-RuntimeFile $dex.ForceRefresh 'App completion incorrectly acknowledged the dex component'

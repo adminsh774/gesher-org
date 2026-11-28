@@ -70,8 +70,12 @@ above. The target 37 APK SHA-256 was
 `0c4caa9d27c706c4acaef6f12135c8126976f8f352784170cb9659268e396a9d`.
 
 This Windows baseline uses Gesher's own policy and the Windows guest's
-loopback path. The opt-in Android 16 case used the emulator's host-side peer
-alias. The results establish the observed permission and byte-transfer behavior
+loopback path. Android exempts loopback from the local-network restriction, so these
+Windows rows do not measure enforcement. They are not comparable with the Android rows
+whose peer was the emulator's host alias `10.0.2.2`, which is not loopback. The
+Windows run was driven by an ad-hoc runner (the authenticated host shell, Intent extras
+and the permission grants described above) that is not in this repository; only the
+APK sources, `peer.py` and the Android runner are. The results establish the observed permission and byte-transfer behavior
 on each profile. Enforcement against a common LAN destination, existing sockets,
 NDK callers, HttpEngine, WebView, discovery pickers and inbound traffic remain
 open.

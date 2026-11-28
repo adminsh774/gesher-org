@@ -202,7 +202,19 @@ function Sync-GesherRuntimeFile {
                 # Avoid repeating a timestamp-only comparison on later launches.
                 # An existing reader may deny attribute writes; its bytes are
                 # already correct, so that must not prevent an app from starting.
-                try { [IO.File]::SetLastWriteTimeUtc($destinationInfo.FullName, $sourceInfo.LastWriteTimeUtc) } catch { }
+                # A read-only destination refuses the timestamp write (Windows PowerShell
+                # 5.1 silently), which would repeat this comparison on every launch:
+                # clear the attribute around the write and restore it.
+                $restoreReadOnly = $false
+                try {
+                    if ($destinationInfo.IsReadOnly) {
+                        $destinationInfo.IsReadOnly = $false
+                        $restoreReadOnly = $true
+                    }
+                    [IO.File]::SetLastWriteTimeUtc($destinationInfo.FullName, $sourceInfo.LastWriteTimeUtc)
+                } catch { } finally {
+                    if ($restoreReadOnly) { try { $destinationInfo.IsReadOnly = $true } catch { } }
+                }
             }
         }
     }

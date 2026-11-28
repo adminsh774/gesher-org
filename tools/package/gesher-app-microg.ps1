@@ -108,14 +108,16 @@ if (Test-Path -LiteralPath $ready) {
     }
 }
 if ($Remove) {
-    if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker }
+    # Disable first: a failure below leaves microG off, never half-enabled. The release
+    # record goes last, so an interrupted removal is still visible and rerunning finishes it.
+    if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker -Force }
     $releaseFile = Join-Path $ProfileRoot 'microg.release'
-    if (Test-Path -LiteralPath $releaseFile) { Remove-Item -LiteralPath $releaseFile }
     foreach ($package in $packages) {
         # Only known filenames; never recursively remove application/account data.
         foreach ($name in 'base.apk', 'base.apk.new') {
             $file = Join-Path $ProfileRoot "system/priv-app/$package/$name"
-            if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
+            # Published addon code is read-only.
+            if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
         }
         # The window icon com.gesher.app.shell.AppShell wrote for the staged addon, and its
         # folder once empty (an installed update's shortcut record is gesher-app's).
@@ -143,6 +145,7 @@ if ($Remove) {
             if (-not @(Get-ChildItem -LiteralPath $libRoot -Force).Count) { Remove-Item -LiteralPath $libRoot }
         }
     }
+    if (Test-Path -LiteralPath $releaseFile) { Remove-Item -LiteralPath $releaseFile -Force }
     Write-Host (Get-GesherText 'microg_removed')
     return
 }

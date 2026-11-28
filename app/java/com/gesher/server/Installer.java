@@ -83,6 +83,14 @@ final class Installer {
     private static final String ATTRIBUTION = "# install-source\t";
     private record Attribution(String owner, PackageInstallSource source) { }
     private final Map<String, Attribution> mAttributions;
+    // Content digests of the APKs published at install: "# code-digest", package, code
+    // directory name, then "file=SHA-256" pairs. "# code-readonly" records that the one-time
+    // migration of code older releases left writable has finished.
+    private static final String CODE_DIGEST = "# code-digest\t";
+    private static final String CODE_READ_ONLY = "# code-readonly\t1";
+    private record CodeRows(Map<String, String[]> digests, boolean readOnlyMigrated) { }
+    private final Map<String, String[]> mCodeDigests;
+    private final boolean mCodeReadOnlyMigrated;
     private boolean mRemovalActive;
 
     private Installer(PackageManagerService pm, ActivityTaskManagerService atm,
@@ -91,6 +99,36 @@ final class Installer {
         mAtm = atm;
         mEntries = entries;
         mAttributions = readAttributions();
+        CodeRows code = readCodeRows();
+        mCodeDigests = code.digests();
+        mCodeReadOnlyMigrated = code.readOnlyMigrated();
+    }
+
+    private static CodeRows readCodeRows() throws IOException {
+        Map<String, String[]> digests = new LinkedHashMap<>();
+        boolean migrated = false;
+        File file = registry();
+        if (!file.isFile()) return new CodeRows(digests, false);
+        for (String line : Files.readAllLines(file.toPath(), StandardCharsets.UTF_8)) {
+            if (line.equals(CODE_READ_ONLY)) {
+                migrated = true;
+            } else if (line.startsWith(CODE_DIGEST)) {
+                String[] fields = line.substring(CODE_DIGEST.length()).split("\t", -1);
+                if (fields.length == 3) digests.put(fields[0], new String[] {fields[1], fields[2]});
+            }
+        }
+        return new CodeRows(digests, migrated);
+    }
+
+    /** "base.apk=SHA-256;split_x.apk=SHA-256" over the APKs a package runs from. */
+    private static String codeManifest(String codePath) throws IOException {
+        StringBuilder manifest = new StringBuilder();
+        for (String path : apksOf(codePath)) {
+            if (manifest.length() > 0) manifest.append(';');
+            manifest.append(new File(path).getName()).append('=')
+                    .append(com.gesher.app.ApkCode.sha256(new File(path)));
+        }
+        return manifest.toString();
     }
 
     private static File registry() {
@@ -176,6 +214,12 @@ final class Installer {
     }
 
     private void writeRegistry() throws IOException {
+        writeRegistry(mEntries, mAttributions, mCodeDigests, mCodeReadOnlyMigrated);
+    }
+
+    private static void writeRegistry(Map<String, Entry> entries,
+            Map<String, Attribution> attributions, Map<String, String[]> codeDigests,
+            boolean codeReadOnlyMigrated) throws IOException {
         File f = registry();
         Files.createDirectories(f.toPath().getParent());
         File tmp = new File(f.getPath() + ".tmp");
@@ -185,15 +229,23 @@ final class Installer {
                     Writer w = new OutputStreamWriter(out, StandardCharsets.UTF_8)) {
                 created = true;
                 w.write("# package\tcode path\tfirst install\tlast update\tinstall attribution (Gesher, ADR 0026)\n");
-                for (Entry e : mEntries.values()) {
+                for (Entry e : entries.values()) {
                     String source = e.installSource.encode();
                     w.write(e.packageName + "\t" + e.codePath + "\t" + e.firstInstallTime + "\t"
                             + e.lastUpdateTime + (source.isEmpty() ? "" : "\t" + source) + "\n");
                 }
-                for (Map.Entry<String, Attribution> row : mAttributions.entrySet()) {
+                for (Map.Entry<String, Attribution> row : attributions.entrySet()) {
                     w.write(ATTRIBUTION + row.getKey() + "\t" + row.getValue().owner() + "\t"
                             + row.getValue().source().encode() + "\n");
                 }
+                for (Map.Entry<String, String[]> row : codeDigests.entrySet()) {
+                    Entry e = entries.get(row.getKey());
+                    // A digest describes one code directory; drop it with its package.
+                    if (e == null || !new File(e.codePath).getName().equals(row.getValue()[0])) continue;
+                    w.write(CODE_DIGEST + row.getKey() + "\t" + row.getValue()[0] + "\t"
+                            + row.getValue()[1] + "\n");
+                }
+                if (codeReadOnlyMigrated) w.write(CODE_READ_ONLY + "\n");
                 w.flush(); out.getFD().sync();
             }
             // A failed atomic replacement must not publish either metadata or a partial registry.
@@ -270,16 +322,22 @@ final class Installer {
                 }
             }
         }
+        // Older releases left their installed code writable. The migration runs once (a
+        // registry marker) and only on code that still matches what was installed.
+        CodeRows codeRows = readCodeRows();
+        boolean migrating = !codeRows.readOnlyMigrated();
+        Map<String, String[]> digests = new LinkedHashMap<>(codeRows.digests());
+        boolean digestsChanged = false, integrityFailure = false;
         for (Entry e : entries.values()) {
             try {
                 ApkPackage installedPackage = open(e);
                 ContactsProviderSupport.checkPackageAdmission(installedPackage);
-                // Older releases left their installed code writable. Migrate only a
-                // parsed generation belonging to this profile and registry entry.
-                for (String path : apksOf(e.codePath)) {
-                    File file = new File(path);
-                    if (file.canWrite() && !file.setReadOnly()) {
-                        throw new IOException("Cannot make installed APK read-only: " + file);
+                if (migrating) {
+                    try {
+                        digestsChanged |= migrateCodeToReadOnly(e, digests);
+                    } catch (SecurityException corrupted) {
+                        integrityFailure = true;
+                        throw corrupted;
                     }
                 }
                 result.add(installedPackage);
@@ -288,7 +346,47 @@ final class Installer {
                         + " could not be loaded: " + ex);
             }
         }
+        // A package that failed verification must not be skipped by a later boot's
+        // normal path: the migration (and its verification) repeats until all pass.
+        if (migrating && !integrityFailure) {
+            writeRegistry(entries, readAttributions(), digests, true);
+        } else if (digestsChanged) {
+            writeRegistry(entries, readAttributions(), digests, false);
+        }
         return result;
+    }
+
+    /**
+     * Verifies {@code e}'s APKs against the digest recorded at install (the first migration
+     * records one for code installed by a release that did not), then marks them read-only.
+     * Returns whether a digest was recorded. A mismatch, or an APK that was added or
+     * removed, is corrupted code and is never marked read-only.
+     */
+    private static boolean migrateCodeToReadOnly(Entry e, Map<String, String[]> digests)
+            throws IOException {
+        String directory = new File(e.codePath).getName();
+        String actual = codeManifest(e.codePath);
+        String[] recorded = digests.get(e.packageName);
+        boolean record = false;
+        if (recorded != null && recorded[0].equals(directory)) {
+            if (!recorded[1].equals(actual)) {
+                throw new SecurityException("INSTALLED_CODE_CORRUPT: the APKs of " + e.packageName
+                        + " in " + e.codePath + " differ from the ones installed");
+            }
+        } else {
+            // Nothing was recorded for this generation (installed by an older release):
+            // the code that just parsed and passed admission becomes the baseline.
+            digests.put(e.packageName, new String[] {directory, actual});
+            record = true;
+        }
+        for (String path : apksOf(e.codePath)) {
+            File file = new File(path);
+            if (file.canWrite() && !file.setReadOnly()) {
+                // Not fatal: the runtime refuses to load it where Android would.
+                SystemServer.log("cannot make installed APK read-only: " + file);
+            }
+        }
+        return record;
     }
 
     /** The installer of the system server's package manager (after loadInstalled). */
@@ -700,6 +798,8 @@ final class Installer {
             for (String file : apks) libs += NativeLibs.extract(file, libDir, abi);
             // dexopt, as the package manager runs it at install (Dexopt; ADR 0054).
             Dexopt.onInstall(pkg, code.getPath(), staged.sharedLibraries);
+            // The identity of the bytes published, checked when older code is migrated.
+            String[] publishedDigest = {code.getName(), codeManifest(code.getPath())};
             long now = System.currentTimeMillis();
             Entry entry = new Entry(pkg, code.getPath(), old != null ? old.firstInstallTime : now,
                     now, installSource == null ? PackageInstallSource.UNKNOWN : installSource);
@@ -722,7 +822,7 @@ final class Installer {
                     NotificationManagerService notifications = NotificationManagerService.sLast;
                     if (notifications != null) notifications.packageRemoved(pkg);
                 }
-                publishInstalled(entry, installed);
+                publishInstalled(entry, installed, publishedDigest);
                 return null;
             });
             if (old != null && !old.codePath.equals(entry.codePath)) {
@@ -762,13 +862,14 @@ final class Installer {
     }
 
     /** Owner creation can fail; finish it before committing the installed registry. */
-    private void publishInstalled(Entry entry, ApkPackage installed) throws IOException {
+    private void publishInstalled(Entry entry, ApkPackage installed, String[] codeDigest)
+            throws IOException {
         synchronized (mPm) {
             try (PackageUids.Admission identity = mPm.prepareAdd(installed)) {
                 identity.commit();
                 // A failed registry write rolls back both attribution below and
                 // the unaccepted UID/signer membership transaction on close.
-                commitEntry(entry);
+                commitEntry(entry, codeDigest);
                 identity.acceptPublished();
                 mPm.publishPrepared(installed, this);
             }
@@ -776,12 +877,18 @@ final class Installer {
         Dexopt.packagesChanged();
     }
 
-    private void commitEntry(Entry entry) throws IOException {
+    private void commitEntry(Entry entry, String[] codeDigest) throws IOException {
         Entry previous = mEntries.put(entry.packageName, entry);
         Attribution metadata = mAttributions.remove(entry.packageName);
+        String[] previousDigest = codeDigest == null ? null
+                : mCodeDigests.put(entry.packageName, codeDigest);
         try {
             writeRegistry();
         } catch (IOException | RuntimeException failure) {
+            if (codeDigest != null) {
+                if (previousDigest == null) mCodeDigests.remove(entry.packageName);
+                else mCodeDigests.put(entry.packageName, previousDigest);
+            }
             if (previous == null) mEntries.remove(entry.packageName);
             else mEntries.put(entry.packageName, previous);
             if (metadata != null) mAttributions.put(entry.packageName, metadata);
@@ -840,7 +947,7 @@ final class Installer {
                     installed.setSystemAddon(true);
                 }
                 installed.prepareInstalledDataDirectories();
-                if (entry != old) publishInstalled(entry, installed);
+                if (entry != old) publishInstalled(entry, installed, null);
                 else mPm.add(installed, this);
             } else {
                 if (entry != old) {

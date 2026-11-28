@@ -141,9 +141,31 @@ authorized base and split APKs.
 Windows ART now checks the writable-file contract at file-backed DEX admission.
 The default target boundary is Android 14, matching the pinned
 [libcore change](https://android.googlesource.com/platform/libcore/+/refs/tags/android-16.0.0_r4/dalvik/src/main/java/dalvik/system/DexFile.java#66).
-Managed installs publish read-only base and split APKs, and boot migrates
-previously installed code. Standalone launch copies the source into a read-only
-profile file before parsing and removes the copy on normal VM exit.
+Managed installs publish read-only base and split APKs and record a SHA-256 of each
+at install. Once, at the first boot after this change, previously installed code is
+checked against that record (code from older releases has none, so the code that
+parses and passes admission becomes the baseline), then marked read-only. A package
+whose files differ from the record is reported as corrupted and is not marked.
+Standalone launch uses a source that is already read-only in place, with its own path.
+A writable source is never modified: its bytes are published once, atomically and
+read-only, as `data/standalone-code/<SHA-256>.apk` and that copy is reused by later
+launches of the same content. Copies no live process holds a lock on are swept when a
+later launch publishes one.
+
+What the read-only state guarantees: it is the Windows read-only attribute, checked
+when a file is opened. It stops ART and other programs that honour it from writing the
+file. It does not protect against the profile's owner, who can clear the attribute,
+and reuse of a content-named copy checks that it exists, is read-only and has the
+source's length rather than hashing it again.
+
+Evidence that predates the integration change: everything in this section from the
+34-check runs down to the retained-build notes was measured with the build whose
+standalone launch copied the source to a new, randomly named file on every launch and
+removed it on normal exit (`launch-*.apk`). The content-addressed reuse, the one-time
+migration with digest verification and the sweep described above are covered by the
+Windows CI tracks `91-dynamic-code.ps1` (real ART at target 33, 34 and 36, and
+`ApkCode`) and `61-aot2.ps1` (writable and read-only standalone sources), not by
+those hand runs.
 
 The same target 33 and 36 APKs listed above passed all 34 checks each in both
 managed and standalone Windows launches. Each run used two distinct app
