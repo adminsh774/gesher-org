@@ -19,7 +19,13 @@ GLOBAL_HANDWRITTEN = {
     "vkEnumerateInstanceLayerProperties",
     "vkEnumerateInstanceExtensionProperties",
 }
-DEVICE_HANDWRITTEN = {"vkGetDeviceProcAddr", "vkCreateGraphicsPipelines", "vkCreateComputePipelines"}
+DEVICE_HANDWRITTEN = {
+    "vkDestroyDevice",
+    "vkGetDeviceProcAddr",
+    "vkGetDeviceQueue",
+    "vkCreateGraphicsPipelines",
+    "vkCreateComputePipelines",
+}
 
 
 def main():

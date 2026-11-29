@@ -18,7 +18,7 @@ for abi in aarch64 x86_64; do
     "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/core_discovery.c" \
         -lvulkan -ldl -o "$out/vulkan-core-$abi"
     "$cc" -std=c11 -O2 -Wall -Wextra -Werror -shared -fPIC -DGESHER_VULKAN_JNI \
-        "$here/core_discovery.c" -Wl,-z,defs -lvulkan -ldl -o "$out/libvulkan-core-$abi.so"
+        "$here/core_discovery.c" -Wl,-z,defs -lvulkan -landroid -ldl -o "$out/libvulkan-core-$abi.so"
 done
 
 work=$(mktemp -d)
