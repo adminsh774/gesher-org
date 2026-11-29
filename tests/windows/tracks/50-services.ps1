@@ -1034,11 +1034,16 @@ try {
   CheckTimed 'services: DNS-SD state, cache expiry and cancellation ownership' "$Dir/dalvikvm.exe" `
     ($dvmContracts + 'gesher.services.NsdBrowseTransportTest') @('NsdBrowseTransportTest all passed: 189') 30
   . (Join-Path $PSScriptRoot '../run-nsd-browse-contract.ps1')
+  CheckTimed 'services: DNS-SD mDNS codec, byte-exact TXT, resolver cache, loss and registration completions' "$Dir/dalvikvm.exe" `
+    ($dvmContracts + 'gesher.services.NsdResolveTransportTest') @('NsdResolveTransportTest all passed:') 420
+  CheckTimed 'services: DNS-SD resolution, service-info callbacks and registration through NsdManager' "$Dir/dalvikvm.exe" `
+    ($dvmContracts + 'gesher.services.NsdResolveContractTest') @('NsdResolveContractTest all passed:') 60
+  . (Join-Path $PSScriptRoot '../run-nsd-resolve-register-contract.ps1')
   $canonicalChecks = @(
     @{ Class = 'UserManagerProfilesTest'; Count = 49; Name = 'single-user profile, serial, identity and restriction contracts' },
     @{ Class = 'ApplicationRestrictionsTest'; Count = 16; Name = 'unmanaged restrictions queries and explicit unsupported approval' },
     @{ Class = 'BlobStoreContractTest'; Count = 87; Name = 'blob sessions, digest publication, quota admission, leases, and restart' },
-    @{ Class = 'NsdContractTest'; Count = 65; Name = 'DNS-SD request overloads, callback executors and discovery lifecycle' },
+    @{ Class = 'NsdContractTest'; Count = 66; Name = 'DNS-SD request overloads, callback executors and discovery lifecycle' },
     @{ Class = 'WifiUnsupportedTest'; Count = 51; Name = 'observed Wi-Fi state and unsupported controller mutations'; SystemContext = $true },
     @{ Class = 'WifiScannerUnsupportedTest'; Count = 8; Name = 'optional Wi-Fi scanner type resolves without hardware service'; SystemContext = $true },
     @{ Class = 'RoleManagerUnsupportedTest'; Count = 168; Name = 'RoleManager absence, permission, callback and mutation contracts' }

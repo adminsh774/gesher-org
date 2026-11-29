@@ -10,7 +10,10 @@ import android.net.ConnectivityManager;
 import android.net.NetworkRequest;
 import android.os.Handler;
 import android.os.HandlerThread;
+import com.gesher.net.MdnsMessage;
 import com.gesher.net.WindowsNsd;
+import com.gesher.net.WindowsNsdRegistration;
+import com.gesher.net.WindowsNsdResolver;
 
 import java.io.IOException;
 import java.util.IdentityHashMap;
@@ -20,10 +23,11 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 
 /**
- * Android 16 NSD API backed by real Windows DNS-SD browsing. Registration,
- * resolution and service-info subscriptions remain explicitly unavailable:
- * Windows' string-only TXT API cannot represent Android's arbitrary bytes.
- * See docs/research/nsd-windows-browse-2026-11-18.md.
+ * Android 16 NSD API on real Windows DNS-SD: browsing through DnsStartMulticastQuery,
+ * resolution and service-info subscriptions from real mDNS responses with byte-exact
+ * TXT (WindowsNsdResolver), and registration through Windows' own responder
+ * (WindowsNsdRegistration). See docs/research/nsd-windows-browse-2026-11-18.md and
+ * docs/research/nsd-windows-resolve-register-2026-11-28.md.
  */
 public final class NsdManager {
     public static final String ACTION_NSD_STATE_CHANGED = "android.net.nsd.STATE_CHANGED";
@@ -88,8 +92,32 @@ public final class NsdManager {
     private final Executor mMainExecutor = Runnable::run;
     private final Executor mServiceExecutor;
     private final WindowsNsd.Factory mBackend;
+    private final WindowsNsdResolver.Factory mResolver;
+    private final WindowsNsdRegistration.Factory mRegistrar;
     private final Context mContext;
+    // mDiscoveries is also the lock for mOperations: listener identity is shared
+    // across discovery, resolution, registration and service-info callbacks.
     private final Map<DiscoveryListener, Discovery> mDiscoveries = new IdentityHashMap<>();
+    private final Map<Object, Operation> mOperations = new IdentityHashMap<>();
+    private static final int MAX_REQUESTS = 200;
+
+    /** A resolution, registration or service-info subscription owned by one listener. */
+    private static final class Operation {
+        final Executor executor;
+        final NsdServiceInfo original;
+        WindowsNsdResolver.Session resolution;
+        WindowsNsdRegistration.Session registration;
+        boolean stopPending;
+        Operation(Executor executor, NsdServiceInfo original) {
+            this.executor = executor;
+            this.original = original;
+        }
+        void stop() {
+            stopPending = true;
+            if (resolution != null) resolution.stop();
+            if (registration != null) registration.unregister();
+        }
+    }
 
     private static final class CallbackThread {
         static final Executor EXECUTOR;
@@ -129,17 +157,87 @@ public final class NsdManager {
         WindowsNsd.enforceInternetPermission();
         mServiceExecutor = CallbackThread.EXECUTOR;
         mBackend = WindowsNsd.factory();
+        mResolver = WindowsNsdResolver.factory();
+        mRegistrar = WindowsNsdRegistration.factory();
     }
 
     // Explicit fixture injection; ordinary construction always selects WindowsNsd.
+    // Fixtures that supply only a browse backend get backends that fail explicitly
+    // instead of reaching the network.
     private NsdManager(Executor serviceExecutor, WindowsNsd.Factory backend) {
         this(null, serviceExecutor, backend);
     }
 
     private NsdManager(Context context, Executor serviceExecutor, WindowsNsd.Factory backend) {
+        this(context, serviceExecutor, backend, (name, type, scope, once, callback) -> {
+            callback.failed(FAILURE_INTERNAL_ERROR);
+            return () -> {};
+        }, (request, callback) -> {
+            callback.failed(FAILURE_INTERNAL_ERROR);
+            return () -> {};
+        });
+    }
+
+    private NsdManager(Context context, Executor serviceExecutor, WindowsNsd.Factory backend,
+            WindowsNsdResolver.Factory resolver, WindowsNsdRegistration.Factory registrar) {
         mContext = context;
         mServiceExecutor = Objects.requireNonNull(serviceExecutor);
         mBackend = Objects.requireNonNull(backend);
+        mResolver = Objects.requireNonNull(resolver);
+        mRegistrar = Objects.requireNonNull(registrar);
+    }
+
+    // Callers hold mDiscoveries.
+    private boolean inUseLocked(Object listener) {
+        return mDiscoveries.containsKey(listener) || mOperations.containsKey(listener);
+    }
+
+    private int activeLocked() {
+        return mDiscoveries.size() + mOperations.size();
+    }
+
+    /**
+     * Submits an application callback through the service dispatcher. A terminal
+     * event removes the listener first, so nothing reaches it afterwards and the
+     * listener can be reused from the callback itself.
+     */
+    private void dispatch(Object listener, Operation operation, boolean terminal, Runnable callback) {
+        mServiceExecutor.execute(() -> {
+            synchronized (mDiscoveries) {
+                if (mOperations.get(listener) != operation) return;
+                if (terminal) mOperations.remove(listener);
+            }
+            try {
+                operation.executor.execute(callback);
+            } catch (RejectedExecutionException error) {
+                synchronized (mDiscoveries) {
+                    if (mOperations.get(listener) == operation) mOperations.remove(listener);
+                    operation.stop();
+                }
+                throw error;
+            }
+        });
+    }
+
+    /** Reserves the listener; returns false when the request limit is reached. */
+    private boolean admit(Object listener, Operation operation) {
+        synchronized (mDiscoveries) {
+            if (inUseLocked(listener)) throw new IllegalArgumentException("listener already in use");
+            boolean admitted = activeLocked() < MAX_REQUESTS;
+            mOperations.put(listener, operation);
+            return admitted;
+        }
+    }
+
+    private WindowsNsd.Scope scope(Network network) {
+        if (network == null) return mBackend::interfaces;
+        int index = network.netId - 100;
+        return () -> {
+            if (network.netId <= 100 || index <= 0) throw new IOException("Invalid network");
+            for (int present : mBackend.interfaces()) if (present == index) return new int[] {index};
+            // Never send a network-bound request over a different adapter.
+            return new int[0];
+        };
     }
 
     // --- registering ---------------------------------------------------------------
@@ -151,24 +249,127 @@ public final class NsdManager {
 
     public void registerService(NsdServiceInfo serviceInfo, int protocolType,
             Executor executor, RegistrationListener listener) {
-        checkServiceInfo(serviceInfo);
-        checkProtocol(protocolType);
-        Objects.requireNonNull(executor, "executor cannot be null");
-        Objects.requireNonNull(listener, "listener cannot be null");
-        NsdServiceInfo info = new NsdServiceInfo(serviceInfo);
-        mServiceExecutor.execute(() -> executor.execute(() ->
-                listener.onRegistrationFailed(info, FAILURE_INTERNAL_ERROR)));
+        register(serviceInfo, protocolType, 0, null, executor, listener);
     }
 
     public void registerService(AdvertisingRequest advertisingRequest, Executor executor,
             RegistrationListener listener) {
         Objects.requireNonNull(advertisingRequest, "AdvertisingRequest cannot be null");
-        registerService(advertisingRequest.getServiceInfo(), advertisingRequest.getProtocolType(),
-                executor, listener);
+        register(advertisingRequest.getServiceInfo(), advertisingRequest.getProtocolType(),
+                advertisingRequest.getFlags(), advertisingRequest.getTtl(), executor, listener);
+    }
+
+    private void register(NsdServiceInfo serviceInfo, int protocolType, long flags,
+            java.time.Duration ttl, Executor executor, RegistrationListener listener) {
+        checkServiceInfoForRegistration(serviceInfo);
+        checkProtocol(protocolType);
+        Objects.requireNonNull(executor, "executor cannot be null");
+        Objects.requireNonNull(listener, "listener cannot be null");
+        NsdServiceInfo original = new NsdServiceInfo(serviceInfo);
+        if ((flags & AdvertisingRequest.NSD_ADVERTISING_UPDATE_ONLY) != 0) {
+            // Updates change advertised subtypes, which Windows' responder cannot
+            // publish. As AOSP on REGISTER_SERVICE_FAILED, the failure is terminal and
+            // retires the listener; the advertisement it can no longer reach is withdrawn.
+            Operation existing;
+            synchronized (mDiscoveries) { existing = mOperations.get(listener); }
+            if (existing == null || existing.registration == null) {
+                throw new IllegalArgumentException("listener not registered");
+            }
+            dispatch(listener, existing, true, () -> listener.onRegistrationFailed(original, FAILURE_INTERNAL_ERROR));
+            synchronized (mDiscoveries) { existing.stop(); }
+            return;
+        }
+        Operation operation = new Operation(executor, original);
+        if (!admit(listener, operation)) {
+            dispatch(listener, operation, true, () -> listener.onRegistrationFailed(original, FAILURE_MAX_LIMIT));
+            return;
+        }
+        WindowsNsdRegistration.Request request = registrationRequest(original, flags, ttl);
+        if (request == null) {
+            // Windows cannot advertise exactly what was asked; never advertise other data.
+            dispatch(listener, operation, true, () ->
+                    listener.onRegistrationFailed(original, FAILURE_INTERNAL_ERROR));
+            return;
+        }
+        try {
+            WindowsNsdRegistration.Session session = mRegistrar.start(request,
+                    new WindowsNsdRegistration.Callback() {
+                        public void registered(String name) {
+                            // As AOSP r4 NsdService.onRegisterServiceSucceeded: the selected
+                            // name, a null type, and the request's hostname (always null here:
+                            // custom hostnames are not publishable through Windows).
+                            NsdServiceInfo result = new NsdServiceInfo(name, null);
+                            dispatch(listener, operation, false, () -> listener.onServiceRegistered(result));
+                        }
+                        public void failed(int error) {
+                            dispatch(listener, operation, true, () -> listener.onRegistrationFailed(original, error));
+                        }
+                        public void unregistered() {
+                            dispatch(listener, operation, true, () -> listener.onServiceUnregistered(original));
+                        }
+                        public void unregisterFailed(int error) {
+                            dispatch(listener, operation, true,
+                                    () -> listener.onUnregistrationFailed(original, error));
+                        }
+                    });
+            synchronized (mDiscoveries) {
+                operation.registration = session;
+                if (operation.stopPending) session.unregister();
+            }
+        } catch (RuntimeException | Error error) {
+            synchronized (mDiscoveries) {
+                if (mOperations.get(listener) == operation) mOperations.remove(listener);
+            }
+            throw error;
+        }
+    }
+
+    /** The Windows registration for this request, or null when Windows cannot publish it exactly. */
+    private WindowsNsdRegistration.Request registrationRequest(NsdServiceInfo info, long flags,
+            java.time.Duration ttl) {
+        String type = WindowsNsd.baseType(info.getServiceType());
+        if (type == null || info.getServiceName() == null) return null;
+        if ((flags & AdvertisingRequest.FLAG_OFFLOAD_ONLY) != 0 || ttl != null) return null;
+        if (!info.getSubtypes().isEmpty() || info.getHostname() != null
+                || !info.getHostAddresses().isEmpty() || info.getPublicKey() != null) {
+            return null;
+        }
+        if (type.indexOf(',') >= 0 || !info.getServiceType().matches("^_[^.,]+\\._(?:tcp|udp)\\.?$")) {
+            return null;  // legacy subtype syntax in the type: subtypes are not publishable
+        }
+        String name = WindowsNsdRegistration.truncateName(info.getServiceName());
+        // Windows splits the instance name at every dot, even an escaped one.
+        if (name.isEmpty() || name.indexOf('.') >= 0 || name.indexOf('\\') >= 0) return null;
+        // Windows advertises a label containing non-ASCII characters in lower case;
+        // only a name it advertises unchanged can be reported as registered.
+        boolean ascii = name.chars().allMatch(ch -> ch < 0x80);
+        if (!ascii && !name.equals(name.toLowerCase(java.util.Locale.ROOT))) return null;
+        String[][] properties = WindowsNsdRegistration.properties(info.getAttributes());
+        if (properties == null) return null;
+        int index = 0;
+        Network network = info.getNetwork();
+        if (network != null) {
+            index = network.netId - 100;
+            boolean present = false;
+            try {
+                for (int i : mBackend.interfaces()) present |= i == index;
+            } catch (IOException | RuntimeException error) {
+                return null;
+            }
+            if (index <= 0 || !present) return null;
+        }
+        return new WindowsNsdRegistration.Request(name, type, info.getPort(), properties[0],
+                properties[1], index);
     }
 
     public void unregisterService(RegistrationListener listener) {
         Objects.requireNonNull(listener, "listener cannot be null");
+        synchronized (mDiscoveries) {
+            Operation operation = mOperations.get(listener);
+            if (operation == null) throw new IllegalArgumentException("listener not registered");
+            if (operation.stopPending) return;
+            operation.stop();
+        }
     }
 
     // --- discovering ---------------------------------------------------------------
@@ -245,7 +446,7 @@ public final class NsdManager {
             // API36 rejects an already-used listener before the NetworkRequest
             // tracker reaches ConnectivityManager's permission check. Do not
             // reserve a new listener if that permission check then fails.
-            if (mDiscoveries.containsKey(listener)) throw new IllegalArgumentException("listener already in use");
+            if (inUseLocked(listener)) throw new IllegalArgumentException("listener already in use");
         }
         if (request != null && mContext != null) {
             mContext.enforcePermission("android.permission.ACCESS_NETWORK_STATE",
@@ -255,8 +456,8 @@ public final class NsdManager {
         boolean overLimit;
         synchronized (mDiscoveries) {
             // Another thread may have registered it during permission checking.
-            if (mDiscoveries.containsKey(listener)) throw new IllegalArgumentException("listener already in use");
-            overLimit = mDiscoveries.size() >= 200;
+            if (inUseLocked(listener)) throw new IllegalArgumentException("listener already in use");
+            overLimit = activeLocked() >= MAX_REQUESTS;
             mDiscoveries.put(listener, discovery);
         }
         if (overLimit) {
@@ -303,15 +504,7 @@ public final class NsdManager {
                         }
                     }
                 };
-            } else if (network != null) {
-                int index = network.netId - 100;
-                scope = () -> {
-                    if (network.netId <= 100 || index <= 0) throw new IOException("Invalid network");
-                    for (int present : mBackend.interfaces()) if (present == index) return new int[] {index};
-                    // Never send a network-bound request over a different adapter.
-                    return new int[0];
-                };
-            } else scope = mBackend::interfaces;
+            } else scope = scope(network);
 
             WindowsNsd.Session session = mBackend.start(serviceType, subtype, scope,
                     new WindowsNsd.Callback() {
@@ -386,13 +579,95 @@ public final class NsdManager {
         checkServiceInfo(serviceInfo);
         Objects.requireNonNull(executor, "executor cannot be null");
         Objects.requireNonNull(listener, "listener cannot be null");
-        NsdServiceInfo info = new NsdServiceInfo(serviceInfo);
-        mServiceExecutor.execute(() -> executor.execute(() ->
-                listener.onResolveFailed(info, FAILURE_INTERNAL_ERROR)));
+        NsdServiceInfo original = new NsdServiceInfo(serviceInfo);
+        Operation operation = new Operation(executor, original);
+        if (!admit(listener, operation)) {
+            dispatch(listener, operation, true, () -> listener.onResolveFailed(original, FAILURE_MAX_LIMIT));
+            return;
+        }
+        String type = WindowsNsd.baseType(original.getServiceType());
+        if (type == null) {
+            dispatch(listener, operation, true, () -> listener.onResolveFailed(original, FAILURE_INTERNAL_ERROR));
+            return;
+        }
+        startResolver(listener, operation, type, true, new WindowsNsdResolver.Callback() {
+            public void updated(WindowsNsdResolver.Result result) {
+                // Resolved service types keep Android's historical leading dot.
+                NsdServiceInfo value = resolved(result, "." + type);
+                dispatch(listener, operation, true, () -> listener.onServiceResolved(value));
+            }
+            public void lost() {}
+            public void failed(int error) {
+                dispatch(listener, operation, true, () -> listener.onResolveFailed(original, error));
+            }
+            public void stopped() {
+                dispatch(listener, operation, true, () -> listener.onResolutionStopped(original));
+            }
+        });
+    }
+
+    private void startResolver(Object listener, Operation operation, String type, boolean once,
+            WindowsNsdResolver.Callback callback) {
+        try {
+            WindowsNsdResolver.Session session = mResolver.start(operation.original.getServiceName(), type,
+                    scope(operation.original.getNetwork()), once, callback);
+            synchronized (mDiscoveries) {
+                operation.resolution = session;
+                if (operation.stopPending) session.stop();
+            }
+        } catch (RuntimeException | Error error) {
+            synchronized (mDiscoveries) {
+                if (mOperations.get(listener) == operation) mOperations.remove(listener);
+            }
+            throw error;
+        }
+    }
+
+    /** Builds the Android value of a resolved service, as NsdService does from an mDNS response. */
+    private static NsdServiceInfo resolved(WindowsNsdResolver.Result result, String type) {
+        NsdServiceInfo info = new NsdServiceInfo(result.name, type);
+        info.setPort(result.port);
+        info.setHostname(result.hostname);
+        // TXT strings: "key" (null value) or "key=bytes", bytes kept exactly. As AOSP's
+        // MdnsServiceInfo (RFC 6763 section 6.4): keys are lower-cased and only the first
+        // occurrence of a key counts, a bare one included.
+        java.util.LinkedHashMap<String, byte[]> attributes = new java.util.LinkedHashMap<>();
+        for (byte[] entry : MdnsMessage.txtStrings(result.txt)) {
+            int split = -1;
+            for (int i = 0; i < entry.length; i++) if (entry[i] == '=') { split = i; break; }
+            String key = new String(entry, 0, split < 0 ? entry.length : split,
+                    java.nio.charset.StandardCharsets.UTF_8).toLowerCase(java.util.Locale.ENGLISH);
+            if (key.isEmpty() || attributes.containsKey(key)) continue;
+            byte[] value = split < 0 ? null : java.util.Arrays.copyOfRange(entry, split + 1, entry.length);
+            attributes.put(key, value);
+        }
+        for (Map.Entry<String, byte[]> attribute : attributes.entrySet()) {
+            try {
+                info.setAttribute(attribute.getKey(), attribute.getValue());
+            } catch (IllegalArgumentException invalid) {
+                // NsdService skips an attribute NsdServiceInfo rejects.
+            }
+        }
+        info.setHostAddresses(result.addresses);
+        info.setNetwork(new Network(result.ifIndex + 100));
+        info.setExpirationTime(java.time.Instant.ofEpochSecond(result.expirationMillis / 1000));
+        return info;
     }
 
     public void stopServiceResolution(ResolveListener listener) {
         Objects.requireNonNull(listener, "listener cannot be null");
+        stopOperation(listener);
+    }
+
+    private void stopOperation(Object listener) {
+        synchronized (mDiscoveries) {
+            Operation operation = mOperations.get(listener);
+            if (operation == null || operation.registration != null) {
+                throw new IllegalArgumentException("listener not registered");
+            }
+            if (operation.stopPending) return;
+            operation.stop();
+        }
     }
 
     public void registerServiceInfoCallback(NsdServiceInfo serviceInfo, Executor executor,
@@ -400,12 +675,39 @@ public final class NsdManager {
         checkServiceInfo(serviceInfo);
         Objects.requireNonNull(executor, "executor cannot be null");
         Objects.requireNonNull(listener, "listener cannot be null");
-        mServiceExecutor.execute(() -> executor.execute(() ->
-                listener.onServiceInfoCallbackRegistrationFailed(FAILURE_INTERNAL_ERROR)));
+        NsdServiceInfo original = new NsdServiceInfo(serviceInfo);
+        Operation operation = new Operation(executor, original);
+        if (!admit(listener, operation)) {
+            dispatch(listener, operation, true,
+                    () -> listener.onServiceInfoCallbackRegistrationFailed(FAILURE_MAX_LIMIT));
+            return;
+        }
+        String type = WindowsNsd.baseType(original.getServiceType());
+        if (type == null) {
+            dispatch(listener, operation, true,
+                    () -> listener.onServiceInfoCallbackRegistrationFailed(FAILURE_BAD_PARAMETERS));
+            return;
+        }
+        startResolver(listener, operation, type, false, new WindowsNsdResolver.Callback() {
+            public void updated(WindowsNsdResolver.Result result) {
+                NsdServiceInfo value = resolved(result, type);
+                dispatch(listener, operation, false, () -> listener.onServiceUpdated(value));
+            }
+            public void lost() {
+                dispatch(listener, operation, false, listener::onServiceLost);
+            }
+            public void failed(int error) {
+                dispatch(listener, operation, true, () -> listener.onServiceInfoCallbackRegistrationFailed(error));
+            }
+            public void stopped() {
+                dispatch(listener, operation, true, listener::onServiceInfoCallbackUnregistered);
+            }
+        });
     }
 
     public void unregisterServiceInfoCallback(ServiceInfoCallback listener) {
         Objects.requireNonNull(listener, "listener cannot be null");
+        stopOperation(listener);
     }
 
     // --- checks ----------------------------------------------------------------------
@@ -418,6 +720,22 @@ public final class NsdManager {
         if (serviceInfo.getServiceType() == null || serviceInfo.getServiceType().isEmpty()) {
             throw new IllegalArgumentException("Service type cannot be empty");
         }
+    }
+
+    // AOSP NsdManager#checkServiceInfoForRegistration.
+    private static void checkServiceInfoForRegistration(NsdServiceInfo serviceInfo) {
+        Objects.requireNonNull(serviceInfo, "NsdServiceInfo cannot be null");
+        boolean hasName = serviceInfo.getServiceName() != null && !serviceInfo.getServiceName().isEmpty();
+        boolean hasType = serviceInfo.getServiceType() != null && !serviceInfo.getServiceType().isEmpty();
+        boolean hasHostname = serviceInfo.getHostname() != null && !serviceInfo.getHostname().isEmpty();
+        boolean hasAddresses = !serviceInfo.getHostAddresses().isEmpty();
+        if (serviceInfo.getPort() < 0) throw new IllegalArgumentException("Invalid port");
+        if ((hasType || hasName || serviceInfo.getPort() > 0)
+                && !(hasType && hasName && serviceInfo.getPort() > 0)) {
+            throw new IllegalArgumentException("The service type, service name or port is missing");
+        }
+        if (!hasType && !hasHostname) throw new IllegalArgumentException("No service or hostname info");
+        if (hasAddresses && !hasHostname) throw new IllegalArgumentException("Host addresses without hostname");
     }
 
     private static void checkProtocol(int protocolType) {

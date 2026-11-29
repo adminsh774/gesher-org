@@ -287,7 +287,8 @@ public final class NsdContractTest {
         check(failures[0] == 1, "Exactly one registration failure");
         check(registrationInfo[0] != info && registrationInfo[0].getServiceName().equals("owned")
                 && registrationInfo[0].getPort() == 42, "Unavailable advertising retains submitted service snapshot");
-        manager.unregisterService(registration);
+        // As on Android, the failure retired the listener: unregistering it is an error.
+        expect(IllegalArgumentException.class, () -> manager.unregisterService(registration));
         check(app.tasks.isEmpty() && service.tasks.isEmpty(), "Failed advertising cleanup creates no success callback");
         expect(NullPointerException.class, () -> manager.registerService((AdvertisingRequest) null, app, registration));
         expect(IllegalArgumentException.class, () -> manager.registerService(

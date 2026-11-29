@@ -33,16 +33,20 @@ def main():
                         '-I' + str(args.java_home / 'include'), '-I' + str(args.java_home / 'include/linux'),
                         str(ROOT / 'tests/component-caller/framework_host.c'), '-o', str(library)], check=True)
         sources = [ROOT / 'app/java/com/gesher/net/WindowsNsd.java',
+                   ROOT / 'app/java/com/gesher/net/MdnsMessage.java',
+                   ROOT / 'app/java/com/gesher/net/WindowsNsdResolver.java',
+                   ROOT / 'app/java/com/gesher/net/WindowsNsdRegistration.java',
                    ROOT / 'app/java/android/net/nsd/NsdManager.java']
-        for name in ('NsdContractTest', 'NsdBrowseTransportTest'):
+        tests = ('NsdContractTest', 'NsdBrowseTransportTest', 'NsdResolveTransportTest', 'NsdResolveContractTest')
+        for name in tests:
             sources.append(ROOT / ('tests/dex-services/gesher/services/' + name + '.java'))
         subprocess.run([str(args.java_home / 'bin/javac'), '-J-XX:-UsePerfData', '-encoding', 'UTF-8',
                         '-cp', cp, '-d', str(work), *map(str, sources)], check=True)
-        for name in ('NsdContractTest', 'NsdBrowseTransportTest'):
+        for name in tests:
             subprocess.run([str(args.java_home / 'bin/java'), '-XX:-UsePerfData',
                             '-XX:+UnlockDiagnosticVMOptions', '-XX:-BytecodeVerificationRemote',
                             '-cp', str(work) + os.pathsep + cp, 'gesher.services.' + name,
-                            str(library)], check=True, timeout=60)
+                            str(library)], check=True, timeout=300)  # the resolver fixture waits through real TTL and back-off timing
 
 
 if __name__ == '__main__':

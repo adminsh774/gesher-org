@@ -200,6 +200,10 @@ direct API check does not establish end-to-end ART or Windows Server behavior.
 
 ## Remaining N46 work
 
+Resolution, service-info callbacks and registration are now implemented; see
+[nsd-windows-resolve-register-2026-11-28.md](nsd-windows-resolve-register-2026-11-28.md).
+The paragraphs below record the analysis at the time of this increment.
+
 Registration and resolution need a responder/resolver that preserves arbitrary binary
 TXT, including embedded NUL. Microsoft's [DNS_SERVICE_INSTANCE][win-instance] and
 [DnsServiceConstructInstance][win-construct] property representation uses null-terminated

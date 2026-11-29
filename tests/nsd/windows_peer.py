@@ -58,6 +58,20 @@ def name(labels):
     return bytes(out)
 
 
+def unicast_requested(data):
+    """True when the first question of a query has the QU (unicast-response) bit."""
+    if len(data) < 12 or int.from_bytes(data[4:6], 'big') == 0:
+        return False
+    at = 12
+    while at < len(data) and data[at] != 0:
+        if data[at] & 0xc0:
+            at += 1
+            break
+        at += data[at] + 1
+    at += 1
+    return at + 4 <= len(data) and bool(data[at + 2] & 0x80)
+
+
 def packet(service_type, instance, ttl, port, address, family, base_goodbye=False,
            base_only=False):
     labels = service_type.split('.') + ['local']
@@ -164,9 +178,15 @@ def run_peer(args, service, sock):
         readable, _, _ = select.select([sock], [], [], 0.05)
         asked = False
         if readable:
-            data, _ = sock.recvfrom(9000)
+            data, source = sock.recvfrom(9000)
             # Respond only to this fixture type; never enumerate another peer.
             asked = len(data) >= 12 and not (data[2] & 0x80) and query_name in data
+            # RFC 6762 sections 5.4 and 6.7: a question with the QU bit, or a query
+            # from a port other than 5353, is answered with unicast to its source.
+            if asked and mode.startswith('announce') and (source[1] != 5353 or unicast_requested(data)):
+                sock.sendto(packet(current_type, current_instance, positive_ttl, port, args.address,
+                                   args.family, base_only=mode == 'announce-base-only-long'), source)
+                continue
         if mode.startswith('announce') and (now >= next_send or asked):
             sock.sendto(packet(current_type, current_instance, positive_ttl, port, args.address,
                                args.family, base_only=mode == 'announce-base-only-long'), destination)

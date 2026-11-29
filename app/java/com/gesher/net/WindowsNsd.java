@@ -90,8 +90,60 @@ public final class WindowsNsd {
         };
     }
 
+    /** Real UDP 5353 sockets for resolution; see WindowsNsdResolver. */
+    static WindowsNsdResolver.Transport mdnsTransport() {
+        new NativeDriver();
+        return new WindowsNsdResolver.Transport() {
+            public int[] interfaces() throws IOException { return nativeInterfaces(); }
+            public long open(int ifIndex, int family) { return nativeMdnsOpen(ifIndex, family); }
+            public int send(long handle, byte[] packet) { return nativeMdnsSend(handle, packet); }
+            public byte[] receive(long handle, int timeout) { return nativeMdnsReceive(handle, timeout); }
+            public void close(long handle) { nativeMdnsClose(handle); }
+            public int poll(long[] handles, int timeout) { return nativeMdnsPoll(handles, timeout); }
+            public long addressGeneration() { return nativeAddressGeneration(); }
+        };
+    }
+
+    /** Windows' DNS-SD responder for registration; see WindowsNsdRegistration. */
+    static WindowsNsdRegistration.Driver registrationDriver() {
+        new NativeDriver();
+        return new WindowsNsdRegistration.Driver() {
+            public long register(String instance, String host, int port, String[] keys, String[] values,
+                    int ifIndex) {
+                return nativeRegister(instance, host, port, keys, values, ifIndex);
+            }
+            public String[] poll(long id, int timeout) { return nativeRegisterPoll(id, timeout); }
+            public int cancel(long id) { return nativeRegisterCancel(id); }
+            public int deregister(long id) { return nativeDeregister(id); }
+            public boolean release(long id) { return nativeRegisterRelease(id); }
+            public String hostName() { return nativeHostName(); }
+        };
+    }
+
+    /** The base service type of an Android request type (no subtype, no trailing dot), or null. */
+    public static String baseType(String requestedType) {
+        if (requestedType == null) return null;
+        Matcher m = TYPE.matcher(requestedType);
+        return m.matches() ? m.group(2) : null;
+    }
+
     private static native boolean nativeSupported();
     private static native int[] nativeInterfaces() throws IOException;
+    private static native long nativeMdnsOpen(int ifIndex, int family);
+    private static native int nativeMdnsSend(long handle, byte[] packet);
+    private static native byte[] nativeMdnsReceive(long handle, int timeoutMillis);
+    private static native void nativeMdnsClose(long handle);
+    private static native int nativeMdnsSockets();
+    private static native int nativeMdnsPoll(long[] handles, int timeoutMillis);
+    private static native long nativeAddressGeneration();
+    private static native long nativeRegister(String instance, String host, int port, String[] keys,
+            String[] values, int ifIndex);
+    private static native String[] nativeRegisterPoll(long id, int timeoutMillis);
+    private static native int nativeRegisterCancel(long id);
+    private static native int nativeDeregister(long id);
+    private static native boolean nativeRegisterRelease(long id);
+    private static native int nativeRegistrations();
+    private static native String nativeHostName();
     private static native long nativeStart(String query, int ifIndex);
     private static native int nativeAttachBaseLoss(long handle);
     private static native String[] nativePoll(long id, int timeoutMillis);

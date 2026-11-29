@@ -218,7 +218,8 @@ public final class FrameworkFixesTest {
                 new Class<?>[] {registration}, (proxy, method, a) -> {
                     if (method.getDeclaringClass() == Object.class) return identity(proxy, method, a);
                     calls.add(method.getName() + (a != null && a.length > 1 ? " " + a[1] : ""));
-                    registrationFailed.countDown();
+                    // The terminal callback: unregistered, or a failure.
+                    if (!method.getName().equals("onServiceRegistered")) registrationFailed.countDown();
                     return null;
                 });
         int dnsSd = manager.getField("PROTOCOL_DNS_SD").getInt(null);
@@ -231,15 +232,19 @@ public final class FrameworkFixesTest {
         manager.getMethod("unregisterService", registration).invoke(nsd, onRegistration);
         manager.getMethod("stopServiceDiscovery", discovery).invoke(nsd, onDiscovery);
         require(stopped.await(30, TimeUnit.SECONDS), "NSD stop callback missing");
-        require(registrationFailed.await(30, TimeUnit.SECONDS), "NSD unsupported registration callback missing");
+        require(registrationFailed.await(30, TimeUnit.SECONDS), "NSD registration terminal callback missing");
         require(calls.contains("onDiscoveryStarted " + browseType), "discovery did not start: " + calls);
-        require(calls.contains("onRegistrationFailed 0"),
-                "registering did not fail with FAILURE_INTERNAL_ERROR: " + calls);
+        // Registration is real (Windows' DNS-SD responder, N46): unregistering at once
+        // cancels or withdraws it, with exactly one onServiceUnregistered and no failure.
+        require(java.util.Collections.frequency(calls, "onServiceUnregistered") == 1
+                && !calls.toString().contains("Failed"),
+                "registering then unregistering did not end in one onServiceUnregistered: " + calls);
         require(calls.contains("onDiscoveryStopped " + browseType),
                 "discovery stop did not use its executor: " + calls);
-        require(calls.size() == 3, "unexpected NSD callbacks: " + calls);
+        int registered = java.util.Collections.frequency(calls, "onServiceRegistered");
+        require(calls.size() == 3 + registered && registered <= 1, "unexpected NSD callbacks: " + calls);
         System.out.println("FrameworkFixesTest: android.net.nsd.NsdManager: discovery starts, "
-                + "registration fails through its listener, unregistering does not throw");
+                + "registration is withdrawn through its listener, unregistering does not throw");
     }
 
     /** Runs a DnsResolver call whose last argument is its callback; the answer or error. */

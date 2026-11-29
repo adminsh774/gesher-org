@@ -396,9 +396,14 @@ documented `RemoteException`; no host traffic or zero-usage samples),
 whether a permission is a health permission: none is). Apps reach one more:
 `android.net.nsd.NsdManager` and `NsdServiceInfo` (the Connectivity module's network
 service discovery, `servicediscovery`, registered by `ConnectivityFrameworkInitializer`).
-There is no mDNS responder: a discovery starts and finds nothing, registering or
-resolving a service fails through its listener (`FAILURE_INTERNAL_ERROR`), and
-unregistering one that failed does nothing. When
+It runs on Windows' DNS-SD: discovery through `DnsStartMulticastQuery`; resolution
+and `registerServiceInfoCallback` from real mDNS answers to QU questions, received unicast on an ephemeral port (TXT kept
+byte-exact); registration through Windows' own responder (`DnsServiceRegister`,
+which probes, renames on a conflict and withdraws the service when the process
+ends). A registration Windows cannot publish exactly (subtypes, a custom host or
+TTL, TXT values that are empty, not UTF-8 or contain NUL, a name with a dot)
+fails with `FAILURE_INTERNAL_ERROR`; see
+[docs/research/nsd-windows-resolve-register-2026-11-28.md](../docs/research/nsd-windows-resolve-register-2026-11-28.md). When
 framework.jar (or a module jar ahead of gesher-app.jar on the boot class path)
 brings the real class, it wins.
 
