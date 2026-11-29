@@ -41,6 +41,22 @@ set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 add_compile_options(-DFMT_USE_CONSTEVAL=0 -Wno-deprecated-literal-operator
   -Wno-deprecated-declarations)
 
+# dynarmic keeps its translated blocks' address ranges, and the ranges waiting
+# to be invalidated, in boost::icl interval containers. Those look a range up
+# in a std::map whose comparator calls every element that overlaps the range
+# equivalent to it, and take map::lower_bound for the first and upper_bound
+# for the one past the last (interval_base_map.hpp: equal_range and add).
+# libc++ 23's bounds for a unique-key map stop at the first equivalent node
+# they meet instead, so a block that overlapped two recorded segments was
+# recorded in part, and an invalidated range dropped one of its blocks: guest
+# code went on running after it was rewritten and flushed. libc++ keeps the
+# earlier search behind this macro. It is defined for every translation unit
+# of the DLL and its tests, dynarmic included (std::map's code is inline:
+# mixing the two would break the one-definition rule). libc++ may drop the
+# macro after LLVM 23: arm64_smoke_test's first check then fails, at build or
+# at run time, before anything depends on the containers.
+add_compile_definitions(_LIBCPP_ENABLE_LEGACY_TREE_LOWER_UPPER_BOUND)
+
 add_subdirectory(${DYNARMIC_DIR} dynarmic-build EXCLUDE_FROM_ALL)
 
 # The DLL: one public export, gesher_arm64_init (and gesher_arm64_bind).
@@ -61,6 +77,11 @@ target_link_options(gesher_arm64 PRIVATE -static -Wl,--kill-at)
 # hand-assembled guest functions. Built here, run by tracks/47-arm64.ps1.
 add_executable(arm64_smoke_test ${CMAKE_CURRENT_LIST_DIR}/arm64_smoke_test.cc)
 target_include_directories(arm64_smoke_test PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../include)
+# boost::icl, for the check of the interval containers dynarmic uses (above).
+if(NOT Boost_INCLUDE_DIR)
+  message(FATAL_ERROR "set -DBoost_INCLUDE_DIR to the Boost headers (docs/arm64.md)")
+endif()
+target_include_directories(arm64_smoke_test SYSTEM PRIVATE ${Boost_INCLUDE_DIR})
 target_compile_options(arm64_smoke_test PRIVATE -Wall -Wextra -Werror)
 target_link_options(arm64_smoke_test PRIVATE -static)
 

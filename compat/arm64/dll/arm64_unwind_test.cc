@@ -24,13 +24,16 @@ struct NativeArgs {
   uint64_t gpr[6], xmm[8];
   const uint64_t* stack;
   uint64_t entry_rsp, vector_count;
+  uint64_t xmm_high[8];  // the high halves of xmm0..xmm7
 };
-struct Result { uint64_t rax, rdx, xmm0; };
+struct Result { uint64_t rax, rdx, xmm0[2], xmm1[2]; };
 
 static_assert(offsetof(EntryFrame, stack) == 192 && sizeof(EntryFrame) == 240);
 static_assert(offsetof(RegisterState, xmm) == 32);
 static_assert(offsetof(RegisterState, rsp) == 192 && sizeof(RegisterState) == 208);
-static_assert(offsetof(NativeArgs, stack) == 112 && sizeof(NativeArgs) == 136);
+static_assert(offsetof(NativeArgs, stack) == 112 && offsetof(NativeArgs, xmm_high) == 136 &&
+              sizeof(NativeArgs) == 200);
+static_assert(offsetof(Result, xmm0) == 16 && offsetof(Result, xmm1) == 32);
 static_assert(offsetof(CONTEXT, Xmm15) == offsetof(CONTEXT, Xmm6) + 9 * 16);
 
 extern "C" {
@@ -41,9 +44,11 @@ uint64_t UnwindCallHost(HostCall*, RegisterState*, RegisterState*);
 uint64_t UnwindCallGuest(RegisterState*, RegisterState*, Result*);
 alignas(16) uint64_t unwind_seed_xmm[20];
 uint64_t unwind_guest_gpr[9];
-uint64_t unwind_fp_args[8];
+uint64_t unwind_fp_args[16];  // eight 16-byte vector arguments, low word first
 uint64_t unwind_guest_function = UINT64_C(0x123456789abcdef0);
-uint64_t unwind_result_fp = UINT64_C(0x400921fb54442d18);
+// xmm0 (low, high) and xmm1 (low, high) of the result.
+uint64_t unwind_result_fp[4] = {UINT64_C(0x400921fb54442d18), UINT64_C(0x4000800000000000),
+                                UINT64_C(0x3ff8000000000000), UINT64_C(0xc001000000000000)};
 }
 
 static constexpr uint64_t kGpr[] = {
@@ -141,8 +146,11 @@ extern "C" void UnwindProbeHost(const NativeArgs* args) {
   Check(args->vector_count == 8, "host ABI", "variadic AL");
   for (unsigned i = 0; i != 6; ++i)
     CheckWord(args->gpr[i], active_call->gpr[i], "host ABI", "integer argument");
-  for (unsigned i = 0; i != 8; ++i)
+  for (unsigned i = 0; i != 8; ++i) {
     CheckWord(args->xmm[i], active_call->xmm[2 * i], "host ABI", "FP argument");
+    CheckWord(args->xmm_high[i], active_call->xmm[2 * i + 1], "host ABI",
+              "vector argument high half");
+  }
   for (unsigned i = 0; i != active_call->nstack; ++i)
     CheckWord(args->stack[i], active_call->stack[i], "host ABI", "stack argument");
   CaptureAndUnwind(true);
@@ -154,7 +162,9 @@ extern "C" uint64_t UnwindProbeGuest(uint64_t fn, EntryFrame* frame,
   CheckWord(fn, unwind_guest_function, "guest ABI", "guest function identity");
   for (unsigned i = 0; i != 8; ++i) {
     CheckWord(frame->gpr[i], unwind_guest_gpr[i], "guest ABI", "integer argument");
-    CheckWord(frame->xmm[i][0], unwind_fp_args[i], "guest ABI", "FP argument");
+    CheckWord(frame->xmm[i][0], unwind_fp_args[2 * i], "guest ABI", "FP argument");
+    CheckWord(frame->xmm[i][1], unwind_fp_args[2 * i + 1], "guest ABI",
+              "vector argument high half");
   }
   CheckWord(frame->stack[0], unwind_guest_gpr[8], "guest ABI", "argument nine");
   Check(frame->out_rdx == 0 && frame->out_xmm0[0] == 0 && frame->out_xmm0[1] == 0 &&
@@ -162,7 +172,10 @@ extern "C" uint64_t UnwindProbeGuest(uint64_t fn, EntryFrame* frame,
         "guest ABI", "result slots initially clear");
   CaptureAndUnwind(false);
   frame->out_rdx = kRdx;
-  frame->out_xmm0[0] = unwind_result_fp;
+  frame->out_xmm0[0] = unwind_result_fp[0];
+  frame->out_xmm0[1] = unwind_result_fp[1];
+  frame->out_xmm1[0] = unwind_result_fp[2];
+  frame->out_xmm1[1] = unwind_result_fp[3];
   return kRax;
 }
 
@@ -171,17 +184,17 @@ static void RunHost(unsigned nstack) {
   uint64_t stack[31];
   for (unsigned i = 0; i != 31; ++i)
     stack[i] = UINT64_C(0x6172839400000000) + i * UINT64_C(0x10101);
-  // The production thunk loads 16 bytes for each vector register.
-  uint64_t fp_args[16] = {};
-  for (unsigned i = 0; i != 8; ++i) fp_args[2 * i] = unwind_fp_args[i];
   HostCall call{reinterpret_cast<void*>(&UnwindSysvTarget), unwind_guest_gpr,
-                fp_args, stack, nstack, 0, 0, 0, {0, 0}};
+                unwind_fp_args, stack, nstack, 0, 0, 0, {0, 0}};
   expected = &before;
   active_call = &call;
   const uint64_t result = UnwindCallHost(&call, &before, &after);
   CheckWord(result, kRax, "host ABI", "RAX result");
   CheckWord(call.out_rdx, kRdx, "host ABI", "RDX result");
-  CheckWord(call.out_xmm0, unwind_result_fp, "host ABI", "XMM0 result");
+  CheckWord(call.out_xmm0, unwind_result_fp[0], "host ABI", "XMM0 result");
+  CheckWord(call.out_xmm0_hi, unwind_result_fp[1], "host ABI", "XMM0 result high half");
+  CheckWord(call.out_xmm1[0], unwind_result_fp[2], "host ABI", "XMM1 result");
+  CheckWord(call.out_xmm1[1], unwind_result_fp[3], "host ABI", "XMM1 result high half");
   Check(std::memcmp(before.gpr, kGpr, sizeof kGpr) == 0,
         "host caller", "distinct GPR seeds");
   Check(std::memcmp(before.xmm, unwind_seed_xmm, sizeof before.xmm) == 0,
@@ -200,7 +213,10 @@ static void RunGuest() {
             "guest ABI", "wrapper RAX result");
   CheckWord(result.rax, kRax, "guest ABI", "RAX result");
   CheckWord(result.rdx, kRdx, "guest ABI", "RDX result");
-  CheckWord(result.xmm0, unwind_result_fp, "guest ABI", "XMM0 result");
+  CheckWord(result.xmm0[0], unwind_result_fp[0], "guest ABI", "XMM0 result");
+  CheckWord(result.xmm0[1], unwind_result_fp[1], "guest ABI", "XMM0 result high half");
+  CheckWord(result.xmm1[0], unwind_result_fp[2], "guest ABI", "XMM1 result");
+  CheckWord(result.xmm1[1], unwind_result_fp[3], "guest ABI", "XMM1 result high half");
   for (unsigned i = 0; i != 2; ++i) {
     CheckWord(before.gpr[i], kGpr[i], "guest caller", "distinct GPR seed");
     CheckWord(after.gpr[i], before.gpr[i], "guest ABI", "preserved GPR");
@@ -264,6 +280,8 @@ int main() {
     unwind_guest_gpr[i] = UINT64_C(0x2345678900000000) + i * UINT64_C(0x10305);
   for (unsigned i = 0; i != 8; ++i)
     unwind_fp_args[i] = UINT64_C(0x3ff1000000000000) + i * UINT64_C(0x1000000000000);
+  for (unsigned i = 8; i != 16; ++i)
+    unwind_fp_args[i] = UINT64_C(0xc0f1000000000000) + i * UINT64_C(0x1000100010001);
 
   // An object with the old missing metadata must fail here, before attempting
   // to walk its nonleaf frames as if they were leaves.

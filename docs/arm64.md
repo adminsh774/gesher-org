@@ -40,17 +40,21 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   code is not executable) and the vectored handler resumes it at that stub.
 
 - **Procedure call standard (AAPCS64 ↔ System V)**. The two bridges above do
-  not know the signature of the function they call. They are exact for what
+  not know the signature of the function they call. They are right for what
   the two conventions place alike once X0–X5 are rdi–r9, X6/X7 the first two
   System V stack words, and V0–V7 are xmm0–xmm7:
-  - integer and pointer arguments (any number: the guest's stack arguments
-    follow X6/X7), `float`/`double` arguments up to eight;
+  - integer and pointer arguments of 32 or 64 bits: guest → host the eight
+    registers and the first 14 words of the guest's stack arguments (22
+    arguments; the copy is a fixed window, `CallHost`), host → guest the
+    six registers and the caller's stack words; `float`/`double` arguments
+    up to eight;
   - 128-bit values in a V register, all 128 bits both ways: bionic's
     `long double` (IEEE binary128 on both ABIs) and vectors, as arguments
-    and as results;
+    and as results in V0;
   - results in X0, X0:X1 (a struct of two integers: `ldiv_t`), V0, and
-    V0:V1 ↔ xmm0:xmm1 (two doubles: a `double complex`, a struct of two);
-  - a struct of up to 16 bytes of integers passed by value in registers.
+    V0:V1 ↔ xmm0:xmm1 for two doubles (a `double complex`, a struct of two);
+  - a struct of up to 16 bytes of integers by value that lies wholly within
+    X0–X5 (rdi–r9), or wholly on the stack after X7.
 
   Where the conventions differ, a function needs its own entry:
   - printf-like functions called directly (`printf`, `fprintf`, `sprintf`,
@@ -66,6 +70,8 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
     to a `v*` function is converted the same way, and `scanf`/`execl` take
     their pointer arguments from the list too;
   - an indirect result (x8): `mallinfo` has a guest stub that moves x8 to x0;
+  - `nexttoward`, `lroundl` and the other functions of a `long double` need
+    none: the whole V register reaches them;
   - a struct of more than 16 bytes by value (AAPCS64: a pointer to a copy;
     System V: on the stack): `AMediaCodec_setAsyncNotifyCallback` has a shim
     entry taking the pointer;
@@ -78,12 +84,23 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   vectors, as an argument or result (AAPCS64: one V register per member;
   System V: packed, or in memory); a struct mixing integers and
   floating-point; any other indirect result or large struct by value;
+  a 16-byte integer struct that starts in X5 (System V passes it in memory,
+  and gives r9 to the next argument) or in X7 (System V expects it at the
+  first stack word); a pair of 128-bit values returned in V0:V1 (two
+  vectors, a `long double complex`: System V returns them in memory); an
+  integer argument past the 22nd of a guest → host call (not copied: the
+  callee reads its caller's frame, and nothing reports it, since the bridge
+  cannot know the count); `bool`, `char` and `short` arguments whose
+  callee relies on the caller having extended them to 32 bits (AAPCS64
+  leaves the upper bits unspecified, x86-64 compilers extend at the call:
+  no shim entry masks them);
   `__int128` arguments after an odd number of integer arguments (AAPCS64
   starts them at an even register); more than eight floating-point named
   arguments, or floating-point stack arguments before X6/X7 are used, in a
   function that is not in the printf table (`__android_log_buf_print` and
-  `__android_log_assert`, whose `va_list` forms the shim does not export,
-  and JNI's variadic
+  `__android_log_assert`, whose `va_list` forms the shim does not export:
+  `stdio_bionic.cc` is under a source qualification gate, so exporting them
+  is a change of its own; and JNI's variadic
   `Call<Type>Method(env, obj, id, ...)` with more than eight `double`/`float`
   arguments, and a native method taking that many); and bionic's complex
   math functions, which the shim does not export at all.
@@ -174,6 +191,9 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   translations of those that were writable or not executable before (an
   inline hook written RWX, then mapped R-X); a range that stays R-X keeps
   them. An executable `mmap` drops its whole range (a reused address).
+  An `mprotect` that takes `PROT_EXEC` away makes the pages data: they
+  leave the guest code regions with their translations, and a call there is
+  SIGSEGV until the guest makes them executable again.
   A translation does not outlive the mapping it came from: `munmap`, the
   tail of a shrinking `mremap`, the source of a moving one and a `mmap` that
   is not executable (a `MAP_FIXED` data mapping, a `PROT_NONE` decommit) take
@@ -183,9 +203,30 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   library the loader maps there (`add_code` drops the range's translations
   too: a load into address space the guest reserved) as that library. A
   moved mapping keeps its protection: executable at its new address if it was
-  at the old one. `host_entry` stubs name an address, not its contents, and
-  stay valid across such changes (ART keeps a registered native method's).
+  at the old one, as are the pages an executable mapping grows by in place
+  and a duplicate made with an old size of 0. `host_entry` stubs name an
+  address, not its contents, and stay valid across these guest mapping calls
+  (ART keeps a registered native method's while a packer remaps the method's
+  text). They do not survive the loader withdrawing a library's code
+  (`remove_code`: a rolled-back load, an unloaded library), which retires the
+  stubs of its range.
   Only the affected pages' translations go; other code keeps its cache.
+  dynarmic records each translated block's address range, and the ranges
+  waiting to be invalidated, in boost::icl interval containers. Their
+  `equal_range` and `add` take `std::map::lower_bound`/`upper_bound` of a
+  range that several elements overlap, expecting the first and the one past
+  the last of them; libc++ 23 (llvm-mingw) returns the first equivalent node
+  its search meets. An invalidated range then dropped one of its blocks, and
+  a block overlapping two recorded segments (a loop head inside an earlier
+  block) was recorded in part, so guest code kept running after it was
+  rewritten and flushed. The DLL, dynarmic included, is built with
+  `_LIBCPP_ENABLE_LEGACY_TREE_LOWER_UPPER_BOUND` (`compat/arm64/dll/
+  CMakeLists.txt`), which restores the search the containers rely on;
+  `arm64_smoke_test` starts by checking them against a brute-force model
+  (three overlapping blocks, then random ones), so a toolchain without the
+  macro fails there. With it, every translation that overlaps an invalidated
+  range is dropped (`arm64_smoke_test` 10f4 and 10f5, `arm64_abi_test`'s
+  `test_partly_unmapped_code`).
   The guest's `mprotect`/`mmap`/`munmap`/`mremap` change the host mapping
   and this record as one step (one lock), so racing calls on the same pages
   cannot leave a writable page recorded as clean R-X.
@@ -195,9 +236,14 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   `arm64_smoke_test`'s section 10 (address reuse by the loader, by host code
   and by the guest, with the host's mapping calls stood in by whole Windows
   allocations); `GESHER_ARM64_ABI_CRASH=ic-iallu` runs the SIGILL case and
-  `unmapped-code` the SIGSEGV one. Not covered: `madvise(MADV_DONTNEED)`
-  zeroing executable pages (their translations stay until an `IC IVAU` or a
-  protection change), and the DSB-without-ISB case above.
+  `unmapped-code`, `unmapped-svc` (the raw syscall) and `exec-removed` the
+  SIGSEGV ones. Not covered: contents the kernel changes under an executable
+  mapping without a mapping call the translator sees: `madvise` with
+  `MADV_DONTNEED`, `MADV_FREE` or `MADV_REMOVE`, `fallocate(PUNCH_HOLE)` or
+  `ftruncate` of a memfd that backs code (the translations stay until an
+  `IC IVAU` or a protection change of those pages); `pkey_mprotect`, which
+  the guest syscall table does not have (ENOSYS, so no protection changes
+  behind the record); and the DSB-without-ISB case above.
 
 - **Thread reuse**: the Env of an exited guest thread (its Jits with their
   translated code, guest stack and TLS block) is pooled, at most 8

@@ -12,7 +12,6 @@
 //  - getauxval(AT_HWCAP): arm64 capability bits, only those the translator
 //    implements (no LSE atomics, so outline-atomics code takes LL/SC paths);
 //  - mallinfo: AAPCS64 passes its struct return's address in x8;
-//  - nexttoward(f): their long double is a whole q register;
 //  - setjmp/longjmp: they save and restore registers, so they must be guest
 //    code (AArch64, emitted here), not the host's;
 //  - the floating-point environment (FPCR/FPSR, fenv_t, FE_* values);
@@ -617,6 +616,10 @@ int GESHER_SYSV GuestMprotect(void* addr, size_t len, int prot) {
   if (r == 0) GuestProtectionChanged(addr, len, (prot & kProtExec) != 0,
                                      (prot & kProtWrite) != 0, false);
   if (r == 0 && (prot & kProtExec) != 0) AddGuestCode(addr, len);
+  // Without PROT_EXEC the pages are data: a call there is SIGSEGV on a
+  // device, not a run of what was translated while they were executable.
+  // (The translator's own pages stay guest code: GuestCodeUnmapped.)
+  if (r == 0 && (prot & kProtExec) == 0) GuestCodeUnmapped(addr, len);
   return r;
 }
 
@@ -662,10 +665,19 @@ void* GESHER_SYSV GuestMremap(void* addr, size_t old_size, size_t new_size, int 
   if (p == addr) {
     if (new_size < old_size) {
       GuestCodeUnmapped(static_cast<uint8_t*>(addr) + new_size, old_size - new_size);
+    } else if (new_size > old_size && old_size != 0 &&
+               InGuestCode(reinterpret_cast<uintptr_t>(addr))) {
+      // An executable mapping grown in place: its new pages have its
+      // protection, and whatever was translated at their addresses is gone.
+      void* tail = static_cast<uint8_t*>(addr) + old_size;
+      GuestProtectionChanged(tail, new_size - old_size, true, true, true);
+      AddGuestCode(tail, new_size - old_size);
     }
     return p;
   }
-  GuestMappingMoved(addr, old_size, p, new_size, (flags & kMremapDontUnmap) == 0);
+  // An old size of 0 duplicates a shared mapping: the source stays.
+  GuestMappingMoved(addr, old_size, p, new_size,
+                    old_size != 0 && (flags & kMremapDontUnmap) == 0);
   return p;
 }
 
@@ -1001,7 +1013,7 @@ struct VariadicFn {
   const char* va_name;
   int fixed;  // named arguments, all integers or pointers
 };
-const VariadicFn kVariadicFunctions[] = {
+constexpr VariadicFn kVariadicFunctions[] = {
     {"printf", "vprintf", 1},
     {"fprintf", "vfprintf", 2},
     {"sprintf", "vsprintf", 2},
@@ -1019,6 +1031,16 @@ const VariadicFn kVariadicFunctions[] = {
     {"__android_log_assert", "__android_log_vassert", 3},
     {"gzprintf", "gzvprintf", 2},
 };
+// The va_list is the argument after the named ones and must be in one of the
+// six System V integer registers: a row that could not be registered is a
+// build error here, not a function silently left on the generic call.
+constexpr bool VariadicRowsFit() {
+  for (const VariadicFn& v : kVariadicFunctions) {
+    if (v.fixed < 0 || v.fixed >= 6) return false;
+  }
+  return true;
+}
+static_assert(VariadicRowsFit(), "a printf-like function has too many named arguments");
 
 void Override(const char* name, void* host_wrapper) {
   if (host_wrapper != nullptr) g_overrides[name] = BindHost(host_wrapper, -1);
@@ -1239,36 +1261,8 @@ bool InitGuestLibc() {
     g_overrides["mallinfo"] = code;
   }
 
-  // nexttoward(f)'s long double is a binary128 in q1, of which the bridge
-  // carries only the low 64 bits: a guest stub stores q1 and passes its
-  // address (x0) to the shim's pointer form; x stays in v0.
-  for (const char* name : {"nexttoward", "nexttowardf"}) {
-    void* fn = Host((std::string("__gesher_arm64_") + name).c_str());
-    if (fn == nullptr) continue;
-    void* entry = BindHost(fn, -1);
-    if (entry == nullptr) {
-      std::fprintf(stderr, "gesher arm64: cannot bind the %s host entry\n", name);
-      return false;
-    }
-    const uint64_t host = reinterpret_cast<uint64_t>(entry);
-    const uint32_t stub[] = {
-        0xA9BE7BFDu,  // stp x29, x30, [sp, #-32]!
-        0x3D8007E1u,  // str q1, [sp, #16]
-        0x910043E0u,  // add x0, sp, #16
-        0x580000B0u,  // ldr x16, the address below
-        0xD63F0200u,  // blr x16
-        0xA8C27BFDu,  // ldp x29, x30, [sp], #32
-        0xD65F03C0u,  // ret
-        0xD503201Fu,  // nop (aligns the address)
-        static_cast<uint32_t>(host), static_cast<uint32_t>(host >> 32),
-    };
-    void* code = EmitGuestCode(stub, sizeof(stub) / 4);
-    if (code == nullptr) {
-      std::fprintf(stderr, "gesher arm64: cannot emit guest code for %s\n", name);
-      return false;
-    }
-    g_overrides[name] = code;
-  }
+  // nexttoward(f) and lroundl take their binary128 long double in a whole V
+  // register, which the bridge carries (thunks.S): no entry of their own.
   return true;
 }
 

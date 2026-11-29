@@ -139,14 +139,14 @@ caller_prolog UnwindCallGuest
   mov rax, [r11 + 64]
   mov [rsp + 16], rax
   lea r11, [rip + unwind_fp_args]
-  movsd xmm0, [r11 + 0]
-  movsd xmm1, [r11 + 8]
-  movsd xmm2, [r11 + 16]
-  movsd xmm3, [r11 + 24]
-  movsd xmm4, [r11 + 32]
-  movsd xmm5, [r11 + 40]
-  movsd xmm6, [r11 + 48]
-  movsd xmm7, [r11 + 56]
+  movups xmm0, [r11 + 0]
+  movups xmm1, [r11 + 16]
+  movups xmm2, [r11 + 32]
+  movups xmm3, [r11 + 48]
+  movups xmm4, [r11 + 64]
+  movups xmm5, [r11 + 80]
+  movups xmm6, [r11 + 96]
+  movups xmm7, [r11 + 112]
   mov r10, [rsp + 40]
   snapshot r10, .Lguest_return
   mov r10, [rip + unwind_guest_function]
@@ -157,7 +157,8 @@ caller_prolog UnwindCallGuest
   mov r10, [rsp + 32]
   mov [r10 + 0], rax
   mov [r10 + 8], rdx
-  movsd [r10 + 16], xmm0
+  movups [r10 + 16], xmm0
+  movups [r10 + 32], xmm1
   mov r10, [rsp + 48]
   snapshot r10, .Lguest_return
   caller_epilog
@@ -172,8 +173,8 @@ UnwindSysvTarget:
   .seh_pushreg rbp
   push rbx
   .seh_pushreg rbx
-  sub rsp, 184
-  .seh_stackalloc 184
+  sub rsp, 248
+  .seh_stackalloc 248
   .seh_endprologue
   mov [rsp + 32], rdi
   mov [rsp + 40], rsi
@@ -189,11 +190,19 @@ UnwindSysvTarget:
   movsd [rsp + 120], xmm5
   movsd [rsp + 128], xmm6
   movsd [rsp + 136], xmm7
+  movhpd [rsp + 168], xmm0
+  movhpd [rsp + 176], xmm1
+  movhpd [rsp + 184], xmm2
+  movhpd [rsp + 192], xmm3
+  movhpd [rsp + 200], xmm4
+  movhpd [rsp + 208], xmm5
+  movhpd [rsp + 216], xmm6
+  movhpd [rsp + 224], xmm7
   movzx eax, al
   mov [rsp + 160], rax
-  lea rax, [rsp + 208]
+  lea rax, [rsp + 272]
   mov [rsp + 144], rax
-  lea rax, [rsp + 200]
+  lea rax, [rsp + 264]
   mov [rsp + 152], rax
   movabs rbp, 0xa1a2a3a4a5a6a7a8
   movabs rbx, 0xb1b2b3b4b5b6b7b8
@@ -213,8 +222,9 @@ UnwindSysvTarget:
   call UnwindProbeHost
   movabs rax, 0x8192a3b4c5d6e7f8
   movabs rdx, 0x92a3b4c5d6e7f809
-  movsd xmm0, [rip + unwind_result_fp]
-  add rsp, 184
+  movups xmm0, [rip + unwind_result_fp]
+  movups xmm1, [rip + unwind_result_fp + 16]
+  add rsp, 248
   pop rbx
   pop rbp
   ret
