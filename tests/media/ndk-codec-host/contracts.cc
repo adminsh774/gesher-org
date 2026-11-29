@@ -684,6 +684,11 @@ void AdapterContracts() {
   Check(Invoke<media_status_t>("AMediaCodec_start", encoder) == 0, "surface encoder start");
   Check(Invoke<media_status_t>("AMediaCodec_setParameters", encoder, sync_format) == 0,
         "running encoder accepts a sync request");
+  Format sync_one;
+  AMediaFormat_setInt32(sync_one.get(), "request-sync", 1);
+  Check(Invoke<media_status_t>("AMediaCodec_setParameters", encoder,
+                               static_cast<const AMediaFormat*>(sync_one.get())) == 0,
+        "a sync request with any value is accepted, as ACodec does");
   Format bitrate;
   AMediaFormat_setInt32(bitrate.get(), "video-bitrate", -1);
   Check(Invoke<media_status_t>("AMediaCodec_setParameters", encoder,

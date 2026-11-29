@@ -62,6 +62,7 @@ class QueueSurface {
 #endif
   bool buffer_contents_valid_ = false;
   uint64_t frames_ = 0;
+  uint64_t queued_frames_ = 0;
   std::shared_ptr<const SurfaceFrame> latest_;
   std::function<void()> listener_;
   int unlockAndPost();

@@ -354,7 +354,8 @@ int CodecEngine::SubmitLiveControls(const Format& parameters) {
   // Suspending a surface encoder's input has a defined effect the worker does
   // not provide, so it is not reported as applied.
   if (suspend_input) return -ENOTSUP;
-  if ((has_bitrate && bitrate <= 0) || (request_sync && sync != 0)) return android::BAD_VALUE;
+  // ACodec requests a sync frame for the key whatever its value.
+  if (has_bitrate && bitrate <= 0) return android::BAD_VALUE;
   // Submission and application are separate. Only the worker interacts with
   // the backend, and it records a new target only after the backend accepts it.
   if (request_sync) force_key_ = true;

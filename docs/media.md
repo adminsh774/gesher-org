@@ -28,7 +28,8 @@ publication. A producer can request two outstanding writes with
 `NATIVE_WINDOW_SET_BUFFER_COUNT` of three, including the latest-frame slot.
 A count of zero restores the default. A larger count, up to Android's 64
 BufferQueue slots, is accepted and clamped to the two producer slots the queue
-backs. Reducing the count below current ownership, or a count no BufferQueue
+backs; `NATIVE_WINDOW_MAX_BUFFER_COUNT` reports those backed buffers (three,
+counting the latest frame). Reducing the count below current ownership, or a count no BufferQueue
 accepts, returns `EINVAL`. A CPU lock counts as a dequeued slot. A foreign or
 double buffer return also returns `EINVAL`. A further dequeue returns
 `WOULD_BLOCK` (`EAGAIN`) when both initial slots are occupied, or

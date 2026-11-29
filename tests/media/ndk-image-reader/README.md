@@ -11,7 +11,7 @@ can keep buffers in free slots until a producer needs a different allocation.
 The Windows builds of the fixture load through ART, so the actual
 `libmediandk.so` and `libandroid.so` guest exports are required.
 
-Build the PIE and JNI fixtures for both guest ABIs with NDK r28c and SDK D8:
+Build the PIE and JNI fixtures for both guest ABIs with NDK r27c (as CI does) and SDK D8:
 
 ```sh
 bash tests/media/ndk-image-reader/build.sh out /path/to/ndk /path/to/d8

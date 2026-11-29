@@ -209,6 +209,10 @@ int Run() {
               window->dequeueBuffer(window, &clamp_b, &fence) == 0 &&
               window->dequeueBuffer(window, &clamp_c, &fence) == -ENOSYS && clamp_c == nullptr,
           "a clamped count allows the two backed producer slots");
+    int max_buffers = 0;
+    Check(window->query(window, NATIVE_WINDOW_MAX_BUFFER_COUNT, &max_buffers) == 0 &&
+              max_buffers == 3,
+          "the maximum buffer count reports what the clamped count provides");
     if (clamp_a != nullptr) window->cancelBuffer(window, clamp_a, fence);
     if (clamp_b != nullptr) window->cancelBuffer(window, clamp_b, fence);
     Check(window->perform(window, NATIVE_WINDOW_SET_BUFFER_COUNT, 0) == 0, "restore the default count");

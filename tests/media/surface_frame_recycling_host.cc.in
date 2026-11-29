@@ -237,16 +237,46 @@ void ForwardedSingleBufferStatus() {
     Check(forwarding->unlockAndPost() == -EAGAIN,
           "receiver backpressure reaches the forwarding producer");
     Check(sink->Latest() == first, "forwarding failure does not replace the receiver's buffer");
-    Check(forwarding->frames() == 1 && forwarding->Latest() == published,
-          "a refused forwarded frame is not counted or kept by the producer");
+    Check(forwarding->Latest() == published && forwarding->frames() == 2,
+          "a refused forwarded frame is not kept, and its number stays used");
     ReleaseConsumerBuffer(sink.get(), first->number);
     Post(forwarding.get(), 2);
     FramePixels(sink->Latest(), 2, HAL_PIXEL_FORMAT_RGBA_8888);
+    auto after = forwarding->Latest();
+    Check(after != nullptr && after->number == 3 && published != nullptr && published->number == 1,
+          "frame numbers keep increasing after a refusal, with a gap for the refused frame");
     sink->Abandon();
     Check(forwarding->lock(&cpu, nullptr) == 0, "forwarder still owns its staging buffer");
     Check(forwarding->unlockAndPost() == -ENODEV,
           "receiver abandonment is distinct from backpressure");
   }
+}
+
+// A refused first forwarded frame is not a queued buffer: like BufferQueue's
+// mBufferHasBeenQueued, the producer keeps the pre-queue slot allowance.
+void RefusedFirstFrameKeepsPreQueueSlots() {
+  auto forwarding = android::sp<QueueSurface>::make(16, 16);
+  ANativeWindow* window = forwarding.get();
+  bool refuse = true;
+  forwarding->SetForwardingListener([&](const SurfaceFrame&) { return refuse ? -EAGAIN : 0; });
+  ANativeWindow_Buffer cpu{};
+  Check(forwarding->lock(&cpu, nullptr) == 0, "first forwarded frame acquires a slot");
+  Check(forwarding->unlockAndPost() == -EAGAIN && forwarding->Latest() == nullptr,
+        "the consumer refuses the first forwarded frame");
+  ANativeWindowBuffer *first = nullptr, *second = nullptr, *third = nullptr;
+  int fence = -1;
+  Check(window->dequeueBuffer(window, &first, &fence) == 0 && first != nullptr &&
+            window->dequeueBuffer(window, &second, &fence) == 0 && second != nullptr,
+        "after a refused first frame the producer still takes both pre-queue slots");
+  Check(window->dequeueBuffer(window, &third, &fence) == -EAGAIN && third == nullptr,
+        "a refused first frame keeps WOULD_BLOCK, not the post-queue limit");
+  refuse = false;
+  Check(first != nullptr && window->queueBuffer(window, first, -1) == 0 &&
+            forwarding->Latest() != nullptr,
+        "an accepted frame is queued");
+  Check(window->dequeueBuffer(window, &third, &fence) == -ENOSYS && third == nullptr,
+        "the negotiated limit applies once a frame has been queued");
+  if (second != nullptr) window->cancelBuffer(window, second, -1);
 }
 
 void GeometryAndRetirement() {
@@ -488,6 +518,7 @@ int main(int argc, char** argv) {
   PixelsAndIdentity();
   SingleBufferOwnership();
   ForwardedSingleBufferStatus<QueueSurface>();
+  RefusedFirstFrameKeepsPreQueueSlots();
   GeometryAndRetirement();
   ProducerOwnership();
   OutstandingReaders();

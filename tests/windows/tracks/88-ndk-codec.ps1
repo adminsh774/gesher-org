@@ -116,4 +116,30 @@ foreach ($readerAbi in @(@{ Name = 'x86_64'; Triple = 'x86_64' },
     ($codecVm + @('-cp', (NoDrive $readerDex), 'gesher.NdkImageReaderTest', (NoDrive $readerDll))) `
     @('NDK image reader: pooled buffer reused', 'NDK image reader: refused frame recovered',
       'checks passed') 45 -Publish
+  CheckTimed "NDK image reader ($($readerAbi.Name)): PRIVATE GPU-sampled images through EGL" "$Dir/dalvikvm.exe" `
+    ($codecVm + @('-cp', (NoDrive $readerDex), 'gesher.NdkImageReaderTest', (NoDrive $readerDll), 'private')) `
+    @('NDK PRIVATE image reader: ', 'red/blue/retained GPU pixels passed') 45 -Publish
+  CheckTimed "NDK image reader ($($readerAbi.Name)): per-frame producer dataspace" "$Dir/dalvikvm.exe" `
+    ($codecVm + @('-cp', (NoDrive $readerDex), 'gesher.NdkImageReaderTest', (NoDrive $readerDll), 'dataspace')) `
+    @('NDK image reader dataspace: ', 'retained producer tags passed') 45 -Publish
+}
+
+# Java MediaCodec decodes real AVC into an NDK YUV_420_888 reader; needs the
+# framework on the boot class path.
+$yuvDex = Join-Path $readerDir 'yuv-reader.dex'
+$yuvVideo = Join-Path $readerDir 'red-blue.mp4'
+$yuvBcp = (('core-oj', 'core-libart', 'core-icu4j', 'framework', 'gesher-app') |
+  ForEach-Object { NoDrive "$Dir/$_.jar" }) -join ':'
+$yuvVm = @("-Xbootclasspath:$yuvBcp", "-Ximage:$(NoDrive "$root/system")/framework/boot.art", '-Xint', '-Xusejit:false')
+foreach ($yuvAbi in @(@{ Name = 'x86_64'; Triple = 'x86_64' },
+                      @{ Name = 'arm64-v8a'; Triple = 'aarch64' })) {
+  $yuvDll = Join-Path $readerDir "libyuv-reader-$($yuvAbi.Triple).so"
+  if (-not (Test-Path $yuvDex) -or -not (Test-Path $yuvDll) -or -not (Test-Path $yuvVideo)) {
+    Write-Host "FAIL  NDK YUV image reader ($($yuvAbi.Name)) fixture missing"
+    $script:failed++
+    continue
+  }
+  CheckTimed "NDK YUV image reader ($($yuvAbi.Name)): decoded AVC planes, timestamps and retained pixels" "$Dir/dalvikvm.exe" `
+    ($yuvVm + @('-cp', (NoDrive $yuvDex), 'gesher.NdkYuvImageReaderTest', (NoDrive $yuvDll), (NoDrive $yuvVideo))) `
+    @('NDK YUV image reader: two decoded frames, timestamps, planes and retained pixels passed') 60 -Publish
 }

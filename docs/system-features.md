@@ -229,7 +229,7 @@ promises. Absent (c): nothing implements it.
 | `android.hardware.consumerir`, `.uwb`, `.thread_network`, `.bluetooth_le.channel_sounding` | c | no service |
 | `android.hardware.gamepad` | c | no game controller input (XInput / GameInput to `SOURCE_GAMEPAD`) |
 | `android.hardware.faketouch.multitouch.*` | c | precision touchpad contacts are not delivered as separate pointers |
-| `android.hardware.vulkan.*`, `android.software.vulkan.deqp.level` | c | Vulkan is not built |
+| `android.hardware.vulkan.*`, `android.software.vulkan.deqp.level` | c | `libvulkan.so` bridges headless Vulkan 1.0 to the Windows Vulkan loader (docs/native-libs.md), but without Android surfaces, swapchains, external memory or a dEQP run, so no Vulkan feature or level is claimed |
 | `android.software.opengles.deqp.level` | c | dEQP is not run against Gesher's ANGLE |
 | `android.hardware.opengles.aep` | c | see "OpenGL ES version" |
 | `android.hardware.type.pc` | open question | Gesher presents a phone (DeviceProfile, `touchscreen`, Pixel build properties). `type.pc` makes apps and Play treat it as a ChromeOS-style PC (keyboard and mouse first, large-screen app catalog). It is a product decision about the presented form factor, not a hardware fact. Not claimed. |

@@ -273,9 +273,9 @@ int Publish(const std::weak_ptr<ReaderState>& weak, const SurfaceFrame& frame,
 
   std::unique_lock<std::mutex> lock(state->mutex);
   // QueueSurface hands us each specific frame after releasing its producer
-  // lock. A later producer can finish copying before an earlier one. A frame
-  // this reader refuses is withdrawn by the queue, whose next frame then takes
-  // the same number again: never wait for a number already passed.
+  // lock. A later producer can finish copying before an earlier one. Numbers
+  // increase strictly but may skip (a frame withdrawn before it reached this
+  // reader): never wait for a number already passed.
   state->changed.wait(lock, [&] { return state->closed || state->next_frame >= frame.number; });
   if (state->closed) return -ENODEV;
   state->next_frame = std::max(state->next_frame, frame.number + 1);

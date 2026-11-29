@@ -802,12 +802,18 @@ int LockImpl(Buffer* b, uint64_t usage, int32_t fence, const ARect* rect, void**
     WaitFenceAndClose(fence);
     return kBadValue;
   }
-  // An invalid region never accepts the lock or takes ownership of its fence.
+  // As GraphicBuffer::lockAsync does, a region outside the buffer is refused
+  // before the mapper and its fence stays with the caller. An empty region
+  // reaches the mapper, which takes ownership of the fence (unique_fd in
+  // GraphicBufferMapper::lockAsync) and fails without waiting on it.
   const ARect bounds = Clip(b, nullptr);
   const ARect r = rect == nullptr ? bounds : *rect;
   if (r.left < 0 || r.top < 0 || r.right > bounds.right || r.bottom > bounds.bottom)
     return kBadValue;
-  if (Empty(r)) return kInvalidOperation;
+  if (Empty(r)) {
+    if (fence >= 0) close(fence);
+    return kInvalidOperation;
+  }
   WaitFenceAndClose(fence);
   bool readback;
   {

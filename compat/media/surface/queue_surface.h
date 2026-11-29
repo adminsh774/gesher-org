@@ -99,7 +99,8 @@ class QueueSurface : public android::Surface {
     std::function<void()> listener;
     std::function<int(const SurfaceFrame&)> forwarding_listener;
     std::shared_ptr<const SurfaceFrame> frame;
-    // Withdraws the local frame when the remote consumer did not queue it.
+    // Withdraws the local frame when the remote consumer did not queue it;
+    // its frame number is not reused.
     std::function<void()> withdraw;
 
     int Notify() const {
@@ -145,7 +146,8 @@ class QueueSurface : public android::Surface {
   const bool single_buffer_mode_;
   std::shared_ptr<FramePool> frame_pool_;
   std::shared_ptr<const SurfaceFrame> latest_;
-  uint64_t frames_ = 0;
+  uint64_t frames_ = 0;  // frame numbers used, including refused forwarded frames
+  uint64_t queued_frames_ = 0;  // frames the consumer took (not withdrawn)
   std::function<void()> listener_;
   std::function<int(const SurfaceFrame&)> forwarding_listener_;
 };
