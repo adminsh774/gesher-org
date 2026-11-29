@@ -186,6 +186,11 @@ int main(int argc, char** argv) {
     std::printf("gpu_keepalive_test: no EGL display\n");
     return 1;
   }
+  // An app's eglInitialize: configs and contexts need it (Android's count).
+  if (gesher_egl_initialize(display, nullptr, nullptr) != 1u) {
+    std::printf("gpu_keepalive_test: eglInitialize failed\n");
+    return 1;
+  }
   {
     const bool software_display = SoftwareAdapter(display);
     const bool es3 = AnyEs3Config(display);

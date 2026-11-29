@@ -11,6 +11,7 @@ set(_gl_gen ${CMAKE_BINARY_DIR}/gen/bionic)
 # Written by hand in egl_gles.cc (displays, window surfaces, configs,
 # callbacks, eglGetProcAddress).
 set(_gl_handwritten eglGetDisplay eglGetPlatformDisplay eglGetPlatformDisplayEXT
+  eglInitialize eglTerminate eglDestroyContext eglCreatePbufferSurface
   eglCreateWindowSurface eglCreatePlatformWindowSurface eglCreatePlatformWindowSurfaceEXT
   eglDestroySurface eglChooseConfig eglGetConfigAttrib eglGetProcAddress
   # The context version the default display gives at most (egl_gles_version.h).

@@ -901,7 +901,16 @@ public final class WindowSession extends IWindowSession.Stub {
                     if (w.focused != (a != 0)) {
                         w.focused = a != 0;
                         w.identity.focus(w.focused, w.handler);
-                        log("window \"" + w.title() + "\" " + (a != 0 ? "focused" : "unfocused"));
+                        long hwnd = 0;
+                        NativeWindow nw = w.nativeWindow;
+                        if (nw != null) {
+                            try {
+                                hwnd = nw.getHwnd();
+                            } catch (IllegalStateException ignored) {
+                            }
+                        }
+                        log("window \"" + w.title() + "\" " + (a != 0 ? "focused" : "unfocused")
+                                + (hwnd != 0 ? ", hwnd 0x" + Long.toHexString(hwnd) : ""));
                     }
                     if (a != 0) onActivated(w);
                 });
@@ -2796,11 +2805,20 @@ public final class WindowSession extends IWindowSession.Stub {
     /** Release the removed window's resources on its Looper when it is still running. */
     private void finishRemove(AppWindow w) {
         boolean wasShown = w.shown;
+        long hwnd = 0;
+        NativeWindow nw = w.nativeWindow;
+        if (nw != null) {
+            try {
+                hwnd = nw.getHwnd();
+            } catch (IllegalStateException ignored) {
+            }
+        }
         if (!w.popup && w.nativeWindow != null && w.shown) rememberTaskScreen(w);
         closeNativeWindow(w);
         w.focused = false;
         w.highSurrogate = 0;
-        log("window \"" + w.title() + "\" removed");
+        log("window \"" + w.title() + "\" removed"
+                + (hwnd != 0 ? ", hwnd 0x" + Long.toHexString(hwnd) : ""));
         if (w.popup && wasShown && !root(w).removed) updateGroup(root(w));
         AppWindow below = w.parent;
         if (below != null && !below.removed && below.appHidden && below.nativeWindow != null

@@ -545,6 +545,11 @@ foreach ($device in 'default', 'warp') {
   } (@('egl_context_destroy_test: ok: glUseProgram then draw: thread A''s draw after X''s destruction has its own program''s color',
       'egl_context_destroy_test: ok: draw with the same program: thread A''s draw after X''s destruction has its own program''s color',
       'egl_context_destroy_test: ok: destroying thread has another context current: thread B''s context C still draws',
+      'egl_context_destroy_test: ok: eglTerminate on shared default display: thread A still draws green after thread B called eglTerminate',
+      'egl_context_destroy_test: ok: eglTerminate on shared default display: thread B draws yellow after re-init',
+      'egl_context_destroy_test: ok: last eglTerminate: eglCreateContext is refused with EGL_NOT_INITIALIZED (0x3001)',
+      'egl_context_destroy_test: ok: last eglTerminate: context Y was destroyed by the last eglTerminate',
+      'egl_context_destroy_test: ok: last eglTerminate: the display draws after eglInitialize',
       'egl_context_destroy_test all passed') +
     # The WARP run must really be on WARP, not silently on the default adapter.
     @(if ($device -eq 'warp') { 'gesher EGL: default display: ANGLE, Direct3D 11 WARP device' }))

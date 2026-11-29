@@ -191,11 +191,11 @@ EGLDisplay EGLAPIENTRY eglGetDisplay(EGLNativeDisplayType) {
 }
 
 EGLBoolean EGLAPIENTRY eglInitialize(EGLDisplay dpy, EGLint* major, EGLint* minor) {
-  return ANGLE(eglInitialize)(dpy, major, minor);
+  return gesher_egl_initialize(dpy, major, minor);
 }
 
 EGLBoolean EGLAPIENTRY eglTerminate(EGLDisplay dpy) {
-  return ANGLE(eglTerminate)(dpy);
+  return gesher_egl_terminate(dpy);
 }
 
 EGLBoolean EGLAPIENTRY eglReleaseThread(void) {
@@ -244,7 +244,7 @@ EGLContext EGLAPIENTRY eglCreateContext(EGLDisplay dpy, EGLConfig config, EGLCon
 }
 
 EGLBoolean EGLAPIENTRY eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
-  return ANGLE(eglDestroyContext)(dpy, ctx);
+  return gesher_egl_destroy_context(dpy, ctx);
 }
 
 EGLBoolean EGLAPIENTRY eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint attribute,
@@ -270,7 +270,7 @@ EGLBoolean EGLAPIENTRY eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurfac
 
 EGLSurface EGLAPIENTRY eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig config,
                                                const EGLint* attribs) {
-  return ANGLE(eglCreatePbufferSurface)(dpy, config, attribs);
+  return gesher_egl_create_pbuffer_surface(dpy, config, attribs);
 }
 
 EGLSurface EGLAPIENTRY eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config,
@@ -287,8 +287,12 @@ EGLSurface EGLAPIENTRY eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config,
       return EGL_NO_SURFACE;
     }
     ANativeWindow_acquire(anw);
-    std::lock_guard<std::mutex> lock(g_layered_mutex);
-    Layered()[s] = s;
+    {
+      std::lock_guard<std::mutex> lock(g_layered_mutex);
+      Layered()[s] = s;
+    }
+    // Destroyed with the default display's objects at its last eglTerminate.
+    gesher_egl_track_surface(dpy, s);
     return static_cast<EGLSurface>(s);
   }
   return gesher_egl_create_window_surface(dpy, config, anw, attribs);
@@ -305,6 +309,7 @@ EGLBoolean EGLAPIENTRY eglDestroySurface(EGLDisplay dpy, EGLSurface surface) {
     }
   }
   if (s != nullptr) {
+    gesher_egl_untrack_surface(dpy, surface);
     EGLBoolean ok = s->pbuffer != EGL_NO_SURFACE ? ANGLE(eglDestroySurface)(dpy, s->pbuffer)
                                                  : EGL_TRUE;
     ANativeWindow_release(s->window);
@@ -313,6 +318,14 @@ EGLBoolean EGLAPIENTRY eglDestroySurface(EGLDisplay dpy, EGLSurface surface) {
   }
   return gesher_egl_destroy_surface(dpy, surface);
 }
+
+// The default display's last eglTerminate destroys hwui's surfaces as
+// eglDestroySurface does, read-back surfaces included.
+static unsigned DestroySurfaceAtTerminate(void* dpy, void* surface) {
+  return eglDestroySurface(dpy, surface);
+}
+[[maybe_unused]] static const bool g_surface_destroyer_set =
+    (gesher_egl_set_surface_destroyer(&DestroySurfaceAtTerminate), true);
 
 EGLBoolean EGLAPIENTRY eglQuerySurface(EGLDisplay dpy, EGLSurface surface, EGLint attribute,
                                        EGLint* value) {
@@ -481,6 +494,12 @@ bool gesher_hwui_gl_usable(std::string* detail, bool require_hardware) {
     *detail = "eglInitialize failed";
     return false;
   }
+  // The probe gives its reference back, leaving the display's count (which
+  // Android's eglTerminate follows) as it found it.
+  struct Terminate {
+    EGLDisplay display;
+    ~Terminate() { eglTerminate(display); }
+  } terminate{display};
   const EGLint attribs[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8,
                             EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
                             EGL_DEPTH_SIZE, 0, EGL_STENCIL_SIZE, 8, EGL_SURFACE_TYPE,

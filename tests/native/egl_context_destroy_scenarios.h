@@ -59,6 +59,7 @@
 #include <utility>
 
 #define EGL_CONTEXT_DESTROY_FUNCTIONS(X)                                                      \
+  X(eglInitialize) X(eglTerminate) X(eglGetError)                                             \
   X(eglChooseConfig) X(eglCreatePbufferSurface) X(eglCreateContext) X(eglMakeCurrent)         \
   X(eglDestroySurface) X(eglDestroyContext) X(eglReleaseThread)                               \
   X(glCreateShader) X(glShaderSource) X(glCompileShader) X(glGetShaderiv) X(glCreateProgram)  \
@@ -125,6 +126,7 @@ class Run {
   }
   int failures() const { return failures_; }
   const char* tag() const { return tag_; }
+  EGLDisplay display() const { return display_; }
 
   const Api& gl;
 
@@ -375,6 +377,147 @@ inline void Scenario(Run& run, EGLConfig config, Variant variant) {
   run.Check(run.Release() && run.Destroy(&a), "%s: thread A releases and destroys its context", name);
 }
 
+// Android's libEGL counts eglInitialize/eglTerminate on the default display:
+// one thread's eglTerminate gives back only its own reference, so another
+// user's context, not current at that moment (ANGLE's own terminate would
+// destroy it), still draws afterwards.
+inline void TerminateSharedDisplayScenario(Run& run, EGLConfig config) {
+  const char* name = "eglTerminate on shared default display";
+  const Api& gl = run.gl;
+  Stepper b;
+
+  Run::Context a;
+  if (!run.Check(run.Create(config, &a), "%s: thread A creates context A", name)) return;
+  GLuint red = run.Program(kRed);
+  GLuint green = run.Program(kGreen);
+  GLuint quad = run.Quad();
+  if (!run.Check(red != 0 && green != 0 && quad != 0, "%s: thread A programs", name)) {
+    run.Release();
+    run.Destroy(&a);
+    return;
+  }
+  gl.glUseProgram(red);
+  run.Draw();
+  run.Check(run.Pixels(kRed), "%s: thread A draws red", name);
+  run.Check(run.Release(), "%s: thread A releases context A", name);
+
+  // B initializes, draws, tears down and calls eglTerminate on the default display.
+  b.Step([&] {
+    EGLint major = 0, minor = 0;
+    bool init_ok = gl.eglInitialize(run.display(), &major, &minor) == EGL_TRUE && major >= 1;
+    run.Check(init_ok, "%s: thread B eglInitialize succeeds", name);
+    Run::Context x;
+    bool ok = run.Create(config, &x);
+    GLuint blue = ok ? run.Program(kBlue) : 0;
+    GLuint buffer = ok ? run.Quad() : 0;
+    if (blue != 0) {
+      gl.glUseProgram(blue);
+      run.Draw();
+    }
+    run.Check(ok && blue != 0 && run.Pixels(kBlue), "%s: thread B draws blue", name);
+    if (ok) {
+      gl.glDeleteBuffers(1, &buffer);
+      gl.glDeleteProgram(blue);
+    }
+    run.Check(run.Release() && run.Destroy(&x), "%s: thread B destroys X", name);
+    run.Check(gl.eglTerminate(EGL_NO_DISPLAY) == EGL_FALSE,
+              "%s: eglTerminate(EGL_NO_DISPLAY) returns EGL_FALSE", name);
+    run.Check(gl.eglTerminate(run.display()) == EGL_TRUE && gl.eglGetError() == EGL_SUCCESS,
+              "%s: thread B eglTerminate(default display) returns EGL_TRUE and clears error", name);
+    gl.eglReleaseThread();
+  });
+
+  // A's context, not current during B's eglTerminate, still draws.
+  bool current = run.Current(a);
+  gl.glUseProgram(green);
+  run.Draw();
+  run.Check(current && run.Pixels(kGreen) && gl.glGetError() == GL_NO_ERROR,
+            "%s: thread A still draws green after thread B called eglTerminate", name);
+
+  // A new user can initialize and draw again on the default display.
+  b.Step([&] {
+    EGLint major = 0, minor = 0;
+    run.Check(gl.eglInitialize(run.display(), &major, &minor) == EGL_TRUE && major >= 1,
+              "%s: thread B re-initializes default display", name);
+    Run::Context c;
+    bool ok = run.Create(config, &c);
+    GLuint yellow = ok ? run.Program(kYellow) : 0;
+    GLuint buffer = ok ? run.Quad() : 0;
+    if (yellow != 0) {
+      gl.glUseProgram(yellow);
+      run.Draw();
+    }
+    run.Check(ok && yellow != 0 && run.Pixels(kYellow), "%s: thread B draws yellow after re-init",
+              name);
+    if (ok) {
+      gl.glDeleteBuffers(1, &buffer);
+      gl.glDeleteProgram(yellow);
+    }
+    run.Check(run.Release() && run.Destroy(&c), "%s: thread B destroys C", name);
+    run.Check(gl.eglTerminate(run.display()) == EGL_TRUE, "%s: thread B gives back its reference",
+              name);
+    gl.eglReleaseThread();
+  });
+
+  gl.glDeleteBuffers(1, &quad);
+  gl.glDeleteProgram(red);
+  gl.glDeleteProgram(green);
+  run.Check(run.Release() && run.Destroy(&a), "%s: thread A cleans up", name);
+}
+
+// The last eglTerminate (Android's count reaching 0) destroys the display's
+// contexts and surfaces, and until eglInitialize configs and contexts are
+// refused with EGL_NOT_INITIALIZED; initialized again, the display draws.
+// The program's own reference (its eglInitialize before RunAll) is the one
+// given back here, and taken again.
+inline void LastTerminateScenario(Run& run, EGLConfig config) {
+  const char* name = "last eglTerminate";
+  const Api& gl = run.gl;
+  Stepper b;
+  b.Step([&] {
+    Run::Context y;
+    run.Check(run.Create(config, &y) && run.Release(), "%s: context Y made", name);
+    run.Check(gl.eglTerminate(run.display()) == EGL_TRUE && gl.eglGetError() == EGL_SUCCESS,
+              "%s: the last eglTerminate succeeds", name);
+    const EGLint version[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    EGLContext z = gl.eglCreateContext(run.display(), config, EGL_NO_CONTEXT, version);
+    EGLint error = gl.eglGetError();
+    run.Check(z == EGL_NO_CONTEXT && error == EGL_NOT_INITIALIZED,
+              "%s: eglCreateContext is refused with EGL_NOT_INITIALIZED (0x%x)", name, error);
+    if (z != EGL_NO_CONTEXT) gl.eglDestroyContext(run.display(), z);
+    EGLConfig other = nullptr;
+    bool chose = run.ChooseConfig(&other);
+    error = gl.eglGetError();
+    run.Check(!chose && error == EGL_NOT_INITIALIZED,
+              "%s: eglChooseConfig is refused with EGL_NOT_INITIALIZED (0x%x)", name, error);
+    EGLint major = 0, minor = 0;
+    run.Check(gl.eglInitialize(run.display(), &major, &minor) == EGL_TRUE && major >= 1,
+              "%s: eglInitialize again", name);
+    bool gone = gl.eglMakeCurrent(run.display(), y.surface, y.surface, y.context) == EGL_FALSE;
+    run.Check(gone, "%s: context Y was destroyed by the last eglTerminate", name);
+    if (!gone) {
+      run.Release();
+      run.Destroy(&y);
+    }
+    Run::Context w;
+    bool ok = run.Create(config, &w);
+    GLuint yellow = ok ? run.Program(kYellow) : 0;
+    GLuint buffer = ok ? run.Quad() : 0;
+    if (yellow != 0) {
+      gl.glUseProgram(yellow);
+      run.Draw();
+    }
+    run.Check(ok && yellow != 0 && run.Pixels(kYellow), "%s: the display draws after eglInitialize",
+              name);
+    if (ok) {
+      gl.glDeleteBuffers(1, &buffer);
+      gl.glDeleteProgram(yellow);
+    }
+    run.Check(run.Release() && run.Destroy(&w), "%s: context W destroyed", name);
+    gl.eglReleaseThread();
+  });
+}
+
 // Runs every scenario on `display`; emits "<tag> all passed" or
 // "<tag> FAILED" and returns the process exit code.
 inline int RunAll(const Api& api, EGLDisplay display, const char* tag,
@@ -386,6 +529,8 @@ inline int RunAll(const Api& api, EGLDisplay display, const char* tag,
     for (Variant variant : {Variant::kUseProgram, Variant::kSameProgram, Variant::kOtherContextOnB}) {
       Scenario(run, config, variant);
     }
+    TerminateSharedDisplayScenario(run, config);
+    LastTerminateScenario(run, config);
   }
   run.Emit(true, "%s %s", tag, run.failures() ? "FAILED" : "all passed");
   return run.failures() ? 1 : 0;

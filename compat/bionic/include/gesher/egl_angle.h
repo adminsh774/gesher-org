@@ -30,6 +30,29 @@ void* gesher_egl_proc(const char* name);
  * EGL_NO_DISPLAY (null) without ANGLE or a device. */
 void* gesher_egl_default_display(void);
 
+/* eglInitialize / eglTerminate: references to the default display, counted
+ * as Android's libEGL counts them across hwui, the Java bindings and native
+ * libraries in the process. The last eglTerminate destroys the contexts and
+ * surfaces made on it through the gesher_egl_* entry points and the app's
+ * thunks; until the next eglInitialize, configs, contexts and surfaces are
+ * refused with EGL_NOT_INITIALIZED. ANGLE's display itself stays initialized
+ * for Gesher's own GPU work in the process. Other displays and invalid
+ * handles are ANGLE's. */
+unsigned gesher_egl_initialize(void* display, int32_t* major, int32_t* minor);
+unsigned gesher_egl_terminate(void* display);
+
+/* eglDestroyContext / eglCreatePbufferSurface, counted with the default
+ * display's objects (above). */
+unsigned gesher_egl_destroy_context(void* display, void* context);
+void* gesher_egl_create_pbuffer_surface(void* display, void* config, const int32_t* attribs);
+
+/* A surface hwui makes itself (a read-back surface for a translucent window),
+ * destroyed with the default display's objects through the destroyer set
+ * here (hwui's eglDestroySurface), which then untracks it. */
+void gesher_egl_track_surface(void* display, void* surface);
+void gesher_egl_untrack_surface(void* display, void* surface);
+void gesher_egl_set_surface_destroyer(unsigned (*destroy)(void* display, void* surface));
+
 /* The OpenGL ES version the device declares for that display
  * (FeatureInfo.reqGlEsVersion), which is what its configs give: 0x30000 on a
  * hardware Direct3D 11 device with ES 3.0 configs; 0x20000 on a GPU without

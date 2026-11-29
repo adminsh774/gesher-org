@@ -16,6 +16,43 @@
 
 #include <cstdio>
 
+namespace {
+
+EGLBoolean EGLAPIENTRY GesherInitialize(EGLDisplay dpy, EGLint* major, EGLint* minor) {
+  return gesher_egl_initialize(dpy, major, minor);
+}
+
+EGLBoolean EGLAPIENTRY GesherTerminate(EGLDisplay dpy) {
+  return gesher_egl_terminate(dpy);
+}
+
+// Configs, contexts and pbuffers through Gesher's entry points (as hwui and
+// the Java bindings take them), which the default display's count follows.
+EGLBoolean EGLAPIENTRY GesherChooseConfig(EGLDisplay dpy, const EGLint* attribs, EGLConfig* configs,
+                                          EGLint size, EGLint* count) {
+  return gesher_egl_choose_config(dpy, attribs, configs, size, count);
+}
+
+EGLContext EGLAPIENTRY GesherCreateContext(EGLDisplay dpy, EGLConfig config, EGLContext share,
+                                           const EGLint* attribs) {
+  return gesher_egl_create_context(dpy, config, share, attribs);
+}
+
+EGLBoolean EGLAPIENTRY GesherDestroyContext(EGLDisplay dpy, EGLContext context) {
+  return gesher_egl_destroy_context(dpy, context);
+}
+
+EGLSurface EGLAPIENTRY GesherCreatePbufferSurface(EGLDisplay dpy, EGLConfig config,
+                                                  const EGLint* attribs) {
+  return gesher_egl_create_pbuffer_surface(dpy, config, attribs);
+}
+
+EGLBoolean EGLAPIENTRY GesherDestroySurface(EGLDisplay dpy, EGLSurface surface) {
+  return gesher_egl_destroy_surface(dpy, surface);
+}
+
+}  // namespace
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   egl_context_destroy::Api api;
@@ -28,9 +65,23 @@ int main() {
   }
   EGL_CONTEXT_DESTROY_FUNCTIONS(EGL_CONTEXT_DESTROY_LOAD)
 #undef EGL_CONTEXT_DESTROY_LOAD
+  api.eglInitialize = &GesherInitialize;
+  api.eglTerminate = &GesherTerminate;
+  api.eglChooseConfig = &GesherChooseConfig;
+  api.eglCreateContext = &GesherCreateContext;
+  api.eglDestroyContext = &GesherDestroyContext;
+  api.eglCreatePbufferSurface = &GesherCreatePbufferSurface;
+  api.eglDestroySurface = &GesherDestroySurface;
   if (!complete) {
     std::printf("egl_context_destroy_test FAILED\n");
     return 1;
   }
-  return egl_context_destroy::RunAll(api, gesher_egl_default_display(), "egl_context_destroy_test");
+  // The program's own reference, as an app's eglInitialize takes it.
+  EGLDisplay display = gesher_egl_default_display();
+  if (display == EGL_NO_DISPLAY || gesher_egl_initialize(display, nullptr, nullptr) != EGL_TRUE) {
+    std::printf("egl_context_destroy_test: FAILED: eglInitialize(default display)\n");
+    std::printf("egl_context_destroy_test FAILED\n");
+    return 1;
+  }
+  return egl_context_destroy::RunAll(api, display, "egl_context_destroy_test");
 }

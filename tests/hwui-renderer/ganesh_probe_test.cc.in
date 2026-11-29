@@ -53,6 +53,7 @@ struct Stats {
   int surface_created = 0, surface_destroyed = 0;
   int ganesh_created = 0, ganesh_release = 0, ganesh_destroyed = 0;
   int previous_restored = 0;
+  int initialized = 0, terminated = 0;
 };
 static Scenario scenario;
 static Stats stats;
@@ -90,7 +91,16 @@ bool AngleHas(const char* name) {
 }
 bool eglInitialize(EGLDisplay, EGLint* major, EGLint* minor) {
   if (scenario.fail_init) return false;
+  ++stats.initialized;
   *major = 1; *minor = 5; return true;
+}
+// The probe gives its eglInitialize reference back (Android counts them),
+// after its context and pbuffer are gone.
+bool eglTerminate(EGLDisplay) {
+  Require(stats.context_created == stats.context_destroyed &&
+              stats.surface_created == stats.surface_destroyed,
+          "display reference given back before the probe's objects were destroyed");
+  ++stats.terminated; return true;
 }
 bool eglChooseConfig(EGLDisplay, const EGLint*, EGLConfig* out, int, EGLint* n) {
   if (scenario.fail_config) return false;
@@ -164,6 +174,7 @@ sk_sp<GrDirectContext> MakeGL(sk_sp<const GrGLInterface> interface,
 void VerifyCleanup(const Scenario& s, bool ganesh_success) {
   Require(stats.context_created == stats.context_destroyed, "EGL context leaked");
   Require(stats.surface_created == stats.surface_destroyed, "EGL surface leaked");
+  Require(stats.initialized == stats.terminated, "EGL display reference leaked");
   Require(stats.ganesh_release == (ganesh_success ? 1 : 0), "Ganesh resources not released");
   Require(stats.ganesh_destroyed == (ganesh_success ? 1 : 0), "Ganesh context not destroyed");
   Require(current_context == (s.previous ? kOldContext : EGL_NO_CONTEXT),
