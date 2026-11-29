@@ -332,6 +332,9 @@ class Env final : public A64::UserCallbacks {
     RunGuest(jit);
     depth_ = previous_depth;
   }
+  // The guest stack is committed down to SP before a raw syscall; this
+  // fixture's stack is the host's own.
+  bool EnsureStackCommitted(uintptr_t, bool* = nullptr) { return true; }
   void CallHost(A64::Jit* jit, void* fn, int index, int pointer_variadic_fixed) {
     REQUIRE(!jit->running && t_guest_running == 0 && static_cast<bool>(host_call));
     host_call(jit, fn, index, pointer_variadic_fixed);

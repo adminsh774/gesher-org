@@ -114,6 +114,10 @@ struct JitBoundary { void ClearExclusiveState() { ++cleared; } };
 class Env {
  public:
   static constexpr size_t kStackSize = 8 << 20, kGuardSize = 0x10000;
+  static constexpr size_t kInitialStackCommit = 0x20000;
+  std::atomic<uintptr_t> stack_committed_low_{0};
+  unsigned nested_jit_drops_ = 0;
+  void DropNestedJits() { ++nested_jit_drops_; }
   uint8_t* tls_block_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, kTlsBlockSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
   uint8_t* stack_base_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, kStackSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
   uint64_t tls_pointer_ = 0, stack_cur_ = 0, stack_top_ = reinterpret_cast<uintptr_t>(stack_base_) + kStackSize;
@@ -219,6 +223,10 @@ void TestMethods() {
   Check(Committed(old->stack_base_, Env::kGuardSize) == Env::kGuardSize, "guard remains committed");
   Check(Committed(old->stack_base_ + Env::kGuardSize, Env::kStackSize - Env::kGuardSize) == 0,
         "park decommits dead stack");
+  Check(old->nested_jit_drops_ == 1, "park drops nested Jits");
+  Check(old->stack_committed_low_.load() ==
+            reinterpret_cast<uintptr_t>(old->stack_base_) + Env::kStackSize,
+        "park leaves no committed stack recorded");
   const size_t parked = Committed(address, kTlsBlockSize);
   std::printf("Parked TLS committed bytes=%zu, source TLS bytes=%zu\n", parked, kTlsBlockSize);
   if (enforce) Check(parked == 0, "park decommits dead TLS");
@@ -232,6 +240,13 @@ void TestMethods() {
   Check(resumed == old && resumed->tls_block_ == address, "reuse reservation and guest address");
   Check(resumed->jits_[0].get() == jit, "retain translated code/Jit object");
   CheckCommit(address, kTlsBlockSize, g_tls_offset, "recommit before attachment, then trim unused tail");
+  Check(Committed(resumed->stack_base_ + Env::kGuardSize, Env::kStackSize - Env::kGuardSize) ==
+            Env::kInitialStackCommit,
+        "unpark recommits only the initial stack; the rest grows as it is touched");
+  Check(resumed->stack_committed_low_.load() ==
+            reinterpret_cast<uintptr_t>(resumed->stack_base_) + Env::kStackSize -
+                Env::kInitialStackCommit,
+        "unpark records the initial committed stack");
   for (size_t i = 0; i < kTcbSize; ++i) Check(address[i] == 0, "fresh TCB including opaque errno/destructor slots");
   for (size_t i = 0; i < 8192; ++i)
     Check(address[first + i] == (i < sizeof(image1) ? image1[i] : 0), "restore initial TLS image and zero BSS");
