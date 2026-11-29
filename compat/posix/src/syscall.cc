@@ -12,6 +12,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <time.h>
+#include <unistd.h>
 #include <windows.h>
 
 // The fork set (gesher/fork.h); absent where a host test compiles this file alone.
@@ -321,7 +322,7 @@ extern "C" long syscall(long number, ...) {
       break;
     }
     case SYS_gettid:
-      result = static_cast<long>(GetCurrentThreadId());
+      result = static_cast<long>(gettid());
       break;
     case SYS_getpid:
       result = static_cast<long>(GetCurrentProcessId());

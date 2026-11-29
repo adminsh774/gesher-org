@@ -25,6 +25,7 @@ constexpr unwindstack::ErrorCode kErrorInvalidParameter = unwindstack::ERROR_INV
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#include <gesher/tid.h>
 
 #include <algorithm>
 #include <map>
@@ -338,14 +339,19 @@ bool AndroidLocalUnwinder::InternalUnwind(std::optional<pid_t> tid, AndroidUnwin
   uint64_t sps[kMaxPcs];
   size_t max = std::min(data.max_frames.value_or(max_frames_), kMaxPcs);
   size_t n = 0;
-  bool self = !tid.has_value() || static_cast<DWORD>(*tid) == GetCurrentThreadId();
+  const DWORD win_tid = tid.has_value() ? gesher::WinTidFromLinuxTid(*tid) : 0;
+  bool self = !tid.has_value() || win_tid == GetCurrentThreadId();
   if (self) {
     CONTEXT ctx;
     RtlCaptureContext(&ctx);
     n = Walk(&ctx, pcs, sps, max + 8);
   } else {
+    if (win_tid == 0) {
+      data.error.code = ERROR_THREAD_DOES_NOT_EXIST;
+      return false;
+    }
     HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
-                                   THREAD_QUERY_INFORMATION, FALSE, static_cast<DWORD>(*tid));
+                                   THREAD_QUERY_INFORMATION, FALSE, win_tid);
     if (thread == nullptr) {
       data.error.code = ERROR_THREAD_DOES_NOT_EXIST;
       return false;

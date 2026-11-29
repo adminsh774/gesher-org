@@ -410,6 +410,11 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
                 if (host != null) host.authReady(available);
                 if (!available) GesherWebView.log("HTTP authentication bridge unavailable");
             }
+            @Override public void unavailable(String reason) {
+                WebView2Host host = mHost;
+                if (host != null) host.authReady(false);
+                GesherWebView.log("HTTP authentication bridge unavailable: " + reason);
+            }
         }, new WebViewAuthBridge.Scheduler() {
             @Override public void post(Runnable work) { mUi.post(work); }
             @Override public void later(Runnable work, long milliseconds) { mUi.postDelayed(work, milliseconds); }
@@ -2106,11 +2111,23 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
         return true;
     }
 
+    /** The native host's reason code for an unavailable auth bridge, as log text. */
+    private static String nativeAuthUnavailable(String json) {
+        String reason;
+        try { reason = new JSONObject(json).optString("reason"); }
+        catch (org.json.JSONException | RuntimeException malformed) { reason = ""; }
+        switch (reason) {
+            case "setup-timeout": return "extension setup not finished within 15 s";
+            case "process-failed": return "WebView2 process failed";
+            default: return "native WebView host reported it unavailable";
+        }
+    }
+
     @Override
     public int onNetworkEvent(String event, String json) {
         if (event.equals("auth-stop")) { mAuthBridge.stop(); return 1; }
         if (event.equals("auth-destroy")) { mAuthBridge.close(); return 1; }
-        if (event.equals("auth-unavailable")) { mAuthBridge.unavailable(); return 1; }
+        if (event.equals("auth-unavailable")) { mAuthBridge.unavailable(nativeAuthUnavailable(json)); return 1; }
         if (event.equals("initialize")) return mNetworkErrors.initialize(json) ? 1 : 0;
         if (event.equals("clear")) { mNetworkErrors.clear(); return 1; }
         try {

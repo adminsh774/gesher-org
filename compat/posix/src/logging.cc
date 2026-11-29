@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <gesher/logging.h>
 #include <gesher/system_properties.h>
+#include <unistd.h>
 #include <windows.h>
 #include <algorithm>
 #include <array>
@@ -426,7 +427,7 @@ void Record(int buffer, int priority, const char* tag, const char* text) {
     text_size = std::min<size_t>(redacted.size(), 4096);
   }
   Header header{kMagic, static_cast<uint32_t>(sizeof(Header) + tag_size + text_size), 0,
-                GetCurrentProcessId(), GetCurrentThreadId(), priority, buffer,
+                GetCurrentProcessId(), static_cast<uint32_t>(gettid()), priority, buffer,
                 static_cast<uint32_t>(tag_size), static_cast<uint32_t>(text_size)};
   // The existing wire format bounds each field to 4096 bytes. Keep the one
   // atomic append and rollback path without a heap allocation per record.

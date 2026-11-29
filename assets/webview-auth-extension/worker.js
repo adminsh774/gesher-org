@@ -14,7 +14,7 @@
     const item = pending.get(ticket);
     if (!item) return false;
     pending.delete(ticket);
-    item.callback(response);
+    for (const callback of item.callbacks) callback(response);
     return true;
   }
   function cancel(owner, targetId) {
@@ -141,11 +141,20 @@
     const {owner, targetId} = registration;
     if (!request || request.owner !== owner || request.targetId !== targetId
         || request.epoch !== owner.epoch || request.generation !== registration.generation) { callback({cancel: true}); return; }
+    // A request blocked on a challenge cannot be challenged again until it is answered,
+    // so a second event for it is the same challenge delivered twice (WebView2 131 does
+    // this). Join the pending ticket: the app sees one onReceivedHttpAuthRequest per
+    // challenge, and every delivery gets its answer.
+    for (const item of pending.values()) {
+      if (item.requestId === details.requestId && item.owner === owner && item.targetId === targetId) {
+        item.callbacks.push(callback); return;
+      }
+    }
     const ownCount = [...pending.values()].filter(item => item.owner === owner).length;
     if (ownCount >= 64 || pending.size >= 256) {
       callback({cancel: true}); emit(owner, 'capacity', {targetId}); return;
     }
-    const ticket = String(++sequence), item = {owner, targetId, requestId: details.requestId, callback};
+    const ticket = String(++sequence), item = {owner, targetId, requestId: details.requestId, callbacks: [callback]};
     pending.set(ticket, item);
     lookup(list => {
       if (pending.get(ticket) !== item) return;

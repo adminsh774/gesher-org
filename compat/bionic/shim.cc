@@ -615,7 +615,7 @@ int BIONIC_SYSV Unsetenv(const char* name) { return ::unsetenv(name); }
 int BIONIC_SYSV Putenv(char* assignment) { return gesher::PutEnvironment(assignment); }
 
 int BIONIC_SYSV Getpid() { return static_cast<int>(GetCurrentProcessId()); }
-int BIONIC_SYSV Gettid() { return static_cast<int>(GetCurrentThreadId()); }
+int BIONIC_SYSV Gettid() { return static_cast<int>(gettid()); }
 int BIONIC_SYSV Getpagesize() { return 4096; }
 
 // BSD random state layout used by Android: one header word followed by the
@@ -1333,7 +1333,7 @@ int BIONIC_SYSV DlIteratePhdr(int (BIONIC_SYSV* cb)(BionicPhdrInfo*, size_t, voi
 int64_t BIONIC_SYSV Syscall(int64_t nr, int64_t a1, int64_t a2, int64_t a3, int64_t a4,
                             int64_t a5, int64_t a6) {
   constexpr int64_t kSysGettid = 186, kSysFutex = 202;
-  if (nr == kSysGettid || nr == 178 /* ARM64 gettid */) return GetCurrentThreadId();
+  if (nr == kSysGettid || nr == 178 /* ARM64 gettid */) return gettid();
   if (nr == 319 /* x86_64 memfd_create */ || nr == 279 /* ARM64 memfd_create */)
     return memfd_create(reinterpret_cast<const char*>(a1), static_cast<unsigned>(a2));
   int64_t timerfd_result;

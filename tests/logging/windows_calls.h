@@ -2,6 +2,11 @@
 // API; the fixture counts them and injects one explicit short/failed write.
 #pragma once
 #include <windows.h>
+#include <unistd.h>
+// Production links Gesher's gettid() (compat/posix/src/unistd.cc), which names
+// the main thread by the pid. This fixture links no Gesher libc: its threads'
+// Linux TIDs are their Windows thread IDs.
+inline int gettid() { return static_cast<int>(GetCurrentThreadId()); }
 DWORD WINAPI LoggingTestWait(HANDLE, DWORD);
 HANDLE WINAPI LoggingTestOpen(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 BOOL WINAPI LoggingTestSize(HANDLE, LARGE_INTEGER*);

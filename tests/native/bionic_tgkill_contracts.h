@@ -253,6 +253,9 @@ static int BionicTgkillContracts(void) {
     return g_tk_failures;
   }
 
+  // Linux gettid(2): the main thread (thread group leader) has tid == pid.
+  TkCheck("main thread gettid() == getpid()", gettid() == pid && syscall(SYS_gettid) == pid);
+
   // The calling thread itself: the handler has run when tgkill returns.
   g_tk_runs = 0;
   TkCheck("tgkill(getpid(), gettid()) runs the handler before returning",
@@ -269,6 +272,7 @@ static int BionicTgkillContracts(void) {
   }
   while (__atomic_load_n(&g_tk_worker_tid, __ATOMIC_ACQUIRE) == 0) usleep(1000);
   const pid_t worker = g_tk_worker_tid;
+  TkCheck("worker thread gettid() != getpid()", worker != pid);
   TkCheck("pthread_gettid_np names the same thread", pthread_gettid_np(sleeper) == worker);
 
   // Existence checks and errors, as the kernel orders them.

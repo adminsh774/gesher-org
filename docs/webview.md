@@ -64,6 +64,12 @@ The app still receives `WebViewClient.onReceivedHttpAuthRequest` on its WebView'
 Looper and chooses whether to proceed or cancel. The browser resumes the original
 request, including its method, upload body, redirects and credential retries.
 Gesher neither reconstructs the source DOM nor reloads its history entry.
+As on Android, the app sees one callback per challenge. A request that is
+blocked on a challenge cannot be challenged again until it is answered, so the
+worker joins a second `onAuthRequired` for the same request to the pending
+prompt and answers every delivery with the app's choice. (WebView2 131
+sometimes delivers a challenge twice; the browser-side cause is not known.) A
+retry after rejected credentials is a new challenge and prompts again.
 
 The extension receives authentication and request identity metadata only. Its
 `onBeforeRequest` listener requests no body access. CDP Fetch interception is

@@ -64,6 +64,7 @@
 #include <unistd.h>
 #include <gesher/clocks.h>
 #include <gesher/resume.h>
+#include <gesher/tid.h>
 
 #include <windows.h>
 
@@ -857,17 +858,18 @@ int BIONIC_SYSV PthreadKill(uint64_t thread, int sig) {
 // transport is process-directed) and is ENOSYS, as remote RT kill is.
 int SendToThread(int tgid, int tid, int sig) {
   const DWORD self_pid = GetCurrentProcessId();
-  if (static_cast<DWORD>(tid) == GetCurrentThreadId()) {
+  const DWORD win_tid = gesher::WinTidFromLinuxTid(tid);
+  if (win_tid == 0) return errno = kESRCH, -1;
+  if (win_tid == GetCurrentThreadId()) {
     if (tgid != 0 && static_cast<DWORD>(tgid) != self_pid) return errno = kESRCH, -1;
     if (sig != 0 && !Valid(sig)) return errno = kEINVAL, -1;
     return SendFromSelf(sig, kSiTkill, 0, false);
   }
-  HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE,
-                             static_cast<DWORD>(tid));
+  HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, win_tid);
   if (thread == nullptr) {
     // A thread this process may not open belongs to another process.
     if (GetLastError() != ERROR_ACCESS_DENIED) return errno = kESRCH, -1;
-    thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(tid));
+    thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, win_tid);
     if (thread == nullptr) return errno = kEPERM, -1;
   }
   DWORD exit_code = 0;
@@ -891,7 +893,7 @@ int SendToThread(int tgid, int tid, int sig) {
     CloseHandle(thread);
     return 0;
   }
-  int error = SendToOtherThread(static_cast<uint32_t>(tid), thread, sig);
+  int error = SendToOtherThread(static_cast<uint32_t>(win_tid), thread, sig);
   return error == 0 ? 0 : (errno = error, -1);
 }
 

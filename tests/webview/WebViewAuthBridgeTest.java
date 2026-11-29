@@ -25,6 +25,8 @@ public final class WebViewAuthBridgeTest {
   public void command(String session,String method,String params,long token){f.calls.add(new Call(this,session,method,params,token));}
   public void session(String session,String target){f.sessions.add(session+":"+target);if(target.isEmpty())nativeSessions.remove(session);else nativeSessions.put(session,target);}
   public void ready(boolean value){ready.add(value);}
+  final List<String> reasons=new ArrayList<>();
+  public void unavailable(String reason){reasons.add(reason);ready(false);}
  }
  static final class Fixture implements AutoCloseable {
   final Queue queue=new Queue();final List<Call> calls=new ArrayList<>();final List<String> sessions=new ArrayList<>();
@@ -146,8 +148,26 @@ public final class WebViewAuthBridgeTest {
    check(f.a.ready.contains(true),"Woken worker with worker.js origin did not become ready");
   }
  }
+ // Diagnostics name the failed stage; they never carry protocol or authentication data.
+ static void unavailableReasons()throws Exception {
+  try(Fixture f=new Fixture()){
+   f.a.endpoint.installed(0x800705B4,WebViewAuthBridge.EXTENSION);
+   check(f.a.reasons.equals(List.of("extension setup not finished within 15 s")),"Setup timeout reported as "+f.a.reasons);
+   f.b.endpoint.installed(0x80004005,WebViewAuthBridge.EXTENSION);
+   check(f.b.reasons.equals(List.of("extension install failed (0x80004005)")),"Install failure reported as "+f.b.reasons);
+  }
+  try(Fixture f=new Fixture()){
+   f.a.endpoint.installed(0,"another-extension");
+   check(f.a.reasons.equals(List.of("installed extension has another identity")),"Wrong identity reported as "+f.a.reasons);
+  }
+  try(Fixture f=new Fixture()){
+   f.start();f.message("unavailable",null,null);
+   for(Port port:List.of(f.a,f.b))check(port.reasons.equals(List.of("worker could not list DevTools targets"))
+       &&port.ready.get(port.ready.size()-1)==Boolean.FALSE,"Worker unavailability reported as "+port.reasons);
+  }
+ }
  public static void main(String[] args)throws Exception {
-  identity();retirement();restart();delayedStopEvent();repeatedWorkerRestart();addingViewDuringRestart();wakeAndWorkerOrigin();
+  unavailableReasons();identity();retirement();restart();delayedStopEvent();repeatedWorkerRestart();addingViewDuringRestart();wakeAndWorkerOrigin();
   // A last view's owner can be destroyed and recreated without leaking the singleton.
   for(int i=0;i<3;i++)try(Fixture f=new Fixture()){f.start();}
   System.out.println("WebViewAuthBridgeTest passed: "+checks+" checks");
