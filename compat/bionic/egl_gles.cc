@@ -481,6 +481,31 @@ bool SetEglError(EGLint error) {
 // The default display without an eglInitialize in effect: the call is refused
 // with EGL_NOT_INITIALIZED, as Android's libEGL refuses it. (An ANGLE without
 // the error hook cannot leave that error; the call then goes on to ANGLE.)
+// GESHER_EGL_TRACE=1: each eglInitialize, eglTerminate and refusal of a display
+// not initialized, with the display, its count and the thread (to stderr).
+bool TraceEnabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("GESHER_EGL_TRACE");
+    return v != nullptr && v[0] == '1';
+  }();
+  return on;
+}
+
+int RefsOf(EGLDisplay dpy) {
+  DefaultRefs& r = Refs();
+  std::lock_guard<std::mutex> lock(r.mutex);
+  auto it = r.refs.find(dpy);
+  return it != r.refs.end() ? it->second : 0;
+}
+
+void Trace(const char* what, EGLDisplay dpy, int result) {
+  if (!TraceEnabled()) return;
+  std::fprintf(stderr, "gesher EGL trace: %s display %p%s: %d, count %d, thread %lu\n", what, dpy,
+               IsDefaultDisplay(dpy) ? " (default)" : "", result, RefsOf(dpy),
+               GetCurrentThreadId());
+  std::fflush(stderr);
+}
+
 bool RefuseUninitialized(EGLDisplay dpy) {
   if (!IsDefaultDisplay(dpy)) return false;
   {
@@ -489,6 +514,7 @@ bool RefuseUninitialized(EGLDisplay dpy) {
     auto it = r.refs.find(dpy);
     if (it != r.refs.end() && it->second > 0) return false;
   }
+  Trace("refused (not initialized)", dpy, 0);
   return SetEglError(EGL_NOT_INITIALIZED);
 }
 
@@ -500,6 +526,7 @@ EGLBoolean InitializeMs(EGLDisplay dpy, EGLint* major, EGLint* minor) {
     std::lock_guard<std::mutex> lock(r.mutex);
     r.refs[dpy]++;
   }
+  Trace("eglInitialize", dpy, ok);
   return ok;
 }
 
@@ -509,6 +536,7 @@ EGLBoolean InitializeMs(EGLDisplay dpy, EGLint* major, EGLint* minor) {
 // initialized succeeds, as on Android. Other displays and invalid handles are
 // ANGLE's.
 EGLBoolean TerminateMs(EGLDisplay dpy) {
+  Trace("eglTerminate (count before)", dpy, 1);
   if (IsDefaultDisplay(dpy)) {
     std::unordered_map<void*, ObjectKind> objects;
     {
@@ -573,7 +601,10 @@ int GlEsVersion() {
   if (g_default_chosen.load(std::memory_order_relaxed)) return g_default.gles_version;
   if (g_probed_version < 0) {
     DisplayChoice probe = ChooseDisplay(BootDeclaration());
-    if (probe.display != EGL_NO_DISPLAY && !probe.shared) MS(eglTerminate)(probe.display);
+    if (probe.display != EGL_NO_DISPLAY && !probe.shared) {
+      Trace("probe's own eglTerminate (ANGLE)", probe.display, 1);
+      MS(eglTerminate)(probe.display);
+    }
     g_probed_version = probe.gles_version;
   }
   return g_probed_version;
@@ -653,14 +684,18 @@ EGLDisplay BIONIC_SYSV GetPlatformDisplay(EGLenum platform, void* native_display
                                           const EGLAttrib* attribs) {
   if (platform == EGL_PLATFORM_ANDROID_KHR) return DefaultDisplay();
   if (!AngleAvailable()) return EGL_NO_DISPLAY;
-  return MS(eglGetPlatformDisplay)(platform, native_display, attribs);
+  EGLDisplay d = MS(eglGetPlatformDisplay)(platform, native_display, attribs);
+  Trace("eglGetPlatformDisplay pass-through", d, static_cast<int>(platform));
+  return d;
 }
 
 EGLDisplay BIONIC_SYSV GetPlatformDisplayExt(EGLenum platform, void* native_display,
                                              const EGLint* attribs) {
   if (platform == EGL_PLATFORM_ANDROID_KHR) return DefaultDisplay();
   if (!AngleAvailable()) return EGL_NO_DISPLAY;
-  return MS(eglGetPlatformDisplayEXT)(platform, native_display, attribs);
+  EGLDisplay d = MS(eglGetPlatformDisplayEXT)(platform, native_display, attribs);
+  Trace("eglGetPlatformDisplayEXT pass-through", d, static_cast<int>(platform));
+  return d;
 }
 
 // --- configs -------------------------------------------------------------------------------------
