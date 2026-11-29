@@ -298,7 +298,7 @@ public final class SplitPackageContractTest {
         ApplicationInfo reloadedInfo = metadata(reloaded.get(0));
         requireReadOnlyCode(reloadedInfo);
         loadFeature(reloadedInfo);
-        installedCodeRepair(data, installerType, installedCode, ai);
+        installedCodeRepair(data, installerType, installedCode, ai, installer, install, archive);
         File external = new File(data, "external"); external.mkdirs();
         File externalBase = new File(external, "base.apk"); Files.write(externalBase.toPath(), inputs.get("base"));
         Files.write(new File(external, "split_unrelated.apk").toPath(), inputs.get("foreign"));
@@ -349,7 +349,7 @@ public final class SplitPackageContractTest {
      */
     @SuppressWarnings("unchecked")
     private static void installedCodeRepair(File data, Class<?> installerType, File installedCode,
-            ApplicationInfo info) throws Exception {
+            ApplicationInfo info, Object installer, Method install, File archive) throws Exception {
         File registry = new File(data, "system/packages.list");
         String good = Files.readString(registry.toPath());
         String digestRow = "# code-digest\t" + PACKAGE + "\t" + installedCode.getName() + "\t";
@@ -394,6 +394,59 @@ public final class SplitPackageContractTest {
         reloaded = (List<ApkPackage>) load.invoke(null);
         require(reloaded.size() == 1, "Package did not recover once its digest matched");
         requireReadOnlyCode(metadata(reloaded.get(0)));
+
+        // An APK added to, or missing from, the recorded set is corrupted code as well.
+        String[] changes = {
+                // recorded set lacks one APK: the directory has an extra one
+                "(?m)^(" + java.util.regex.Pattern.quote(digestRow) + "[^\n]*);[^;\n]+$",
+                // recorded set names an APK the directory does not have
+                "(?m)^(" + java.util.regex.Pattern.quote(digestRow) + "[^\n]*)$"};
+        String[] replacements = {"$1", "$1;split_ghost.apk=" + "0".repeat(64)};
+        for (int i = 0; i < changes.length; i++) {
+            String changed = good.replaceAll(changes[i], replacements[i]);
+            require(!changed.equals(good), "Could not change the recorded APK set (case " + i + ")");
+            Files.writeString(registry.toPath(), changed);
+            require(new File(info.sourceDir).setWritable(true), "Could not make the base writable");
+            reloaded = (List<ApkPackage>) load.invoke(null);
+            require(reloaded.isEmpty(), "An APK set that differs from the recorded one was loaded (case " + i + ")");
+            require(new File(info.sourceDir).canWrite(), "Corrupted APK set was marked read-only (case " + i + ")");
+        }
+        Files.writeString(registry.toPath(), good);
+        reloaded = (List<ApkPackage>) load.invoke(null);
+        require(reloaded.size() == 1, "Package did not recover after the APK set matched");
+        requireReadOnlyCode(metadata(reloaded.get(0)));
+
+        // Code that cannot be read right now is kept and repaired at the next boot.
+        java.lang.reflect.Field failure = installerType.getDeclaredField("sTestCodeManifestFailure");
+        failure.setAccessible(true);
+        require(new File(info.sourceDir).setWritable(true), "Could not make the base writable");
+        failure.set(null, new java.io.IOException("sharing violation"));
+        try {
+            reloaded = (List<ApkPackage>) load.invoke(null);
+        } finally {
+            failure.set(null, null);
+        }
+        require(reloaded.size() == 1, "A package whose code could not be read was dropped");
+        require(new File(info.sourceDir).canWrite(), "Unverified code was marked read-only");
+        reloaded = (List<ApkPackage>) load.invoke(null);
+        require(reloaded.size() == 1, "The package was not kept at the next boot");
+        requireReadOnlyCode(metadata(reloaded.get(0)));
+
+        // Recovery by reinstall: the same archive, with its bytes compared, is the baseline
+        // again, so a stale digest is replaced by a fresh one and the code is read-only.
+        java.lang.reflect.Field digestsField = installer.getClass().getDeclaredField("mCodeDigests");
+        digestsField.setAccessible(true);
+        Map<String, String[]> digests = (Map<String, String[]>) digestsField.get(installer);
+        digests.put(PACKAGE, new String[] {installedCode.getName(), "base.apk=" + "0".repeat(64)});
+        require(new File(info.sourceDir).setWritable(true), "Could not make the base writable");
+        String[] result = (String[]) install.invoke(installer, archive.getPath());
+        require("unchanged".equals(result[1]), "Reinstall of the same archive was not unchanged");
+        requireReadOnlyCode(metadata(reloaded.get(0)));
+        String afterReinstall = Files.readString(registry.toPath());
+        require(afterReinstall.contains(digestRow) && !afterReinstall.contains("base.apk=" + "0".repeat(64)),
+                "An unchanged reinstall did not record a fresh digest");
+        reloaded = (List<ApkPackage>) load.invoke(null);
+        require(reloaded.size() == 1, "Package did not load after the reinstall");
     }
 
     private static void requireReadOnlyCode(ApplicationInfo info) {

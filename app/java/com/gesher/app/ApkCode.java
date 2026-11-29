@@ -53,7 +53,8 @@ import java.util.Map;
  * a copy is removed only by a process that can take that lock exclusively. This process
  * keeps one channel per leased lock file and never opens another on it: the host's
  * record locks belong to the process, and closing any descriptor of the file would drop
- * every lock the process holds on it. Lock files are empty and are kept.
+ * every lock the process holds on it. An empty lock file whose copy is gone is removed once
+ * it is an hour old, under an exclusive lock.
  */
 public final class ApkCode {
     private static final String ROOT_NAME = "standalone-code";
@@ -78,7 +79,7 @@ public final class ApkCode {
         String digest = sha256(source);
         File target = leaseAndLocate(root, digest);
         if (!trusted(target, digest)) {
-            target = publish(root, source, digest);
+            target = publish(root, source);
         }
         sweep(root);
         return target;
@@ -97,31 +98,41 @@ public final class ApkCode {
 
     private static synchronized void lease(Path root, String name) throws IOException {
         if (LEASED.containsKey(name)) return;
-        FileChannel channel = FileChannel.open(root.resolve(name + ".lock"), StandardOpenOption.CREATE,
-                StandardOpenOption.READ, StandardOpenOption.WRITE);
-        FileLock lease = null;
-        try {
-            for (int attempt = 0; lease == null && attempt < 200; attempt++) {
+        Path lockPath = root.resolve(name + ".lock");
+        // A sweep may delete an empty lock file it locked exclusively. Reopen the path on
+        // every attempt and require it to still exist once the lock is held, so the lease
+        // is on the file a later sweep will find, not on one that was just removed.
+        for (int attempt = 0; attempt < 200; attempt++) {
+            FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE,
+                    StandardOpenOption.READ, StandardOpenOption.WRITE);
+            FileLock lease = null;
+            try {
                 lease = channel.tryLock(0, Long.MAX_VALUE, true);
-                if (lease == null) sleep(25);
+                if (lease != null && Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS)) {
+                    LEASED.put(name, channel);
+                    LEASES.put(name, lease);
+                    return;
+                }
+            } catch (IOException | RuntimeException failure) {
+                channel.close();
+                throw failure;
             }
-            if (lease == null) throw new IOException("APK snapshot is being removed: " + name);
-        } catch (IOException | RuntimeException failure) {
             channel.close();
-            throw failure;
+            sleep(25);
         }
-        LEASED.put(name, channel);
-        LEASES.put(name, lease);
+        throw new IOException("APK snapshot is being removed: " + name);
     }
 
     /** Copies the source (hashing the bytes copied) and publishes it under that digest. */
-    private static File publish(Path root, File source, String expected) throws IOException {
+    private static File publish(Path root, File source) throws IOException {
         Path temporary = Files.createTempFile(root, ".publishing-", ".tmp");
         try {
             String digest = copy(source, temporary.toFile(), true, true);
             // A source rewritten since it was hashed is published as what was copied.
             File target = leaseAndLocate(root, digest);
-            if (!digest.equals(expected) && trusted(target, digest)) {
+            // Also when the digest is the expected one: another process may have published
+            // the same copy since the first check, and deleting it would break that process.
+            if (trusted(target, digest)) {
                 return target;
             }
             if (target.exists()) {
@@ -154,6 +165,12 @@ public final class ApkCode {
                 try {
                     if (name.endsWith(".apk") && !LEASED.containsKey(name)) {
                         removeIfUnused(root, entry, name);
+                    } else if (name.endsWith(".apk.lock")
+                            && !LEASED.containsKey(name.substring(0, name.length() - ".lock".length()))
+                            && !Files.exists(root.resolve(name.substring(0, name.length() - ".lock".length())),
+                                    LinkOption.NOFOLLOW_LINKS)
+                            && now - entry.toFile().lastModified() > STALE_TEMPORARY_MS) {
+                        removeStaleLock(root, entry, name.substring(0, name.length() - ".lock".length()));
                     } else if (name.startsWith(".publishing-") && name.endsWith(".tmp")
                             && now - entry.toFile().lastModified() > STALE_TEMPORARY_MS) {
                         Files.deleteIfExists(entry);
@@ -164,6 +181,26 @@ public final class ApkCode {
             }
         } catch (IOException | RuntimeException unreadable) {
             // Cleanup is best effort and must not stop an app from starting.
+        }
+    }
+
+    /** An old empty lock file whose copy is gone, removed only while no process holds a lease. */
+    private static void removeStaleLock(Path root, Path lock, String copyName) throws IOException {
+        try (FileChannel channel = FileChannel.open(lock, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            FileLock exclusive;
+            try {
+                exclusive = channel.tryLock(0, Long.MAX_VALUE, false);
+            } catch (OverlappingFileLockException unexpected) {
+                return;
+            }
+            if (exclusive == null) return;
+            try {
+                if (!Files.exists(root.resolve(copyName), LinkOption.NOFOLLOW_LINKS)) {
+                    Files.deleteIfExists(lock);
+                }
+            } finally {
+                exclusive.release();
+            }
         }
     }
 

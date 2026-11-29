@@ -124,6 +124,11 @@ public final class ApkCodeContractTest {
         check(stale.setLastModified(System.currentTimeMillis() - 2L * 60L * 60L * 1000L), "Cannot age a file");
         File fresh = new File(root, ".publishing-fresh.tmp");
         Files.write(fresh.toPath(), new byte[] {4});
+        File staleLock = new File(root, "3".repeat(64) + ".apk.lock");
+        Files.write(staleLock.toPath(), new byte[0]);
+        check(staleLock.setLastModified(System.currentTimeMillis() - 2L * 60L * 60L * 1000L), "Cannot age a lock");
+        File freshLock = new File(root, "4".repeat(64) + ".apk.lock");
+        Files.write(freshLock.toPath(), new byte[0]);
         try (FileChannel channel = FileChannel.open(new File(root, leased.getName() + ".lock").toPath(),
                 StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
                 FileLock lease = channel.tryLock(0, Long.MAX_VALUE, true)) {
@@ -135,6 +140,9 @@ public final class ApkCodeContractTest {
             check(leased.exists(), "A leased copy was swept");
             check(!stale.exists(), "A stale unfinished publication was kept");
             check(fresh.exists(), "A fresh unfinished publication was removed");
+            check(!staleLock.exists(), "An old lock file without a copy was kept");
+            check(freshLock.exists(), "A recent lock file was removed");
+            check(new File(root, staged.getName() + ".lock").exists(), "The lock of a published copy was removed");
             check(first.exists(), "A copy of earlier content was swept while this process leases it");
         }
         System.out.println("ApkCodeContractTest all passed: " + checks + " checks");
