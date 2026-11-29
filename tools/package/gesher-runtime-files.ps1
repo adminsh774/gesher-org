@@ -175,7 +175,8 @@ function Sync-GesherRuntimeFile {
     param(
         [Parameter(Mandatory = $true)][string] $Source,
         [Parameter(Mandatory = $true)][string] $Destination,
-        [Parameter(Mandatory = $true)] $State
+        [Parameter(Mandatory = $true)] $State,
+        [switch] $ReadOnly
     )
     $sourceInfo = Get-Item -LiteralPath $Source -ErrorAction Stop
     # A missing literal path must not be acknowledged even if the filesystem
@@ -201,12 +202,28 @@ function Sync-GesherRuntimeFile {
                 # Avoid repeating a timestamp-only comparison on later launches.
                 # An existing reader may deny attribute writes; its bytes are
                 # already correct, so that must not prevent an app from starting.
-                try { [IO.File]::SetLastWriteTimeUtc($destinationInfo.FullName, $sourceInfo.LastWriteTimeUtc) } catch { }
+                # A read-only destination refuses the timestamp write (Windows PowerShell
+                # 5.1 silently), which would repeat this comparison on every launch:
+                # clear the attribute around the write and restore it.
+                $restoreReadOnly = $false
+                try {
+                    if ($destinationInfo.IsReadOnly) {
+                        $destinationInfo.IsReadOnly = $false
+                        $restoreReadOnly = $true
+                    }
+                    [IO.File]::SetLastWriteTimeUtc($destinationInfo.FullName, $sourceInfo.LastWriteTimeUtc)
+                } catch { } finally {
+                    if ($restoreReadOnly) { try { $destinationInfo.IsReadOnly = $true } catch { } }
+                }
             }
         }
     }
     if ($copy) {
-        Copy-Item -LiteralPath $Source -Destination $Destination -ErrorAction Stop
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force:$ReadOnly -ErrorAction Stop
+    }
+    if ($ReadOnly) {
+        $code = Get-Item -LiteralPath $Destination -ErrorAction Stop
+        if (-not $code.IsReadOnly) { $code.IsReadOnly = $true }
     }
 }
 

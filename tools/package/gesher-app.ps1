@@ -229,17 +229,18 @@ foreach ($d in 'system/framework', 'art', 'data', 'i18n/etc/icu', 'tzdata') {
 }
 $runtimeSync = New-GesherRuntimeSync -InstallDirectory $here -ProfileDirectory $root -Component app
 $canFastVerify = ($null -ne $runtimeSync.Generation -and -not $runtimeSync.ForceRefresh)
-function Install([string] $from, [string] $to) {
+function Install([string] $from, [string] $to, [switch] $readOnly) {
   if ($canFastVerify) {
     $srcInfo = [IO.FileInfo]::new($from)
     $dstInfo = [IO.FileInfo]::new($to)
-    if ($srcInfo.Exists -and $dstInfo.Exists -and $srcInfo.Length -eq $dstInfo.Length -and $srcInfo.LastWriteTimeUtc -eq $dstInfo.LastWriteTimeUtc) {
+    # Published code must also be read-only: a writable copy goes through the sync below.
+    if ($srcInfo.Exists -and $dstInfo.Exists -and $srcInfo.Length -eq $dstInfo.Length -and $srcInfo.LastWriteTimeUtc -eq $dstInfo.LastWriteTimeUtc -and (-not $readOnly -or $dstInfo.IsReadOnly)) {
       return
     }
   }
   $parentDir = [IO.Path]::GetDirectoryName($to)
   if ($parentDir -and -not [IO.Directory]::Exists($parentDir)) { [void][IO.Directory]::CreateDirectory($parentDir) }
-  Sync-GesherRuntimeFile -Source $from -Destination $to -State $runtimeSync
+  Sync-GesherRuntimeFile -Source $from -Destination $to -State $runtimeSync -ReadOnly:$readOnly
 }
 $icuFiles = [IO.Directory]::GetFiles($here, 'icudt*l.dat')
 if ($icuFiles.Count -ne 1) { $data = Get-Item (Join-Path $here 'icudt*l.dat'); $icuSrc = $data.FullName; $icuName = $data.Name }
@@ -250,16 +251,16 @@ Install (Join-Path $here 'build.prop') (Join-Path $root 'system/build.prop')
 # The shared libraries apps name in <uses-library> (org.apache.http.legacy), and
 # their declarations, as /system/framework and /system/etc/permissions.
 if ([IO.File]::Exists((Join-Path $here 'org.apache.http.legacy.jar'))) {
-  Install (Join-Path $here 'org.apache.http.legacy.jar') (Join-Path $root 'system/framework/org.apache.http.legacy.jar')
+  Install (Join-Path $here 'org.apache.http.legacy.jar') (Join-Path $root 'system/framework/org.apache.http.legacy.jar') -ReadOnly
   Install (Join-Path $here 'etc/permissions/org.apache.http.legacy.xml') (Join-Path $root 'system/etc/permissions/org.apache.http.legacy.xml')
 }
 if ([IO.File]::Exists((Join-Path $here 'com.android.location.provider.jar'))) {
-  Install (Join-Path $here 'com.android.location.provider.jar') (Join-Path $root 'system/framework/com.android.location.provider.jar')
+  Install (Join-Path $here 'com.android.location.provider.jar') (Join-Path $root 'system/framework/com.android.location.provider.jar') -ReadOnly
   Install (Join-Path $here 'etc/permissions/com.android.location.provider.xml') (Join-Path $root 'system/etc/permissions/com.android.location.provider.xml')
 }
 foreach ($library in 'android.test.base', 'android.test.mock', 'android.test.runner') {
   if ([IO.File]::Exists((Join-Path $here "$library.jar"))) {
-    Install (Join-Path $here "$library.jar") (Join-Path $root "system/framework/$library.jar")
+    Install (Join-Path $here "$library.jar") (Join-Path $root "system/framework/$library.jar") -ReadOnly
     Install (Join-Path $here "etc/permissions/$library.xml") (Join-Path $root "system/etc/permissions/$library.xml")
   }
 }

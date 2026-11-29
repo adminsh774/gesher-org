@@ -875,13 +875,49 @@ begin
   end;
 end;
 
+function SetFileAttributesW(FileName: String; Attributes: Cardinal): Integer;
+  external 'SetFileAttributesW@kernel32.dll stdcall';
+
+// Installed and staged application code is published read-only (the dynamic-code rule
+// of Android 14, patches/art/0810). [UninstallDelete] does not rely on its deleting
+// read-only files: the attribute is cleared first, without following reparse points.
+procedure ClearReadOnlyTree(Dir: String);
+var
+  Find: TFindRec;
+  Path: String;
+begin
+  if FindFirst(AddBackslash(Dir) + '*', Find) then
+  begin
+    try
+      repeat
+        if (Find.Name <> '.') and (Find.Name <> '..') and ((Find.Attributes and $400) = 0) then
+        begin
+          Path := AddBackslash(Dir) + Find.Name;
+          if (Find.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+            ClearReadOnlyTree(Path)
+          else if (Find.Attributes and FILE_ATTRIBUTE_READONLY) <> 0 then
+            if SetFileAttributesW(Path, Find.Attributes - FILE_ATTRIBUTE_READONLY) = 0 then
+              Log('Could not clear the read-only attribute of ' + Path);
+        end;
+      until not FindNext(Find);
+    finally
+      FindClose(Find);
+    end;
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Path, Dir: String;
   P: Integer;
 begin
   if CurUninstallStep = usUninstall then
+  begin
     RemoveDesktopLinks();
+    ClearReadOnlyTree(ExpandConstant('{localappdata}\Gesher\system'));
+    ClearReadOnlyTree(ExpandConstant('{localappdata}\Gesher\data\app'));
+    ClearReadOnlyTree(ExpandConstant('{localappdata}\Gesher\data\standalone-code'));
+  end;
   if CurUninstallStep = usPostUninstall then
   begin
     RemoveAppIds();

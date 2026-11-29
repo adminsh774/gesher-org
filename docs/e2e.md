@@ -111,7 +111,12 @@ Identity fields distinguish measured bytes from declared or unknown values:
   available. Neither metadata source is inferred from an app's display name.
 - The checkout SHA identifies the test code. The verified CI installer chain
   below separately identifies the runtime source. AOSP tag, app ABI selection,
-  modules, providers, hardware profile and Android reference remain unmeasured.
+  modules, providers and Android reference remain unmeasured.
+- The hardware profile records the system manufacturer/model, processor names,
+  and display adapter names/driver versions reported by Windows CIM. On a VM
+  these describe the Windows guest's view. The profile stays null when the
+  query is unavailable. It does not establish which adapter or provider an
+  individual app used.
 
 ### CI installer and runtime provenance
 
@@ -204,8 +209,8 @@ collector against valid bytes, mismatched manifest identity and modifications
 after signing, a four-ABI `multiArch` APK, source stamps with a distinct key,
 omitted version/SDK attributes, and real v3.1 key rotation. These tests establish
 metadata handling, not app compatibility.
-Signer rotation history, split-APK sets and measured runtime/provider/hardware
-selection remain follow-up work in issue #56 A01/T01/T13/T14.
+Signer rotation history, split-APK sets and per-app runtime/provider selection
+remain follow-up work in issue #56 A01/T01/T13/T14.
 
 To regenerate a report locally after a Windows run:
 

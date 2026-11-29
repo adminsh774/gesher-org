@@ -100,6 +100,37 @@ exit ([int]$env:GESHER_ADDON_CHECK_EXIT)
     Assert-Addon ($record.Profile -ceq (Join-Path $env:LOCALAPPDATA 'Gesher') -and $record.Portable -ceq '0') 'Regular addon launch inherited portable state'
     Assert-Addon ($env:GESHER_PORTABLE -ceq '1') 'Regular addon launch changed caller environment'
     Assert-Addon (-not (Test-Path -LiteralPath $env:LOCALAPPDATA)) 'Fixture unexpectedly wrote host profile data'
+    # -Remove of addons published read-only (base.apk, a staged base.apk.new and extracted
+    # libraries), and an interrupted removal that a rerun finishes.
+    $removeProfile = Join-Path $work 'RemoveProfile'
+    $addonPackages = 'com.google.android.gms', 'com.android.vending', 'com.google.android.gsf'
+    $published = @()
+    foreach ($package in $addonPackages) {
+        $slot = Join-Path $removeProfile "system/priv-app/$package"
+        New-Item -ItemType Directory -Force (Join-Path $slot 'lib/x86_64') | Out-Null
+        foreach ($name in 'base.apk', 'base.apk.new', 'lib/x86_64/libfixture.so') {
+            $file = Join-Path $slot $name
+            [IO.File]::WriteAllText($file, 'published addon code')
+            (Get-Item -LiteralPath $file).IsReadOnly = $true
+            $published += $file
+        }
+    }
+    function Set-RemoveFixtureMarkers {
+        [IO.File]::WriteAllText((Join-Path $removeProfile 'microg.enabled'), 'official-microg-v1')
+        [IO.File]::WriteAllText((Join-Path $removeProfile 'microg.release'), 'v0.0.0')
+    }
+    Set-RemoveFixtureMarkers
+    $lockedFile = Join-Path $removeProfile 'system/priv-app/com.android.vending/base.apk'
+    $held = [IO.File]::Open($lockedFile, 'Open', 'Read', 'None')
+    $failed = $false
+    try { & $addon -Remove -ProfileRoot $removeProfile -RuntimeDir $runtime } catch { $failed = $true } finally { $held.Dispose() }
+    Assert-Addon $failed 'An addon file that could not be deleted was reported as removed'
+    Assert-Addon (-not (Test-Path -LiteralPath (Join-Path $removeProfile 'microg.enabled'))) 'A failed removal left microG enabled'
+    Assert-Addon (Test-Path -LiteralPath (Join-Path $removeProfile 'microg.release')) 'A failed removal forgot that it is incomplete'
+    Assert-Addon (Test-Path -LiteralPath $lockedFile) 'The locked addon file disappeared'
+    & $addon -Remove -ProfileRoot $removeProfile -RuntimeDir $runtime
+    Assert-Addon (-not @($published | Where-Object { Test-Path -LiteralPath $_ }).Count) 'Read-only published addon code survived -Remove'
+    Assert-Addon (-not (Test-Path -LiteralPath (Join-Path $removeProfile 'microg.release'))) 'Completed removal kept its release record'
     Write-Host "Portable addon checks passed ($script:checks)."
 } finally {
     foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }

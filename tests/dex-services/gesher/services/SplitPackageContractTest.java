@@ -251,6 +251,8 @@ public final class SplitPackageContractTest {
                 .anyMatch(line -> line.startsWith(PACKAGE + "\t" + installedCode.getPath() + "\t")),
                 "Registry lost the canonical installed generation");
         ApplicationInfo ai = metadata(pm.get(PACKAGE));
+        require(archive.canWrite(), "Installing APKs modified the input archive permissions");
+        requireReadOnlyCode(ai);
         loadFeature(ai);
         Class<?> notifications = Class.forName("com.gesher.server.NotificationManagerService");
         Class<?> amType = Class.forName("com.gesher.server.ActivityManagerService");
@@ -279,11 +281,24 @@ public final class SplitPackageContractTest {
         result = (String[]) install.invoke(installer, baseOnly.getPath());
         require("unchanged".equals(result[1]), "Unchanged lone base discarded installed splits");
         metadata(pm.get(PACKAGE));
+        // An unchanged reinstall restores a read-only attribute that was lost since install.
+        require(new File(ai.sourceDir).setWritable(true), "Could not make the installed base writable");
+        result = (String[]) install.invoke(installer, archive.getPath());
+        require("unchanged".equals(result[1]), "Same archive did not use the unchanged path after the attribute was lost");
+        requireReadOnlyCode(metadata(pm.get(PACKAGE)));
+        // Reproduce an older installation without replacing the installed bytes.
+        require(new File(ai.sourceDir).setWritable(true), "Could not prepare a writable installed base");
+        for (String split : ai.splitSourceDirs) {
+            require(new File(split).setWritable(true), "Could not prepare a writable installed split: " + split);
+        }
         List<ApkPackage> reloaded = (List<ApkPackage>) method(installerType, "loadInstalled").invoke(null);
         require(reloaded.size() == 1, "Cluster vanished on registry reload");
         require(new File(reloaded.get(0).apkPath).getParentFile().equals(installedCode),
                 "Registry reload changed the canonical installed generation");
-        loadFeature(metadata(reloaded.get(0)));
+        ApplicationInfo reloadedInfo = metadata(reloaded.get(0));
+        requireReadOnlyCode(reloadedInfo);
+        loadFeature(reloadedInfo);
+        installedCodeRepair(data, installerType, installedCode, ai);
         File external = new File(data, "external"); external.mkdirs();
         File externalBase = new File(external, "base.apk"); Files.write(externalBase.toPath(), inputs.get("base"));
         Files.write(new File(external, "split_unrelated.apk").toPath(), inputs.get("foreign"));
@@ -325,6 +340,67 @@ public final class SplitPackageContractTest {
         codeRootBoundary(data, installerType);
         inheritedSplitSessions(data, inputs);
         System.out.println("SplitPackageContractTest all passed: " + checks + " checks");
+    }
+
+    /**
+     * Installed code is repaired at every load, not once: a lost read-only attribute is
+     * restored, code with no recorded digest gets a baseline, and code whose recorded
+     * digest differs is reported corrupted and is neither loaded nor marked read-only.
+     */
+    @SuppressWarnings("unchecked")
+    private static void installedCodeRepair(File data, Class<?> installerType, File installedCode,
+            ApplicationInfo info) throws Exception {
+        File registry = new File(data, "system/packages.list");
+        String good = Files.readString(registry.toPath());
+        String digestRow = "# code-digest\t" + PACKAGE + "\t" + installedCode.getName() + "\t";
+        require(good.contains(digestRow), "Install did not record a code digest");
+        require(!good.contains("# code-readonly"), "A one-time migration marker is still written");
+        Method load = method(installerType, "loadInstalled");
+
+        // The attribute is lost after the first load: the next load restores it.
+        require(new File(info.sourceDir).setWritable(true), "Could not make the base writable again");
+        List<ApkPackage> reloaded = (List<ApkPackage>) load.invoke(null);
+        require(reloaded.size() == 1, "Package vanished while repairing read-only code");
+        requireReadOnlyCode(metadata(reloaded.get(0)));
+
+        // Trust on first use: no recorded digest, so the current bytes become the baseline.
+        StringBuilder withoutDigests = new StringBuilder();
+        for (String line : good.split("\n", -1)) {
+            if (!line.startsWith("# code-digest\t")) withoutDigests.append(line).append('\n');
+        }
+        Files.writeString(registry.toPath(), withoutDigests.toString().replaceAll("\n+$", "\n"));
+        require(new File(info.sourceDir).setWritable(true), "Could not make the base writable");
+        reloaded = (List<ApkPackage>) load.invoke(null);
+        require(reloaded.size() == 1, "Code without a digest was not adopted");
+        requireReadOnlyCode(metadata(reloaded.get(0)));
+        require(Files.readString(registry.toPath()).contains(digestRow),
+                "The baseline digest of adopted code was not recorded");
+
+        // A recorded digest that does not match is corrupted code: not loaded, not blessed.
+        String tampered = Files.readString(registry.toPath()).replaceAll(
+                "(?m)^(" + java.util.regex.Pattern.quote(digestRow) + ")base\\.apk=[0-9a-f]{64}",
+                "$1base.apk=" + "0".repeat(64));
+        require(!tampered.equals(Files.readString(registry.toPath())), "Could not tamper with the digest");
+        Files.writeString(registry.toPath(), tampered);
+        require(new File(info.sourceDir).setWritable(true), "Could not make the base writable");
+        reloaded = (List<ApkPackage>) load.invoke(null);
+        require(reloaded.isEmpty(), "Code that differs from its recorded digest was loaded");
+        require(new File(info.sourceDir).canWrite(), "Corrupted code was marked read-only");
+        require(Files.readString(registry.toPath()).contains("base.apk=" + "0".repeat(64)),
+                "A mismatching digest was silently replaced");
+
+        // Back to the real digest: the package loads again and is read-only.
+        Files.writeString(registry.toPath(), good);
+        reloaded = (List<ApkPackage>) load.invoke(null);
+        require(reloaded.size() == 1, "Package did not recover once its digest matched");
+        requireReadOnlyCode(metadata(reloaded.get(0)));
+    }
+
+    private static void requireReadOnlyCode(ApplicationInfo info) {
+        require(!new File(info.sourceDir).canWrite(), "Published APK base is writable");
+        for (String path : info.splitSourceDirs) {
+            require(!new File(path).canWrite(), "Published APK split is writable: " + path);
+        }
     }
 
     private static void codeRootBoundary(File parent, Class<?> installerType) throws Exception {

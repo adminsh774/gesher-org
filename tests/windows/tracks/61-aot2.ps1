@@ -191,6 +191,9 @@ $single = Join-Path $aotRoot 'single'
 New-Item -ItemType Directory -Force $single | Out-Null
 $apk = Join-Path $single 'lifecycle.apk'
 Copy-Item "$Dir/lifecycle.apk" $apk
+# Application code is read-only, as an installed APK is (Android's target 34+ dynamic
+# code rule). Launch keeps a read-only APK's own path, which keys its oat file and profile.
+Set-ItemProperty -LiteralPath $apk -Name IsReadOnly -Value $true
 $odex = Join-Path $single 'oat/x86_64/lifecycle.odex'
 $pkg = 'com.gesher.lifecycle'
 $curProfile = Join-Path $root "data/misc/profiles/cur/0/$pkg/primary.prof"
@@ -214,6 +217,29 @@ function Aot2Methods([string] $Out) {
 # Before any compile: no oat file, the app runs from its APK.
 $r0 = Aot2Run "$Dir/dalvikvm.exe" $appArgs $logEnv
 $m0 = Aot2Methods $r0.Out
+
+# A writable source APK still launches: its bytes are staged once, read-only, under their
+# SHA-256 (data/standalone-code), and a second launch reuses that same path, so compiled
+# code and the JIT profile are not keyed anew each time. The read-only $apk above is used in place.
+$writableDir = Join-Path $single 'writable'
+New-Item -ItemType Directory -Force $writableDir | Out-Null
+$writableApk = Join-Path $writableDir 'lifecycle.apk'
+Copy-Item "$Dir/lifecycle.apk" $writableApk
+$writableArgs = @($appArgs[0..($appArgs.Count - 2)]) + (NoDrive $writableApk)
+$stagedPattern = 'gesher: app oat: (\S*/standalone-code/[0-9a-f]{64}\.apk):'
+$writableRuns = @(1, 2 | ForEach-Object { Aot2Run "$Dir/dalvikvm.exe" $writableArgs $logEnv })
+$stagedPaths = @($writableRuns | ForEach-Object { if ($_.Out -match $stagedPattern) { $Matches[1] } })
+$writableOk = $true
+foreach ($writableRun in $writableRuns) {
+  if ($writableRun.Exit -ne 0) { $writableOk = $false }
+  foreach ($expected in $expectApp) { if (-not $writableRun.Out.Contains($expected)) { $writableOk = $false } }
+}
+if ($writableOk -and $stagedPaths.Count -eq 2 -and $stagedPaths[0] -eq $stagedPaths[1] -and (Test-Path -LiteralPath $writableApk) -and
+    -not (Get-Item -LiteralPath $writableApk).IsReadOnly) {
+  Write-Host "PASS  aot2: a writable source APK is staged once under its content hash and reused ($($stagedPaths[0] -replace '^.*/', ''))"
+} else {
+  Aot2Fail 'a writable source APK staged read-only under its content hash and reused across launches' (($writableRuns | ForEach-Object { $_.Out }) -join "`n")
+}
 
 $r = Aot2Dex2oat $apk $odex 'verify' @('--compilation-reason=install')
 $verifyOk = $r.Exit -eq 0 -and (Test-Path $odex) -and (Test-Path ($odex -replace '\.odex$', '.vdex'))

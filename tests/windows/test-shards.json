@@ -109,6 +109,7 @@
       "77-exec4-spawn.ps1",
       "78-ptrace.ps1",
       "93-microg-gms.ps1",
+      "91-dynamic-code.ps1",
       "94-framework-fixes.ps1",
       "95-browser.ps1",
       "95-compatibility-followup.ps1",
@@ -120,7 +121,9 @@
     "helpers": {
       "50-services.ps1": [
         "CheckTimed",
-        "RunTimed"
+        "RunTimed",
+        "StartTimed",
+        "WaitTimed"
       ],
       "61-aot2.ps1": [
         "Aot2Run"
