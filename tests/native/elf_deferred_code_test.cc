@@ -276,6 +276,102 @@ void TestSharedCopy() {
   close(fd);
 }
 
+void TestFdeInlineDataNotSwept() {
+  uint8_t* image = MapImage(1);
+  if (image == nullptr) return Check("fde inline data: image mapped", false);
+  std::memset(image, 0x90, kPage);
+
+  const uint8_t inline_data[] = {
+      0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00,  // %fs:0x28
+      0x64, 0x48, 0x8B, 0x04, 0x25, 0x34, 0x12, 0x00, 0x00,  // %fs:0x1234
+      0x64, 0x65, 0x90,                                      // 0x64 0x65 ...
+      0x0F, 0x05,                                            // syscall
+  };
+
+  // Function 1 at 0x100: mov %fs:0x28,%rax; ret; <inline_data>
+  constexpr uint64_t kFn1 = 0x100;
+  std::memcpy(image + kFn1, kGuardCode.data(), kGuardCode.size());
+  std::memcpy(image + kFn1 + kGuardCode.size(), inline_data, sizeof(inline_data));
+
+  // Function 2 at 0x200: mov %fs:0x28,%rax; hlt; <inline_data>
+  constexpr uint64_t kFn2 = 0x200;
+  std::memcpy(image + kFn2, kGuardCode.data(), kGuardCode.size() - 1);
+  image[kFn2 + kGuardCode.size() - 1] = 0xF4;  // hlt
+  std::memcpy(image + kFn2 + kGuardCode.size(), inline_data, sizeof(inline_data));
+
+  // Function 3 at 0x300: jmp +2; <0x64 0x65>; mov %fs:0x28,%rax; ret; <inline_data>
+  constexpr uint64_t kFn3 = 0x300;
+  image[kFn3 + 0] = 0xEB;
+  image[kFn3 + 1] = 0x02;
+  image[kFn3 + 2] = 0x64;
+  image[kFn3 + 3] = 0x65;
+  std::memcpy(image + kFn3 + 4, kGuardCode.data(), kGuardCode.size());
+  std::memcpy(image + kFn3 + 4 + kGuardCode.size(), inline_data, sizeof(inline_data));
+
+  // Build .eh_frame CIE at 0x900 and 3 FDEs at 0x920, 0x940, 0x960.
+  auto write_u32 = [](uint8_t* p, uint32_t v) { std::memcpy(p, &v, 4); };
+  auto write_i32 = [](uint8_t* p, int32_t v) { std::memcpy(p, &v, 4); };
+
+  constexpr uint64_t kCie = 0x900;
+  std::memset(image + kCie, 0, 24);
+  write_u32(image + kCie + 0, 20);   // length
+  write_u32(image + kCie + 4, 0);    // CIE id
+  image[kCie + 8] = 1;               // version
+  image[kCie + 9] = 'z';
+  image[kCie + 10] = 'R';
+  image[kCie + 11] = '\0';
+  image[kCie + 12] = 1;              // code alignment
+  image[kCie + 13] = 0x78;           // data alignment (-8)
+  image[kCie + 14] = 16;             // return address register
+  image[kCie + 15] = 1;              // augmentation data length
+  image[kCie + 16] = 0x1B;           // DW_EH_PE_pcrel | DW_EH_PE_sdata4
+
+  const uint64_t fns[3] = {kFn1, kFn2, kFn3};
+  const uint64_t fdes[3] = {0x920, 0x940, 0x960};
+  for (int i = 0; i < 3; ++i) {
+    uint8_t* fde = image + fdes[i];
+    std::memset(fde, 0, 20);
+    write_u32(fde + 0, 16);
+    write_u32(fde + 4, static_cast<uint32_t>((fdes[i] + 4) - kCie));
+    write_i32(fde + 8, 0);
+    write_i32(fde + 12, 0x80);
+  }
+
+  // Build .eh_frame_hdr at 0x800 pointing to the 3 FDEs.
+  constexpr uint64_t kHdr = 0x800;
+  uint8_t* hdr = image + kHdr;
+  hdr[0] = 1;     // version
+  hdr[1] = 0x1B;  // eh_frame_ptr_enc: pcrel | sdata4
+  hdr[2] = 0x03;  // fde_count_enc: udata4
+  hdr[3] = 0x3B;  // table_enc: datarel | sdata4
+  write_i32(hdr + 4, static_cast<int32_t>(kCie - (kHdr + 4)));
+  write_u32(hdr + 8, 3);
+  for (int i = 0; i < 3; ++i) {
+    write_i32(hdr + 12 + i * 8, static_cast<int32_t>(fns[i] - kHdr));
+    write_i32(hdr + 12 + i * 8 + 4, static_cast<int32_t>(fdes[i] - kHdr));
+  }
+
+  FakeFile file(1, 1, kHdr);
+  elf::FsRewriteStats stats;
+  std::string error;
+  bool ok = elf::RewriteFsAccesses("fde-inline-data-test", file.bytes.data(), file.bytes.size(),
+                                   image, image, kPage, &stats, &error);
+  Check("fde inline data: rewrite succeeds", ok);
+  Check("fde inline data: used_fdes=true and no traps/syscalls",
+        stats.used_fdes && !stats.self_unpacking && stats.trapped == 0 && stats.syscalls == 0 &&
+            stats.stack_guard == 3);
+  Check("fde inline data: reachable code before ret/hlt/jmp rewritten",
+        image[kFn1] == 0x65 && image[kFn2] == 0x65 && image[kFn3 + 4] == 0x65);
+  Check("fde inline data: bytes after ret untouched",
+        std::memcmp(image + kFn1 + kGuardCode.size(), inline_data, sizeof(inline_data)) == 0);
+  Check("fde inline data: bytes after hlt untouched",
+        std::memcmp(image + kFn2 + kGuardCode.size(), inline_data, sizeof(inline_data)) == 0);
+  Check("fde inline data: gap after jmp and bytes after ret untouched",
+        image[kFn3 + 2] == 0x64 && image[kFn3 + 3] == 0x65 &&
+            std::memcmp(image + kFn3 + 4 + kGuardCode.size(), inline_data, sizeof(inline_data)) ==
+                0);
+}
+
 }  // namespace
 
 int main() {
@@ -284,6 +380,7 @@ int main() {
   TestRunTimeCode();
   TestSelfUnpacking();
   TestSharedCopy();
+  TestFdeInlineDataNotSwept();
   if (failures == 0) {
     std::printf("\nelf_deferred_code_test all passed\n");
   } else {

@@ -595,8 +595,9 @@ bool EndsBlock(const X86Insn& in) {
   return !in.vex && ((in.map == 0 &&
       (in.opcode == 0xC3 || in.opcode == 0xC2 || in.opcode == 0xCB || in.opcode == 0xCA ||
        in.opcode == 0xE9 || in.opcode == 0xEB || in.opcode == 0xCC ||
+       in.opcode == 0xCF || in.opcode == 0xF4 ||
        (in.opcode == 0xFF && (in.reg() & 7) >= 4 && (in.reg() & 7) <= 5))) ||
-      (in.map == 1 && in.opcode == 0x0B));
+      (in.map == 1 && (in.opcode == 0x0B || in.opcode == 0xB9 || in.opcode == 0xFF)));
 }
 
 bool IsSyscall(const uint8_t* site, const X86Insn& in) {
@@ -1404,8 +1405,9 @@ bool RewriteFsAccesses(const char* name, const uint8_t* file, size_t file_size,
   }
   if (sections.empty()) sections = exec;
   // Preserve the historical fallback for objects with no usable code metadata.
-  if (regions.empty() && roots.empty()) regions = sections;
-  // Clip to the executable segments, sort and merge.
+  const bool has_metadata = !regions.empty() || !roots.empty();
+  if (!has_metadata) regions = sections;
+  // Clip to the executable segments.
   std::vector<Region> code;
   for (const Region& r : regions) {
     for (const Region& e : exec) {
@@ -1413,16 +1415,21 @@ bool RewriteFsAccesses(const char* name, const uint8_t* file, size_t file_size,
       if (s < t) code.push_back({s, t});
     }
   }
-  std::sort(code.begin(), code.end(),
-            [](const Region& a, const Region& b) { return a.start < b.start; });
-  std::vector<Region> coverage;
-  for (const Region& r : code) {
-    if (!coverage.empty() && r.start <= coverage.back().end) {
-      coverage.back().end = std::max(coverage.back().end, r.end);
-    } else {
-      coverage.push_back(r);
+  auto coalesce = [](std::vector<Region>& in) {
+    std::sort(in.begin(), in.end(),
+              [](const Region& a, const Region& b) { return a.start < b.start; });
+    std::vector<Region> out;
+    for (const Region& r : in) {
+      if (!out.empty() && r.start <= out.back().end) {
+        out.back().end = std::max(out.back().end, r.end);
+      } else {
+        out.push_back(r);
+      }
     }
-  }
+    return out;
+  };
+  std::vector<Region> coverage;
+  if (!has_metadata) coverage = coalesce(code);
   auto covered = [&](uint64_t address) {
     auto at = std::upper_bound(coverage.begin(), coverage.end(), address,
         [](uint64_t value, const Region& r) { return value < r.start; });
@@ -1439,14 +1446,10 @@ bool RewriteFsAccesses(const char* name, const uint8_t* file, size_t file_size,
     if (!BranchTarget(load_bias + address, address, in, &target)) return;
     if (!covered(target) && limit(target) > target) roots.push_back(target);
   };
-  // Find references to uncovered code before any instruction bytes change.
-  for (const Region& r : coverage) {
-    for (uint64_t address = r.start; address < r.end;) {
-      X86Insn in;
-      if (!DecodeX86(load_bias + address, static_cast<size_t>(r.end - address), &in)) { ++address; continue; }
-      branch(address, in);
-      address += in.length;
-    }
+  if (has_metadata) {
+    // Seed FDE starts (matching RewriteOnExecution) rather than linearly
+    // sweeping FDE ranges, which may contain inline jump tables or data.
+    for (const Region& r : code) roots.push_back(r.start);
   }
   std::vector<Region> merged = coverage;
   std::set<uint64_t> visited;
@@ -1461,6 +1464,7 @@ bool RewriteFsAccesses(const char* name, const uint8_t* file, size_t file_size,
       address += in.length;
     }
   }
+  merged = coalesce(merged);
 
   // The object's whole executable span, for stub placement and diagnostics.
   uintptr_t span_lo = UINTPTR_MAX, span_hi = 0;

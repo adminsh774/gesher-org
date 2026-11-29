@@ -27,10 +27,11 @@
 // replay) becomes an int3 that, if reached, prints what and where and aborts;
 // the load reports it on stderr.
 //
-// Code is decoded over FDE ranges and code reached from function symbols and
-// direct control-flow edges, including code without an FDE. Gaps can contain
-// assembly data tables and are not swept as instructions. Executable sections
-// (else segments) remain the fallback when no code metadata is available.
+// Code is decoded along direct control flow from FDE starts, e_entry, and
+// function symbols, including code without an FDE. Inline data after returns
+// and unconditional jumps, and gaps between functions, are not swept as
+// instructions. Executable sections (else segments) remain the fallback when no
+// code metadata is available.
 // A faulting 64-bit absolute MOV from fs:0/0x28 in a registered ELF executable
 // range can also be recovered at execution time without modifying code/data.
 // Other faults, unknown displacements and missing TLS retain their failure path.
