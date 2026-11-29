@@ -1,3 +1,5 @@
+// Copyright (C) 2026 The Gesher Authors
+// SPDX-License-Identifier: Apache-2.0
 // gesher: shared Win32 window helpers for GPU window surfaces (EGL/ANGLE and
 // Vulkan WSI):
 //  - TakeOverPainting / GiveBackPainting: suppress a Gesher window's CPU back

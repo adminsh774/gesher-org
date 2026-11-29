@@ -1,3 +1,7 @@
+// Copyright (C) 2026 The Gesher Authors
+// SPDX-License-Identifier: Apache-2.0
+// Shared Win32 window helpers for GPU window surfaces (window_surface_helper.h).
+
 #include "window_surface_helper.h"
 
 #include <condition_variable>
