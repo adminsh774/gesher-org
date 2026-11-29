@@ -770,11 +770,15 @@ bool CheckPcStoragePath(const ProcessIdentity& identity, const std::wstring& can
 // Mapped Windows names of recent /storage/PC-* paths on this thread, so the
 // policy check that follows a mapping knows the access came through a PC
 // volume; a later handle check of the same operation applies the PC rules to
-// the object actually opened.
+// the object actually opened. The pending handle check is used once, and only
+// for a handle on the object the PC name reaches: a descriptor-only operation
+// (futimens, fchmod, fgetxattr) on another file keeps the ordinary policy.
 struct PcStorageAccess {
   std::wstring mapped[4];
   unsigned next = 0;
   bool handle_pending = false;
+  std::wstring pending_path;   // the mapped Windows name that was checked
+  std::wstring pending_canon;  // its canonical form at the path check
 };
 
 PcStorageAccess& ThreadPcStorageAccess() {
@@ -792,6 +796,33 @@ bool TakePcStorageMapping(const std::wstring& windows_path) {
   return false;
 }
 
+bool SameFileObject(HANDLE handle, const BY_HANDLE_FILE_INFORMATION& info, const std::wstring& name,
+                    DWORD flags) {
+  HANDLE other = CreateFileW(name.c_str(), FILE_READ_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | flags, nullptr);
+  if (other == INVALID_HANDLE_VALUE) return false;
+  BY_HANDLE_FILE_INFORMATION other_info{};
+  const bool same = other != handle && GetFileInformationByHandle(other, &other_info) &&
+                    other_info.dwVolumeSerialNumber == info.dwVolumeSerialNumber &&
+                    other_info.nFileIndexHigh == info.nFileIndexHigh &&
+                    other_info.nFileIndexLow == info.nFileIndexLow;
+  CloseHandle(other);
+  return same;
+}
+
+// True when `handle` is the object the pending PC name reaches: its canonical
+// path is the one checked, or (a junction or link replaced since) the name
+// opens the same file, followed or not.
+bool HandleReachedThroughPcName(HANDLE handle, const std::wstring& canon,
+                                const PcStorageAccess& access) {
+  if (EqualsIgnoreCase(canon, access.pending_canon)) return true;
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (access.pending_path.empty() || !GetFileInformationByHandle(handle, &info)) return false;
+  return SameFileObject(handle, info, access.pending_path, 0) ||
+         SameFileObject(handle, info, access.pending_path, FILE_FLAG_OPEN_REPARSE_POINT);
+}
+
 }  // namespace
 
 extern "C" void gesher_storage_policy_anchor_v1() {}
@@ -799,6 +830,12 @@ extern "C" void gesher_storage_policy_anchor_v1() {}
 void NotePcStorageMapping(const std::wstring& windows_path) {
   PcStorageAccess& access = ThreadPcStorageAccess();
   access.mapped[access.next++ % 4] = windows_path;
+}
+
+void ForgetPcStorageMapping(const std::wstring& windows_path) {
+  for (std::wstring& mapped : ThreadPcStorageAccess().mapped) {
+    if (!mapped.empty() && mapped == windows_path) mapped.clear();
+  }
 }
 
 bool PcStorageVolumeExposed(std::string_view volume) {
@@ -952,11 +989,19 @@ bool CheckExternalStorageAccess(const std::wstring& windows_path, AccessKind kin
   // Each path check starts an operation's authorization; only a path mapped
   // from /storage/PC-* carries the PC rules on to that operation's handle check.
   const bool via_pc = TakePcStorageMapping(windows_path);
-  ThreadPcStorageAccess().handle_pending = via_pc;
+  PcStorageAccess& access = ThreadPcStorageAccess();
+  access.handle_pending = false;
+  access.pending_path.clear();
+  access.pending_canon.clear();
   if (identity.package.empty()) return true;
   const std::wstring canon = CanonicalizeWindowsPath(windows_path);
   if (!CheckCanonicalPath(identity, canon, kind)) return false;
-  return !via_pc || CheckPcStoragePath(identity, canon, kind);
+  if (!via_pc) return true;
+  if (!CheckPcStoragePath(identity, canon, kind)) return false;
+  access.handle_pending = true;
+  access.pending_path = windows_path;
+  access.pending_canon = canon;
+  return true;
 }
 
 bool CheckExternalStorageHandle(HANDLE handle, AccessKind kind) {
@@ -968,7 +1013,11 @@ bool CheckExternalStorageHandle(HANDLE handle, AccessKind kind) {
   if (!length || length >= 32768) return errno = EACCES, false;
   const std::wstring canon = LexicalCanonicalize(std::wstring(path, length));
   if (!CheckCanonicalPath(identity, canon, kind)) return false;
-  return !ThreadPcStorageAccess().handle_pending || CheckPcStoragePath(identity, canon, kind);
+  PcStorageAccess& access = ThreadPcStorageAccess();
+  if (!access.handle_pending) return true;
+  access.handle_pending = false;
+  return !HandleReachedThroughPcName(handle, canon, access) ||
+         CheckPcStoragePath(identity, canon, kind);
 }
 
 }  // namespace gesher

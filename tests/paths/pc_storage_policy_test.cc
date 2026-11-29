@@ -244,6 +244,48 @@ bool PcAccess(const std::string& guest, const std::wstring& user_profile, gesher
 
 bool Denied(bool result) { return !result && errno == EACCES; }
 
+// The object a PC name reaches is judged by the PC rules on its handle even
+// when its canonical path is no longer the one checked (a junction replaced
+// between the check and the open; here, a second name of the same file inside
+// $ANDROID_DATA). Needs the test directory outside the blocked places: a
+// temporary directory under Users\<name>\AppData skips this check.
+void CheckHandleThroughPcName(const std::wstring& data_root) {
+  const std::wstring root = data_root.substr(0, data_root.find_last_of(L'\\'));
+  if (root.size() < 4 || root[1] != L':' || root[2] != L'\\' ||
+      gesher::IsBlockedPcSystemPath(root, L"") || !gesher::PcStorageVolumeExposed(
+          std::string(1, static_cast<char>(towupper(root[0]))))) {
+    printf("SKIP: handle through a PC name (test directory blocked or its drive not selected)\n");
+    return;
+  }
+  const std::wstring visible = root + L"\\pcfiles";
+  const std::wstring hidden_dir = data_root + L"\\data\\com.other.app";
+  CreateDirectoryW(visible.c_str(), nullptr);
+  CreateDirectoryW((data_root + L"\\data").c_str(), nullptr);
+  CreateDirectoryW(hidden_dir.c_str(), nullptr);
+  const std::wstring hidden = hidden_dir + L"\\secret.txt";
+  const std::wstring link = visible + L"\\link.txt";
+  WriteTextFile(hidden, "secret");
+  DeleteFileW(link.c_str());
+  Check(CreateHardLinkW(link.c_str(), hidden.c_str(), nullptr) != 0, "CreateHardLinkW");
+
+  std::string guest = "/storage/PC-";
+  guest += static_cast<char>(towupper(root[0]));
+  for (size_t i = 2; i < link.size(); ++i) {
+    guest += link[i] == L'\\' ? '/' : static_cast<char>(link[i]);
+  }
+  Check(PcAccess(guest, L"", gesher::AccessKind::kRead), "MANAGER: PC name of a visible file");
+  HANDLE h = CreateFileW(hidden.c_str(), GENERIC_READ,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  Check(h != INVALID_HANDLE_VALUE, "open the second name");
+  Check(Denied(gesher::CheckExternalStorageHandle(h, gesher::AccessKind::kRead)),
+        "handle on the object a PC name reaches is judged by the PC rules");
+  Check(gesher::CheckExternalStorageHandle(h, gesher::AccessKind::kRead),
+        "the same handle in a later descriptor-only operation keeps the ordinary policy");
+  CloseHandle(h);
+  DeleteFileW(link.c_str());
+}
+
 int RunChildChecks(const std::string& mode, const std::wstring& data_root,
                    const std::wstring& user_profile) {
   gesher::InitializeExternalStoragePolicy();
@@ -300,22 +342,35 @@ int RunChildChecks(const std::string& mode, const std::wstring& data_root,
             errno == ENOENT,
         "unselected PC-E denied");
 
-  // A PC access judges the object actually opened: a junction escape to a
-  // blocked place fails on the handle; the next ordinary check ends that.
+  // A pending PC handle check applies only to the object the PC name reaches:
+  // an unrelated handle (a descriptor-only operation such as futimens on
+  // another file) keeps the ordinary policy, before and after it is used.
   HANDLE win = CreateFileW(windows_file.c_str(), FILE_READ_ATTRIBUTES,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
   Check(win != INVALID_HANDLE_VALUE, "open win.ini handle");
   (void)PcAccess(user_doc, user_profile, gesher::AccessKind::kStat);
-  Check(Denied(gesher::CheckExternalStorageHandle(win, gesher::AccessKind::kStat)),
-        "handle reached through a PC path into Windows is blocked");
-  Check(gesher::CheckExternalStorageAccess(L"D:\\file.txt", gesher::AccessKind::kStat),
-        "ordinary path check");
+  Check(gesher::CheckExternalStorageHandle(win, gesher::AccessKind::kStat),
+        "unrelated handle after a PC path check keeps the ordinary policy");
   Check(gesher::CheckExternalStorageHandle(win, gesher::AccessKind::kStat),
         "ordinary handle check keeps the ordinary policy");
   CloseHandle(win);
 
+  // A PC mapping that was never checked does not apply to the same name
+  // reached without /storage/PC-* (path.cc forgets it, as for /mnt/<drive>).
+  const std::wstring stale = user_profile + L"\\AppData\\stale.txt";
+  gesher::NotePcStorageMapping(stale);
+  gesher::ForgetPcStorageMapping(stale);
+  Check(gesher::CheckExternalStorageAccess(stale, gesher::AccessKind::kRead),
+        "forgotten PC mapping keeps the ordinary policy");
+  gesher::NotePcStorageMapping(stale);
+  Check(Denied(gesher::CheckExternalStorageAccess(stale, gesher::AccessKind::kRead)),
+        "a recorded PC mapping applies the PC rules");
+  Check(gesher::CheckExternalStorageAccess(stale, gesher::AccessKind::kRead),
+        "a PC mapping applies to one check only");
+
   if (mode == "MANAGER") {
+    CheckHandleThroughPcName(data_root);
     Check(PcAccess(user_doc, user_profile, gesher::AccessKind::kRead), "MANAGER: PC-USER read");
     Check(PcAccess(user_doc, user_profile, gesher::AccessKind::kWrite), "MANAGER: PC-USER write");
     Check(PcAccess(drive_file, user_profile, gesher::AccessKind::kRead), "MANAGER: PC-D read");
@@ -393,8 +448,13 @@ void TestCheckExternalStorageAccess() {
   CreateDirectoryW((data_root + L"\\media").c_str(), nullptr);
   CreateDirectoryW((data_root + L"\\media\\0").c_str(), nullptr);
 
-  WriteTextFile(data_root + L"\\system\\pc-storage.properties",
-                "pc_storage_enabled=true\npc_drives=D\n");
+  // D (the drive the checks name) and the test directory's drive.
+  std::string drives = "pc_storage_enabled=true\npc_drives=D";
+  if (root.size() > 2 && root[1] == L':' && towupper(root[0]) != L'D' && towupper(root[0]) != L'E') {
+    drives += ',';
+    drives += static_cast<char>(towupper(root[0]));
+  }
+  WriteTextFile(data_root + L"\\system\\pc-storage.properties", drives + "\n");
 
   wchar_t exe_path[MAX_PATH];
   DWORD exe_len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);

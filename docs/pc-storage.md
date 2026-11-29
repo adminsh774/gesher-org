@@ -75,5 +75,10 @@ Windows account's files.
   `getExternalFilesDirs()` and similar give no usable directory for them.
 - The PC volumes are not added to MediaStore's indexing by this change.
 - The check that carries a PC access to its handle is per thread and per
-  operation; an operation whose path was not reached through `/storage/PC-*`
-  keeps the existing policy.
+  operation, and applies once, to a handle on the object the `/storage/PC-*`
+  name reaches; an operation whose path was not reached through
+  `/storage/PC-*` (a `/mnt/<drive>` name, a descriptor-only call on another
+  file) keeps the existing policy.
+- A name relative to a current directory or directory descriptor inside a PC
+  volume is resolved as the Windows path it reaches and keeps the existing
+  policy for such paths, as `/mnt/<drive>` does.

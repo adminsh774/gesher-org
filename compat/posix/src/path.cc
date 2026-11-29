@@ -131,7 +131,24 @@ bool DrivePath(const char* path, std::wstring* windows) {
 
 // Paths from MAX_PATH on need the \\?\ form, which takes only full paths
 // with backslashes. (CreateDirectoryW stops 12 characters short of it.)
-void Lengthen(std::wstring* path) { LengthenWindowsPath(path); }
+void Lengthen(std::wstring* path) {
+  if (path->rfind(L"\\\\?\\", 0) == 0) return;
+  const bool drive_absolute = path->size() >= 3 &&
+      (((*path)[0] >= L'A' && (*path)[0] <= L'Z') || ((*path)[0] >= L'a' && (*path)[0] <= L'z')) &&
+      (*path)[1] == L':' && ((*path)[2] == L'\\' || (*path)[2] == L'/');
+  const bool unc_absolute = path->rfind(L"\\\\", 0) == 0 || path->rfind(L"//", 0) == 0;
+  if (path->size() < MAX_PATH - 12 && (drive_absolute || unc_absolute)) return;
+  // A short relative name can already cross MAX_PATH once its current-directory
+  // prefix is included. Resolve its size before deciding that ordinary syntax is
+  // sufficient; waiting for the relative string itself to grow is too late.
+  DWORD n = GetFullPathNameW(path->c_str(), 0, nullptr, nullptr);
+  if (n == 0 || (path->size() < MAX_PATH - 12 && n <= MAX_PATH - 12)) return;
+  std::wstring full(n, L'\0');
+  n = GetFullPathNameW(path->c_str(), n, full.data(), nullptr);
+  if (n == 0 || n >= full.size()) return;
+  full.resize(n);
+  *path = full.rfind(L"\\\\", 0) == 0 ? L"\\\\?\\UNC\\" + full.substr(2) : L"\\\\?\\" + full;
+}
 
 DWORD Access(int flags) {
   if ((flags & O_PATH) != 0) return 0;
@@ -471,8 +488,31 @@ bool ExternalStoragePath(const char* path, std::wstring* windows) {
   if (!matched) return false;
   std::wstring base = ExternalStorageDataRoot();
   if (base.empty()) return false;
+  // Normalize and clamp '..' within the external storage root so /sdcard/../foo
+  // cannot escape $ANDROID_DATA/media/0.
+  std::string norm_suffix;
+  std::vector<std::string_view> parts;
+  std::string_view sview(suffix);
+  while (!sview.empty()) {
+    size_t slash = sview.find('/');
+    std::string_view part =
+        slash == std::string_view::npos ? sview : sview.substr(0, slash);
+    sview.remove_prefix(slash == std::string_view::npos ? sview.size() : slash + 1);
+    if (part.empty() || part == ".") continue;
+    if (part == "..") {
+      if (!parts.empty()) parts.pop_back();
+      continue;
+    }
+    parts.push_back(part);
+  }
+  for (std::string_view part : parts) {
+    norm_suffix.push_back('/');
+    norm_suffix.append(part);
+  }
   while (!base.empty() && (base.back() == L'/' || base.back() == L'\\')) base.pop_back();
-  *windows = ClampPcRelativePath(base + L"\\media\\0", suffix);
+  *windows = base + L"\\media\\0" + Widen(norm_suffix.c_str());
+  for (wchar_t& c : *windows) if (c == L'/') c = L'\\';
+  reserved_names::Encode(windows);
   Lengthen(windows);
   return true;
 }
@@ -509,12 +549,15 @@ PathKind MapPath(const char* path, std::wstring* windows) {
     if (DrivePath(path, windows)) {
       reserved_names::Encode(windows);
       Lengthen(windows);
+      // The same file named without /storage/PC-* keeps the ordinary policy.
+      ForgetPcStorageMapping(*windows);
       return PathKind::kFile;
     }
   }
   *windows = Widen(path);
   reserved_names::Encode(windows);
   Lengthen(windows);
+  ForgetPcStorageMapping(*windows);
   return PathKind::kFile;
 }
 

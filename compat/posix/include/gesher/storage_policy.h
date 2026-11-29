@@ -31,6 +31,10 @@ bool PcStorageVolumeExposed(std::string_view volume);
 // (docs/pc-storage.md). Other paths keep the ordinary policy.
 void NotePcStorageMapping(const std::wstring& windows_path);
 
+// Records that `windows_path` was just mapped from a path other than
+// /storage/PC-*: a stale PC mapping of the same name no longer applies.
+void ForgetPcStorageMapping(const std::wstring& windows_path);
+
 // Returns true if `canon_path` is a blocked Windows/PC system path or
 // internal $ANDROID_DATA path that applications may never access.
 bool IsBlockedPcSystemPath(const std::wstring& canon_path, const std::wstring& data_root);
