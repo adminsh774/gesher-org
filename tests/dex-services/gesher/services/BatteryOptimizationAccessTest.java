@@ -152,6 +152,17 @@ public final class BatteryOptimizationAccessTest {
                 && idle.getAppIdWhitelist().length == 0, "Battery optimization applies again");
         check(!(Boolean)invokeStatic(alarms, "canSchedule", pm, power), "The exact-alarm exemption ends with it");
 
+        // An uninstall revokes the choice with the package's other capabilities, before
+        // the removal commits: a failed removal keeps less, never more.
+        check(setAccess(pm, POWER, BATTERY, true).equals(BATTERY + "\tallowed"), "Allowed again before the uninstall");
+        call(pm, "revokePackageCapabilities", new Class<?>[]{String.class}, POWER);
+        check(!exemptions.isAllowListed(POWER, true) && idle.getUserPowerWhitelist().length == 0
+                && rows(pm, POWER).equals(List.of(BATTERY + "\tdenied")),
+                "The uninstall's capability revocation drops the user's choice");
+        Object store = get(allowlist, "mStore");
+        check(((java.util.Map<?, ?>)call(store, "snapshot", new Class<?>[0])).isEmpty(),
+                "No row of the uninstalled installation is kept");
+
         // Durable, and bound to the installation: a reinstall (a new owner) starts without it.
         Path directory = Files.createTempDirectory("gesher-power-allowlist-");
         Path file = directory.resolve("power-allowlist");

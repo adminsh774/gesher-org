@@ -2,7 +2,9 @@
 package com.gesher.server;
 
 import android.content.Intent;
+import android.os.Binder;
 import android.os.PowerManager;
+import android.os.Process;
 import android.os.UserHandle;
 
 import java.nio.file.Path;
@@ -32,8 +34,14 @@ import java.util.TreeSet;
  * <p>Membership is by package name, as AOSP's user allowlist, for the installation the
  * user decided about ({@link PackageChoiceStore}): an update keeps it, an uninstall drops
  * it (AOSP removes a package on an ACTION_PACKAGE_REMOVED that is not a replacement).
+ * The uninstall drops the row when it revokes the package's capabilities, before the
+ * removal commits (as device admin grants), and registered receivers hear the change;
+ * a row whose installation is gone by other means still decides nothing, because a
+ * reinstall gets a new owner. A row of a package that is merely absent (skipped at
+ * boot) is kept: only the uninstall or a different installation retires it.
  * Apps cannot change it: AOSP requires DEVICE_POWER, which Gesher grants no app; only
- * the host shell's special access command writes it.
+ * the host shell's special access command writes it, and {@link #set} refuses any other
+ * Binder caller.
  */
 final class PowerAllowlist {
     private static final int MAGIC = 0x47504131; // GPA1
@@ -45,6 +53,27 @@ final class PowerAllowlist {
     PowerAllowlist(PackageManagerService pm, Path file) {
         mPm = pm;
         mStore = file == null ? new PackageChoiceStore() : new PackageChoiceStore(file, MAGIC);
+        pm.onPackageRemoval(this::packageRemoving);
+    }
+
+    /**
+     * An uninstall revokes the package's capabilities: its row goes before the removal
+     * commits, so a failed removal leaves less, never more (IllegalStateException fails the
+     * uninstall when the row cannot be dropped durably). AOSP removes the package from the
+     * user allowlist and reports the change.
+     */
+    private void packageRemoving(String packageName) {
+        boolean wasMember;
+        synchronized (mPm) {
+            PackageChoiceStore.Choice row = mStore.get(packageName);
+            if (row == null) return;
+            ApkPackage pkg = mPm.get(packageName);
+            wasMember = pkg != null && current(pkg, row);
+            Map<String, PackageChoiceStore.Choice> changes = stale();
+            changes.put(packageName, null);
+            mStore.commit(changes);
+        }
+        if (wasMember) changed();
     }
 
     private static boolean current(ApkPackage pkg, PackageChoiceStore.Choice choice) {
@@ -105,6 +134,7 @@ final class PowerAllowlist {
      * choice cannot be saved (nothing changes then).
      */
     boolean set(ApkPackage expected, boolean member) {
+        requireHost();
         boolean changed;
         synchronized (mPm) {
             if (!installed(expected)) return false;
@@ -120,15 +150,32 @@ final class PowerAllowlist {
         return true;
     }
 
-    /** Rows of packages since removed or reinstalled: reclaimed by the next commit. */
+    /**
+     * Rows of packages reinstalled since (another installation owns the name): reclaimed by
+     * the next commit. A package that is absent keeps its row; its uninstall drops it.
+     */
     private Map<String, PackageChoiceStore.Choice> stale() {
         Map<String, PackageChoiceStore.Choice> changes = new HashMap<>();
         for (var row : mStore.snapshot().entrySet()) {
             ApkPackage pkg = mPm.get(row.getKey());
             String owner = pkg == null ? null : pkg.enabledStateOwner();
-            if (owner == null || !owner.equals(row.getValue().owner())) changes.put(row.getKey(), null);
+            if (owner != null && !owner.equals(row.getValue().owner())) changes.put(row.getKey(), null);
         }
         return changes;
+    }
+
+    /**
+     * Only the host shell (the system or shell caller GesherService admits) or the server
+     * itself writes the user's allowlist; AOSP requires DEVICE_POWER, which no app holds.
+     */
+    private void requireHost() {
+        Services.Created services = Services.sLast;
+        boolean trusted = services != null && services.pm == mPm
+                ? services.am.callers().isSystem()
+                : Binder.getCallingPid() == Process.myPid();
+        if (!trusted) {
+            throw new SecurityException("The user power allowlist is changed only by the host shell");
+        }
     }
 
     /** AOSP reportPowerSaveWhitelistChangedLocked: the device's registered receivers. */

@@ -48,8 +48,9 @@ import java.util.List;
  * locale, picture in picture, long-running jobs, app usage).
  *
  * <p>Only the host shell reaches this ({@link GesherService}, whose callers must be the
- * system or the shell, never an attached app), and {@link AppOpsService} enforces
- * MANAGE_APP_OPS_MODES again on the write.
+ * system or the shell, never an attached app), and the write checks its caller again:
+ * {@link AppOpsService} enforces MANAGE_APP_OPS_MODES, {@link PowerAllowlist} admits only
+ * the host shell or the server.
  */
 final class SpecialAccess {
     private SpecialAccess() {
