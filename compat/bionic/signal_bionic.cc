@@ -1526,7 +1526,36 @@ void InstallSignalHook(bool authoritative) {
   gesher_signal_hook = &GesherBaseHook;
 }
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
 namespace {
+// A wait shorter than a millisecond, on this thread's high-resolution waitable
+// timer (Windows 10 1803 and later): it sleeps, where a zero-millisecond
+// condition-variable wait returns at once. Without such a timer, the thread
+// gives up the rest of its time slice instead.
+void SleepBelowMillisecond(std::chrono::steady_clock::duration left) {
+  struct Timer {
+    HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr,
+                                           CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                           TIMER_ALL_ACCESS);
+    ~Timer() {
+      if (handle != nullptr) CloseHandle(handle);
+    }
+  };
+  thread_local Timer timer;
+  const int64_t hundreds =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(left).count() / 100;
+  LARGE_INTEGER due;
+  due.QuadPart = -std::max<int64_t>(hundreds, 1);  // relative, in 100 ns units
+  if (timer.handle != nullptr && SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
+    WaitForSingleObject(timer.handle, INFINITE);
+  } else {
+    SwitchToThread();
+  }
+}
+
 bool SleepWithObservation(uint32_t ms, uint32_t* left_ms,
                           void (*observe)(void*), void* context, int* error,
                           int64_t boottime_deadline = -1,
@@ -1612,8 +1641,21 @@ bool SleepWithObservation(uint32_t ms, uint32_t* left_ms,
         // between this clock check and wait cannot be lost; an earlier resume
         // is already reflected by the deadline predicate above.
         S().sent.wait_for(lock, std::chrono::milliseconds(millis));
-      } else if (S().sent.wait_until(lock, deadline) == std::cv_status::timeout) {
-        break;
+      } else {
+        const auto left = deadline - std::chrono::steady_clock::now();
+        if (left <= std::chrono::steady_clock::duration::zero()) break;
+        if (left < std::chrono::milliseconds(1)) {
+          // The condition variable waits whole milliseconds, rounded down:
+          // the last one before the deadline would be a busy loop of zero
+          // waits (a usleep loop then takes a whole CPU). It is slept on a
+          // high-resolution timer, without the lock; the loop then checks
+          // the signals and the deadline again.
+          lock.unlock();
+          SleepBelowMillisecond(left);
+          lock.lock();
+          continue;
+        }
+        if (S().sent.wait_until(lock, deadline) == std::cv_status::timeout) break;
       }
     }
     self->waiting_for = 0;
