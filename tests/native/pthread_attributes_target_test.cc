@@ -129,7 +129,9 @@ int main() {
   Check(api.getattr(api.self(), &self) == 0 && Contains(self, reinterpret_cast<uintptr_t>(&local)),
         "calling external thread reports its actual stack");
   Check(IsDescriptorReadable(api.self()), "caller self descriptor is page-readable");
-  Check(DescriptorMatches(api.self(), GetCurrentThreadId()),
+  // main() runs on the process's initial thread, the thread group leader:
+  // its Linux TID is the process ID (gesher/tid.h), as on Linux.
+  Check(DescriptorMatches(api.self(), GetCurrentProcessId()),
         "caller self descriptor holds its tid and pid at Bionic offsets");
   for (int kind : {0, 1, 2}) {
     Worker worker;

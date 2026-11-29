@@ -2,6 +2,57 @@
 from pathlib import Path
 import ast,hashlib,json,subprocess,tempfile
 ROOT=Path(__file__).resolve().parents[2]
+# Exact source transitions layered over the receipts below. Every check keeps
+# running on its original inputs: reading a source a transition covers yields
+# its bytes before that exact, separately pinned delta (the newest transition
+# is reversed first). Each step verifies the current bytes, the reverse and
+# forward reconstruction and the predecessor at the transition's baseline on
+# main. A transition grants no runtime or supplier authorization.
+# - #683 maps only the main thread's Linux TID to the process ID.
+SOURCE_TRANSITIONS=(
+ ('tools/net-tcp-priority/qualified/gettid-source','5947113f7c240ece50ac307432332f30de065f5a38d10bcb90798f3024b35f65'),
+)
+# Loading this module again (sibling policies import it) must not stack readers.
+_SOURCE_BYTES=getattr(Path.read_bytes,'gesher_source_bytes',Path.read_bytes)
+
+def transition_paths(stem):
+ return tuple(sorted(json.loads(_SOURCE_BYTES(ROOT/(stem+'.json')))['after_sha256']))
+
+def preceding_transition_source(stem,receipt_sha256,path,current):
+ raw=(ROOT/(stem+'.json')).read_bytes()
+ assert hashlib.sha256(raw).hexdigest()==receipt_sha256,stem+'.json'
+ receipt=json.loads(raw)
+ patch=(ROOT/(stem+'.patch')).read_bytes()
+ assert hashlib.sha256(patch).hexdigest()==receipt['patch_sha256'],stem+'.patch'
+ paths=sorted(receipt['after_sha256'])
+ assert sorted(receipt['before_sha256'])==paths and path in paths,('transition paths changed',stem)
+ sections=patch.split(b'diff --git ')
+ assert sections[0]==b'' and [s.split(b'\n',1)[0].decode().split(' b/',1)[1] for s in sections[1:]]==paths,('transition patch paths changed',stem)
+ section=b'diff --git '+sections[1+paths.index(path)]
+ assert hashlib.sha256(current).hexdigest()==receipt['after_sha256'][path],('reviewed endpoint changed',stem,path)
+ with tempfile.TemporaryDirectory(prefix='gesher-source-transition-') as temporary:
+  work=Path(temporary)
+  (work/path).parent.mkdir(parents=True,exist_ok=True)
+  (work/path).write_bytes(current)
+  subprocess.run(['git','apply','--reverse','--unidiff-zero','--check','-'],input=section,cwd=work,check=True,capture_output=True)
+  subprocess.run(['git','apply','--reverse','--unidiff-zero','-'],input=section,cwd=work,check=True,capture_output=True)
+  before=_SOURCE_BYTES(work/path)
+  assert before!=current,('empty transition',stem,path)
+  assert hashlib.sha256(before).hexdigest()==receipt['before_sha256'][path],('predecessor changed',stem,path)
+  assert before==subprocess.check_output(['git','-C',str(ROOT),'show',receipt['baseline']+':'+path]),('baseline changed',stem,path)
+  subprocess.run(['git','apply','--unidiff-zero','-'],input=section,cwd=work,check=True,capture_output=True)
+  assert _SOURCE_BYTES(work/path)==current,('forward endpoint changed',stem,path)
+ return before
+
+_TRANSITION_TARGETS={}
+for _stem,_sha in SOURCE_TRANSITIONS:
+ for _path in transition_paths(_stem):_TRANSITION_TARGETS.setdefault(ROOT/_path,[]).append((_stem,_sha,_path))
+def _read_source_before_transitions(self):
+ data=_SOURCE_BYTES(self)
+ for stem,sha,path in _TRANSITION_TARGETS.get(self,()):data=preceding_transition_source(stem,sha,path,data)
+ return data
+_read_source_before_transitions.gesher_source_bytes=_SOURCE_BYTES
+Path.read_bytes=_read_source_before_transitions
 BASE='657fb27a63c8171d540d6890ad47aa5fba5d26b2'
 # fd.cc gained reviewed nested-epoll readiness and waiter wakeups. Keep those
 # exact bytes pinned independently from the original TCP snapshot.
@@ -1512,6 +1563,7 @@ def transition_negative_controls():
   # #421's build.prop filter admits its exact reviewed delta only.
   ('compat/posix/src/system_properties.cc',b'if (!ServedBuildProperty(key, value)) continue;',b'if (!ServedBuildProperty(key, value)) {}'),
   (GLES_PROPERTY_PATCH,b'@@',b'@x'),
+  ('tools/net-tcp-priority/qualified/gettid-source.patch',b'@@',b'@x'),
   (NETLINK_PATCH,b'@@',b'@x'),
   ('compat/posix/src/socket.cc',b'if (protocol != NETLINK_ROUTE)',b'if (protocol == NETLINK_ROUTE)'),
   # The media P0 transition admits its exact reviewed delta only: a changed

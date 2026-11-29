@@ -1,0 +1,12 @@
+diff --git a/libartbase/base/utils.cc b/libartbase/base/utils.cc
+--- a/libartbase/base/utils.cc
++++ b/libartbase/base/utils.cc
+@@ -208,7 +208,7 @@ uint32_t GetTid() {
+   uint64_t owner;
+   CHECK_PTHREAD_CALL(pthread_threadid_np, (nullptr, &owner), __FUNCTION__);  // Requires Mac OS 10.6
+   return owner;
+-#elif defined(__BIONIC__)
++#elif defined(__BIONIC__) || defined(GESHER)
+   return gettid();
+ #elif defined(_WIN32)
+   return static_cast<pid_t>(::GetCurrentThreadId());

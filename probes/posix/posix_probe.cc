@@ -28,6 +28,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <windows.h>
 
@@ -401,7 +402,9 @@ static void* NameDetachedThread(void* done) {
   CHECK(pthread_getname_np(pthread_self(), name, sizeof(name)) == 0 &&
         strcmp(name, "ReferenceQueueD") == 0);
   CHECK(Description() == "ReferenceQueueD");
-  std::string comm = "/proc/self/task/" + std::to_string(GetCurrentThreadId()) + "/comm";
+  CHECK(gettid() != getpid());
+  CHECK(syscall(SYS_gettid) == gettid());
+  std::string comm = "/proc/self/task/" + std::to_string(gettid()) + "/comm";
   CHECK(ReadAll(comm.c_str()) == "ReferenceQueueD\n");
   CHECK(pthread_setname_np(pthread_self(), "sixteen-bytes-xx") == ERANGE);
   CHECK(pthread_getname_np(pthread_self(), name, 15) == ERANGE);
@@ -640,18 +643,39 @@ static void Proc(const std::string& dir) {
         memchr(target, ':', n) == nullptr);
 
   // /proc/self/task: the threads; a thread's name.
-  std::string tid = std::to_string(GetCurrentThreadId());
+  // Linux gettid(2): the main thread (thread group leader) has tid == pid.
+  CHECK(gettid() == getpid());
+  CHECK(syscall(SYS_gettid) == getpid());
+  CHECK(tgkill(getpid(), gettid(), 0) == 0);
+  // PRIO_PROCESS names a thread: the leader's TID (== pid) is this thread, and
+  // its raw Windows thread ID names no Linux thread.
+  CHECK(setpriority(PRIO_PROCESS, static_cast<id_t>(getpid()), 10) == 0);
+  CHECK(getpriority(PRIO_PROCESS, 0) == 10);
+  CHECK(setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 0) == 0);
+  errno = 0;
+  CHECK(getpriority(PRIO_PROCESS, static_cast<id_t>(getpid())) == 0 && errno == 0);
+  CHECK(getpriority(PRIO_PROCESS, static_cast<id_t>(GetCurrentThreadId())) == -1 && errno == ESRCH);
+  std::string tid = std::to_string(gettid());
+  std::string raw_win_tid = std::to_string(GetCurrentThreadId());
+  CHECK(tid != raw_win_tid);
   CHECK(Exists("/proc/self/task/" + tid));
+  CHECK(!Exists("/proc/self/task/" + raw_win_tid));
   CHECK(ReadAll(("/proc/self/task/" + tid + "/stat").c_str()).rfind(tid + " (", 0) == 0);
+  std::string task_status = ReadAll(("/proc/self/task/" + tid + "/status").c_str());
+  CHECK(task_status.find("Pid:\t" + tid + "\n") != std::string::npos);
+  CHECK(task_status.find("Tgid:\t" + tid + "\n") != std::string::npos);
   bool own_thread = false;
+  bool raw_win_listed = false;
   d = opendir("/proc/self/task");
   while (d != nullptr) {
     dirent* e = readdir(d);
     if (e == nullptr) break;
     own_thread = own_thread || tid == e->d_name;
+    raw_win_listed = raw_win_listed || raw_win_tid == e->d_name;
   }
   if (d != nullptr) closedir(d);
   CHECK(own_thread);
+  CHECK(!raw_win_listed);
   CHECK(open("/proc/self/status", O_WRONLY) == -1 && errno == EACCES);
   CHECK(unlink("/proc/self/status") == -1);
   CHECK(lstat("/proc/self", &st) == 0 && S_ISLNK(st.st_mode));

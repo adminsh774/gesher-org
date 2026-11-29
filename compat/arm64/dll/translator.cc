@@ -1442,9 +1442,55 @@ class Env final : public A64::UserCallbacks {
     return ok;
   }
 
+  // Linux arm64 EL0 CPU feature ID register emulation (arch/arm64/kernel/
+  // cpufeature.c is_emulated/emulate_id_reg/emulate_sys_reg, and
+  // Documentation/arch/arm64/cpu-feature-registers.rst): the kernel traps
+  // MRS Xt, S3_0_C0_C<CRm>_<op2> for CRm 0 and 2..7 and returns each register's
+  // user view; anything else stays SIGILL. The values describe the translated
+  // CPU, consistent with AT_HWCAP (kGuestHwcap): hidden fields carry the
+  // kernel's safe values and visible fields only what dynarmic executes.
+  static bool UserIdRegister(uint32_t crm, uint32_t op2, uint64_t* value) {
+    static_assert(kGuestHwcap == 0x8FB, "derive the ID registers from AT_HWCAP");
+    *value = 0;
+    if (crm == 0) {
+      switch (op2) {
+        // MIDR_EL1: there is no physical Arm core to report. 0 claims no
+        // implementer (0x00 is reserved for software use), as /proc/cpuinfo
+        // names none; REVIDR_EL1 is 0, as the kernel reports it.
+        case 0: case 6: return true;
+        case 5: *value = 0x80000000ull; return true;  // MPIDR_EL1: SYS_MPIDR_SAFE_VAL
+        default: return false;
+      }
+    }
+    if (crm == 1 || crm > 7) return false;
+    if (crm == 4 && op2 == 0) *value = 0x11;  // ID_AA64PFR0: EL0, EL1 AArch64; FP, AdvSIMD
+    if (crm == 5 && op2 == 0) *value = 0x6;   // ID_AA64DFR0: DebugVer safe value (ARMv8)
+    // ID_AA64ISAR0: AES with PMULL (2), SHA1 (1), SHA2 (1), CRC32 (1); no LSE.
+    if (crm == 6 && op2 == 0) *value = 0x11120;
+    // ID_AA64MMFR0: TGran4 and TGran64 hidden at their safe value (not implemented).
+    if (crm == 7 && op2 == 0) *value = 0xff000000ull;
+    // Every other register (the AArch32 ID registers of CRm 2..3 included) has
+    // no visible field the guest is offered: the kernel's user view is 0.
+    return true;
+  }
+
+  bool EmulateUserMrs(uint64_t pc, uint32_t insn, A64::Jit* jit) {
+    if ((insn & 0xfffff000u) != 0xd5380000u) return false;
+    uint64_t value = 0;
+    if (!UserIdRegister((insn >> 8) & 0xfu, (insn >> 5) & 0x7u, &value)) return false;
+    const uint32_t rt = insn & 0x1fu;
+    if (rt != 31) jit->SetRegister(rt, value);
+    // dynarmic's Interpret terminal continues dispatch at the PC set here.
+    jit->SetPC(pc + 4);
+    return true;
+  }
+
   void InterpreterFallback(uint64_t pc, size_t) override {
     uint32_t insn = 0;
-    if (InGuestCode(pc)) std::memcpy(&insn, reinterpret_cast<void*>(pc), 4);
+    if (InGuestCode(pc)) {
+      std::memcpy(&insn, reinterpret_cast<void*>(pc), 4);
+      if (EmulateUserMrs(pc, insn, CurrentJit())) return;
+    }
     char detail[112];
     std::snprintf(detail, sizeof(detail),
                   "instruction 0x%08x at 0x%llx is undefined or not supported by the translator",

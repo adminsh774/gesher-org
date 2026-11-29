@@ -234,6 +234,20 @@ static inline bool IsFile(const std::wstring&) { return false; }
 static inline void EnsureMapped() {}
 }  // namespace system_linker
 
+// unistd.cc is not part of this fixture: map main thread's Windows TID <-> PID.
+static const DWORD g_main_win_tid = GetCurrentThreadId();
+[[maybe_unused]] static inline pid_t LinuxTidFromWinTid(DWORD win_tid) {
+  return win_tid == g_main_win_tid ? static_cast<pid_t>(GetCurrentProcessId())
+                                   : static_cast<pid_t>(win_tid);
+}
+[[maybe_unused]] static inline DWORD WinTidFromLinuxTid(pid_t linux_tid) {
+  if (linux_tid <= 0) return 0;
+  const DWORD u = static_cast<DWORD>(linux_tid);
+  if (u == GetCurrentProcessId()) return g_main_win_tid;
+  if (u == g_main_win_tid) return 0;
+  return u;
+}
+
 }  // namespace gesher
 
 static inline int memfd_create(const char* /*name*/, unsigned int /*flags*/) {

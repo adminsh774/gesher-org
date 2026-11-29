@@ -6,6 +6,7 @@
 #include <gesher/environment.h>
 #endif
 #include <windows.h>
+#include <unistd.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -58,6 +59,16 @@ BOOL WINAPI LoggingTestClose(HANDLE value) { ++file_closes; return CloseHandle(v
 #endif
 
 namespace {
+
+// The Linux TID the logger records for this thread: the real gettid() on a
+// host build, the Windows thread ID windows_calls.h gives logging.cc here.
+uint32_t SelfLinuxTid() {
+#if defined(_WIN32)
+  return GetCurrentThreadId();
+#else
+  return static_cast<uint32_t>(gettid());
+#endif
+}
 unsigned checks = 0, failures = 0;
 bool measure_only = false;
 void Check(bool value, const char* message) {
@@ -186,7 +197,7 @@ void Records(const std::wstring& path) {
   if (values.size() == 2) {
     Check(values[0].tag == large_tag.substr(0, 4096) && values[0].text == large_text.substr(0, 4096) &&
           values[0].buffer == -3 && values[0].priority == 9 && values[0].pid == GetCurrentProcessId() &&
-          values[0].tid == GetCurrentThreadId() && values[0].timestamp != 0,
+          values[0].tid == SelfLinuxTid() && values[0].timestamp != 0,
           "binary field lengths, contents, IDs, priority and buffer preserved");
     Check(values[1].tag.empty() && values[1].text.empty(), "null tag/text preserve empty fields");
   }

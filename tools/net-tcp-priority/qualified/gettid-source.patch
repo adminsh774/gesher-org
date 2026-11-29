@@ -1,0 +1,143 @@
+diff --git a/compat/bionic/shim.cc b/compat/bionic/shim.cc
+index adcc0b82a..598384cca 100644
+--- a/compat/bionic/shim.cc
++++ b/compat/bionic/shim.cc
+@@ -618 +618 @@ int BIONIC_SYSV Getpid() { return static_cast<int>(GetCurrentProcessId()); }
+-int BIONIC_SYSV Gettid() { return static_cast<int>(GetCurrentThreadId()); }
++int BIONIC_SYSV Gettid() { return static_cast<int>(gettid()); }
+@@ -1336 +1336 @@ int64_t BIONIC_SYSV Syscall(int64_t nr, int64_t a1, int64_t a2, int64_t a3, int6
+-  if (nr == kSysGettid || nr == 178 /* ARM64 gettid */) return GetCurrentThreadId();
++  if (nr == kSysGettid || nr == 178 /* ARM64 gettid */) return gettid();
+diff --git a/compat/posix/src/procfs.cc b/compat/posix/src/procfs.cc
+index 052952264..b937724e0 100644
+--- a/compat/posix/src/procfs.cc
++++ b/compat/posix/src/procfs.cc
+@@ -45,0 +46 @@
++#include <gesher/tid.h>
+@@ -141 +142,3 @@ std::vector<DWORD> ThreadIds() {
+-    if (entry.th32OwnerProcessID == pid) tids.push_back(entry.th32ThreadID);
++    if (entry.th32OwnerProcessID == pid) {
++      tids.push_back(static_cast<DWORD>(LinuxTidFromWinTid(entry.th32ThreadID)));
++    }
+@@ -149 +152,3 @@ bool IsOwnThread(unsigned long tid) {
+-  if (tid == GetCurrentThreadId()) return true;
++  const DWORD win_tid = WinTidFromLinuxTid(static_cast<pid_t>(tid));
++  if (win_tid == 0) return false;
++  if (win_tid == GetCurrentThreadId()) return true;
+@@ -153 +158 @@ bool IsOwnThread(unsigned long tid) {
+-  HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, tid);
++  HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, win_tid);
+@@ -159 +164 @@ bool IsOwnThread(unsigned long tid) {
+-    return std::binary_search(tids.begin(), tids.end(), tid);
++    return std::binary_search(tids.begin(), tids.end(), static_cast<DWORD>(tid));
+@@ -196 +201,2 @@ std::string ProcessComm() {
+-std::string ThreadComm(DWORD tid) {
++std::string ThreadComm(DWORD linux_tid) {
++  const DWORD win_tid = WinTidFromLinuxTid(static_cast<pid_t>(linux_tid));
+@@ -201 +207 @@ std::string ThreadComm(DWORD tid) {
+-  HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
++  HANDLE h = win_tid != 0 ? OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, win_tid) : nullptr;
+@@ -288 +294,3 @@ std::string Environ() {
+-char ThreadState(DWORD tid) { return tid == GetCurrentThreadId() ? 'R' : 'S'; }
++char ThreadState(DWORD linux_tid) {
++  return WinTidFromLinuxTid(static_cast<pid_t>(linux_tid)) == GetCurrentThreadId() ? 'R' : 'S';
++}
+@@ -341 +349,2 @@ std::string Stat(DWORD tid) {
+-    HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
++    const DWORD win_tid = WinTidFromLinuxTid(static_cast<pid_t>(tid));
++    HANDLE h = win_tid != 0 ? OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, win_tid) : nullptr;
+@@ -351 +360,3 @@ std::string Stat(DWORD tid) {
+-  int processor = tid == GetCurrentThreadId() ? static_cast<int>(GetCurrentProcessorNumber()) : 0;
++  int processor = !process && WinTidFromLinuxTid(static_cast<pid_t>(tid)) == GetCurrentThreadId()
++                      ? static_cast<int>(GetCurrentProcessorNumber())
++                      : 0;
+diff --git a/compat/posix/src/system.cc b/compat/posix/src/system.cc
+index 647dd17f7..a1c0cbf55 100644
+--- a/compat/posix/src/system.cc
++++ b/compat/posix/src/system.cc
+@@ -29,0 +30 @@
++#include <gesher/tid.h>
+@@ -54,2 +55,8 @@ HANDLE OpenThreadForPriority(id_t who, DWORD access) {
+-  if (who == 0 || who == GetCurrentThreadId()) return GetCurrentThread();
+-  return OpenThread(access, FALSE, who);
++  if (who == 0) return GetCurrentThread();
++  const DWORD win_tid = gesher::WinTidFromLinuxTid(static_cast<pid_t>(who));
++  if (win_tid == 0) {
++    SetLastError(ERROR_INVALID_PARAMETER);
++    return nullptr;
++  }
++  if (win_tid == GetCurrentThreadId()) return GetCurrentThread();
++  return OpenThread(access, FALSE, win_tid);
+diff --git a/compat/posix/src/unistd.cc b/compat/posix/src/unistd.cc
+index ec17691cc..807038849 100644
+--- a/compat/posix/src/unistd.cc
++++ b/compat/posix/src/unistd.cc
+@@ -18,0 +19 @@
++#include <gesher/tid.h>
+@@ -336 +337 @@ gid_t getegid(void) { return kAppUid; }
+-pid_t gettid(void) { return static_cast<pid_t>(GetCurrentThreadId()); }
++pid_t gettid(void) { return gesher::LinuxTidFromWinTid(GetCurrentThreadId()); }
+@@ -944,0 +946,63 @@ int64_t WriteFileDescriptionAt(const DescriptorSnapshotPtr& snapshot, const void
++
++namespace {
++
++std::atomic<DWORD> g_main_win_tid{0};
++
++// Windows frees a thread ID only once the thread has exited and its last
++// handle is closed; Linux never gives the thread group leader's TID (== pid)
++// to another thread. Keep one handle to the leader for the life of the
++// process, so that a thread started after the leader exits cannot receive its
++// Windows ID and report gettid() == getpid().
++void ReserveMainThreadWinTid() {
++  HANDLE self = nullptr;
++  DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self,
++                  SYNCHRONIZE, FALSE, 0);
++}
++
++// The leader is the thread that runs this executable's static initializers
++// (kInitMainThreadWinTid below): the process's initial thread, on which
++// dalvikvm starts the VM and the application's main looper.
++DWORD EnsureMainThreadWinTid() {
++  DWORD tid = g_main_win_tid.load(std::memory_order_acquire);
++  if (tid == 0) {
++    DWORD expected = 0;
++    const DWORD self = GetCurrentThreadId();
++    if (g_main_win_tid.compare_exchange_strong(expected, self, std::memory_order_acq_rel)) {
++      ReserveMainThreadWinTid();
++      return self;
++    }
++    return expected;
++  }
++  return tid;
++}
++
++const DWORD kInitMainThreadWinTid = EnsureMainThreadWinTid();
++
++}  // namespace
++
++DWORD MainThreadWinTid() {
++  (void)kInitMainThreadWinTid;
++  return EnsureMainThreadWinTid();
++}
++
++pid_t LinuxTidFromWinTid(DWORD win_tid) {
++  if (win_tid == EnsureMainThreadWinTid()) {
++    return static_cast<pid_t>(GetCurrentProcessId());
++  }
++  return static_cast<pid_t>(win_tid);
++}
++
++DWORD WinTidFromLinuxTid(pid_t linux_tid) {
++  if (linux_tid <= 0) return 0;
++  const DWORD main_tid = EnsureMainThreadWinTid();
++  const DWORD u = static_cast<DWORD>(linux_tid);
++  if (u == GetCurrentProcessId()) return main_tid;
++  if (u == main_tid) return 0;
++  return u;
++}
++
++void ResetMainThreadWinTidAfterFork() {
++  g_main_win_tid.store(GetCurrentThreadId(), std::memory_order_release);
++  ReserveMainThreadWinTid();
++}
++

@@ -1,0 +1,16 @@
+{
+  "baseline": "ddba5415a362e137749d631265fc99baec61aa76",
+  "before_sha256": {
+    "compat/bionic/shim.cc": "55e4150155e48338b479d673e1656d66a516eb72022bfda3efc34ac3ead261ae",
+    "compat/posix/src/procfs.cc": "526af75490819e8e746d420832ddad15f3b85709de68ad2bd29d0f0d235ef877",
+    "compat/posix/src/system.cc": "cd9715f531cfd6ef2442ce9c39df416fb4077f911dda14eb2392c0327d0130de",
+    "compat/posix/src/unistd.cc": "e9b18ef29b462cb62435c59300e37bc8c099ea4f4e726ef0da741a5f6139d5b1"
+  },
+  "after_sha256": {
+    "compat/bionic/shim.cc": "d54998e284afb54e33780836dbf6f887828e50086745add93e679a4e86869e9e",
+    "compat/posix/src/procfs.cc": "bbfa78bb52ca5ca7ca9fe35e914fc4f518d846371665921047d34abecb7e6b5c",
+    "compat/posix/src/system.cc": "6f505487d401de5c1214dee02f7093d5751d65a3d79d94794f87ed7ef778743e",
+    "compat/posix/src/unistd.cc": "ec39a0e9839a0a90cce3f0acef913a49372aa71f57f8b29041084a3b6488c5b5"
+  },
+  "patch_sha256": "c957dba502a4d4f1b7fd1a9d30bc434b82548246dc1107c8f0840c40877766ab"
+}

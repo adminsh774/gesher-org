@@ -27,6 +27,7 @@
 #include <windows.h>
 #include <psapi.h>
 #include <gesher/file_description.h>
+#include <gesher/tid.h>
 
 #include <array>
 #include <memory>
@@ -51,8 +52,14 @@
 namespace {
 
 HANDLE OpenThreadForPriority(id_t who, DWORD access) {
-  if (who == 0 || who == GetCurrentThreadId()) return GetCurrentThread();
-  return OpenThread(access, FALSE, who);
+  if (who == 0) return GetCurrentThread();
+  const DWORD win_tid = gesher::WinTidFromLinuxTid(static_cast<pid_t>(who));
+  if (win_tid == 0) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return nullptr;
+  }
+  if (win_tid == GetCurrentThreadId()) return GetCurrentThread();
+  return OpenThread(access, FALSE, win_tid);
 }
 
 void CloseThreadHandle(HANDLE h) {

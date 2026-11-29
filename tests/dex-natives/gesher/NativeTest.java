@@ -50,6 +50,7 @@ public final class NativeTest {
   }
 
   private static void checkProcessNames() throws Exception {
+    check(Process.myTid() == Process.myPid(), "main thread myTid == myPid");
     String[][] names = {
       {"short", "short"},
       {"123456789012345", "123456789012345"},

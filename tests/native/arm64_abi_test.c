@@ -198,6 +198,7 @@ static long raw6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) 
 #include "raw_file_syscall_contract.inc"
 
 static void test_syscall_auxv(void) {
+  check("main thread gettid() == getpid()", gettid() == getpid());
   check("syscall(SYS_gettid) == gettid()", syscall(SYS_gettid) == gettid());
   int word = 0;
   check("syscall(SYS_futex, FUTEX_WAKE) == 0", syscall(SYS_futex, &word, 1 /* WAKE */, 1) == 0);
@@ -226,6 +227,19 @@ static void test_syscall_auxv(void) {
   unsigned long hw = getauxval(AT_HWCAP);
   check("getauxval(AT_HWCAP): FP, ASIMD; no LSE atomics",
         (hw & 3) == 3 && (hw & (1ul << 8)) == 0);
+  // HWCAP_CPUID: EL0 reads of the ID registers are emulated as Linux does
+  // (Documentation/arch/arm64/cpu-feature-registers.rst), with the values the
+  // hwcaps describe.
+  check("getauxval(AT_HWCAP): CPUID", (hw & (1ul << 11)) != 0);
+  unsigned long pfr0, isar0, mpidr, isar1;
+  __asm__ volatile("mrs %0, ID_AA64PFR0_EL1" : "=r"(pfr0));
+  __asm__ volatile("mrs %0, ID_AA64ISAR0_EL1" : "=r"(isar0));
+  __asm__ volatile("mrs %0, ID_AA64ISAR1_EL1" : "=r"(isar1));
+  __asm__ volatile("mrs %0, MPIDR_EL1" : "=r"(mpidr));
+  check("MRS ID_AA64PFR0_EL1: EL0/EL1 AArch64, FP and AdvSIMD implemented", pfr0 == 0x11);
+  check("MRS ID_AA64ISAR0_EL1: AES+PMULL, SHA1, SHA2, CRC32; no atomics", isar0 == 0x11120);
+  check("MRS ID_AA64ISAR1_EL1: no feature beyond the hwcaps", isar1 == 0);
+  check("MRS MPIDR_EL1: the kernel's safe value", mpidr == 0x80000000ul);
 }
 
 #include "raw_descriptor_syscall_contract.inc"

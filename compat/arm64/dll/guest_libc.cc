@@ -160,8 +160,9 @@ int64_t GuestClone(const uint64_t a[6]) {
     WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(a[2]), &value, sizeof(value), nullptr);
   }
   if (pid == 0 && (flags & kCloneChildSettid) != 0) {
-    // The child's thread id, as its gettid() returns it.
-    const int32_t value = static_cast<int32_t>(GetCurrentThreadId());
+    // The child's thread id, as its gettid() returns it (tid == pid for the
+    // thread group leader).
+    const int32_t value = static_cast<int32_t>(GetCurrentProcessId());
     WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(a[4]), &value, sizeof(value), nullptr);
   }
   if (pid == 0 && (flags & kCloneChildCleartid) != 0) t_clear_child_tid = a[4];
@@ -470,9 +471,7 @@ int64_t GESHER_SYSV GuestFcntl(int fd, int cmd, int64_t arg) {
 
 // --- getauxval -----------------------------------------------------------------
 void* g_getauxval = nullptr;
-// HWCAP_FP | ASIMD | AES | PMULL | SHA1 | SHA2 | CRC32: what dynarmic's A64
-// frontend implements. Not HWCAP_ATOMICS (LSE is not implemented).
-constexpr uint64_t kHwcap = 0xFB;
+constexpr uint64_t kHwcap = kGuestHwcap;  // translator.h
 const char kPlatform[] = "aarch64";
 
 uint64_t GESHER_SYSV GuestGetauxval(uint64_t type) {

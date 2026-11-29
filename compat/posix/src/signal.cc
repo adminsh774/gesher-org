@@ -416,7 +416,7 @@ int kill(pid_t pid, int sig) { return Send(pid, sig, SI_USER, nullptr); }
 int tgkill(pid_t tgid, pid_t tid, int sig) {
   if (sig != 0 && !Valid(sig)) return errno = EINVAL, -1;
   if (tgid <= 0 || tid <= 0) return errno = EINVAL, -1;
-  if (tgid != getpid() || tid != static_cast<pid_t>(GetCurrentThreadId()))
+  if (tgid != getpid() || tid != gettid())
     return errno = ENOSYS, -1;
   return Send(tgid, sig, SI_TKILL, nullptr, true);
 }
