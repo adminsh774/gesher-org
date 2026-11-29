@@ -1233,8 +1233,8 @@
       "he": "אפשר ליישומי Android לגשת לאחסון שאינו מערכת במחשב (/storage/PC-USER)"
     },
     "cp_pc_storage_enable_hint": {
-      "en": "Off by default. When on, Android apps with storage access can browse your Windows user folders (such as Documents, Pictures, Music, and Downloads) and any drives selected below.",
-      "he": "כבוי כברירת מחדל. כשהאפשרות פועלת, יישומי Android בעלי הרשאת אחסון יכולים לגשת לתיקיות המשתמש שלך ב-Windows (כגון מסמכים, תמונות, מוזיקה והורדות) ולכוננים המסומנים להלן."
+      "en": "Off by default. When on, Android apps with storage access can use your Windows user folder (such as Documents, Pictures, Music, and Downloads) and the drives selected below. Apps with access to all files can also change files there that Windows programs run or trust, such as scripts, shortcuts and downloaded programs. Turn this on only if you trust those apps with your Windows files.",
+      "he": "כבוי כברירת מחדל. כשהאפשרות פועלת, יישומי Android בעלי הרשאת אחסון יכולים להשתמש בתיקיית המשתמש שלך ב-Windows (כגון מסמכים, תמונות, מוזיקה והורדות) ובכוננים המסומנים להלן. יישומים בעלי גישה לכל הקבצים יכולים גם לשנות שם קבצים ש-Windows ותוכנות מריצות או סומכות עליהם, כגון סקריפטים, קיצורי דרך ותוכנות שהורדו. הפעל זאת רק אם אתה סומך על יישומים אלה עם הקבצים שלך ב-Windows."
     },
     "cp_pc_storage_drives": {
       "en": "Pre-selected drives (/storage/PC-<DRIVE>)",
