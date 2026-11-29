@@ -30,6 +30,14 @@ void AddVaListFunction(const void* fn, int index);
 // Call its va_list form without copying a fixed guest-stack window.
 void AddPointerVariadicFunction(const void* fn, void* va_fn, int fixed_arguments);
 
+// A variadic function with `fixed_arguments` named integer or pointer
+// arguments and no named floating-point ones (printf): the guest's call is
+// made as a call of its va_list form `va_fn`, with a list over the guest's
+// own argument registers (X and V, all 128 bits) and stack. AAPCS64 and
+// System V place a variable argument that does not fit its register bank
+// differently, so the registers and stack cannot be handed over as they are.
+void AddVariadicFunction(const void* fn, void* va_fn, int fixed_arguments);
+
 // Places AArch64 instructions in a guest code page (registered as guest code)
 // and returns their address: guest-side implementations (setjmp/longjmp).
 void* EmitGuestCode(const uint32_t* insns, size_t count);

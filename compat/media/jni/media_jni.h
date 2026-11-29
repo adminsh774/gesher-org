@@ -67,9 +67,11 @@ int RegisterMediaJniOthers(JNIEnv* env);
 int RegisterMediaExtractor(JNIEnv* env);
 // MediaCodec and MediaCodecList (media_codec_jni.cc).
 int RegisterMediaCodec(JNIEnv* env);
-// MediaMuxer (media_muxer_jni.cc) and MediaRecorder (media_recorder_jni.cc).
+// MediaMuxer (media_muxer_jni.cc), MediaRecorder (media_recorder_jni.cc),
+// and CamcorderProfile (camcorder_profile_jni.cc).
 int RegisterMediaMuxer(JNIEnv* env);
 int RegisterMediaRecorder(JNIEnv* env);
+int RegisterCamcorderProfile(JNIEnv* env);
 
 // An AMediaFormat as the HashMap MediaFormat(Map) takes (media_extractor_jni.cc):
 // Integer, Long, Float, String and ByteBuffer values.

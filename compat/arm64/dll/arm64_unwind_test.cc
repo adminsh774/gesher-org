@@ -13,9 +13,9 @@
 #include "host_call.h"
 
 struct EntryFrame {
-  uint64_t gpr[8], xmm[8];
+  uint64_t gpr[8], xmm[8][2];
   const uint64_t* stack;
-  uint64_t out_rdx, out_xmm0;
+  uint64_t out_rdx, out_xmm0[2], out_xmm1[2];
 };
 struct alignas(16) RegisterState {
   uint64_t gpr[4], xmm[20], rsp, rip;
@@ -27,7 +27,7 @@ struct NativeArgs {
 };
 struct Result { uint64_t rax, rdx, xmm0; };
 
-static_assert(offsetof(EntryFrame, stack) == 128 && sizeof(EntryFrame) == 152);
+static_assert(offsetof(EntryFrame, stack) == 192 && sizeof(EntryFrame) == 240);
 static_assert(offsetof(RegisterState, xmm) == 32);
 static_assert(offsetof(RegisterState, rsp) == 192 && sizeof(RegisterState) == 208);
 static_assert(offsetof(NativeArgs, stack) == 112 && sizeof(NativeArgs) == 136);
@@ -125,7 +125,7 @@ __declspec(noinline) static void CaptureAndUnwind(bool host) {
     if (context.Rip >= start && context.Rip < start + size) {
       DWORD64 frame = 0;
       if (!UnwindOne(context, &frame)) return;
-      CheckWord(frame, expected->rsp - (host ? 208 : 176),
+      CheckWord(frame, expected->rsp - (host ? 208 : 256),
                 host ? "host unwind" : "guest unwind", "fixed frame base");
       CheckRecovered(context, host);
       ++live_unwinds;
@@ -142,7 +142,7 @@ extern "C" void UnwindProbeHost(const NativeArgs* args) {
   for (unsigned i = 0; i != 6; ++i)
     CheckWord(args->gpr[i], active_call->gpr[i], "host ABI", "integer argument");
   for (unsigned i = 0; i != 8; ++i)
-    CheckWord(args->xmm[i], active_call->xmm[i], "host ABI", "FP argument");
+    CheckWord(args->xmm[i], active_call->xmm[2 * i], "host ABI", "FP argument");
   for (unsigned i = 0; i != active_call->nstack; ++i)
     CheckWord(args->stack[i], active_call->stack[i], "host ABI", "stack argument");
   CaptureAndUnwind(true);
@@ -154,14 +154,15 @@ extern "C" uint64_t UnwindProbeGuest(uint64_t fn, EntryFrame* frame,
   CheckWord(fn, unwind_guest_function, "guest ABI", "guest function identity");
   for (unsigned i = 0; i != 8; ++i) {
     CheckWord(frame->gpr[i], unwind_guest_gpr[i], "guest ABI", "integer argument");
-    CheckWord(frame->xmm[i], unwind_fp_args[i], "guest ABI", "FP argument");
+    CheckWord(frame->xmm[i][0], unwind_fp_args[i], "guest ABI", "FP argument");
   }
   CheckWord(frame->stack[0], unwind_guest_gpr[8], "guest ABI", "argument nine");
-  Check(frame->out_rdx == 0 && frame->out_xmm0 == 0,
+  Check(frame->out_rdx == 0 && frame->out_xmm0[0] == 0 && frame->out_xmm0[1] == 0 &&
+        frame->out_xmm1[0] == 0 && frame->out_xmm1[1] == 0,
         "guest ABI", "result slots initially clear");
   CaptureAndUnwind(false);
   frame->out_rdx = kRdx;
-  frame->out_xmm0 = unwind_result_fp;
+  frame->out_xmm0[0] = unwind_result_fp;
   return kRax;
 }
 
@@ -170,8 +171,11 @@ static void RunHost(unsigned nstack) {
   uint64_t stack[31];
   for (unsigned i = 0; i != 31; ++i)
     stack[i] = UINT64_C(0x6172839400000000) + i * UINT64_C(0x10101);
+  // The production thunk loads 16 bytes for each vector register.
+  uint64_t fp_args[16] = {};
+  for (unsigned i = 0; i != 8; ++i) fp_args[2 * i] = unwind_fp_args[i];
   HostCall call{reinterpret_cast<void*>(&UnwindSysvTarget), unwind_guest_gpr,
-                unwind_fp_args, stack, nstack, 0, 0, 0};
+                fp_args, stack, nstack, 0, 0, 0, {0, 0}};
   expected = &before;
   active_call = &call;
   const uint64_t result = UnwindCallHost(&call, &before, &after);

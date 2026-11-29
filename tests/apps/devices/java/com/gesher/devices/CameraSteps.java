@@ -19,6 +19,8 @@ import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.SessionConfiguration;
 import android.hardware.camera2.params.StreamConfigurationMap;
+import android.media.CamcorderProfile;
+import android.media.EncoderProfiles;
 import android.media.Image;
 import android.media.ImageReader;
 import android.os.Handler;
@@ -87,6 +89,13 @@ final class CameraSteps {
         }
         if (ids.length == 0) {
             try {
+                boolean has0 = CamcorderProfile.hasProfile(0, CamcorderProfile.QUALITY_HIGH);
+                EncoderProfiles ep0 = CamcorderProfile.getAll("0", CamcorderProfile.QUALITY_HIGH);
+                Report.line("camera: camcorderProfile empty hasHigh=" + has0 + ", getAll=" + ep0);
+            } catch (Throwable t) {
+                Report.line("camera: camcorderProfile failed: " + t);
+            }
+            try {
                 mCm.openCamera("0", new CameraDevice.StateCallback() {
                     @Override
                     public void onOpened(CameraDevice camera) {
@@ -111,6 +120,11 @@ final class CameraSteps {
             return;
         }
         String id = ids[ids.length - 1];  // the test camera comes last
+        try {
+            camcorderProfiles(id);
+        } catch (Throwable t) {
+            Report.line("camera: camcorderProfile failed: " + t);
+        }
         CameraCharacteristics c = mCm.getCameraCharacteristics(id);
         StreamConfigurationMap map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
         Report.line("camera: " + id + " facing " + c.get(CameraCharacteristics.LENS_FACING)
@@ -274,5 +288,34 @@ final class CameraSteps {
         Intent capture = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
         Report.line("camera: ACTION_IMAGE_CAPTURE resolves to "
                 + mContext.getPackageManager().resolveActivity(capture, 0));
+    }
+
+    @SuppressWarnings("deprecation")
+    private void camcorderProfiles(String id) {
+        int camId = Integer.parseInt(id);
+        boolean hasHigh = CamcorderProfile.hasProfile(camId, CamcorderProfile.QUALITY_HIGH);
+        boolean hasLow = CamcorderProfile.hasProfile(camId, CamcorderProfile.QUALITY_LOW);
+        boolean hasVga = CamcorderProfile.hasProfile(camId, CamcorderProfile.QUALITY_VGA);
+        boolean has1080 = CamcorderProfile.hasProfile(camId, CamcorderProfile.QUALITY_1080P);
+        boolean hasMissing = CamcorderProfile.hasProfile(99, CamcorderProfile.QUALITY_HIGH);
+        CamcorderProfile high = CamcorderProfile.get(camId, CamcorderProfile.QUALITY_HIGH);
+        CamcorderProfile low = CamcorderProfile.get(camId, CamcorderProfile.QUALITY_LOW);
+        EncoderProfiles ep = CamcorderProfile.getAll(id, CamcorderProfile.QUALITY_HIGH);
+        EncoderProfiles ep1080 = CamcorderProfile.getAll(id, CamcorderProfile.QUALITY_1080P);
+        String get1080 = "returned";
+        try {
+            CamcorderProfile.get(camId, CamcorderProfile.QUALITY_1080P);
+        } catch (RuntimeException e) {
+            get1080 = e.getClass().getSimpleName();
+        }
+        String epSummary = ep == null || ep.getVideoProfiles().isEmpty() ? "null"
+                : ep.getVideoProfiles().get(0).getWidth() + "x"
+                        + ep.getVideoProfiles().get(0).getHeight()
+                        + " codec=" + ep.getVideoProfiles().get(0).getCodec();
+        Report.line("camera: camcorderProfile " + id + " hasHigh=" + hasHigh + ", hasLow=" + hasLow
+                + ", hasVga=" + hasVga + ", has1080p=" + has1080 + ", hasMissing=" + hasMissing
+                + ", high=" + high.videoFrameWidth + "x" + high.videoFrameHeight
+                + ", low=" + low.videoFrameWidth + "x" + low.videoFrameHeight
+                + ", get1080p=" + get1080 + ", getAll=" + epSummary + ", getAll1080p=" + ep1080);
     }
 }

@@ -488,13 +488,14 @@ int RegisterMediaJniOthers(JNIEnv* env) {
   // false or null.
   RegisterMediaExtractor(env);
   RegisterMediaCodec(env);
-  // Recording (media3, ADR 0059): MediaMuxer, MediaRecorder.
+  // Recording (media3, ADR 0059): MediaMuxer, MediaRecorder, CamcorderProfile.
   RegisterMediaMuxer(env);
   RegisterMediaRecorder(env);
+  RegisterCamcorderProfile(env);
   for (const char* cls : {"android/media/MediaSync",
                           "android/media/MediaHTTPConnection", "android/media/MediaCrypto",
                           "android/media/MediaDrm", "android/media/MediaDescrambler",
-                          "android/media/MediaProfiles", "android/media/JetPlayer",
+                          "android/media/JetPlayer",
                           "android/media/ResampleInputStream", "android/media/MediaCodec$LinearBlock",
                           "android/media/MediaCodecInfo$CodecCapabilities"}) {
     RegisterStandins(env, cls);

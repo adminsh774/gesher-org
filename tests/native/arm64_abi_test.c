@@ -12,6 +12,11 @@
 //  - C11 atomics from four threads (LL/SC through the exclusive monitor);
 //  - va_list: the guest's own variadic wrappers around vsnprintf (AAPCS64
 //    va_list converted to System V), with more than six integer arguments;
+//  - calls of host functions whose arguments or results are more than
+//    scalars in the low half of a register: a binary128 long double, a
+//    struct returned in two registers or through x8, a small struct by
+//    value, and printf-like functions called directly with more variable
+//    arguments than one register bank holds;
 //  - a host function pointer from dlsym called directly by guest code;
 //  - code the guest writes and makes PROT_EXEC itself, in an anonymous mapping
 //    and over a libc string (Facebook's force_dlopen);
@@ -23,9 +28,12 @@
 //    thread rewrites version after version while several threads call it;
 //    a call of unmapped code is SIGSEGV (GESHER_ARM64_ABI_CRASH).
 
+#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <malloc.h>
+#include <math.h>
 #include <netdb.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -45,6 +53,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <wchar.h>
 
 #include "arm64_perf_kernel.h"
 
@@ -171,6 +180,22 @@ static long raw_svc2(long nr, long a0, long a1) {
   return x0;
 }
 
+static long raw6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+  register long x8 __asm__("x8") = nr;
+  register long x0 __asm__("x0") = a0;
+  register long x1 __asm__("x1") = a1;
+  register long x2 __asm__("x2") = a2;
+  register long x3 __asm__("x3") = a3;
+  register long x4 __asm__("x4") = a4;
+  register long x5 __asm__("x5") = a5;
+  __asm__ volatile("svc #0" : "+r"(x0)
+                   : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                   : "memory");
+  return x0;
+}
+
+#include "raw_file_syscall_contract.inc"
+
 static void test_syscall_auxv(void) {
   check("syscall(SYS_gettid) == gettid()", syscall(SYS_gettid) == gettid());
   int word = 0;
@@ -201,6 +226,8 @@ static void test_syscall_auxv(void) {
   check("getauxval(AT_HWCAP): FP, ASIMD; no LSE atomics",
         (hw & 3) == 3 && (hw & (1ul << 8)) == 0);
 }
+
+#include "raw_descriptor_syscall_contract.inc"
 
 // --- atomics ---------------------------------------------------------------------------
 static atomic_int g_counter;
@@ -258,6 +285,106 @@ static void test_va_list(void) {
   ok = strcmp(g_fmt1_buf, "11 12 13 14 15 16 17 18 19") == 0;
   if (!ok) printf("    got '%s'\n", g_fmt1_buf);
   check("vsnprintf: seven integer registers left in the va_list", ok);
+}
+
+// --- the procedure call standard at host calls ------------------------------------------------
+// The functions are called through volatile pointers: the compiler must make
+// the calls (it folds lroundl of a constant and rewrites sprintf otherwise).
+static void check_text(const char* what, const char* got, const char* want) {
+  int ok = strcmp(got, want) == 0;
+  if (!ok) printf("    got '%s', want '%s'\n", got, want);
+  check(what, ok);
+}
+
+static void test_call_abi(void) {
+  // A long double is IEEE binary128, passed and returned in a whole V
+  // register (its sign, exponent and top of the significand are the high
+  // 64 bits).
+  long (*volatile lroundl_fn)(long double) = lroundl;
+  long long (*volatile llroundl_fn)(long double) = llroundl;
+  long double (*volatile strtold_fn)(const char*, char**) = strtold;
+  double (*volatile nexttoward_fn)(double, long double) = nexttoward;
+  check("lroundl(2.5L): a binary128 argument in v0", lroundl_fn(2.5L) == 3);
+  check("llroundl(-1234567.5L)", llroundl_fn(-1234567.5L) == -1234568LL);
+  check("lroundl(strtold(\"41.75\")): a binary128 result and argument",
+        lroundl_fn(strtold_fn("41.75", NULL)) == 42);
+  check("nexttoward(1.0, 2.0L): a binary128 second argument", nexttoward_fn(1.0, 2.0L) > 1.0);
+
+  // A struct of two integers comes back in x0 and x1; one of ten in memory
+  // whose address the caller passes in x8.
+  div_t (*volatile div_fn)(int, int) = div;
+  ldiv_t (*volatile ldiv_fn)(long, long) = ldiv;
+  lldiv_t (*volatile lldiv_fn)(long long, long long) = lldiv;
+  div_t d = div_fn(47, 5);
+  ldiv_t ld = ldiv_fn(-9000000007L, 1000000000L);
+  lldiv_t lld = lldiv_fn(123456789012345LL, 1000LL);
+  check("div: an 8-byte struct result", d.quot == 9 && d.rem == 2);
+  check("ldiv: a 16-byte struct result in x0 and x1", ld.quot == -9 && ld.rem == -7);
+  check("lldiv: a 16-byte struct result in x0 and x1",
+        lld.quot == 123456789012LL && lld.rem == 345);
+  struct mallinfo (*volatile mallinfo_fn)(void) = mallinfo;
+  struct mallinfo info;
+  memset(&info, 0xA5, sizeof(info));
+  void* block = malloc(100000);
+  info = mallinfo_fn();
+  check("mallinfo: an 80-byte struct result through x8",
+        block != NULL && info.arena == 0 && info.uordblks >= 100000 &&
+            info.uordblks < ((size_t)1 << 44) && info.hblkhd >= info.uordblks);
+  free(block);
+  // A 4-byte struct argument by value is in x0.
+  char* (*volatile inet_ntoa_fn)(struct in_addr) = inet_ntoa;
+  struct in_addr address = {htonl(0xC0A80117u)};
+  check_text("inet_ntoa: a small struct argument by value", inet_ntoa_fn(address),
+             "192.168.1.23");
+
+  // printf-like functions called directly. AAPCS64 passes a variable
+  // argument as it would a named one: integers in x0-x7, floating point in
+  // v0-v7, the rest on the stack in argument order. The ninth double is on
+  // the stack whether or not the integer registers are used up.
+  int (*volatile snprintf_fn)(char*, size_t, const char*, ...) = snprintf;
+  int (*volatile sprintf_fn)(char*, const char*, ...) = sprintf;
+  int (*volatile asprintf_fn)(char**, const char*, ...) = asprintf;
+  int (*volatile swprintf_fn)(wchar_t*, size_t, const wchar_t*, ...) = swprintf;
+  char buf[512];
+  snprintf_fn(buf, sizeof(buf), "%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f", 1.0, 2.0,
+              3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0);
+  check_text("snprintf: ten doubles, no integers", buf,
+             "1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0");
+  snprintf_fn(buf, sizeof(buf), "%d %.1f %d %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %d", 1,
+              1.5, 2, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 3);
+  check_text("snprintf: doubles overflow before the integer registers do", buf,
+             "1 1.5 2 2.5 3.5 4.5 5.5 6.5 7.5 8.5 9.5 10.5 3");
+  sprintf_fn(buf, "%d %d %d %d %d %d %d %d|%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f", 1, 2, 3,
+             4, 5, 6, 7, 8, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5);
+  check_text("sprintf: integers and doubles both overflow", buf,
+             "1 2 3 4 5 6 7 8|1.5 2.5 3.5 4.5 5.5 6.5 7.5 8.5 9.5");
+  snprintf_fn(buf, sizeof(buf), "%.2Lf|%d|%.1f", 1.25L, 7, 0.5);
+  check_text("snprintf: a long double variable argument in a register", buf, "1.25|7|0.5");
+  snprintf_fn(buf, sizeof(buf), "%.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f|%.2Lf|%d|%.1f", 1.0, 2.0,
+              3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 2.75L, 9, 9.5);
+  check_text("snprintf: a long double on the stack, 16-byte aligned", buf,
+             "1 2 3 4 5 6 7 8|2.75|9|9.5");
+#define ABI_TEN_FORMAT "%d %d %d %d %d %d %d %d %d %d"
+#define ABI_TEN_VALUES 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+  snprintf_fn(buf, sizeof(buf),
+              ABI_TEN_FORMAT " " ABI_TEN_FORMAT " " ABI_TEN_FORMAT " " ABI_TEN_FORMAT,
+              ABI_TEN_VALUES, ABI_TEN_VALUES, ABI_TEN_VALUES, ABI_TEN_VALUES);
+  check_text("snprintf: forty integers, thirty-five of them on the stack", buf,
+             "1 2 3 4 5 6 7 8 9 10 1 2 3 4 5 6 7 8 9 10 1 2 3 4 5 6 7 8 9 10 1 2 3 4 5 6 7 8 9 10");
+#undef ABI_TEN_VALUES
+#undef ABI_TEN_FORMAT
+  char* allocated = NULL;
+  int length = asprintf_fn(&allocated, "%s %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f", "nine",
+                           1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5);
+  check("asprintf: nine doubles after a string",
+        length == 40 && allocated != NULL &&
+            strcmp(allocated, "nine 1.5 2.5 3.5 4.5 5.5 6.5 7.5 8.5 9.5") == 0);
+  free(allocated);
+  wchar_t wide[128];
+  int wide_length = swprintf_fn(wide, 128, L"%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f|%d", 1.5,
+                                2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 4);
+  check("swprintf: nine doubles and an integer",
+        wide_length == 37 && wcscmp(wide, L"1.5 2.5 3.5 4.5 5.5 6.5 7.5 8.5 9.5|4") == 0);
 }
 
 // --- a host function pointer called directly ---------------------------------------------------
@@ -687,8 +814,11 @@ int gesher_selftest(const char* dir) {
   check("arm64 setjmp callee registers, SP and FP environment", Arm64SetjmpRegisters() == 0);
   test_stat_epoll(dir != NULL ? dir : ".");
   test_syscall_auxv();
+  test_raw_file_syscalls();
   test_atomics();
+  test_raw_descriptor_syscalls(raw_svc2);
   test_va_list();
+  test_call_abi();
   test_host_pointer();
   test_written_code();
   test_rewritten_code();

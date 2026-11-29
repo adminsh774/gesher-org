@@ -49,6 +49,34 @@ extern "C" __attribute__((sysv_abi)) uint64_t host_apply(Callback cb, uint64_t x
   return cb(x);
 }
 
+// Host functions (System V) whose arguments and results use what the calling
+// conventions share beyond scalars in the low half of a register: 128-bit
+// SSE values (bionic's binary128 long double, a vector), a pair of doubles
+// returned in two registers, a pair of integers, and stack arguments.
+typedef uint64_t Vector128 __attribute__((vector_size(16)));
+struct DoublePair { double first, second; };
+struct IntegerPair { uint64_t first, second; };
+extern "C" __attribute__((sysv_abi)) Vector128 host_vector_mix(Vector128 a, Vector128 b, double c,
+                                                               Vector128 d) {
+  Vector128 r = a ^ b;
+  r[0] += static_cast<uint64_t>(c);
+  r[1] ^= d[0] + d[1];
+  return r;
+}
+extern "C" __attribute__((sysv_abi)) DoublePair host_double_pair(double x, double y) {
+  return {x + 1.5, y * 2};
+}
+extern "C" __attribute__((sysv_abi)) IntegerPair host_integer_pair(uint64_t x, uint64_t y) {
+  return {x + 3, y ^ 0xFFFF};
+}
+extern "C" __attribute__((sysv_abi)) uint64_t host_twelve(uint64_t a, uint64_t b, uint64_t c,
+                                                          uint64_t d, uint64_t e, uint64_t f,
+                                                          uint64_t g, uint64_t h, uint64_t i,
+                                                          uint64_t j, uint64_t k, uint64_t l) {
+  return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h + 9 * i + 10 * j + 11 * k +
+         12 * l;
+}
+
 // AArch64 instruction encodings (little-endian 32-bit words).
 constexpr uint32_t kRet = 0xD65F03C0;         // ret
 uint32_t MovzX(int rd, uint16_t imm) {         // movz xRd, #imm
@@ -340,6 +368,64 @@ int main(int argc, char** argv) {
     api->add_code(cb, sizeof(code), "double_cb");
     uint64_t r = host_apply(reinterpret_cast<Callback>(cb), 21);
     Check("host->guest callback through the DEP-fault redirect (21*2)", r == 42);
+  }
+
+  // 5b. Arguments and results beyond 64-bit scalars, both ways at once
+  //     (roadmap N12). The host calls a guest function through its host_entry
+  //     stub (System V -> AAPCS64); the guest function does nothing but
+  //     tail-call a bound host function (AAPCS64 -> System V), which computes
+  //     the result; it comes back through both conversions. What one
+  //     conversion drops, the other cannot restore.
+  {
+    // guest: ldr x16, <the address below>; br x16; .quad trampoline
+    auto forward_to = [&](void* host_fn) {
+      const uint64_t trampoline = reinterpret_cast<uint64_t>(bind(host_fn));
+      RequireHarness(trampoline != 0, "bind a host function for the guest forwarder");
+      uint32_t code[] = {0x58000050u, 0xD61F0200u, static_cast<uint32_t>(trampoline),
+                         static_cast<uint32_t>(trampoline >> 32)};
+      void* fn = GuestPageNX(code, 4);
+      api->add_code(fn, sizeof(code), "forwarder");
+      void* stub = api->host_entry(fn);
+      RequireHarness(stub != nullptr, "host_entry of the guest forwarder");
+      return stub;
+    };
+    {
+      auto through_guest = reinterpret_cast<Vector128(__attribute__((sysv_abi))*)(
+          Vector128, Vector128, double, Vector128)>(
+          forward_to(reinterpret_cast<void*>(&host_vector_mix)));
+      const Vector128 a = {0x0123456789ABCDEFull, 0xFEDCBA9876543210ull};
+      const Vector128 b = {0x1111111111111111ull, 0x8000000000000001ull};
+      const Vector128 d = {0x00000000000000F0ull, 0x4000400000000000ull};  // high: 2.5L's
+      const Vector128 want = host_vector_mix(a, b, 7.0, d);
+      const Vector128 got = through_guest(a, b, 7.0, d);
+      Check("128-bit arguments keep their high halves both ways",
+            got[0] == want[0] && got[1] == want[1],
+            got[1] == want[1] ? "" : got[0] == want[0] ? "the high 64 bits were lost" : "wrong");
+    }
+    {
+      auto through_guest = reinterpret_cast<DoublePair(__attribute__((sysv_abi))*)(double, double)>(
+          forward_to(reinterpret_cast<void*>(&host_double_pair)));
+      const DoublePair got = through_guest(1.0, 21.0);
+      Check("two doubles are returned in two registers both ways",
+            got.first == 2.5 && got.second == 42.0,
+            got.second == 42.0 ? "" : "the second result register was lost");
+    }
+    {
+      auto through_guest =
+          reinterpret_cast<IntegerPair(__attribute__((sysv_abi))*)(uint64_t, uint64_t)>(
+              forward_to(reinterpret_cast<void*>(&host_integer_pair)));
+      const IntegerPair got = through_guest(39, 0xF0F0);
+      Check("two integers are returned in two registers both ways",
+            got.first == 42 && got.second == 0x0F0F);
+    }
+    {
+      auto through_guest = reinterpret_cast<uint64_t(__attribute__((sysv_abi))*)(
+          uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+          uint64_t, uint64_t, uint64_t)>(forward_to(reinterpret_cast<void*>(&host_twelve)));
+      Check("twelve integer arguments: six registers, X6/X7 and the stack, both ways",
+            through_guest(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12) ==
+                host_twelve(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12));
+    }
   }
 
   // 6. Performance: a CPU-bound guest loop (sum of 0..n-1) timed against the

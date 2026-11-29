@@ -76,10 +76,23 @@ public final class CameraImagePickerHost {
 
         Runnable whilePicking;
         boolean refuse;
+        CameraImageSource.Framing framing = CameraImageSource.Framing.DEFAULT;
+        boolean cancelFraming;
 
         @Override public File resolve(String windowsPath) throws IOException {
             if (refuse) throw new IOException("Android data/obb is not selectable");
             return new File(windowsPath);
+        }
+
+        int lastFrameWidth;
+        int lastFrameHeight;
+
+        @Override public CameraImageSource.Framing frame(String title, File file, int frameWidth,
+                int frameHeight, int ownerPid, BooleanSupplier active) {
+            calls.add("frame:" + ownerPid);
+            lastFrameWidth = frameWidth;
+            lastFrameHeight = frameHeight;
+            return cancelFraming ? null : framing;
         }
     }
 
@@ -156,13 +169,20 @@ public final class CameraImagePickerHost {
         ui.path = image.getPath();
         a = service.answer(10, 10010, "0", true);
         check(a.kind == CameraImageSource.Selection.IMAGE && image.equals(a.image)
-                && ui.calls.equals(List.of("ask:com.example.bank:2", "pick:10")),
-                "the user chose an image: the file picker, owned by the app's process");
+                && ui.calls.equals(List.of("ask:com.example.bank:2", "pick:10", "frame:10")),
+                "the user chose an image: the file picker and framing preview, owned by the app's process");
 
         ui.calls.clear();
         a = service.answer(10, 10010, CameraImageSource.DEVICE_ID, false);
-        check(a.kind == CameraImageSource.Selection.IMAGE && ui.calls.equals(List.of("pick:10")),
-                "the selected-image camera goes straight to the file picker");
+        check(a.kind == CameraImageSource.Selection.IMAGE
+                && ui.calls.equals(List.of("pick:10", "frame:10")),
+                "the selected-image camera goes straight to the file picker and framing preview");
+
+        ui.cancelFraming = true;
+        a = service.answer(10, 10010, CameraImageSource.DEVICE_ID, false);
+        check(a.kind == CameraImageSource.Selection.CANCELLED,
+                "cancelling the framing preview cancels the selection");
+        ui.cancelFraming = false;
 
         ui.path = null;
         a = service.answer(10, 10010, CameraImageSource.DEVICE_ID, false);
@@ -201,7 +221,7 @@ public final class CameraImagePickerHost {
         ui.whilePicking = null;
         check(a.kind == CameraImageSource.Selection.IMAGE
                 && second[0].kind == CameraImageSource.Selection.CANCELLED
-                && ui.calls.equals(List.of("pick:10")),
+                && ui.calls.equals(List.of("pick:10", "frame:10")),
                 "a question while another is open is refused without a dialog");
         a = service.answer(11, 10011, CameraImageSource.DEVICE_ID, false);
         check(a.kind == CameraImageSource.Selection.IMAGE, "the next question is asked once the first is answered");
@@ -219,6 +239,7 @@ public final class CameraImagePickerHost {
         FakeUi ui = new FakeUi();
         ui.answer = 1;
         ui.path = image.getPath();
+        ui.framing = CameraImageSource.Framing.of(0.75f, 0.10f, -0.05f);
         boolean[] enabled = {true};
         CameraSourceService service = new CameraSourceService(new FakeCallers(), ui, () -> enabled[0]);
         ServiceManager.services.put(CameraSourceService.NAME, service);
@@ -226,10 +247,15 @@ public final class CameraImagePickerHost {
             android.os.Binder.callingPid = 10;
             CameraImageSource.Host client = CameraSourceService.CLIENT;
             check(client.enabled(), "the setting reaches the app's process over Binder");
-            CameraImageSource.Selection s = client.choose("0", true);
+            CameraImageSource.Selection s = client.choose("0", true, 1280, 720);
             check(s.kind == CameraImageSource.Selection.IMAGE
-                    && java.util.Arrays.equals(bytes, s.image),
-                    "the selected file's bytes arrive through the read-only descriptor");
+                    && java.util.Arrays.equals(bytes, s.image)
+                    && Math.abs(s.framing.scale - 0.75f) < 1e-5f
+                    && Math.abs(s.framing.offsetX - 0.10f) < 1e-5f
+                    && Math.abs(s.framing.offsetY + 0.05f) < 1e-5f
+                    && ui.lastFrameWidth == 1280 && ui.lastFrameHeight == 720
+                    && s.framing.referenceWidth == 1280 && s.framing.referenceHeight == 720,
+                    "the selected file's bytes, framing and frame size arrive through Binder");
             check(android.os.ParcelFileDescriptor.OPEN.get() == 0,
                     "the descriptor is closed once read");
             ui.answer = 0;
@@ -361,6 +387,21 @@ public final class CameraImagePickerHost {
         android.media.ExifInterface.orientation = android.media.ExifInterface.ORIENTATION_NORMAL;
         CameraImageSource.toNv12(new byte[] {1, 2, 3}, 64, 48);
         check(android.graphics.Bitmap.transformed == transformed + 1, "an upright image is not transformed");
+
+        // Framing zoom-out and pan: 320x240 into 64x48 (base scale 0.2) with 0.5x zoom and +0.25x, -0.25y pan.
+        CameraImageSource.Framing zoomedOut = CameraImageSource.Framing.of(0.5f, 0.25f, -0.25f);
+        CameraImageSource.toNv12(new byte[] {1, 2, 3}, 64, 48, zoomedOut);
+        android.graphics.RectF dst = android.graphics.Canvas.lastDst;
+        check(dst != null
+                && Math.abs((dst.right - dst.left) - 32f) < 1e-3f
+                && Math.abs((dst.bottom - dst.top) - 24f) < 1e-3f
+                && Math.abs(dst.left - 32f) < 1e-3f
+                && Math.abs(dst.top - 0f) < 1e-3f,
+                "framing scale and pan position the image on black margins");
+        framingGeometry();
+        CameraImageSource.Framing clamped = CameraImageSource.Framing.of(Float.NaN, 5f, -5f);
+        check(clamped.scale == 1.0f && clamped.offsetX == 1.0f && clamped.offsetY == -1.0f,
+                "invalid or out-of-range framing values are clamped");
         int[] quad = {0xFFFF0000, 0xFF0000FF, 0xFF0000FF, 0xFFFF0000};
         byte[] q = CameraImageSource.argbToNv12(quad, 2, 2);
         byte[] red = CameraImageSource.argbToNv12(new int[] {0xFFFF0000, 0xFFFF0000, 0xFFFF0000, 0xFFFF0000}, 2, 2);
@@ -400,5 +441,99 @@ public final class CameraImagePickerHost {
             mismatch = true;
         }
         check(mismatch, "a frame shorter than its size is refused");
+    }
+
+    /** Pan limits, a framing carried to another frame size, and the decoded area's size. */
+    private static void framingGeometry() throws IOException {
+        // Same aspect (320x240 in 64x48), fit: no pan is possible; the image stays put.
+        float[] at = CameraImageSource.place(320, 240, 64, 48, CameraImageSource.Framing.of(1f, 1f, -1f));
+        check(Math.abs(at[1]) < 1e-3f && Math.abs(at[2]) < 1e-3f,
+                "an image that fills the frame cannot be dragged out of it");
+        // Zoomed in 2x: pan stops where the image's edge meets the frame's (half a frame).
+        at = CameraImageSource.place(320, 240, 64, 48, CameraImageSource.Framing.of(2f, 1f, 0f));
+        check(Math.abs(at[0] - 0.4f) < 1e-4f && Math.abs(at[1] - 0f) < 1e-3f,
+                "a zoomed-in image pans until its edge meets the frame's, no further");
+        // Zoomed out 0.5x: the image stays inside the frame (touches its edge at most).
+        at = CameraImageSource.place(320, 240, 64, 48, CameraImageSource.Framing.of(0.5f, -1f, 1f));
+        check(Math.abs(at[1] - 0f) < 1e-3f && Math.abs(at[2] - 24f) < 1e-3f,
+                "a zoomed-out image stays inside the frame");
+        check(CameraImageSource.visible(320, 240, 64, 48, at[0], at[1], at[2]) != null,
+                "no framing leaves the frame black");
+
+        // Framed in a 4:3 preview (64x48), rendered in a 16:9 picture (64x36): the same
+        // image point stays at the centre and the whole previewed view is inside the frame.
+        CameraImageSource.Framing chosen = CameraImageSource.Framing.of(2f, 0.25f, 0f).withReference(64, 48);
+        float[] ref = CameraImageSource.place(320, 240, 64, 48, chosen);
+        float[] out = CameraImageSource.place(320, 240, 64, 36, chosen);
+        float refCx = (32f - ref[1]) / ref[0];
+        float outCx = (32f - out[1]) / out[0];
+        float refCy = (24f - ref[2]) / ref[0];
+        float outCy = (18f - out[2]) / out[0];
+        check(Math.abs(refCx - outCx) < 1e-2f && Math.abs(refCy - outCy) < 1e-2f,
+                "another frame size keeps the image point the user centred");
+        check(Math.abs(out[0] - ref[0] * 0.75f) < 1e-4f,
+                "another frame size keeps all of the previewed view in the frame");
+        float[] same = CameraImageSource.place(320, 240, 64, 48, chosen);
+        check(java.util.Arrays.equals(ref, same), "the preview's own size renders as previewed");
+
+        // Every EXIF orientation maps a shown rectangle to stored pixels and back.
+        boolean roundTrips = true;
+        for (int tag = 1; tag <= 8; tag++) {
+            boolean quarter = CameraImageSource.quarterTurn(tag);
+            int sw = quarter ? 240 : 320, sh = quarter ? 320 : 240;
+            float[] shown = {10f, 20f, 50f, 70f};
+            int[] stored = CameraImageSource.storedRect(tag, 320, 240, shown);
+            float[] back = CameraImageSource.shownRect(tag, 320, 240, stored);
+            roundTrips &= stored[0] >= 0 && stored[2] <= 320 && stored[1] >= 0 && stored[3] <= 240
+                    && Math.abs(back[0] - 10f) < 1e-3f && Math.abs(back[1] - 20f) < 1e-3f
+                    && Math.abs(back[2] - 50f) < 1e-3f && Math.abs(back[3] - 70f) < 1e-3f
+                    && back[2] <= sw && back[3] <= sh;
+        }
+        check(roundTrips, "each EXIF orientation maps the shown area to its stored pixels");
+
+        // Memory: the decoded area of an 8000x6000 photo in a 2592x1944 frame. Before, a 250%
+        // zoom decoded the whole photo at sample 1 (48 MP, 192 MB ARGB) where the fitted
+        // photo took sample 2 (12 MP, 48 MB); now only the visible part is decoded.
+        long fitPixels = decodedPixels(8000, 6000, 2592, 1944, 1f);
+        long zoomPixels = decodedPixels(8000, 6000, 2592, 1944, 2.5f);
+        long maxZoomPixels = decodedPixels(8000, 6000, 2592, 1944, 3f);
+        System.out.println("framing memory (8000x6000 photo, 2592x1944 frame): fit "
+                + fitPixels * 4 / 1000000 + " MB, 250% " + zoomPixels * 4 / 1000000
+                + " MB, 300% " + maxZoomPixels * 4 / 1000000 + " MB ARGB (was 192 MB at 250%)");
+        check(fitPixels == 4000L * 3000L, "a fitted photo decodes at the coarsest sample that fills the frame");
+        check(zoomPixels == 3200L * 2400L, "a 250% zoom decodes only the visible 3200x2400 of the photo");
+        check(zoomPixels < fitPixels && maxZoomPixels < fitPixels,
+                "zooming in costs no more memory than the fitted photo");
+
+        // The production path decodes that region (a smaller photo, as the test heap is small).
+        android.graphics.BitmapFactory.boundsWidth = 1600;
+        android.graphics.BitmapFactory.boundsHeight = 1200;
+        try {
+            CameraImageSource.toNv12(new byte[] {1, 2, 3}, 320, 240,
+                    CameraImageSource.Framing.of(2.5f, 0f, 0f));
+            android.graphics.Rect r = android.graphics.BitmapRegionDecoder.lastRect;
+            check(r.left == 480 && r.top == 360 && r.right == 1120 && r.bottom == 840
+                    && android.graphics.BitmapRegionDecoder.lastSample == 2
+                    && android.graphics.BitmapFactory.lastPixels == 320L * 240L,
+                    "toNv12 decodes only the visible region at its sample");
+            android.graphics.BitmapRegionDecoder.unsupported = true;
+            CameraImageSource.toNv12(new byte[] {1, 2, 3}, 320, 240,
+                    CameraImageSource.Framing.of(2.5f, 0f, 0f));
+            check(android.graphics.BitmapFactory.lastPixels == 800L * 600L,
+                    "without a region decoder (BMP, GIF) the whole image is decoded and cropped");
+        } finally {
+            android.graphics.BitmapRegionDecoder.unsupported = false;
+            android.graphics.BitmapFactory.boundsWidth = 320;
+            android.graphics.BitmapFactory.boundsHeight = 240;
+        }
+    }
+
+    /** The pixels toNv12 decodes for a {@code pw} x {@code ph} photo at {@code zoom}. */
+    private static long decodedPixels(int pw, int ph, int fw, int fh, float zoom) {
+        float[] at = CameraImageSource.place(pw, ph, fw, fh, CameraImageSource.Framing.of(zoom, 0f, 0f));
+        float[] shown = CameraImageSource.visible(pw, ph, fw, fh, at[0], at[1], at[2]);
+        int[] stored = CameraImageSource.storedRect(1, pw, ph, shown);
+        int sample = CameraImageSource.sampleFor(at[0]);
+        return (long) ((stored[2] - stored[0]) / sample) * ((stored[3] - stored[1]) / sample);
     }
 }

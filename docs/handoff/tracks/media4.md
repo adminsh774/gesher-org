@@ -157,7 +157,8 @@ legacy use; they do not implement that module.
   buffer lifecycles with independent negative and release tests before
   claiming protected playback or hardware integration.
 - Input audio effects (AEC/AGC/noise suppression), output effects/offload,
-  MediaProfiles/CamcorderProfile and a real MediaStore provider.
+  time-lapse/high-speed CamcorderProfile qualities and a real MediaStore
+  provider.
 
 Camera2 reprocessing, offline sessions, extensions, torch and the remaining
 camera-service contracts belong to the coordinator's [services3](services3.md) track.

@@ -10,7 +10,8 @@
 //  - Host -> guest. `host_entry(fn)` gives a System V x86-64 stub that enters
 //    the guest: the System V argument registers and stack become AAPCS64
 //    ones, the guest runs on its own stack until it returns to a marker
-//    address, and X0/X1/V0 become RAX/RDX/XMM0. Host code may also call a
+//    address, and X0/X1/V0/V1 become RAX/RDX/XMM0/XMM1 (V registers whole:
+//    a binary128 long double or a vector is 128 bits). Host code may also call a
 //    guest function pointer directly (pthread start routines, qsort
 //    comparators, NativeActivity callbacks...): that faults with DEP on the
 //    non-executable guest page, and the translator's vectored exception

@@ -91,6 +91,7 @@ SCRIPT_GROUPS = {
     'tools/test_bluetooth_sdp_contracts.py': {'java'},
     'tools/test_bluetooth_socket_contracts.py': {'java'},
     'tools/test_bluetooth_watch_contracts.py': {'java'},
+    'tools/test_camcorder_profile.py': {'media'},
     'tools/test_camera2_capture_dispatch.py': {'java'},
     'tools/test_camera_callback_admission.py': {'java'},
     'tools/test_camera_capture_allocations.py': {'media'},
