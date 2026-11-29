@@ -152,7 +152,16 @@ target_compile_options(media_annexb_contracts PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(media_annexb_contracts PRIVATE pthread)
 set_target_properties(media_annexb_contracts PROPERTIES CXX_STANDARD 23)
 
+add_executable(media_camcorder_profile_test
+  "${CMAKE_SOURCE_DIR}/tests/media/camcorder_profile_test.cc"
+  ${_media}/camcorder_profile.cc)
+target_include_directories(media_camcorder_profile_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(media_camcorder_profile_test PRIVATE -Wall -Wextra -Werror)
+set_target_properties(media_camcorder_profile_test PROPERTIES CXX_STANDARD 23)
+
 add_library(gesher_media_player OBJECT
+  ${_media}/camcorder_profile.cc
+  ${_media}/jni/camcorder_profile_jni.cc
   ${_media}/jni/java_data_source.cc
   ${_media}/jni/media_codec_jni.cc
   ${_media}/jni/persistent_input_surface.cc

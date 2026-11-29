@@ -148,6 +148,29 @@ public final class CameraService extends ICameraService.Default {
                 "no camera device with id " + cameraId);
     }
 
+    /**
+     * Flat {@code [width0, height0, ...]} output sizes of {@code cameraId} for
+     * {@code android.media.CamcorderProfile} (compat/media/jni/camcorder_profile_jni.cc),
+     * or {@code null} when no camera has that id. The image picker ({@link
+     * CameraImageSource#DEVICE_ID}) offers a selected still image in place of a capture,
+     * not video recording, so it has no camcorder profiles.
+     */
+    public static int[] camcorderProfileSizes(int cameraId) {
+        if (cameraId < 0) return null;
+        List<WindowsCamera.Device> devices = get().devices();
+        if (cameraId >= devices.size()) return null;
+        WindowsCamera.Device device = devices.get(cameraId);
+        if (CameraImageSource.DEVICE_ID.equals(device.id)) return null;
+        List<Size> sizes = device.sizes;
+        int[] out = new int[sizes.size() * 2];
+        for (int i = 0; i < sizes.size(); i++) {
+            Size s = sizes.get(i);
+            out[i * 2] = s.getWidth();
+            out[i * 2 + 1] = s.getHeight();
+        }
+        return out;
+    }
+
     // --- the device list -------------------------------------------------------------------
 
     @Override

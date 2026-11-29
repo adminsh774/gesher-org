@@ -166,6 +166,7 @@ function CameraEmptyCheck([string] $Mode, [string] $Out, [int] $Code) {
   DevCheck "devices: camera ($Mode): CameraManager over Media Foundation; no camera here ($mf): an empty id list, openCamera throws, legacy Camera none, no ACTION_IMAGE_CAPTURE activity" $Out @(
     ,@("${cm}0 cameras", "${cm}legacy android.hardware.Camera.getNumberOfCameras() 0",
       "${cm}legacy Camera.open() answers null", "${cm}ACTION_IMAGE_CAPTURE resolves to null",
+      "${cm}camcorderProfile empty hasHigh=false, getAll=null",
       "${cm}no cameras; openCamera(`"0`") throws IllegalArgumentException", "${cm}done")) $Code $Mode
 }
 # GESHER_CAMERA_TEST's camera, below the camera service: Camera2 end to end.
@@ -173,6 +174,7 @@ function CameraTestCheck([string] $Mode, [string] $Out, [int] $Code) {
   $before = $script:failed
   DevCheck "devices: camera ($Mode): GESHER_CAMERA_TEST's camera through Camera2: characteristics, openCamera, a session, repeating preview into a YUV ImageReader, a JPEG still capture, close" $Out @(
     ,@("${cm}1 cameras: 0",
+      "${cm}camcorderProfile 0 hasHigh=true, hasLow=true, hasVga=true, has1080p=false, hasMissing=false, high=640x480, low=320x240, get1080p=RuntimeException, getAll=640x480 codec=2, getAll1080p=null",
       "${cm}0 facing 1, level 4, YUV_420_888 [640x480, 320x240], JPEG [640x480, 320x240]",
       "${cm}openCamera opened 0", "${cm}createCaptureSession configured",
       "${cm}repeating preview: first frame preview 640x480 format 35, 3 planes, Y(10,100)=110, timestamp>0 true",

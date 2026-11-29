@@ -1074,7 +1074,8 @@ e2e: `PASS  e2e: org.billthefarmer.siggen 1.37 (Signal Generator) installs, draw
 - MediaStore is a placeholder: no media provider (queries of its content
   URIs find no provider).
 - Only PCM AudioTrack (no compressed/offload), no audio effects
-  (`libaudioeffect_jni` stand-ins), no MediaProfiles (CamcorderProfile).
+  (`libaudioeffect_jni` stand-ins). CamcorderProfile reports the cameras' real
+  sizes as MP4/H.264 profiles (docs/media-api-inventory.md).
 - Audio input is stage 3.
 
 ### Exactly what is next

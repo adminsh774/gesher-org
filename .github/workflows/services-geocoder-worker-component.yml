@@ -44,9 +44,9 @@ jobs:
             # The reviewed shared track includes sensor flush, current camera grant
             # admission, explicit fixture permissions, the camera callback-admission
             # gate, the stationary accelerometer and the camera autofocus contract
-            # checks. Its geocoder implementation and the other nine source pins are
-            # unchanged.
-            'tests/windows/tracks/58-devices.ps1' = '7efd80e6d775a98775d311f433398275c15b5e98'
+            # checks, and the CamcorderProfile camera-profile checks (#647). Its
+            # geocoder implementation and the other nine source pins are unchanged.
+            'tests/windows/tracks/58-devices.ps1' = '1de664b04f2346043001e02920dfbb8e354764b4'
           }
           foreach ($path in $expected.Keys) {
             $actual = git hash-object $path
