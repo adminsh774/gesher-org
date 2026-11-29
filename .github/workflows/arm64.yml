@@ -249,7 +249,7 @@ jobs:
           "$cc" -O2 -Wall -Wextra -Werror \
             -o dist-arm64/arm64-fork-adversarial tests/native/arm64_fork_adversarial.c
           "$cc" -shared -fPIC -O2 -Wall -Wextra -Werror -Wl,-soname,libarm64forkctor.so \
-            -o dist-arm64/libarm64forkctor.so tests/native/arm64_fork_ctor_lib.c
+            -o dist-arm64/libarm64forkctor.so tests/native/arm64_fork_ctor_lib.c -ldl
           # The same checks inside dalvikvm (gesher.Arm64Fork).
           "$cc" -shared -fPIC -DARM64_FORK_JNI -O2 -fstack-protector-strong -Wall -Wextra -Werror \
             -Wl,-soname,libarm64fork.so -o dist-arm64/libarm64fork.so tests/native/arm64_fork_exec.c

@@ -73,8 +73,17 @@ resume it, and nothing has asked for it.
   released and the round starts again (yields, then 1 ms sleeps; after 10 s
   the fork fails with `EAGAIN`), so no lock order between the fork and other
   threads can deadlock. Registered, outermost first:
-  1. the ELF loader's recursive lock and data lock, ELF TLS, the `%fs`
-     rewriter's locks;
+  1. the ELF loader's tables and data lock, ELF TLS, the `%fs`
+     rewriter's locks. The loader's tables, not a whole `dlopen`/`dlclose`:
+     the holder of the loader's recursive lock gives up the fork set's part
+     of it while it runs application code (constructors, finalizers), when
+     the tables are complete, and takes it again for any re-entry. A
+     constructor that waits for a thread that forks (Appdome's loader in
+     `clalit.android`, #683) then does not hold the fork off; bionic's fork
+     does not wait for `dlopen` either. In the child the recursive lock is
+     made anew, held only by the child's thread at its own depth: the parent
+     thread running the constructor is not the child's, and the library it
+     was initializing stays as far as that constructor got (as on Linux);
   2. the descriptor table, the descriptor-operation guard, the socket table;
   3. the process tables: children, popen streams, the children's mailboxes,
      the shim's signal queue and state, gesher-base's signal state, the

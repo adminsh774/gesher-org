@@ -8,6 +8,7 @@
 //                     handler (the child's mailbox exists before fork returns)
 //   ctor LIB          a library constructor forks; parent and child use the
 //                     loader afterwards
+//   ctorthread LIB    a library constructor waits for a thread that forks
 //   multi N, chain N, handler N, dupstdio K, exit130, cleartid, dns, timerfd
 #include <android/dlext.h>
 #include <dlfcn.h>
@@ -497,6 +498,26 @@ int main(int argc, char** argv) {
     int ok = *pid > 0 && st >= 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0 && m != NULL;
     printf("ctor: fork in a constructor pid=%d child status=0x%x, loader usable after: %s\n", *pid, st,
            ok ? "ok" : "FAILED");
+    return ok ? 0 : 1;
+  }
+  if (!strcmp(mode, "ctorthread")) {
+    // A constructor waits for a thread that forks (#683: Appdome's loader).
+    // The fork must not wait for the loader's lock its parent holds.
+    const char* lib = argc > 2 ? argv[2] : "libarm64forkctor.so";
+    setenv("ARM64_FORK_CTOR_THREAD", "1", 1);
+    void* h = dlopen(lib, RTLD_NOW);
+    unsetenv("ARM64_FORK_CTOR_THREAD");
+    if (!h) { printf("ctorthread: dlopen failed %s
+", dlerror()); return 1; }
+    int* pid = (int*)dlsym(h, "g_ctor_pid");
+    if (pid == NULL) { printf("ctorthread: no g_ctor_pid
+"); return 1; }
+    int st = *pid > 0 ? reap_timeout(*pid, 10000) : -1;
+    void* m = dlopen("libm.so", RTLD_NOW);
+    int ok = *pid > 0 && st >= 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0 && m != NULL;
+    printf("ctorthread: fork from a thread a constructor waits for pid=%d child status=0x%x, "
+           "loader usable after: %s
+", *pid, st, ok ? "ok" : "FAILED");
     return ok ? 0 : 1;
   }
   if (!strcmp(mode, "cbfork")) return cbfork(argc > 2 ? argv[2] : "libarm64forkctor.so");
