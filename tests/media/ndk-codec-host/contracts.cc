@@ -82,6 +82,12 @@ void AMediaFormat_setBuffer(AMediaFormat* f, const char* k, const void* v,
   const auto* p = static_cast<const uint8_t*>(v);
   f->data[k] = std::vector<uint8_t>(p, p + n);
 }
+// NdkMediaCodec returns an owned, empty format when none is available.
+bool OwnedEmpty(AMediaFormat* f) {
+  const bool empty = f != nullptr && f->data.empty();
+  AMediaFormat_delete(f);
+  return empty;
+}
 template <class T>
 bool GetValue(AMediaFormat* f, const char* key, T* out) {
   if (!f) return false;
@@ -146,8 +152,25 @@ const std::vector<VideoCodecInfo>& VideoDecoder::Available() {
       {"video/avc", "fixture", false, 4096, 4096}};
   return v;
 }
+// Off by default; the callback-serialization contract decodes one fixture
+// frame per access unit so rendered frames reach the native callback.
+std::atomic<bool> video_decode_fixture{false};
+struct FixtureVideoDecoder final : VideoDecoder {
+  std::string Name() const override { return "fixture"; }
+  bool Decode(const Sample& in, std::vector<VideoFrame>* out) override {
+    if (in.data.empty()) return true;
+    VideoFrame frame;
+    frame.Allocate(16, 8);
+    frame.time_us = in.time_us;
+    out->push_back(std::move(frame));
+    return true;
+  }
+  void Flush() override {}
+  void Drain(std::vector<VideoFrame>*) override {}
+};
 std::unique_ptr<VideoDecoder> VideoDecoder::Create(const Format&,
                                                    std::string*) {
+  if (video_decode_fixture) return std::make_unique<FixtureVideoDecoder>();
   return nullptr;
 }
 const std::vector<EncoderInfo>& AvailableEncoders() {
@@ -210,6 +233,11 @@ void EnterLoadedCode() {
   ++tls_entries;
 }
 }  // namespace gesher::bionic
+// Host callbacks only: no translated ARM64 guest code exists in this process.
+namespace gesher::arm64 {
+bool IsGuestCode(const void*) { return false; }
+void* HostEntry(const void*) { return nullptr; }
+}  // namespace gesher::arm64
 template <class R, class... Args>
 R Invoke(const char* name, Args... args) {
   using Fn = R(GESHER_CODEC_GUEST_ABI*)(Args...);
@@ -252,8 +280,8 @@ void Synchronous() {
   size_t cap = 99;
   Check(Invoke<uint8_t*>("AMediaCodec_getInputBuffer", c, size_t{0}, &cap) ==
                 nullptr &&
-            cap == 0,
-        "undequeued input is not owned by the caller");
+            cap == 99,
+        "undequeued input is not owned by the caller and keeps the caller's size");
   const int64_t index =
       Invoke<int64_t>("AMediaCodec_dequeueInputBuffer", c, int64_t{1000000});
   Check(index >= 0, "sync input dequeue");
@@ -297,9 +325,8 @@ void Synchronous() {
     Check(snapshot && GetValue(snapshot, "sample-rate", &rate) && rate == 48000,
           "buffer format reflects the published output");
     AMediaFormat_delete(snapshot);
-    Check(Invoke<AMediaFormat*>("AMediaCodec_getBufferFormat", c, huge) ==
-              nullptr,
-          "invalid buffer format index is rejected");
+    Check(OwnedEmpty(Invoke<AMediaFormat*>("AMediaCodec_getBufferFormat", c, huge)),
+          "invalid buffer format index has no format");
     auto* bytes = Invoke<uint8_t*>("AMediaCodec_getOutputBuffer", c,
                                    static_cast<size_t>(slot), &cap);
     Check(cap == static_cast<size_t>(info.size), "output range excludes unused backing storage");
@@ -313,8 +340,8 @@ void Synchronous() {
     Check(Invoke<media_status_t>("AMediaCodec_releaseOutputBuffer", c,
                                  static_cast<size_t>(slot), false) == 0,
           "owned output releases");
-    Check(Invoke<AMediaFormat*>("AMediaCodec_getBufferFormat", c,
-                                static_cast<size_t>(slot)) == nullptr,
+    Check(OwnedEmpty(Invoke<AMediaFormat*>("AMediaCodec_getBufferFormat", c,
+                                           static_cast<size_t>(slot))),
           "released output no longer exposes a format");
   }
   Check(eos && data, "sync decode emits payload and EOS");
@@ -520,20 +547,21 @@ void PersistentSurface() {
             AMEDIA_ERROR_INVALID_OPERATION,
         "configured surface encoder cannot signal successful EOS before start");
   Format parameters;
+  AMediaFormat_setInt32(parameters.get(), "request-sync", 0);
   Check(Invoke<media_status_t>(
             "AMediaCodec_setParameters", first,
-            static_cast<const AMediaFormat*>(parameters.get())) ==
-            AMEDIA_ERROR_INVALID_OPERATION,
-        "parameters reject nonexecuting codec state");
+            static_cast<const AMediaFormat*>(parameters.get())) == AMEDIA_OK,
+        "a configured encoder holds live controls until it starts");
+  // NdkMediaCodec reports MediaCodec's INVALID_OPERATION state errors as UNKNOWN.
   Check(Invoke<media_status_t>("AMediaCodec_setOutputSurface", first, window) ==
-            AMEDIA_ERROR_INVALID_OPERATION,
+            AMEDIA_ERROR_UNKNOWN,
         "encoder cannot pretend to retarget a decoder output surface");
   Check(Invoke<media_status_t>("AMediaCodec_setOutputSurface", first,
                                static_cast<ANativeWindow*>(nullptr)) ==
             AMEDIA_ERROR_INVALID_PARAMETER,
         "NDK output surface setter rejects null destination");
   Check(Invoke<media_status_t>("AMediaCodec_setInputSurface", second, window) ==
-            AMEDIA_ERROR_INVALID_OPERATION,
+            AMEDIA_ERROR_UNKNOWN,
         "second encoder cannot replace the live consumer");
   auto* queue = QueueSurface::From(window);
   auto stale_listener = queue->SnapshotListener();
@@ -586,6 +614,281 @@ void CallbackQueue() {
   Check(calls == 1, "closed queue never admits another callback");
 }
 
+// NDK-visible results that Android's NdkMediaCodec defines independently of
+// the codec backend: key data objects, owned formats, live controls and new
+// input producers per request.
+void GESHER_CODEC_GUEST_ABI FrameRenderedCallback(AMediaCodec*, void*, int64_t, int64_t) {}
+void AdapterContracts() {
+  const std::pair<const char*, const char*> keys[] = {
+      {"AMEDIACODEC_KEY_HDR10_PLUS_INFO", "hdr10-plus-info"},
+      {"AMEDIACODEC_KEY_LOW_LATENCY", "low-latency"},
+      {"AMEDIACODEC_KEY_OFFSET_TIME", "time-offset-us"},
+      {"AMEDIACODEC_KEY_REQUEST_SYNC_FRAME", "request-sync"},
+      {"AMEDIACODEC_KEY_SUSPEND", "drop-input-frames"},
+      {"AMEDIACODEC_KEY_SUSPEND_TIME", "drop-start-time-us"},
+      {"AMEDIACODEC_KEY_VIDEO_BITRATE", "video-bitrate"},
+  };
+  for (const auto& [name, value] : keys) {
+    const auto* object =
+        static_cast<const char* const*>(gesher::bionic::LookupBionicSymbol(name));
+    Check(object != nullptr && *object != nullptr && std::strcmp(*object, value) == 0,
+          "parameter key is exported as its pointer object");
+  }
+
+  auto* idle = Invoke<AMediaCodec*>("AMediaCodec_createEncoderByType",
+                                    static_cast<const char*>("video/avc"));
+  Check(Invoke<media_status_t>("AMediaCodec_start", idle) == AMEDIA_ERROR_UNKNOWN,
+        "start before configure reports the NdkMediaCodec state error");
+  Check(Invoke<int64_t>("AMediaCodec_dequeueInputBuffer", idle, int64_t{0}) ==
+            AMEDIA_ERROR_UNKNOWN,
+        "dequeue before start reports the NdkMediaCodec state error");
+  Check(OwnedEmpty(Invoke<AMediaFormat*>("AMediaCodec_getInputFormat", idle)) &&
+            OwnedEmpty(Invoke<AMediaFormat*>("AMediaCodec_getOutputFormat", idle)),
+        "idle formats are owned and empty");
+  ANativeWindow* early = nullptr;
+  Check(Invoke<media_status_t>("AMediaCodec_createInputSurface", idle, &early) ==
+                AMEDIA_ERROR_UNKNOWN &&
+            early == nullptr,
+        "input surface before configure reports the state error");
+  Format sync;
+  AMediaFormat_setInt32(sync.get(), "request-sync", 0);
+  const auto* sync_format = static_cast<const AMediaFormat*>(sync.get());
+  Check(Invoke<media_status_t>("AMediaCodec_setParameters", idle, sync_format) ==
+            AMEDIA_ERROR_UNKNOWN,
+        "idle encoder refuses live controls with NdkMediaCodec's state error");
+  Format advisory;
+  AMediaFormat_setInt32(advisory.get(), "low-latency", 1);
+  AMediaFormat_setInt32(advisory.get(), "vendor.gesher.unknown", 7);
+  const auto* advisory_format = static_cast<const AMediaFormat*>(advisory.get());
+  Check(Invoke<media_status_t>("AMediaCodec_setParameters", idle, advisory_format) == 0,
+        "keys a codec cannot apply are ignored, as components do");
+  auto* decoder = RawCodec();
+  Check(Invoke<media_status_t>("AMediaCodec_setParameters", decoder, sync_format) == 0 &&
+            Invoke<media_status_t>("AMediaCodec_setParameters", decoder, advisory_format) == 0,
+        "video encoder controls sent to a decoder are ignored");
+  Invoke<media_status_t>("AMediaCodec_delete", decoder);
+  Check(Invoke<media_status_t>("AMediaCodec_setParameters",
+                               static_cast<AMediaCodec*>(nullptr), sync_format) ==
+            AMEDIA_ERROR_INVALID_PARAMETER,
+        "parameters reject a missing codec");
+  Invoke<media_status_t>("AMediaCodec_delete", idle);
+
+  auto* encoder = VideoCodec();
+  ANativeWindow* first = nullptr;
+  ANativeWindow* second = nullptr;
+  Check(Invoke<media_status_t>("AMediaCodec_createInputSurface", encoder, &first) == 0 &&
+            Invoke<media_status_t>("AMediaCodec_createInputSurface", encoder, &second) == 0 &&
+            first != nullptr && second != nullptr && first != second,
+        "each input surface request creates a new producer");
+  ANativeWindow_release(first);
+  Check(Invoke<media_status_t>("AMediaCodec_start", encoder) == 0, "surface encoder start");
+  Check(Invoke<media_status_t>("AMediaCodec_setParameters", encoder, sync_format) == 0,
+        "running encoder accepts a sync request");
+  Format bitrate;
+  AMediaFormat_setInt32(bitrate.get(), "video-bitrate", -1);
+  Check(Invoke<media_status_t>("AMediaCodec_setParameters", encoder,
+                               static_cast<const AMediaFormat*>(bitrate.get())) ==
+            AMEDIA_ERROR_INVALID_PARAMETER,
+        "invalid bitrate target is rejected");
+  Format unknown;
+  AMediaFormat_setInt32(unknown.get(), "drop-input-frames", 1);
+  Check(Invoke<media_status_t>("AMediaCodec_setParameters", encoder,
+                               static_cast<const AMediaFormat*>(unknown.get())) ==
+            AMEDIA_ERROR_UNSUPPORTED,
+        "suspending encoder input is not reported as applied");
+  Check(Invoke<media_status_t>("AMediaCodec_setParameters", encoder, advisory_format) == 0,
+        "a running encoder ignores keys it cannot apply");
+  Check(Invoke<media_status_t>("AMediaCodec_signalEndOfInputStream", encoder) == 0 &&
+            Invoke<media_status_t>("AMediaCodec_signalEndOfInputStream", encoder) ==
+                AMEDIA_ERROR_INVALID_OPERATION,
+        "a repeated end of stream is rejected");
+  Check(Invoke<media_status_t>("AMediaCodec_setOnFrameRenderedCallback", encoder,
+                               abi::OnFrameRendered{FrameRenderedCallback},
+                               static_cast<void*>(nullptr)) == 0 &&
+            Invoke<media_status_t>("AMediaCodec_setOnFrameRenderedCallback", encoder,
+                                   abi::OnFrameRendered{nullptr},
+                                   static_cast<void*>(nullptr)) == 0,
+        "frame-rendered callback registers and unregisters");
+  Check(Invoke<media_status_t>("AMediaCodec_stop", encoder) == 0, "surface encoder stop");
+  Check(OwnedEmpty(Invoke<AMediaFormat*>("AMediaCodec_getOutputFormat", encoder)),
+        "stopped output format is owned and empty");
+  Invoke<media_status_t>("AMediaCodec_delete", encoder);
+  ANativeWindow_release(second);
+  Check(QueueSurface::live == 0, "replaced and retired input producers are released");
+}
+
+// NdkMediaCodec runs asynchronous and rendered-frame callbacks on one
+// CodecHandler looper: they share a thread and never overlap.
+struct SerializedState {
+  Signal done;
+  std::mutex mu;
+  std::thread::id thread;
+  std::atomic<int> inside{0}, overlaps{0}, other_thread{0}, rendered{0}, outputs{0};
+  std::atomic<int> next{0};
+  std::atomic<bool> eos{false};
+  void Enter() {
+    {
+      std::lock_guard lock(mu);
+      if (thread == std::thread::id()) thread = std::this_thread::get_id();
+      if (thread != std::this_thread::get_id()) ++other_thread;
+    }
+    if (inside.fetch_add(1) != 0) ++overlaps;
+    std::this_thread::sleep_for(2ms);  // widen any overlap window
+  }
+  void Leave() { --inside; }
+};
+SerializedState* serialized = nullptr;
+void GESHER_CODEC_GUEST_ABI SerialInput(AMediaCodec* c, void* opaque, int32_t index) {
+  auto* s = static_cast<SerializedState*>(opaque);
+  s->Enter();
+  size_t size = 0;
+  auto* data = Invoke<uint8_t*>("AMediaCodec_getInputBuffer", c, static_cast<size_t>(index), &size);
+  const int n = s->next++;
+  if (data != nullptr && size >= 4 && n <= 3) {
+    std::memcpy(data, "\0\0\0\1", 4);
+    Invoke<media_status_t>("AMediaCodec_queueInputBuffer", c, static_cast<size_t>(index),
+                           int64_t{0}, n < 3 ? size_t{4} : size_t{0}, uint64_t(1000 * n),
+                           n < 3 ? uint32_t{0} : uint32_t{4});
+  }
+  s->Leave();
+}
+void GESHER_CODEC_GUEST_ABI SerialOutput(AMediaCodec* c, void* opaque, int32_t index,
+                                         abi::BufferInfo* info) {
+  auto* s = static_cast<SerializedState*>(opaque);
+  s->Enter();
+  ++s->outputs;
+  const bool eos = info != nullptr && (info->flags & 4) != 0;
+  Invoke<media_status_t>("AMediaCodec_releaseOutputBuffer", c, static_cast<size_t>(index),
+                         info != nullptr && info->size > 0);
+  s->Leave();
+  if (eos) {
+    s->eos = true;
+    s->done.Set();
+  }
+}
+void GESHER_CODEC_GUEST_ABI SerialFormat(AMediaCodec*, void* opaque, AMediaFormat* format) {
+  auto* s = static_cast<SerializedState*>(opaque);
+  s->Enter();
+  AMediaFormat_delete(format);
+  s->Leave();
+}
+void GESHER_CODEC_GUEST_ABI SerialError(AMediaCodec*, void* opaque, media_status_t, int32_t,
+                                        const char*) {
+  Check(false, "serialized decode reports no error");
+  static_cast<SerializedState*>(opaque)->done.Set();
+}
+void GESHER_CODEC_GUEST_ABI SerialRendered(AMediaCodec*, void* opaque, int64_t, int64_t) {
+  auto* s = static_cast<SerializedState*>(opaque);
+  s->Enter();
+  ++s->rendered;
+  s->Leave();
+}
+void SerializedCallbacks() {
+  video_decode_fixture = true;
+  SerializedState state;
+  serialized = &state;
+  auto* c = Invoke<AMediaCodec*>("AMediaCodec_createDecoderByType",
+                                 static_cast<const char*>("video/avc"));
+  android::sp<QueueSurface> window(new QueueSurface(16, 8));
+  Format f;
+  AMediaFormat_setString(f.get(), "mime", "video/avc");
+  AMediaFormat_setInt32(f.get(), "width", 16);
+  AMediaFormat_setInt32(f.get(), "height", 8);
+  Check(Invoke<media_status_t>("AMediaCodec_configure", c,
+                               static_cast<const AMediaFormat*>(f.get()),
+                               static_cast<ANativeWindow*>(window.get()),
+                               static_cast<AMediaCrypto*>(nullptr), uint32_t{0}) == 0,
+        "surface decoder configured");
+  abi::OnAsyncNotifyCallback cb{SerialInput, SerialOutput, SerialFormat, SerialError};
+  Check(Invoke<media_status_t>("AMediaCodec_setAsyncNotifyCallback", c, cb,
+                               static_cast<void*>(&state)) == 0 &&
+            Invoke<media_status_t>("AMediaCodec_setOnFrameRenderedCallback", c,
+                                   abi::OnFrameRendered{SerialRendered},
+                                   static_cast<void*>(&state)) == 0,
+        "async and rendered-frame callbacks registered");
+  Check(Invoke<media_status_t>("AMediaCodec_start", c) == 0, "serialized decoder start");
+  state.done.Wait();
+  // Rendered-frame samples posted before EOS run before the stop drops them.
+  for (int i = 0; i < 100 && state.rendered == 0; ++i) std::this_thread::sleep_for(5ms);
+  // An asynchronous flush pauses callbacks until start(); then they resume.
+  const int before = state.rendered;
+  Check(Invoke<media_status_t>("AMediaCodec_flush", c) == 0, "async flush");
+  state.next = 0;
+  state.eos = false;
+  {
+    std::lock_guard lock(state.done.mu);
+    state.done.done = false;
+  }
+  Check(Invoke<media_status_t>("AMediaCodec_start", c) == 0, "async restart after flush");
+  state.done.Wait();
+  for (int i = 0; i < 100 && state.rendered == before; ++i) std::this_thread::sleep_for(5ms);
+  Check(state.rendered > before, "rendered-frame callbacks resume after async flush and start");
+  Check(Invoke<media_status_t>("AMediaCodec_stop", c) == 0, "serialized decoder stop");
+  Invoke<media_status_t>("AMediaCodec_delete", c);
+  Check(state.rendered > 0 && state.outputs >= 3, "rendered frames and outputs were delivered");
+  Check(state.other_thread == 0, "rendered-frame and async callbacks share one thread");
+  Check(state.overlaps == 0, "rendered-frame and async callbacks never run concurrently");
+  video_decode_fixture = false;
+  serialized = nullptr;
+}
+
+// A synchronous codec keeps running after flush (no start() is needed), so
+// its rendered-frame callbacks continue after a seek.
+std::atomic<int> sync_rendered{0};
+void GESHER_CODEC_GUEST_ABI SyncRendered(AMediaCodec*, void*, int64_t, int64_t) { ++sync_rendered; }
+bool RenderOne(AMediaCodec* c, uint64_t time_us) {
+  const int64_t in = Invoke<int64_t>("AMediaCodec_dequeueInputBuffer", c, int64_t{1000000});
+  if (in < 0) return false;
+  size_t size = 0;
+  auto* data = Invoke<uint8_t*>("AMediaCodec_getInputBuffer", c, static_cast<size_t>(in), &size);
+  if (data == nullptr || size < 4) return false;
+  std::memcpy(data, "\0\0\0\1", 4);
+  if (Invoke<media_status_t>("AMediaCodec_queueInputBuffer", c, static_cast<size_t>(in),
+                             int64_t{0}, size_t{4}, time_us, uint32_t{0}) != 0) return false;
+  for (int attempt = 0; attempt < 20; ++attempt) {
+    abi::BufferInfo info{};
+    const int64_t out =
+        Invoke<int64_t>("AMediaCodec_dequeueOutputBuffer", c, &info, int64_t{100000});
+    if (out >= 0) {
+      return Invoke<media_status_t>("AMediaCodec_releaseOutputBuffer", c,
+                                    static_cast<size_t>(out), true) == 0;
+    }
+  }
+  return false;
+}
+void SyncFlushRendered() {
+  video_decode_fixture = true;
+  auto* c = Invoke<AMediaCodec*>("AMediaCodec_createDecoderByType",
+                                 static_cast<const char*>("video/avc"));
+  android::sp<QueueSurface> window(new QueueSurface(16, 8));
+  Format f;
+  AMediaFormat_setString(f.get(), "mime", "video/avc");
+  AMediaFormat_setInt32(f.get(), "width", 16);
+  AMediaFormat_setInt32(f.get(), "height", 8);
+  Check(Invoke<media_status_t>("AMediaCodec_configure", c,
+                               static_cast<const AMediaFormat*>(f.get()),
+                               static_cast<ANativeWindow*>(window.get()),
+                               static_cast<AMediaCrypto*>(nullptr), uint32_t{0}) == 0 &&
+            Invoke<media_status_t>("AMediaCodec_setOnFrameRenderedCallback", c,
+                                   abi::OnFrameRendered{SyncRendered},
+                                   static_cast<void*>(nullptr)) == 0 &&
+            Invoke<media_status_t>("AMediaCodec_start", c) == 0,
+        "synchronous surface decoder started");
+  auto wait = [](int count) {
+    for (int i = 0; i < 200 && sync_rendered < count; ++i) std::this_thread::sleep_for(5ms);
+  };
+  Check(RenderOne(c, 1000), "synchronous frame rendered");
+  wait(1);
+  Check(sync_rendered == 1, "rendered-frame callback before flush");
+  Check(Invoke<media_status_t>("AMediaCodec_flush", c) == 0, "synchronous flush");
+  Check(RenderOne(c, 2000), "synchronous frame rendered after flush without start");
+  wait(2);
+  Check(sync_rendered == 2, "rendered-frame callbacks continue after a synchronous flush");
+  Invoke<media_status_t>("AMediaCodec_stop", c);
+  Invoke<media_status_t>("AMediaCodec_delete", c);
+  video_decode_fixture = false;
+}
+
 #include "jni_codec_callbacks.inc"
 
 int main() {
@@ -601,6 +904,9 @@ int main() {
   for (int i = 0; i < 32; ++i) Asynchronous(false, false, true);
   Check(tls_entries == 35,
         "one loaded-code entry per native notification worker");
+  AdapterContracts();
+  SerializedCallbacks();
+  SyncFlushRendered();
   std::printf("NDK codec host: %d checks, %d failures\n", checks.load(),
               failures.load());
   return failures == 0 ? 0 : 1;

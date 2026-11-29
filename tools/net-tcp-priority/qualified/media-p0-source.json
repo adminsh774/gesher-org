@@ -1,0 +1,11 @@
+{
+  "baseline": "50628cec039e5f7b87fe4c41f0599037240f8ece",
+  "before_sha256": {
+    "compat/bionic/extra_bionic.cc": "aa49741ffb99f4759fc70eecf9557e7c11352e107be330d9d4891aa32ed0d896"
+  },
+  "after_sha256": {
+    "compat/bionic/extra_bionic.cc": "d040ac61f6b894b6ba305c95e63644c45492415395110e3150a22abdd11d5ebe"
+  },
+  "patch_sha256": "c380bd112e4c21cab68ef44fe9ce35d885e00c384b49b7e172129bbc0dc2441d",
+  "media_runtime_approval": false
+}

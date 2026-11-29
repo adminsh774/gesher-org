@@ -160,6 +160,7 @@ target_compile_options(media_camcorder_profile_test PRIVATE -Wall -Wextra -Werro
 set_target_properties(media_camcorder_profile_test PROPERTIES CXX_STANDARD 23)
 
 add_library(gesher_media_player OBJECT
+  ${_media}/ndk/image_reader.cc
   ${_media}/camcorder_profile.cc
   ${_media}/jni/camcorder_profile_jni.cc
   ${_media}/jni/java_data_source.cc

@@ -27,6 +27,7 @@ jobs:
             tests/media/opensl-contracts
             tests/media/ndk-muxer
             tests/media/ndk-extractor
+            tests/media/ndk-image-reader
             tests/media/ndk-codec
             compat/media/ndk
             compat/media/player
@@ -157,6 +158,11 @@ jobs:
 
       - name: Build NDK codec contracts for ELF and ART in both guest ABIs
         run: bash tests/media/ndk-codec/build.sh out android-ndk-r27c work/build-tools-36.1
+
+      - name: Build the NDK RGBA image reader contracts in both guest ABIs
+        run: |
+          chmod +x work/build-tools-36.1/d8
+          bash tests/media/ndk-image-reader/build.sh out android-ndk-r27c "$PWD/work/build-tools-36.1/d8"
 
       - name: NDK extractor start failure contracts (host)
         run: python3 tools/test_extractor_start_contracts.py --sanitize
