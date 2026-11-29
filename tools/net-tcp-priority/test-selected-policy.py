@@ -905,7 +905,7 @@ def preceding_netlink_sources():
 
 STORAGE_POLICY_QUALIFICATION='tools/net-tcp-priority/qualified/storage-policy-source.json'
 STORAGE_POLICY_PATCH='tools/net-tcp-priority/qualified/storage-policy-source.patch'
-STORAGE_POLICY_QUALIFICATION_SHA256='1274a14dce7607f2ea1a6eea833f4036a48a8fe306b58e799cb04080e613cc41'
+STORAGE_POLICY_QUALIFICATION_SHA256='3706bfa469de014041cbafd66aba30c7e7d53a927015430e3405342ff2c19cbc'
 STORAGE_POLICY_BASELINE='43e210f4eb7505b8e118044e28d4870433bbb23f'
 STORAGE_POLICY_PATHS=[
  'compat/art/dalvikvm_main.cc',
