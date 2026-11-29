@@ -112,7 +112,7 @@ std::wstring Directory(const wchar_t* path) {
 constexpr wchar_t kSplashClass[] = L"GesherSplash";
 // How long the splash waits for the app's window at most, and how often it looks.
 constexpr ULONGLONG kSplashTimeoutMs = 120000;
-constexpr ULONGLONG kSplashPollMs = 200;
+constexpr ULONGLONG kSplashPollMs = 50;
 // A detached launch's gesher-app.ps1 ends once the activity has started: how much
 // longer the splash waits for its window, and, if the user closed the splash after
 // that, how long it looks for the app's windows to close them.

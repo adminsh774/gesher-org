@@ -14,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -22,6 +23,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.locks.ReentrantLock;
 
 /** Stable admitted Android app identities. This is Binder identity, not a Windows sandbox. */
@@ -99,6 +104,55 @@ public final class PackageUids {
         return signing;
     }
 
+    private static void preverifyIdentities(List<ApkPackage> pending,
+            Map<String, ApkPackage> current) {
+        Set<ApkPackage> seen = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        List<ApkPackage> targets = new ArrayList<>(pending.size() * 2);
+        for (ApkPackage pkg : pending) {
+            if (seen.add(pkg)) targets.add(pkg);
+            ApkPackage previous = current.get(pkg.packageName);
+            if (previous != null && seen.add(previous)) targets.add(previous);
+        }
+        if (targets.size() <= 1) return;
+        // Largest APKs first so one big bundle never sits in the tail after smaller ones finish.
+        targets.sort((a, b) -> Long.compare(
+                b.apkPath == null ? 0L : new File(b.apkPath).length(),
+                a.apkPath == null ? 0L : new File(a.apkPath).length()));
+        // 4 outer workers match apksig's internal multi-threaded digest workers without GC thrash.
+        int workers = Math.min(targets.size(),
+                Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors())));
+        ExecutorService pool = Executors.newFixedThreadPool(workers, r -> {
+            Thread t = new Thread(r, "pkg-uid-verify");
+            t.setDaemon(true);
+            return t;
+        });
+        try {
+            List<Future<Void>> futures = new ArrayList<>(targets.size());
+            for (ApkPackage pkg : targets) {
+                futures.add(pool.submit((Callable<Void>) () -> {
+                    pkg.verifiedSigningDetails();
+                    return null;
+                }));
+            }
+            for (Future<Void> future : futures) {
+                try { future.get(); }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                } catch (java.util.concurrent.ExecutionException e) {
+                    // An Error (OutOfMemoryError) stops the boot as the sequential
+                    // check would; other failures are re-checked deterministically
+                    // by the admission loop below.
+                    if (e.getCause() instanceof Error) throw (Error) e.getCause();
+                } catch (Exception ignored) {
+                    // Sequential admission loop below re-checks and throws deterministically.
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     /** Validate the complete candidate before boot, direct launch, or install publication. */
     static Admission prepare(Collection<ApkPackage> incoming, Collection<ApkPackage> installed) {
         List<ApkPackage> pending = new ArrayList<>();
@@ -106,6 +160,7 @@ public final class PackageUids {
         if (pending.isEmpty()) return new Admission(false);
         Map<String, ApkPackage> current = new HashMap<>();
         for (ApkPackage pkg : installed) current.put(pkg.packageName, pkg);
+        preverifyIdentities(pending, current);
         Map<String, SigningDetails> verified = new LinkedHashMap<>();
         for (ApkPackage pkg : pending) {
             name(pkg.packageName);

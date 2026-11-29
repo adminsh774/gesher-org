@@ -31,6 +31,10 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /**
  * Installed packages, as PackageManagerService installs them: the APK is copied into
@@ -270,15 +274,51 @@ final class Installer {
                 }
             }
         }
-        for (Entry e : entries.values()) {
-            try {
-                ApkPackage installedPackage = open(e);
-                ContactsProviderSupport.checkPackageAdmission(installedPackage);
-                result.add(installedPackage);
-            } catch (Exception ex) {
-                SystemServer.log("installed package " + e.packageName + " at " + e.codePath
-                        + " could not be loaded: " + ex);
+        List<Entry> list = new ArrayList<>(entries.values());
+        if (list.size() <= 1) {
+            for (Entry e : list) {
+                try {
+                    ApkPackage installedPackage = open(e);
+                    ContactsProviderSupport.checkPackageAdmission(installedPackage);
+                    result.add(installedPackage);
+                } catch (Exception ex) {
+                    SystemServer.log("installed package " + e.packageName + " at " + e.codePath
+                            + " could not be loaded: " + ex);
+                }
             }
+            return result;
+        }
+        int workers = Math.min(list.size(),
+                Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors())));
+        ExecutorService pool = Executors.newFixedThreadPool(workers, r -> {
+            Thread t = new Thread(r, "pkg-scan");
+            t.setDaemon(true);
+            return t;
+        });
+        List<Future<ApkPackage>> futures = new ArrayList<>(list.size());
+        try {
+            for (Entry e : list) {
+                futures.add(pool.submit((Callable<ApkPackage>) () -> {
+                    ApkPackage installedPackage = open(e);
+                    ContactsProviderSupport.checkPackageAdmission(installedPackage);
+                    return installedPackage;
+                }));
+            }
+            for (int i = 0; i < list.size(); i++) {
+                Entry e = list.get(i);
+                try {
+                    result.add(futures.get(i).get());
+                } catch (java.util.concurrent.ExecutionException ex) {
+                    if (ex.getCause() instanceof Error err) throw err;
+                    SystemServer.log("installed package " + e.packageName + " at " + e.codePath
+                            + " could not be loaded: " + ex.getCause());
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while loading installed packages", ex);
+                }
+            }
+        } finally {
+            pool.shutdownNow();
         }
         return result;
     }

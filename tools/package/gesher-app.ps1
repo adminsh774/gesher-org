@@ -79,7 +79,14 @@ $ErrorActionPreference = 'Stop'
 # AppContainer M1 is a developer probe. Installed app launches use the ordinary runtime.
 Remove-Item Env:GESHER_SANDBOX -ErrorAction SilentlyContinue
 $scriptRoot = if ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { (Get-Location).Path }
-. (Join-Path $scriptRoot 'gesher-ui.ps1')
+$script:GesherUiResolver = $null
+function Get-GesherText([string] $Key, [object[]] $Values = @()) {
+  if ($null -eq $script:GesherUiResolver) {
+    . (Join-Path $scriptRoot 'gesher-ui.ps1')
+    $script:GesherUiResolver = (Get-Command Get-GesherText -CommandType Function).ScriptBlock
+  }
+  return (& $script:GesherUiResolver $Key $Values)
+}
 . (Join-Path $scriptRoot 'gesher-runtime-files.ps1')
 $here = $scriptRoot
 
@@ -214,62 +221,70 @@ function UserPath([string] $p) {
   return ConvertTo-GesherAndroidPath -Path $p -KeepLongPath
 }
 
-foreach ($d in 'system/framework', 'art', 'data', 'i18n/etc/icu', 'tzdata') {
-  New-Item -ItemType Directory -Force (Join-Path $root $d) | Out-Null
-}
 # ICU's data, the framework's resources and the system properties, where Android
 # keeps them; refreshed when a new version of Gesher brings different ones.
+foreach ($d in 'system/framework', 'art', 'data', 'i18n/etc/icu', 'tzdata') {
+  $dirPath = Join-Path $root $d
+  if (-not [IO.Directory]::Exists($dirPath)) { [void][IO.Directory]::CreateDirectory($dirPath) }
+}
 $runtimeSync = New-GesherRuntimeSync -InstallDirectory $here -ProfileDirectory $root -Component app
+$canFastVerify = ($null -ne $runtimeSync.Generation -and -not $runtimeSync.ForceRefresh)
 function Install([string] $from, [string] $to) {
+  if ($canFastVerify) {
+    $srcInfo = [IO.FileInfo]::new($from)
+    $dstInfo = [IO.FileInfo]::new($to)
+    if ($srcInfo.Exists -and $dstInfo.Exists -and $srcInfo.Length -eq $dstInfo.Length -and $srcInfo.LastWriteTimeUtc -eq $dstInfo.LastWriteTimeUtc) {
+      return
+    }
+  }
+  $parentDir = [IO.Path]::GetDirectoryName($to)
+  if ($parentDir -and -not [IO.Directory]::Exists($parentDir)) { [void][IO.Directory]::CreateDirectory($parentDir) }
   Sync-GesherRuntimeFile -Source $from -Destination $to -State $runtimeSync
 }
-$data = Get-Item (Join-Path $here 'icudt*l.dat')
-Install $data.FullName (Join-Path $root "i18n/etc/icu/$($data.Name)")
+$icuFiles = [IO.Directory]::GetFiles($here, 'icudt*l.dat')
+if ($icuFiles.Count -ne 1) { $data = Get-Item (Join-Path $here 'icudt*l.dat'); $icuSrc = $data.FullName; $icuName = $data.Name }
+else { $icuSrc = $icuFiles[0]; $icuName = [IO.Path]::GetFileName($icuSrc) }
+Install $icuSrc (Join-Path $root "i18n/etc/icu/$icuName")
 Install (Join-Path $here 'framework-res.apk') (Join-Path $root 'system/framework/framework-res.apk')
 Install (Join-Path $here 'build.prop') (Join-Path $root 'system/build.prop')
 # The shared libraries apps name in <uses-library> (org.apache.http.legacy), and
 # their declarations, as /system/framework and /system/etc/permissions.
-if (Test-Path (Join-Path $here 'org.apache.http.legacy.jar')) {
-  New-Item -ItemType Directory -Force (Join-Path $root 'system/etc/permissions') | Out-Null
+if ([IO.File]::Exists((Join-Path $here 'org.apache.http.legacy.jar'))) {
   Install (Join-Path $here 'org.apache.http.legacy.jar') (Join-Path $root 'system/framework/org.apache.http.legacy.jar')
   Install (Join-Path $here 'etc/permissions/org.apache.http.legacy.xml') (Join-Path $root 'system/etc/permissions/org.apache.http.legacy.xml')
 }
-if (Test-Path (Join-Path $here 'com.android.location.provider.jar')) {
-  New-Item -ItemType Directory -Force (Join-Path $root 'system/etc/permissions') | Out-Null
+if ([IO.File]::Exists((Join-Path $here 'com.android.location.provider.jar'))) {
   Install (Join-Path $here 'com.android.location.provider.jar') (Join-Path $root 'system/framework/com.android.location.provider.jar')
   Install (Join-Path $here 'etc/permissions/com.android.location.provider.xml') (Join-Path $root 'system/etc/permissions/com.android.location.provider.xml')
 }
 foreach ($library in 'android.test.base', 'android.test.mock', 'android.test.runner') {
-  if (Test-Path (Join-Path $here "$library.jar")) {
-    New-Item -ItemType Directory -Force (Join-Path $root 'system/etc/permissions') | Out-Null
+  if ([IO.File]::Exists((Join-Path $here "$library.jar"))) {
     Install (Join-Path $here "$library.jar") (Join-Path $root "system/framework/$library.jar")
     Install (Join-Path $here "etc/permissions/$library.xml") (Join-Path $root "system/etc/permissions/$library.xml")
   }
 }
-if (Test-Path (Join-Path $here 'etc/permissions/privapp-permissions-microg.xml')) {
-  New-Item -ItemType Directory -Force (Join-Path $root 'system/etc/permissions') | Out-Null
+if ([IO.File]::Exists((Join-Path $here 'etc/permissions/privapp-permissions-microg.xml'))) {
   Install (Join-Path $here 'etc/permissions/privapp-permissions-microg.xml') (Join-Path $root 'system/etc/permissions/privapp-permissions-microg.xml')
 }
 # The system fonts and fonts.xml (docs/fonts.md), as /system/fonts and /system/etc.
-if (Test-Path (Join-Path $here 'fonts/fonts.xml')) {
-  foreach ($d in 'system/fonts', 'system/etc') { New-Item -ItemType Directory -Force (Join-Path $root $d) | Out-Null }
+if ([IO.File]::Exists((Join-Path $here 'fonts/fonts.xml'))) {
   Install (Join-Path $here 'fonts/fonts.xml') (Join-Path $root 'system/etc/fonts.xml')
   # Windows' own fonts as fallback families, used in place (ADR 0044).
-  if (Test-Path (Join-Path $here 'fonts/windows-fonts.xml')) {
+  if ([IO.File]::Exists((Join-Path $here 'fonts/windows-fonts.xml'))) {
     Install (Join-Path $here 'fonts/windows-fonts.xml') (Join-Path $root 'system/etc/windows-fonts.xml')
   }
-  foreach ($f in Get-ChildItem (Join-Path $here 'fonts') -Filter *.ttf) {
-    Install $f.FullName (Join-Path $root "system/fonts/$($f.Name)")
+  foreach ($fontPath in [IO.Directory]::EnumerateFiles((Join-Path $here 'fonts'), '*.ttf')) {
+    Install $fontPath (Join-Path $root ("system/fonts/" + [IO.Path]::GetFileName($fontPath)))
   }
 }
 
 # Gesher's default sounds (docs/media.md), as /system/media/audio.
-if (Test-Path (Join-Path $here 'media/audio')) {
-  foreach ($f in Get-ChildItem -Recurse -File (Join-Path $here 'media/audio')) {
-    $rel = $f.FullName.Substring((Join-Path $here 'media').Length + 1)
-    $to = Join-Path $root "system/media/$rel"
-    New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
-    Install $f.FullName $to
+$audioRoot = Join-Path $here 'media/audio'
+if ([IO.Directory]::Exists($audioRoot)) {
+  $mediaPrefixLen = (Join-Path $here 'media').Length + 1
+  foreach ($audioPath in [IO.Directory]::EnumerateFiles($audioRoot, '*', [IO.SearchOption]::AllDirectories)) {
+    $rel = $audioPath.Substring($mediaPrefixLen)
+    Install $audioPath (Join-Path $root "system/media/$rel")
   }
 }
 Complete-GesherRuntimeSync -State $runtimeSync

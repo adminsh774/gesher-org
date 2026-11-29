@@ -566,8 +566,11 @@ public final class ApkPackage {
     /** Current APK signers after full content verification, never the spoofed identity. */
     public synchronized Signature[] verifiedSignatures() {
         if (!mSigningIdentityChecked) {
-            mSigningIdentityChecked = true;
             VerifiedIdentity identity = verifyIdentity(apkPath);
+            // An interrupted verifier (a cancelled parallel pre-check) proves
+            // nothing about the APK: leave it unchecked for the next caller.
+            if (identity == null && Thread.currentThread().isInterrupted()) return null;
+            mSigningIdentityChecked = true;
             if (identity != null) {
                 mVerifiedSignatures = identity.signatures;
                 mVerifiedLineage = identity.lineage;

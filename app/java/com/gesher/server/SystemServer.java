@@ -328,15 +328,10 @@ public final class SystemServer {
         // 31 (BinderInternal.setMaxThreads).
         startBinderThreads(TAG, 31);
         if (device != null) device.start();
-        if (persistent && GmsSignatureSpoofing.isEnabled()) {
+        if (persistent && GmsSignatureSpoofing.isEnabled() && device != null) {
             ApkPackage gms = created.pm.get(GmsPackageSupport.PACKAGE_GMS);
             if (gms != null && gms.hasVerifiedMicrogSigner()) {
-                // Let microG restore its own enabled services after a device restart.
-                // Its settings decide whether Check-in / Cloud Messaging is enabled.
-                android.content.Intent boot = new android.content.Intent(
-                        android.content.Intent.ACTION_BOOT_COMPLETED).setPackage(gms.packageName);
-                created.am.broadcastIntentWithFeature(null, null, boot, null, null, 0, null,
-                        null, null, null, null, -1, null, false, false, 0);
+                device.scheduleBootCompleted(gms);
             }
         }
 
@@ -481,12 +476,19 @@ public final class SystemServer {
         void start() throws Exception {
             // Settings requests of an earlier device wait for nobody now (SettingsResults).
             ControlCenter.clearResults(Device.dataDir());
-            // The camera app, when the PC has a camera (hwsvc2, ADR 0051).
-            CameraApp.sync(mInstaller, mServices.pm);
-            // The text-to-speech engine, when Windows has voices (docs/tts.md).
-            TtsEngineApp.sync(mInstaller, mServices.pm);
-            // The speech recognition service, when Windows has recognizers (docs/speech-recognition.md).
-            SttEngineApp.sync(mInstaller, mServices.pm);
+            // Query Windows hardware endpoints concurrently before exposing readyFile.
+            Thread cameraSync = new Thread(() -> CameraApp.sync(mInstaller, mServices.pm), "camera-sync");
+            Thread ttsSync = new Thread(() -> TtsEngineApp.sync(mInstaller, mServices.pm), "tts-sync");
+            Thread sttSync = new Thread(() -> SttEngineApp.sync(mInstaller, mServices.pm), "stt-sync");
+            cameraSync.setDaemon(true);
+            ttsSync.setDaemon(true);
+            sttSync.setDaemon(true);
+            cameraSync.start();
+            ttsSync.start();
+            sttSync.start();
+            cameraSync.join();
+            ttsSync.join();
+            sttSync.join();
             trackLauncherRecords(mServices.pm);
             // The launcher waits for this file: the services are registered.
             File ready = Device.readyFile();
@@ -652,12 +654,39 @@ public final class SystemServer {
             return sb.toString();
         }
 
+        /** Defer BOOT_COMPLETED briefly so background microG startup does not contend with cold launch. */
+        void scheduleBootCompleted(ApkPackage gms) {
+            Thread bootBroadcast = new Thread(() -> {
+                synchronized (this) {
+                    if (mShuttingDown) return;
+                    try {
+                        wait(1500);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    if (mShuttingDown) return;
+                }
+                try {
+                    android.content.Intent boot = new android.content.Intent(
+                            android.content.Intent.ACTION_BOOT_COMPLETED).setPackage(gms.packageName);
+                    mServices.am.broadcastIntentWithFeature(null, null, boot, null, null, 0, null,
+                            null, null, null, null, -1, null, false, false, 0);
+                } catch (Throwable t) {
+                    log("boot-completed broadcast: " + t);
+                }
+            }, "gms-boot-completed");
+            bootBroadcast.setDaemon(true);
+            bootBroadcast.start();
+        }
+
         /** Ends the app processes, then this process (and with it the job). */
         @Override
         public void shutdown(String reason) {
             synchronized (this) {
                 if (mShuttingDown) return;
                 mShuttingDown = true;
+                notifyAll();
             }
             // After the reply to a gesher-app shutdown call has gone.
             Thread t = new Thread(() -> {

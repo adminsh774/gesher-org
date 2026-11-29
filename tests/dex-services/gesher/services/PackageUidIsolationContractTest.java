@@ -131,6 +131,10 @@ public final class PackageUidIsolationContractTest {
         var method = PackageUids.class.getDeclaredMethod("prepare", java.util.Collection.class, java.util.Collection.class);
         method.setAccessible(true); return method.invoke(null, List.of(pkg), List.of());
     }
+    private static Object prepareAll(List<ApkPackage> packages) throws Exception {
+        var method = PackageUids.class.getDeclaredMethod("prepare", java.util.Collection.class, java.util.Collection.class);
+        method.setAccessible(true); return method.invoke(null, packages, List.of());
+    }
     private static void transaction(Object value, String method) throws Exception {
         var call = value.getClass().getDeclaredMethod(method); call.setAccessible(true); call.invoke(value);
     }
@@ -430,6 +434,26 @@ public final class PackageUidIsolationContractTest {
             add.invoke(rotationPm, reinstalled);
             check(reinstalled.uid() != rotationUid && rotationPeer.uid() == rotationUid,
                     "Reinstalling into a new shared identity allocates a distinct UID and preserves the old peer");
+
+            // Boot pre-verifies identities in parallel and cancels the workers
+            // when interrupted. A verifier that observed the interrupt must not
+            // leave the APK recorded as unsigned.
+            ApkPackage cancelled = signedPending("com.example.cancelled", null, new File(signedFixture));
+            Thread.currentThread().interrupt();
+            try { cancelled.verifiedSignatures(); } finally { Thread.interrupted(); }
+            check(cancelled.verifiedSignatures() != null,
+                    "An interrupted verification is retried, not cached as an unsigned APK");
+            // Several pending packages are verified by parallel workers before
+            // admission; each one keeps its own verified identity.
+            List<ApkPackage> parallel = new ArrayList<>();
+            for (int i = 0; i < 5; i++) {
+                parallel.add(signedPending("com.example.parallel" + i, null, new File(signedFixture)));
+            }
+            transaction(prepareAll(parallel), "close");
+            for (ApkPackage pkg : parallel) {
+                check(pkg.hasVerifiedSigningIdentity(),
+                        "Parallel pre-verification yields each package's verified identity");
+            }
 
             // Test 10: Registry corruption detection
             Properties corrupt = new Properties();

@@ -622,6 +622,7 @@ public final class Launcher {
     private static boolean waitReady(Properties state) throws IOException {
         String pid = String.valueOf(Device.pid(state, Device.SYSTEM_SERVER));
         long deadline = SystemClock.uptimeMillis() + READY_TIMEOUT_MS;
+        long sleepMs = 25;
         while (SystemClock.uptimeMillis() < deadline) {
             File ready = Device.readyFile();
             if (ready.isFile() && pid.equals(new String(Files.readAllBytes(ready.toPath()),
@@ -629,7 +630,8 @@ public final class Launcher {
                 return true;
             }
             if (!Device.alive(state, Device.SYSTEM_SERVER)) return false;
-            SystemClock.sleep(200);
+            SystemClock.sleep(sleepMs);
+            sleepMs = Math.min(200, sleepMs * 2);
         }
         return false;
     }
@@ -703,10 +705,13 @@ public final class Launcher {
 
     /** The device's gesher service, waited for (it is registered with the others). */
     private static GesherService.Client gesher() {
-        for (int i = 0; i < 300; i++) {
+        long sleepMs = 20;
+        long deadline = SystemClock.uptimeMillis() + 30_000;
+        while (SystemClock.uptimeMillis() < deadline) {
             GesherService.Client c = GesherService.Client.find();
             if (c != null) return c;
-            SystemClock.sleep(100);
+            SystemClock.sleep(sleepMs);
+            sleepMs = Math.min(100, sleepMs * 2);
         }
         throw new IllegalStateException(text("no_service"));
     }

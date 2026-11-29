@@ -15,9 +15,11 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -260,13 +262,22 @@ public final class ExternalStorageAccess {
                 + "declared=" + (declaresPermission(pkg) ? "1" : "0") + "\n"
                 + "mode=" + policy.mode().name() + "\n"
                 + "media_mask=" + policy.mediaMask() + "\n";
+        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
         Path target = targetFile.toPath();
+        // Avoid creating/moving a temp file on every boot when the policy snapshot matches disk,
+        // while still ensuring AppContainer ACLs are present on the existing file.
+        if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)
+                && Files.size(target) == bytes.length
+                && Arrays.equals(Files.readAllBytes(target), bytes)) {
+            AppSandbox.prepareStoragePolicyFile(pkg.packageName, targetFile);
+            return;
+        }
         Path dir = target.getParent();
         Path temp = null;
         try {
             Files.createDirectories(dir);
             temp = Files.createTempFile(dir, targetFile.getName() + ".", ".tmp");
-            Files.writeString(temp, content, StandardCharsets.UTF_8);
+            Files.write(temp, bytes);
             AppSandbox.prepareStoragePolicyFile(pkg.packageName, temp.toFile());
             try {
                 Files.move(temp, target,
