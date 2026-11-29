@@ -262,7 +262,11 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     `WaitOnAddress` futexes on 32-bit words inside the bionic-sized objects,
     honouring bionic's static initializers (recursive/error-check type in
     bits 14-15 of the mutex's first word): attrs, create/join/detach/exit,
-    mutexes (normal/recursive/error-check, timed), condition variables
+    mutexes (normal/recursive/error-check, timed; bionic's own layout, the
+    lock state in the first word and the owner's tid in the second, and wakes
+    that also reach futex system calls on the word, since a library with its
+    own copy of bionic's mutex code, such as Appdome's loader, may lock a
+    mutex it then passes to `pthread_cond_wait`), condition variables
     (timed, monotonic), rwlocks, once, keys with destructors at thread exit,
     `__cxa_thread_atexit_impl`. On a thread the shim did not start (ART's,
     or a Windows thread host code calls back on), the first key set arms a

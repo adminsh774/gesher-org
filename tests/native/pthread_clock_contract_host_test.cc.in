@@ -60,6 +60,12 @@ static DWORD GetCurrentThreadId() {
   return id;
 }
 static void SwitchToThread() { std::this_thread::yield(); }
+// No futex system-call owner (compat/posix syscall.cc) in this fixture: the
+// shim's FutexWake finds no gesher_futex_wake_syscall_waiters_v1 export.
+using HMODULE = void*;
+using FARPROC = void*;
+static HMODULE GetModuleHandleW(const wchar_t*) { return nullptr; }
+static FARPROC GetProcAddress(HMODULE, const char*) { return nullptr; }
 static void Sleep(DWORD ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
 namespace gesher::bionic {
@@ -193,14 +199,15 @@ static void test_validation_preserves_lock() {
     a.mutex_lock(&m);
     // A declared white-box waiter bit exposes an unlock even when the
     // rejected deadline is already past and would otherwise never sleep.
-    pthread_code::W(&m, 1)->store(2);
+    // bionic's layout: the lock state is bits 0-1 of word 0 (normal type 0).
+    pthread_code::W(&m, 0)->store(2);
     int before = wake_calls;
     wait_calls = 0;
     int result = a.cond_timed(&c, &m, &deadline);
     int expected = deadline.tv_nsec < 0 || deadline.tv_nsec >= 1000000000 ? EINVAL : ETIMEDOUT;
     check("cond validation reports Android error precedence", result == expected);
     check("invalid cond deadline neither releases nor waits",
-          wake_calls == before && wait_calls == 0 && pthread_code::W(&m, 1)->load() == 2);
+          wake_calls == before && wait_calls == 0 && pthread_code::W(&m, 0)->load() == 2);
     a.mutex_unlock(&m);
   }
   wait_hook = {};
@@ -260,10 +267,10 @@ static void test_nullable_mutexes() {
     while (!entered.load()) std::this_thread::yield();
     // Observe the real production contended state, not a scheduling delay.
     auto expires = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (gesher::bionic::pthread_code::W(&m, 1)->load() != 2 && !completed.load() &&
+    while (gesher::bionic::pthread_code::W(&m, 0)->load() != 2 && !completed.load() &&
            std::chrono::steady_clock::now() < expires) std::this_thread::yield();
     check("nullable mutex actually waits while the owner holds it",
-          gesher::bionic::pthread_code::W(&m, 1)->load() == 2 && !completed.load());
+          gesher::bionic::pthread_code::W(&m, 0)->load() == 2 && !completed.load());
     a.mutex_unlock(&m);
     waiter.join();
     check("nullable pthread deadline acquires after release", result == 0);

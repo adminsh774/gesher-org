@@ -268,6 +268,130 @@ static void test_atomics(void) {
         atomic_compare_exchange_strong(&g_counter, &expected, 1) && atomic_load(&g_counter) == 1);
 }
 
+// --- pthread mutexes shared with a library's own copy of bionic's mutex code ---------------
+// Appdome's loader (#683) locks a mutex with its own copy of bionic's
+// NormalMutexLock (state word 0, futex system calls) and passes it to libc's
+// pthread_cond_wait; the libc functions must use bionic's layout and futex.
+#define FUTEX_WAIT_PRIVATE_OP 128
+#define FUTEX_WAKE_PRIVATE_OP 129
+
+static atomic_int* mutex_state(pthread_mutex_t* m) { return (atomic_int*)m; }
+
+// bionic's NormalMutexLock with a timeout per wait: 1 if taken, 0 if not.
+static int own_lock(pthread_mutex_t* m, int timeout_ms) {
+  atomic_int* s = mutex_state(m);
+  int expected = 0;
+  if (atomic_compare_exchange_strong(s, &expected, 1)) return 1;
+  struct timespec ts = {timeout_ms / 1000, (timeout_ms % 1000) * 1000000L};
+  while (atomic_exchange(s, 2) != 0) {
+    if (raw6(SYS_futex, (long)s, FUTEX_WAIT_PRIVATE_OP, 2, (long)&ts, 0, 0) == -ETIMEDOUT) return 0;
+  }
+  return 1;
+}
+static void own_unlock(pthread_mutex_t* m) {
+  if (atomic_exchange(mutex_state(m), 0) == 2) {
+    raw6(SYS_futex, (long)mutex_state(m), FUTEX_WAKE_PRIVATE_OP, 1, 0, 0, 0);
+  }
+}
+static long elapsed_ms(const struct timespec* since) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (now.tv_sec - since->tv_sec) * 1000 + (now.tv_nsec - since->tv_nsec) / 1000000;
+}
+
+struct cond_case {
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
+  atomic_int locked, done, finished;
+};
+static void* own_lock_cond_waiter(void* arg) {
+  struct cond_case* k = arg;
+  if (!own_lock(&k->mutex, 5000)) return NULL;
+  atomic_store(&k->locked, 1);
+  while (!atomic_load(&k->done)) pthread_cond_wait(&k->cond, &k->mutex);
+  int relocked = (atomic_load(mutex_state(&k->mutex)) & 3) != 0;
+  own_unlock(&k->mutex);
+  atomic_store(&k->finished, relocked ? 1 : 2);
+  return NULL;
+}
+static void* timed_pthread_lock(void* arg) {
+  pthread_mutex_t* m = arg;
+  struct timespec start, deadline;
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  deadline = start;
+  deadline.tv_sec += 3;
+  int r = pthread_mutex_timedlock_monotonic_np(m, &deadline);
+  long ms = elapsed_ms(&start);
+  if (r == 0) pthread_mutex_unlock(m);
+  return (void*)(intptr_t)(r == 0 && ms < 2000);
+}
+static void* timed_own_lock(void* arg) {
+  pthread_mutex_t* m = arg;
+  int taken = own_lock(m, 3000);
+  if (taken) own_unlock(m);
+  return (void*)(intptr_t)taken;
+}
+
+static void test_bionic_mutex_layout(void) {
+  pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&m);
+  int locked = atomic_load(mutex_state(&m));
+  pthread_mutex_unlock(&m);
+  check("pthread_mutex_lock: bionic's state word", locked == 1 && atomic_load(mutex_state(&m)) == 0);
+  int own = own_lock(&m, 1000);
+  check("a mutex its own code locked is busy for trylock", own && pthread_mutex_trylock(&m) == EBUSY);
+  if (own) own_unlock(&m);
+
+  pthread_mutex_t r = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+  int* words = (int*)&r;
+  pthread_mutex_lock(&r);
+  pthread_mutex_lock(&r);
+  int twice = words[0] == ((1 << 14) | 4 | 1) && words[1] == gettid();
+  pthread_mutex_unlock(&r);
+  pthread_mutex_unlock(&r);
+  check("recursive mutex: bionic's counter and owner words",
+        twice && words[0] == (1 << 14) && words[1] == 0);
+
+  static struct cond_case k = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0};
+  pthread_t waiter;
+  pthread_create(&waiter, NULL, own_lock_cond_waiter, &k);
+  while (!atomic_load(&k.locked)) usleep(1000);
+  int got = own_lock(&k.mutex, 3000);
+  check("pthread_cond_wait releases a mutex locked by its own code", got);
+  atomic_store(&k.done, 1);
+  pthread_cond_signal(&k.cond);
+  if (got) own_unlock(&k.mutex);
+  // pthread_cond_wait's relock has no timeout: a lost wake leaves the waiter
+  // blocked, so wait for it with one and fail rather than hang the checks.
+  struct timespec since;
+  clock_gettime(CLOCK_MONOTONIC, &since);
+  while (!atomic_load(&k.finished) && elapsed_ms(&since) < 5000) usleep(1000);
+  int finished = atomic_load(&k.finished);
+  if (finished) {
+    pthread_join(waiter, NULL);
+  } else {
+    pthread_detach(waiter);
+  }
+  check("pthread_cond_wait takes that mutex back", finished == 1);
+
+  pthread_mutex_t shared = PTHREAD_MUTEX_INITIALIZER;
+  pthread_t t;
+  void* ok = NULL;
+  own_lock(&shared, 1000);
+  pthread_create(&t, NULL, timed_pthread_lock, &shared);
+  usleep(200000);
+  own_unlock(&shared);
+  pthread_join(t, &ok);
+  check("a futex system call wakes pthread_mutex_lock", ok != NULL);
+  pthread_mutex_lock(&shared);
+  pthread_create(&t, NULL, timed_own_lock, &shared);
+  usleep(200000);
+  pthread_mutex_unlock(&shared);
+  ok = NULL;
+  pthread_join(t, &ok);
+  check("pthread_mutex_unlock wakes a futex system call", ok != NULL);
+}
+
 // --- va_list -----------------------------------------------------------------------------
 static int __attribute__((noinline)) fmt3(char* buf, size_t n, const char* fmt, ...) {
   va_list ap;
@@ -947,6 +1071,7 @@ int gesher_selftest(const char* dir) {
   test_syscall_auxv();
   test_raw_file_syscalls();
   test_atomics();
+  test_bionic_mutex_layout();
   test_raw_descriptor_syscalls(raw_svc2);
   test_va_list();
   test_call_abi();
