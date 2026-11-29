@@ -3090,6 +3090,15 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         if (AccountChooser.handles(intent)) {
             return chooseAccount(caller, callingPackage, intent, resultToToken, resultWho, requestCode);
         }
+        if (AppLinkDomains.resolvesAsAppLink(intent) && appLinkChoices(intent, resolvedType) > 1) {
+            // Several approved apps, or several browsers and no default one: the user
+            // chooses, as Android's resolver asks; iteration order never decides.
+            Intent chooser = Intent.createChooser(intent, null)
+                    .addFlags(intent.getFlags() & Intent.FLAG_ACTIVITY_NEW_TASK);
+            return chooseIntent(chooser, verifiedCaller, originalProcess, internalCreator,
+                    delegated, publication, resultToToken, resultWho, requestCode,
+                    launchTaskId, shareIdentity, started, requiredTask);
+        }
         if (IntentChooser.handles(intent)) {
             return chooseIntent(intent, verifiedCaller, originalProcess, internalCreator,
                     delegated, publication, resultToToken, resultWho, requestCode,
@@ -3828,6 +3837,12 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 + " inherited=" + inherited);
     }
 
+    /** How many activities an App Links start could go to after approval (docs/app-links.md). */
+    private int appLinkChoices(Intent intent, String resolvedType) {
+        return mPm.queryIntentActivities(intent, resolvedType, PackageManager.MATCH_DEFAULT_ONLY, 0)
+                .getList().size();
+    }
+
     private ActivityInfo resolve(Intent intent, String resolvedType, boolean defaultOnly) {
         intent = resolutionIntent(intent);
         long flags = PackageManager.GET_META_DATA | PackageManager.GET_SHARED_LIBRARY_FILES;
@@ -3835,8 +3850,13 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         if (intent.getComponent() != null) {
             info = mPm.getActivityInfo(intent.getComponent(), flags, 0);
         } else {
+            // A web link always resolves as a default action, as ActivityTaskSupervisor's
+            // resolveIntent asks, whoever starts it (an app, a PendingIntent or the host):
+            // App Links approval then decides it (docs/app-links.md). Only the launcher's
+            // MAIN/LAUNCHER resolution keeps filters without CATEGORY_DEFAULT.
+            boolean web = intent.isWebIntent();
             ResolveInfo ri = mPm.resolveIntent(intent, resolvedType,
-                    flags | (defaultOnly ? PackageManager.MATCH_DEFAULT_ONLY : 0), 0);
+                    flags | (defaultOnly || web ? PackageManager.MATCH_DEFAULT_ONLY : 0), 0);
             info = ri != null ? ri.activityInfo : null;
         }
         if (info == null) return null;

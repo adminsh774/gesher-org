@@ -1281,6 +1281,8 @@ public final class ApkPackage {
             ri.match = match;
             ri.priority = filter.getPriority();
             ri.isDefault = filter.hasCategory(Intent.CATEGORY_DEFAULT);
+            // A browser's filter (ComponentResolver): App Links resolution keeps browsers apart.
+            ri.handleAllWebDataURI = filter.handleAllWebDataURI();
             ri.labelRes = info.getLabelRes();
             ri.icon = info.getIcon();
             return ri;

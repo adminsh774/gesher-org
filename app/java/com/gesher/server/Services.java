@@ -378,6 +378,9 @@ public final class Services {
         services.put(Context.DOMAIN_VERIFICATION_SERVICE, StandIn.of(
                 android.content.pm.verify.domain.IDomainVerificationManager.class,
                 new DeviceServices.DomainVerificationService(pm)).asBinder());
+        // Load App Links state and verify installed packages' domains in the background. A
+        // standalone or fixture service set (transient package state) does not verify.
+        if (persistentAccounts) pm.domainVerifications().start();
         // Activity.requestPermissions asks it each permission's request state; without it
         // getSystemService(PermissionManager.class) is null and the request throws
         // NullPointerException (WhatsApp's phone number screen).

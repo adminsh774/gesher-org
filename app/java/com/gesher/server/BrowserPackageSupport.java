@@ -177,6 +177,7 @@ public final class BrowserPackageSupport {
         }
         ri.match = match;
         ri.isDefault = true;
+        ri.handleAllWebDataURI = filter.handleAllWebDataURI();
         ri.nonLocalizedLabel = LABEL;
         result.add(ri);
         return result;

@@ -702,6 +702,7 @@ Check 'services: HandlerThread.quit with tracing off (MessageQueue''s Perfetto c
 # its own bounded ART process, preserving its exit status as well as its marker.
 foreach ($fixture in @(
   @('DomainVerificationContractTest', 'domain verification empty records and honest mutation results'),
+  @('AppLinksContractTest', 'verified App Links resolution, user choices, signer change and uninstall revocation'),
   @('GmsSetupContractTest', 'GMS foreground idle accounting and reserved account visibility policy'),
   @('NdefDataContractTest', 'NDEF bytes, helpers, malformed input and native Parcel round trips'),
   @('PowerWakeLockCallbackTest', 'wake lock listener callbacks, real held state and token lifetime'),

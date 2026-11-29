@@ -587,6 +587,163 @@ public final class PendingIntentContractTest {
         } finally { current.set(null, previousThread); instance.set(singleton, previous); }
     }
 
+    /** An installed package whose activity handles https://links.example links. */
+    private static Object linkCode(String name, int uid, int signer, boolean autoVerify) throws Exception {
+        PackageImpl parsed = (PackageImpl)PackageImpl.forTesting(name, "/fixture/" + name + "/base.apk");
+        var activity = new com.android.internal.pm.pkg.component.ParsedActivityImpl();
+        activity.setPackageName(name); activity.setName(name + ".LinkActivity"); activity.setEnabled(true);
+        activity.setExported(true); activity.setProcessName(name);
+        var info = new com.android.internal.pm.pkg.component.ParsedIntentInfoImpl();
+        info.setHasDefault(true);
+        IntentFilter filter = info.getIntentFilter();
+        filter.addAction(Intent.ACTION_VIEW); filter.addCategory(Intent.CATEGORY_DEFAULT);
+        filter.addCategory(Intent.CATEGORY_BROWSABLE); filter.addDataScheme("https");
+        filter.addDataAuthority("links.example", null); filter.setAutoVerify(autoVerify);
+        activity.addIntent(info);
+        parsed.addActivity(activity);
+        parsed.setEnabled(true); parsed.setTargetSdkVersion(36); parsed.setProcessName(name); parsed.hideAsFinal();
+        Object code = UNSAFE.allocateInstance(type("ApkPackage"));
+        set(code, "packageName", name); set(code, "mUid", uid); set(code, "parsed", parsed);
+        set(code, "apkPath", "/fixture/" + name + "/base.apk"); set(code, "mDataDir", "/fixture/" + name + "/data");
+        set(code, "sharedLibraries", field(type("SharedLibraryGraph"), "EMPTY").get(null));
+        set(code, "mSigningIdentityChecked", true);
+        set(code, "mVerifiedSignatures", new Signature[]{new Signature(new byte[]{(byte)signer})});
+        return code;
+    }
+
+    /** An installed browser: http/https for any host, at a priority above the Windows browser's. */
+    private static Object browserCode(String name, int uid, int signer) throws Exception {
+        PackageImpl parsed = (PackageImpl)PackageImpl.forTesting(name, "/fixture/" + name + "/base.apk");
+        var activity = new com.android.internal.pm.pkg.component.ParsedActivityImpl();
+        activity.setPackageName(name); activity.setName(name + ".BrowserActivity"); activity.setEnabled(true);
+        activity.setExported(true); activity.setProcessName(name);
+        var info = new com.android.internal.pm.pkg.component.ParsedIntentInfoImpl();
+        info.setHasDefault(true);
+        IntentFilter filter = info.getIntentFilter();
+        filter.addAction(Intent.ACTION_VIEW); filter.addCategory(Intent.CATEGORY_DEFAULT);
+        filter.addCategory(Intent.CATEGORY_BROWSABLE); filter.addDataScheme("http"); filter.addDataScheme("https");
+        filter.setPriority(1);
+        activity.addIntent(info);
+        parsed.addActivity(activity);
+        parsed.setEnabled(true); parsed.setTargetSdkVersion(36); parsed.setProcessName(name); parsed.hideAsFinal();
+        Object code = UNSAFE.allocateInstance(type("ApkPackage"));
+        set(code, "packageName", name); set(code, "mUid", uid); set(code, "parsed", parsed);
+        set(code, "apkPath", "/fixture/" + name + "/base.apk"); set(code, "mDataDir", "/fixture/" + name + "/data");
+        set(code, "sharedLibraries", field(type("SharedLibraryGraph"), "EMPTY").get(null));
+        set(code, "mSigningIdentityChecked", true);
+        set(code, "mVerifiedSignatures", new Signature[]{new Signature(new byte[]{(byte)signer})});
+        return code;
+    }
+
+    /**
+     * Verified App Links in activity starts that are not an app's own startActivity: a
+     * PendingIntent sent through sendIntentSender and a host launch resolve a web link as
+     * a default action, so an unverified app never wins it (docs/app-links.md).
+     */
+    @SuppressWarnings("unchecked")
+    private static void appLinks(boolean nativeRuntime) throws Exception {
+        try (Harness h = new Harness()) {
+            String unverified = "gesher.pending.links.unverified", verified = "gesher.pending.links.verified";
+            Map<String,Object> values = new LinkedHashMap<>((Map<String,Object>)get(h.pm, "mPackages"));
+            values.put(unverified, linkCode(unverified, 12361, 3, false));
+            values.put(verified, linkCode(verified, 12362, 4, true));
+            set(h.pm, "mPackages", values);
+            List<String> started = java.util.Collections.synchronizedList(new ArrayList<>());
+            List<String> opened = java.util.Collections.synchronizedList(new ArrayList<>());
+            Field opener = field(type("ActivityTaskManagerService"), "sOpenExternalUrl");
+            Object savedOpener = opener.get(null);
+            opener.set(null, (java.util.function.Predicate<String>) url -> opened.add(url));
+            Class<?> starter = type("ActivityTaskManagerService$ProcessStarter");
+            Object proxy = Proxy.newProxyInstance(starter.getClassLoader(), new Class<?>[]{starter}, (p, m, a) -> {
+                if (m.getName().equals("start")) {
+                    started.add((String)a[0]);
+                    throw new IllegalStateException("Synthetic starter stops before executing app code");
+                }
+                return null;
+            });
+            invoke(h.atm, "setProcessStarter", new Class<?>[]{starter}, proxy);
+            // A started activity prepares its URI grants; the harness omits them otherwise.
+            set(get(h.am, "mProviders"), "mUriGrants", make(type("UriGrants"),
+                    new Class<?>[]{type("PackageManagerService"), type("ActivityTaskManagerService")}, h.pm, h.atm));
+            String url = "https://links.example/account?id=7";
+            Intent link = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            try {
+                IIntentSender sender = h.create(ActivityManager.INTENT_SENDER_ACTIVITY, 90,
+                        new Intent[]{new Intent(link)}, new String[]{null}, PendingIntent.FLAG_IMMUTABLE);
+                try { h.send(sender, 0, null, null, null); } catch (RuntimeException stopped) { }
+                check(started.isEmpty() && opened.equals(List.of(url)),
+                        "Unapproved PendingIntent link reached an app instead of the browser: started=" + started + " opened=" + opened);
+                Object host = invoke(h.atm, "startActivityForHost", new Class<?>[]{Intent.class}, new Intent(link));
+                check(host != null && started.isEmpty() && opened.equals(List.of(url, url)),
+                        "Unapproved host-launched link reached an app instead of the browser: started=" + started);
+
+                // Starting an app's activity needs the native runtime (clocks, windows):
+                // the ART run covers it; the host JVM covers the browser routing above.
+                if (!nativeRuntime) return;
+                List<Runnable> work = new ArrayList<>();
+                com.gesher.server.DomainVerifications engine = new com.gesher.server.DomainVerifications(
+                        com.gesher.server.AppLinkDomains.packages((com.gesher.server.PackageManagerService)h.pm),
+                        (domain, name, signers) -> verified.equals(name) && "links.example".equals(domain)
+                                ? com.gesher.server.DomainVerifications.STATE_SUCCESS
+                                : com.gesher.server.DomainVerifications.STATE_NOT_GRANTED,
+                        null, (task, delay) -> { if (delay == 0) work.add(task); return () -> { }; });
+                set(h.pm, "mDomainVerifications", engine);
+                engine.start();
+                while (!work.isEmpty()) work.remove(0).run();
+                check(engine.approval(verified, "links.example") == com.gesher.server.DomainVerifications.APPROVAL_VERIFIED,
+                        "Fixture verification did not approve the verified handler");
+                try { h.send(sender, 0, null, null, null); } catch (RuntimeException stopped) { }
+                check(started.equals(List.of(verified)) && opened.size() == 2,
+                        "Verified PendingIntent link did not start its app: started=" + started + " opened=" + opened);
+                try { invoke(h.atm, "startActivityForHost", new Class<?>[]{Intent.class}, new Intent(link)); }
+                catch (RuntimeException stopped) { }
+                check(started.equals(List.of(verified, verified)) && opened.size() == 2,
+                        "Verified host-launched link did not start its app: started=" + started);
+
+                // Two browser APKs declaring android:priority="1": an APK's VIEW filter priority
+                // counts as at most 0 (AOSP caps unprivileged apps), so neither takes an
+                // unapproved link from the Windows default browser, through a host launch or a
+                // PendingIntent, and no chooser that would leave the Windows browser out appears.
+                String first = "gesher.pending.links.browser.a", second = "gesher.pending.links.browser.b";
+                values = new LinkedHashMap<>((Map<String,Object>)get(h.pm, "mPackages"));
+                values.put(first, browserCode(first, 12363, 5));
+                values.put(second, browserCode(second, 12364, 6));
+                set(h.pm, "mPackages", values);
+                List<String> offered = java.util.Collections.synchronizedList(new ArrayList<>());
+                Class<?> dialogType = type("IntentChooser$Dialog");
+                Object dialog = Proxy.newProxyInstance(dialogType.getClassLoader(), new Class<?>[]{dialogType}, (p, m, a) -> {
+                    if (m.getName().equals("available")) return true;
+                    if (m.getName().equals("choose")) {
+                        offered.addAll(java.util.Arrays.asList((String[])a[2]));
+                        return -1; // the user cancels
+                    }
+                    return null;
+                });
+                set(h.atm, "mIntentChooserDialog", dialog);
+                String unclaimed = "https://unclaimed.example/";
+                Intent other = new Intent(Intent.ACTION_VIEW, Uri.parse(unclaimed));
+                try { invoke(h.atm, "startActivityForHost", new Class<?>[]{Intent.class}, other); }
+                catch (RuntimeException stopped) { }
+                IIntentSender otherSender = h.create(ActivityManager.INTENT_SENDER_ACTIVITY, 91,
+                        new Intent[]{new Intent(other)}, new String[]{null}, PendingIntent.FLAG_IMMUTABLE);
+                try { h.send(otherSender, 0, null, null, null); } catch (RuntimeException stopped) { }
+                // A chooser would run on its own worker thread: give one time to appear.
+                Map<?,?> choosers = (Map<?,?>)get(h.atm, "mIntentChoosers");
+                long deadline = System.nanoTime() + 2_000_000_000L;
+                while (offered.isEmpty() && System.nanoTime() < deadline) Thread.sleep(10);
+                synchronized (h.atm) {
+                    check(offered.isEmpty() && choosers.isEmpty(),
+                            "Priority-1 browser APKs led to a chooser without the Windows browser: " + offered);
+                }
+                check(started.size() == 2 && opened.equals(List.of(url, url, unclaimed, unclaimed)),
+                        "A priority-1 browser APK took an unapproved link from the Windows browser: started="
+                                + started + " opened=" + opened);
+            } finally {
+                opener.set(null, savedOpener);
+            }
+        }
+    }
+
     public static void contracts(String selected, boolean realBinder) throws Exception {
         if (selected.equals("all") || selected.equals("identity")) identity();
         if (selected.equals("all") || selected.equals("fill")) fillIn();
@@ -594,6 +751,7 @@ public final class PendingIntentContractTest {
         if (selected.equals("all") || selected.equals("cancel")) cancellation();
         if (selected.equals("all") || selected.equals("completion")) completion();
         if (selected.equals("all") || selected.equals("public")) publicApi(realBinder);
+        if (selected.equals("all") || selected.equals("applinks")) appLinks(realBinder);
     }
     public static void main(String[] args) throws Exception {
         System.loadLibrary("android_runtime");

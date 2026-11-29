@@ -16,6 +16,7 @@ import android.content.pm.verify.domain.DomainSet;
 import android.content.pm.verify.domain.DomainVerificationInfo;
 import android.content.pm.verify.domain.DomainVerificationManager;
 import android.content.pm.verify.domain.DomainVerificationUserState;
+import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
@@ -209,16 +210,22 @@ final class DeviceServices {
     }
 
     /**
-     * No attached domain-verification records or verifier backend. Preserve the Android 16
-     * empty-record contracts, including non-null containers and failed writes to absent IDs.
+     * {@code domain_verification}: Verified App Links state (docs/app-links.md). Gesher is
+     * the verifier ({@link DomainVerifications}, {@link AppLinkVerifier}); the API keeps
+     * Android 16's contracts: records only for installed APKs, non-null containers, failed
+     * writes to absent IDs, and the permissions DomainVerificationEnforcer requires.
      */
     static final class DomainVerificationService
             extends android.content.pm.verify.domain.IDomainVerificationManager.Default {
+        static final String AGENT = "android.permission.DOMAIN_VERIFICATION_AGENT";
+        static final String USER_SELECTION = "android.permission.UPDATE_DOMAIN_VERIFICATION_USER_SELECTION";
         private final PackageManagerService mPackages;
 
         DomainVerificationService(PackageManagerService packages) {
             mPackages = java.util.Objects.requireNonNull(packages);
         }
+
+        private DomainVerifications verifications() { return mPackages.domainVerifications(); }
 
         private static void requireUser(int userId) {
             if (userId != 0) throw new IllegalArgumentException("Only user 0 is supported");
@@ -235,59 +242,133 @@ final class DeviceServices {
                     || mPackages.isRemovalPending(packageName)) throw unavailable(packageName);
         }
 
+        /** The system server itself, the shell or root. */
+        private static boolean systemCaller() {
+            try {
+                if (Binder.getCallingPid() == android.os.Process.myPid()) return true;
+                int appId = android.os.UserHandle.getAppId(Binder.getCallingUid());
+                return appId == android.os.Process.SYSTEM_UID || appId == android.os.Process.SHELL_UID
+                        || appId == android.os.Process.ROOT_UID;
+            } catch (UnsatisfiedLinkError noBinder) {
+                // Only a host fixture without the Binder runtime lacks these natives; such a
+                // process has no remote callers.
+                return true;
+            }
+        }
+
+        private void enforce(String operation, String... permissions) {
+            if (systemCaller()) return;
+            int uid = Binder.getCallingUid();
+            for (String permission : permissions) {
+                if (mPackages.checkUidPermission(permission, uid)
+                        == android.content.pm.PackageManager.PERMISSION_GRANTED) return;
+            }
+            throw new SecurityException("Caller " + uid + " is not allowed to " + operation);
+        }
+
+        /** Whether the calling UID is {@code packageName}'s own (no existence lookup for others). */
+        private boolean ownPackage(String packageName) {
+            if (systemCaller()) return false;
+            String[] packages = mPackages.getPackagesForUid(Binder.getCallingUid());
+            return packages != null && java.util.Arrays.asList(packages).contains(packageName);
+        }
+
+        /**
+         * A permitted querent still sees only packages visible to it (AOSP's
+         * filterAppAccess): an invisible package answers as absent.
+         */
+        private void requireVisible(String packageName) {
+            if (systemCaller()) return;
+            String[] packages = mPackages.getPackagesForUid(Binder.getCallingUid());
+            if (packages != null) {
+                for (String caller : packages) {
+                    if (caller.equals(packageName) || mPackages.canSeeInstalledPackage(caller, packageName)) return;
+                }
+            }
+            throw unavailable(packageName);
+        }
+
         @Override public java.util.List<String> queryValidVerificationPackageNames() {
-            return new java.util.ArrayList<>();
+            enforce("query domain verification packages", AGENT);
+            return new java.util.ArrayList<>(verifications().verifiablePackages());
         }
 
         @Override public DomainVerificationInfo getDomainVerificationInfo(String packageName) {
+            enforce("query domain verification info", AGENT, USER_SELECTION);
+            java.util.Objects.requireNonNull(packageName, "packageName");
+            requireVisible(packageName);
             requirePackage(packageName);
-            return null;
+            DomainVerifications.Snapshot state = verifications().snapshot(packageName);
+            if (state == null || state.verification().isEmpty()) return null;
+            return new DomainVerificationInfo(state.id(), packageName,
+                    new java.util.LinkedHashMap<>(state.verification()));
         }
 
         @Override public DomainVerificationUserState getDomainVerificationUserState(
                 String packageName, int userId) {
             requireUser(userId);
+            java.util.Objects.requireNonNull(packageName, "packageName");
+            // The caller's own package, decided from its UID alone; anything else needs the
+            // permission before any lookup can tell whether the package exists.
+            if (!ownPackage(packageName)) {
+                enforce("query another package's domain verification state", USER_SELECTION);
+                requireVisible(packageName);
+            }
             requirePackage(packageName);
-            return null;
+            DomainVerifications.Snapshot state = verifications().snapshot(packageName);
+            if (state == null) return null;
+            return new DomainVerificationUserState(state.id(), packageName, android.os.UserHandle.of(0),
+                    state.linkHandlingAllowed(), new java.util.LinkedHashMap<>(state.user()));
         }
 
         @Override public java.util.List<DomainOwner> getOwnersForDomain(String domain, int userId) {
             java.util.Objects.requireNonNull(domain, "domain");
             requireUser(userId);
-            // Invalid host names also have no owners, as the public manager documents.
-            return new java.util.ArrayList<>();
+            enforce("query domain owners", USER_SELECTION);
+            // Invalid host names have no owners, as the public manager documents.
+            java.util.List<DomainOwner> owners = new java.util.ArrayList<>();
+            for (DomainVerifications.Owner owner : verifications().owners(domain)) {
+                owners.add(new DomainOwner(owner.packageName(), owner.overrideable()));
+            }
+            return owners;
         }
 
-        private static void validateDomainSet(String domainSetId, DomainSet domains) {
-            // Mirror the AOSP Binder adapter before looking up the absent record. An
-            // unknown ID wins over empty-domain validation in its service implementation.
-            java.util.UUID.fromString(java.util.Objects.requireNonNull(domainSetId, "domainSetId"));
+        private static java.util.UUID validateDomainSet(String domainSetId, DomainSet domains) {
+            // Mirror the AOSP Binder adapter before looking up the record. An unknown ID
+            // wins over empty-domain validation in its service implementation.
+            java.util.UUID id = java.util.UUID.fromString(
+                    java.util.Objects.requireNonNull(domainSetId, "domainSetId"));
             java.util.Objects.requireNonNull(domains, "domains");
+            return id;
         }
 
         @Override public int setDomainVerificationStatus(String domainSetId, DomainSet domains,
                 int state) {
-            validateDomainSet(domainSetId, domains);
+            java.util.UUID id = validateDomainSet(domainSetId, domains);
             if (state != DomainVerificationInfo.STATE_SUCCESS
                     && state < DomainVerificationInfo.STATE_FIRST_VERIFIER_DEFINED) {
                 throw new IllegalArgumentException("Caller is not allowed to set state code " + state);
             }
-            return DomainVerificationManager.ERROR_DOMAIN_SET_ID_INVALID;
+            enforce("set domain verification status", AGENT);
+            return verifications().setStatus(id, domains.getDomains(), state);
         }
 
         @Override public int setDomainVerificationUserSelection(String domainSetId, DomainSet domains,
                 boolean enabled, int userId) {
-            validateDomainSet(domainSetId, domains);
+            java.util.UUID id = validateDomainSet(domainSetId, domains);
             requireUser(userId);
-            return DomainVerificationManager.ERROR_DOMAIN_SET_ID_INVALID;
+            enforce("change domain selections", USER_SELECTION);
+            return verifications().setSelection(id, domains.getDomains(), enabled);
         }
 
         @Override public void setDomainVerificationLinkHandlingAllowed(String packageName,
                 boolean allowed, int userId) {
             java.util.Objects.requireNonNull(packageName, "packageName");
             requireUser(userId);
-            // AOSP cannot update user preferences without an attached domain record.
-            throw unavailable(packageName);
+            enforce("change link handling", USER_SELECTION);
+            requireVisible(packageName);
+            // Only installed APKs have a record to hold the preference.
+            if (!verifications().setLinkHandlingAllowed(packageName, allowed)) throw unavailable(packageName);
         }
 
         @Override public void setUriRelativeFilterGroups(String packageName, Bundle groups) {

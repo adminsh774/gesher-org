@@ -897,6 +897,9 @@ jobs:
       - name: Credential Manager passkey contracts (ADR 0093)
         if: matrix.group == 'java'
         run: python3 tools/test_credential_manager_contracts.py --java-home "$JAVA_HOME"
+      - name: Verified App Links verifier and domain state contracts (docs/app-links.md)
+        if: matrix.group == 'java'
+        run: python3 tools/test_app_links_contracts.py --java-home "$JAVA_HOME"
       - name: Text-to-speech engine contracts (docs/tts.md)
         if: matrix.group == 'java'
         run: python3 tools/test_tts_engine_contracts.py --java-home "$JAVA_HOME"

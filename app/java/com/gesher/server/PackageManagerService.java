@@ -359,6 +359,9 @@ public final class PackageManagerService extends IPackageManager.Default {
             // checks. Do not call application Binders until that outer lock is released.
             synchronized (publicationLock) { }
             if (get(name) != pkg || isRemovalPending(name)) return;
+            // Verify the new record's App Links domains; until then it has no approval.
+            DomainVerifications verifications = mDomainVerifications;
+            if (verifications != null) verifications.packageChanged(name);
             notifyDesktopLauncher(pkg);
             for (Consumer<ApkPackage> listener : mPackageChanges) {
                 if (get(name) != pkg || isRemovalPending(name)) return;
@@ -381,6 +384,9 @@ public final class PackageManagerService extends IPackageManager.Default {
         final int uid = pkg.uid();
         mPackageEventExecutor.execute(() -> {
             synchronized (publicationLock) { }
+            // Uninstalling revokes the package's domain verification and the user's choices.
+            DomainVerifications verifications = mDomainVerifications;
+            if (verifications != null) verifications.packageRemoved(name, pkg);
             Intent removed = new Intent(Intent.ACTION_PACKAGE_REMOVED, Uri.fromParts("package", name, null))
                     .putExtra(Intent.EXTRA_UID, uid).putExtra(Intent.EXTRA_REPLACING, false)
                     .putExtra(Intent.EXTRA_DATA_REMOVED, true);
@@ -751,7 +757,30 @@ public final class PackageManagerService extends IPackageManager.Default {
         if (intent != null && userId == 0 && get(WindowsUriHandlers.PACKAGE) == null) {
             result.addAll(mUriHandlers.queryIntentActivities(intent, resolvedType, flags));
         }
+        // Verified App Links (docs/app-links.md): an implicit http(s) link goes to the apps
+        // approved for its host, otherwise to the browsers, as on Android 12+.
+        if (intent != null && userId == 0 && intent.getPackage() == null
+                && intent.getComponent() == null && intent.hasWebURI()) {
+            return AppLinkDomains.filter(intent, flags, result, mDomainVerifications);
+        }
         return result;
+    }
+
+    private volatile DomainVerifications mDomainVerifications;
+
+    /** Domain verification state and its verifier (docs/app-links.md), created on first use. */
+    DomainVerifications domainVerifications() {
+        DomainVerifications verifications = mDomainVerifications;
+        if (verifications != null) return verifications;
+        synchronized (this) {
+            if (mDomainVerifications == null) {
+                mDomainVerifications = new DomainVerifications(AppLinkDomains.packages(this),
+                        new AppLinkVerifier(), mTransientEnabled ? null
+                                : new java.io.File(Device.dataDir(), "system/domain-verification"),
+                        DomainVerifications.daemonScheduler());
+            }
+            return mDomainVerifications;
+        }
     }
 
     /** Visibility to an installed service, from the already authenticated caller's package. */
