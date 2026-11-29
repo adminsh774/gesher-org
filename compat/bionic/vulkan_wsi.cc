@@ -93,7 +93,11 @@ struct ChildSwapchain {
   VkCommandPool command_pool = VK_NULL_HANDLE;
   VkCommandBuffer command_buffer = VK_NULL_HANDLE;
   VkFence fence = VK_NULL_HANDLE;
-  VkSemaphore present_semaphore = VK_NULL_HANDLE;
+  // One per swapchain image: an image is acquired again only after the
+  // presentation engine released it, so its previous present has already
+  // waited on (unsignaled) that image's semaphore.
+  std::vector<VkSemaphore> present_semaphores;
+  bool ready = false;
 
   ~ChildSwapchain();
 };
@@ -142,12 +146,14 @@ void DestroyChildSwapchainResources(ChildSwapchain* child) {
       }
       child->fence = VK_NULL_HANDLE;
     }
-    if (child->present_semaphore != VK_NULL_HANDLE) {
+    if (!child->present_semaphores.empty()) {
       if (auto destroy_sem =
               HostDevice<PFN_vkDestroySemaphore>(child->device, "vkDestroySemaphore")) {
-        destroy_sem(child->device, child->present_semaphore, nullptr);
+        for (VkSemaphore sem : child->present_semaphores) {
+          if (sem != VK_NULL_HANDLE) destroy_sem(child->device, sem, nullptr);
+        }
       }
-      child->present_semaphore = VK_NULL_HANDLE;
+      child->present_semaphores.clear();
     }
     if (child->staging_memory != VK_NULL_HANDLE) {
       if (child->mapped != nullptr) {
@@ -174,6 +180,7 @@ void DestroyChildSwapchainResources(ChildSwapchain* child) {
       child->staging_buffer = VK_NULL_HANDLE;
     }
   }
+  child->ready = false;
 }
 
 ChildSwapchain::~ChildSwapchain() {
@@ -214,6 +221,9 @@ bool IsSupported4BppSwapchainFormat(VkFormat format) {
   }
 }
 
+// HAL_PIXEL_FORMAT_BGRA_8888, which the NDK's window formats do not name.
+constexpr int32_t kWindowFormatBgra8888 = 5;
+
 bool IsBgraFormat(VkFormat format) {
   return format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
 }
@@ -234,7 +244,7 @@ bool EnsureChildSwapchainResources(ChildSwapchain* child, VkSwapchainKHR swapcha
     }
   }
 
-  if (child->present_semaphore != VK_NULL_HANDLE) return true;
+  if (child->ready) return true;
   if (child->width == 0 || child->height == 0) return false;
   if (!IsSupported4BppSwapchainFormat(child->format)) return false;
 
@@ -329,22 +339,37 @@ bool EnsureChildSwapchainResources(ChildSwapchain* child, VkSwapchainKHR swapcha
 
   VkSemaphoreCreateInfo sem_ci = {};
   sem_ci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-  if (create_sem(child->device, &sem_ci, nullptr, &child->present_semaphore) != VK_SUCCESS) {
-    DestroyChildSwapchainResources(child);
-    return false;
+  child->present_semaphores.assign(child->images.size(), VK_NULL_HANDLE);
+  for (VkSemaphore& sem : child->present_semaphores) {
+    if (create_sem(child->device, &sem_ci, nullptr, &sem) != VK_SUCCESS) {
+      sem = VK_NULL_HANDLE;
+      DestroyChildSwapchainResources(child);
+      return false;
+    }
   }
 
+  child->ready = true;
   return true;
 }
 
-bool ReadbackAndPostChildFrame(ChildSwapchain* child, VkSwapchainKHR swapchain,
-                               uint32_t image_index, VkQueue queue,
-                               uint32_t wait_semaphore_count,
-                               const VkSemaphore* wait_semaphores,
-                               VkSemaphore* out_signal_semaphore) {
+enum class ChildFrame {
+  kNotSubmitted,        // nothing reached the queue; the present's waits are untouched
+  kSubmittedNotPosted,  // the copy consumed the waits and signals the image's semaphore
+  kPosted,              // as above, and the frame reached the ANativeWindow
+};
+
+ChildFrame ReadbackAndPostChildFrame(ChildSwapchain* child, VkSwapchainKHR swapchain,
+                                     uint32_t image_index, VkQueue queue,
+                                     uint32_t wait_semaphore_count,
+                                     const VkSemaphore* wait_semaphores,
+                                     VkSemaphore* out_signal_semaphore) {
+  constexpr ChildFrame kNotSubmitted = ChildFrame::kNotSubmitted;
   std::lock_guard<std::mutex> lock(child->mutex);
-  if (!EnsureChildSwapchainResources(child, swapchain, queue)) return false;
-  if (image_index >= child->images.size()) return false;
+  if (!EnsureChildSwapchainResources(child, swapchain, queue)) return kNotSubmitted;
+  if (image_index >= child->images.size() || image_index >= child->present_semaphores.size()) {
+    return kNotSubmitted;
+  }
+  const VkSemaphore signal_semaphore = child->present_semaphores[image_index];
 
   auto reset_cb = HostDevice<PFN_vkResetCommandBuffer>(child->device, "vkResetCommandBuffer");
   auto begin_cb = HostDevice<PFN_vkBeginCommandBuffer>(child->device, "vkBeginCommandBuffer");
@@ -358,15 +383,15 @@ bool ReadbackAndPostChildFrame(ChildSwapchain* child, VkSwapchainKHR swapchain,
   if (reset_cb == nullptr || begin_cb == nullptr || cmd_barrier == nullptr ||
       cmd_copy == nullptr || end_cb == nullptr || queue_submit == nullptr ||
       wait_fences == nullptr || reset_fences == nullptr) {
-    return false;
+    return kNotSubmitted;
   }
 
-  if (reset_cb(child->command_buffer, 0) != VK_SUCCESS) return false;
+  if (reset_cb(child->command_buffer, 0) != VK_SUCCESS) return kNotSubmitted;
 
   VkCommandBufferBeginInfo begin_info = {};
   begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  if (begin_cb(child->command_buffer, &begin_info) != VK_SUCCESS) return false;
+  if (begin_cb(child->command_buffer, &begin_info) != VK_SUCCESS) return kNotSubmitted;
 
   const VkImage image = child->images[image_index];
 
@@ -408,7 +433,20 @@ bool ReadbackAndPostChildFrame(ChildSwapchain* child, VkSwapchainKHR swapchain,
   cmd_barrier(child->command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
               VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_present);
 
-  if (end_cb(child->command_buffer) != VK_SUCCESS) return false;
+  // A fence wait alone does not make device writes visible to the host.
+  VkBufferMemoryBarrier to_host = {};
+  to_host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+  to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+  to_host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  to_host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  to_host.buffer = child->staging_buffer;
+  to_host.offset = 0;
+  to_host.size = VK_WHOLE_SIZE;
+  cmd_barrier(child->command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+              0, 0, nullptr, 1, &to_host, 0, nullptr);
+
+  if (end_cb(child->command_buffer) != VK_SUCCESS) return kNotSubmitted;
 
   const uint32_t valid_wait_count =
       (wait_semaphore_count > 0 && wait_semaphores != nullptr) ? wait_semaphore_count : 0;
@@ -422,11 +460,14 @@ bool ReadbackAndPostChildFrame(ChildSwapchain* child, VkSwapchainKHR swapchain,
   submit_info.commandBufferCount = 1;
   submit_info.pCommandBuffers = &child->command_buffer;
   submit_info.signalSemaphoreCount = 1;
-  submit_info.pSignalSemaphores = &child->present_semaphore;
+  submit_info.pSignalSemaphores = &signal_semaphore;
 
-  if (queue_submit(queue, 1, &submit_info, child->fence) != VK_SUCCESS) return false;
+  if (queue_submit(queue, 1, &submit_info, child->fence) != VK_SUCCESS) return kNotSubmitted;
+  // From here the submission owns the present's waits and signals the image's
+  // semaphore, which the host present must wait on even if no frame is posted.
+  *out_signal_semaphore = signal_semaphore;
   if (wait_fences(child->device, 1, &child->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-    return false;
+    return ChildFrame::kSubmittedNotPosted;
   }
   reset_fences(child->device, 1, &child->fence);
 
@@ -443,18 +484,16 @@ bool ReadbackAndPostChildFrame(ChildSwapchain* child, VkSwapchainKHR swapchain,
   }
 
   ANativeWindow_Buffer buf = {};
-  if (ANativeWindow_lock(child->window, &buf, nullptr) != 0) return false;
+  if (ANativeWindow_lock(child->window, &buf, nullptr) != 0) {
+    return ChildFrame::kSubmittedNotPosted;
+  }
   bool posted = false;
   if (buf.bits != nullptr && buf.width > 0 && buf.height > 0 && buf.stride > 0) {
     const uint32_t copy_w = std::min(child->width, static_cast<uint32_t>(buf.width));
     const uint32_t copy_h = std::min(child->height, static_cast<uint32_t>(buf.height));
     const bool dst_is_rgba =
         (buf.format == WINDOW_FORMAT_RGBA_8888 || buf.format == WINDOW_FORMAT_RGBX_8888);
-#ifdef WINDOW_FORMAT_BGRA_8888
-    const bool dst_is_bgra = (buf.format == WINDOW_FORMAT_BGRA_8888);
-#else
-    const bool dst_is_bgra = (buf.format == 5);
-#endif
+    const bool dst_is_bgra = (buf.format == kWindowFormatBgra8888);
     if ((dst_is_rgba || dst_is_bgra) && copy_w <= static_cast<uint32_t>(buf.stride)) {
       const bool swizzle = (IsBgraFormat(child->format) != dst_is_bgra);
       const uint32_t* src_base = static_cast<const uint32_t*>(child->mapped);
@@ -476,10 +515,13 @@ bool ReadbackAndPostChildFrame(ChildSwapchain* child, VkSwapchainKHR swapchain,
     }
   }
   ANativeWindow_unlockAndPost(child->window);
-  if (!posted) return false;
+  return posted ? ChildFrame::kPosted : ChildFrame::kSubmittedNotPosted;
+}
 
-  *out_signal_semaphore = child->present_semaphore;
-  return true;
+bool IsChildSurface(VkSurfaceKHR surface) {
+  std::lock_guard<std::mutex> lock(g_wsi_mutex);
+  auto it = Surfaces().find(surface);
+  return it != Surfaces().end() && it->second.is_child;
 }
 
 }  // namespace
@@ -764,9 +806,35 @@ VkResult BIONIC_SYSV WsiGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice phys
                                                            VkSurfaceFormatKHR* surface_formats) {
   auto fn = Host<PFN_vkGetPhysicalDeviceSurfaceFormatsKHR>(
       "vkGetPhysicalDeviceSurfaceFormatsKHR");
-  return fn != nullptr
-             ? fn(physical_device, surface, surface_format_count, surface_formats)
-             : VK_ERROR_INITIALIZATION_FAILED;
+  if (fn == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+  if (!IsChildSurface(surface)) {
+    return fn(physical_device, surface, surface_format_count, surface_formats);
+  }
+  if (surface_format_count == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+  // A child ANativeWindow is fed by the CPU readback of 4-byte RGBA/BGRA
+  // pixels: only the formats that path can post are offered.
+  uint32_t host_count = 0;
+  VkResult res = fn(physical_device, surface, &host_count, nullptr);
+  if (res != VK_SUCCESS) return res;
+  std::vector<VkSurfaceFormatKHR> host_formats(host_count);
+  if (host_count > 0) {
+    res = fn(physical_device, surface, &host_count, host_formats.data());
+    if (res != VK_SUCCESS && res != VK_INCOMPLETE) return res;
+    host_formats.resize(host_count);
+  }
+  std::vector<VkSurfaceFormatKHR> formats;
+  for (const VkSurfaceFormatKHR& f : host_formats) {
+    if (IsSupported4BppSwapchainFormat(f.format)) formats.push_back(f);
+  }
+  const uint32_t total = static_cast<uint32_t>(formats.size());
+  if (surface_formats == nullptr) {
+    *surface_format_count = total;
+    return VK_SUCCESS;
+  }
+  const uint32_t to_copy = std::min(*surface_format_count, total);
+  std::copy_n(formats.begin(), to_copy, surface_formats);
+  *surface_format_count = to_copy;
+  return to_copy < total ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 VkResult BIONIC_SYSV WsiGetPhysicalDeviceSurfacePresentModesKHR(
@@ -821,20 +889,39 @@ VkResult BIONIC_SYSV WsiCreateSwapchainKHR(VkDevice device,
     return VK_ERROR_INITIALIZATION_FAILED;
   }
 
+  // The readback copies each presented image into 4-byte pixels: the images
+  // need TRANSFER_SRC and one of the formats offered for this surface.
+  if (!IsSupported4BppSwapchainFormat(create_info->imageFormat)) {
+    ANativeWindow_release(surface_entry.window);
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
   VkSwapchainCreateInfoKHR host_ci = *create_info;
+  bool transfer_src = false;
   if (auto get_caps = Host<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
           "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")) {
     VkSurfaceCapabilitiesKHR caps = {};
-    if (get_caps(dev_entry.physical, create_info->surface, &caps) == VK_SUCCESS &&
-        (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0) {
-      host_ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    }
+    transfer_src = get_caps(dev_entry.physical, create_info->surface, &caps) == VK_SUCCESS &&
+                   (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
   }
+  if (!transfer_src) {
+    ANativeWindow_release(surface_entry.window);
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+  host_ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 
   const VkResult res = create_sw(device, &host_ci, nullptr, swapchain);
   if (res != VK_SUCCESS) {
     ANativeWindow_release(surface_entry.window);
     return res;
+  }
+
+  // As Android's swapchain does, the window's buffers take a format the frames
+  // can be written in (a SurfaceView defaults to RGB_565, which the readback
+  // cannot post); 0 x 0 keeps the window's own size.
+  const int32_t window_format = ANativeWindow_getFormat(surface_entry.window);
+  if (window_format != WINDOW_FORMAT_RGBA_8888 && window_format != WINDOW_FORMAT_RGBX_8888 &&
+      window_format != kWindowFormatBgra8888) {
+    ANativeWindow_setBuffersGeometry(surface_entry.window, 0, 0, WINDOW_FORMAT_RGBA_8888);
   }
 
   auto child = std::make_shared<ChildSwapchain>();
@@ -913,26 +1000,48 @@ VkResult BIONIC_SYSV WsiQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* p
 
   if (!any_child) return fn(queue, present_info);
 
+  // Every swapchain still goes to the host present, so each image is released
+  // and the present's waits are consumed whatever happens to a readback, as
+  // VK_ERROR_SURFACE_LOST_KHR requires.
   std::vector<VkSemaphore> host_wait_sems;
-  bool consumed_wait_sems = false;
+  std::vector<bool> lost(present_info->swapchainCount, false);
+  bool any_lost = false;
+  bool waits_consumed = false;
   for (uint32_t i = 0; i < present_info->swapchainCount; ++i) {
     if (!children[i]) continue;
-    const uint32_t wait_count = consumed_wait_sems ? 0 : present_info->waitSemaphoreCount;
-    const VkSemaphore* wait_sems = consumed_wait_sems ? nullptr : present_info->pWaitSemaphores;
+    const uint32_t wait_count = waits_consumed ? 0 : present_info->waitSemaphoreCount;
+    const VkSemaphore* wait_sems = waits_consumed ? nullptr : present_info->pWaitSemaphores;
     VkSemaphore signal_sem = VK_NULL_HANDLE;
-    if (!ReadbackAndPostChildFrame(children[i].get(), present_info->pSwapchains[i],
-                                   present_info->pImageIndices[i], queue, wait_count, wait_sems,
-                                   &signal_sem)) {
-      return VK_ERROR_SURFACE_LOST_KHR;
+    const ChildFrame frame = ReadbackAndPostChildFrame(
+        children[i].get(), present_info->pSwapchains[i], present_info->pImageIndices[i], queue,
+        wait_count, wait_sems, &signal_sem);
+    if (frame != ChildFrame::kNotSubmitted) {
+      waits_consumed = true;
+      host_wait_sems.push_back(signal_sem);
     }
-    consumed_wait_sems = true;
-    if (signal_sem != VK_NULL_HANDLE) host_wait_sems.push_back(signal_sem);
+    if (frame != ChildFrame::kPosted) {
+      lost[i] = true;
+      any_lost = true;
+    }
+  }
+  if (!waits_consumed && present_info->waitSemaphoreCount > 0 &&
+      present_info->pWaitSemaphores != nullptr) {
+    host_wait_sems.insert(host_wait_sems.end(), present_info->pWaitSemaphores,
+                          present_info->pWaitSemaphores + present_info->waitSemaphoreCount);
   }
 
   VkPresentInfoKHR host_info = *present_info;
   host_info.waitSemaphoreCount = static_cast<uint32_t>(host_wait_sems.size());
   host_info.pWaitSemaphores = host_wait_sems.empty() ? nullptr : host_wait_sems.data();
-  return fn(queue, &host_info);
+  const VkResult res = fn(queue, &host_info);
+  if (!any_lost) return res;
+  // A frame that never reached its ANativeWindow is not reported as presented.
+  if (present_info->pResults != nullptr) {
+    for (uint32_t i = 0; i < present_info->swapchainCount; ++i) {
+      if (lost[i]) present_info->pResults[i] = VK_ERROR_SURFACE_LOST_KHR;
+    }
+  }
+  return res < 0 ? res : VK_ERROR_SURFACE_LOST_KHR;
 }
 
 }  // namespace gesher::bionic

@@ -372,7 +372,11 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     `ANativeWindow` surfaces to Win32 surfaces (taking over painting on
     `Win32Surface` windows, or using a hidden helper window with staging-buffer
     readback into `ANativeWindow_lock`/`ANativeWindow_unlockAndPost` for child
-    `ANativeWindow`s). Zero layers are exposed and only the default allocator
+    `ANativeWindow`s). A child surface offers only the host's 8-bit RGBA/BGRA
+    formats that readback can post, the swapchain sets the window's buffers to
+    RGBA_8888 when their format is not a 4-byte one (as Android's swapchain
+    sets the buffer format), and a frame that does not reach the window is
+    reported as `VK_ERROR_SURFACE_LOST_KHR`. Zero layers are exposed and only the default allocator
     is supported; external memory and synchronization, custom allocation
     callbacks and framework `android.hardware.vulkan.*` feature flags remain
     outside this implementation. See
