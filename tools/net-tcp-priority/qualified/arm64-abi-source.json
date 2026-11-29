@@ -1,0 +1,10 @@
+{
+  "baseline": "9fc7c64222ddeb780f71cd983b4350f49e373845",
+  "before_sha256": {
+    "compat/posix/src/system_properties.cc": "4d7926dd316851b91bd45620a967da119b54e2408c44e351303ab937866f440c"
+  },
+  "after_sha256": {
+    "compat/posix/src/system_properties.cc": "7e299214b82f98bb45f20b58e6786567581a75447c3fe5cd660dd7dca6bbeec9"
+  },
+  "patch_sha256": "f06612ed9a5c626fe53fdd528c76c996e9b4208055b00865fdb6aa86d6dc8230"
+}

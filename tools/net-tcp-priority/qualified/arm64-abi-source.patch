@@ -1,0 +1,69 @@
+diff --git a/compat/posix/src/system_properties.cc b/compat/posix/src/system_properties.cc
+index 877217bc6..0dfa6e9b4 100644
+--- a/compat/posix/src/system_properties.cc
++++ b/compat/posix/src/system_properties.cc
+@@ -460,0 +461,22 @@ Area* Refreshed() {
++
++// Per-process ABI presentation for apps that ship only arm64-v8a native
++// libraries (ADR 0095): SystemServer sets GESHER_APP_ABI=arm64-v8a in the app
++// process's environment. Reads return arm64-v8a without mutating the shared
++// property area so system_server and x86_64 apps are unaffected.
++bool AppAbiOverride(const std::string& name, std::string* value) {
++  if (name.rfind("ro.product.cpu.abi", 0) != 0) return false;
++  if (!EnvironmentEquals(L"GESHER_APP_ABI", L"arm64-v8a")) return false;
++  static constexpr std::pair<const char*, const char*> kArm64AbiProps[] = {
++      {"ro.product.cpu.abi", "arm64-v8a"},
++      {"ro.product.cpu.abilist", "arm64-v8a"},
++      {"ro.product.cpu.abilist64", "arm64-v8a"},
++      {"ro.product.cpu.abilist32", ""},
++  };
++  for (const auto& [key, override_value] : kArm64AbiProps) {
++    if (name == key) {
++      if (value) *value = override_value;
++      return true;
++    }
++  }
++  return false;
++}
+@@ -474,0 +497,5 @@ void GetAll(const std::string* names, std::string* values, size_t count, Revisio
++    std::string override_text;
++    if (area && AppAbiOverride(names[i], &override_text)) {
++      values[i] = std::move(override_text);
++      continue;
++    }
+@@ -482,0 +510,6 @@ bool Get(const std::string& name, std::string* value, uint32_t* serial) {
++  std::string override_text;
++  if (AppAbiOverride(name, &override_text)) {
++    if (serial) *serial = Serial(name, override_text);
++    if (value) *value = std::move(override_text);
++    return true;
++  }
+@@ -511 +544,13 @@ Snapshot List() {
+-  return lock.held && Refresh(area) ? area->values : Snapshot{};
++  if (!lock.held || !Refresh(area)) return {};
++  Snapshot values = area->values;
++  if (EnvironmentEquals(L"GESHER_APP_ABI", L"arm64-v8a")) {
++    for (const char* key : {"ro.product.cpu.abi", "ro.product.cpu.abilist",
++                            "ro.product.cpu.abilist64", "ro.product.cpu.abilist32"}) {
++      std::string text;
++      if (AppAbiOverride(key, &text)) {
++        uint32_t s = Serial(key, text);
++        values[key] = {std::move(text), s};
++      }
++    }
++  }
++  return values;
+@@ -549,3 +594,10 @@ bool Wait(const std::string* name, uint32_t old_serial, uint32_t* new_serial,
+-        auto found = area->values.find(*name);
+-        if (found == area->values.end()) return false;
+-        current = found->second.serial;
++        // A property this process presents differently (AppAbiOverride) keeps
++        // the serial Get reported for it; read-only values never change.
++        std::string override_text;
++        if (AppAbiOverride(*name, &override_text)) {
++          current = Serial(*name, override_text);
++        } else {
++          auto found = area->values.find(*name);
++          if (found == area->values.end()) return false;
++          current = found->second.serial;
++        }

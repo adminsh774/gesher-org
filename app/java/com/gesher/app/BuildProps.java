@@ -57,6 +57,7 @@ final class BuildProps {
 
     static int load(String path) throws IOException {
         int count = 0;
+        boolean arm64Abi = "arm64-v8a".equals(System.getenv("GESHER_APP_ABI"));
         try (BufferedReader r = new BufferedReader(new InputStreamReader(
                 new FileInputStream(path), StandardCharsets.UTF_8))) {
             String line;
@@ -79,6 +80,10 @@ final class BuildProps {
                 if (!servedGlEsVersion(key, value)) {
                     Main.log("build.prop: " + key + "=" + value + " is not an OpenGL ES version"
                             + " Gesher serves (0x30000, 0x20000); left unset, the probe declares it");
+                    continue;
+                }
+                if (arm64Abi && key.startsWith("ro.product.cpu.abi")) {
+                    count++;
                     continue;
                 }
                 // dalvikvm loads $ANDROID_ROOT/build.prop before the runtime starts

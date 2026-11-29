@@ -210,6 +210,48 @@ bool ChildReadsBootValue(const std::string& name) {
   CloseHandle(process.hProcess);
   return complete && status == 0;
 }
+
+bool AppAbiOverrideRegressions() {
+  struct SavedEnv {
+    std::wstring saved = Environment(L"GESHER_APP_ABI");
+    ~SavedEnv() {
+      SetEnvironmentVariableW(L"GESHER_APP_ABI", saved.empty() ? nullptr : saved.c_str());
+    }
+  } guard;
+
+  SetEnvironmentVariableW(L"GESHER_APP_ABI", nullptr);
+  std::string abi;
+  if (!gesher::properties::Get("ro.product.cpu.abi", &abi) || abi != "x86_64") return false;
+
+  SetEnvironmentVariableW(L"GESHER_APP_ABI", L"arm64-v8a");
+  std::string abilist, abilist64, abilist32 = "nonempty";
+  uint32_t serial = 0;
+  if (!gesher::properties::Get("ro.product.cpu.abi", &abi, &serial) || abi != "arm64-v8a" || serial == 0) {
+    return false;
+  }
+  if (!gesher::properties::Get("ro.product.cpu.abilist", &abilist) || abilist != "arm64-v8a") return false;
+  if (!gesher::properties::Get("ro.product.cpu.abilist64", &abilist64) || abilist64 != "arm64-v8a") return false;
+  if (!gesher::properties::Get("ro.product.cpu.abilist32", &abilist32) || !abilist32.empty()) return false;
+
+  const std::string names[] = {"ro.product.cpu.abi", "ro.product.cpu.abilist", "ro.product.cpu.abilist32"};
+  std::string batched[3];
+  gesher::properties::GetAll(names, batched, 3);
+  if (batched[0] != "arm64-v8a" || batched[1] != "arm64-v8a" || !batched[2].empty()) return false;
+
+  gesher::properties::Snapshot listed = gesher::properties::List();
+  if (listed["ro.product.cpu.abi"].text != "arm64-v8a" ||
+      listed["ro.product.cpu.abilist"].text != "arm64-v8a" ||
+      listed["ro.product.cpu.abilist64"].text != "arm64-v8a" ||
+      !listed["ro.product.cpu.abilist32"].text.empty()) {
+    return false;
+  }
+
+  // Unsetting restores the shared area's x86_64 values (nothing was mutated).
+  SetEnvironmentVariableW(L"GESHER_APP_ABI", nullptr);
+  if (!gesher::properties::Get("ro.product.cpu.abi", &abi) || abi != "x86_64") return false;
+  if (!gesher::properties::Get("ro.product.cpu.abilist", &abilist) || abilist != "x86_64,arm64-v8a") return false;
+  return true;
+}
 }
 int main(int argc, char** argv) {
   if (argc == 3 && std::strcmp(argv[1], "--idle-logger") == 0) return IdleLogger(argv[2]);
@@ -258,6 +300,7 @@ int main(int argc, char** argv) {
   check("new callback joins the next report", observed == std::vector<int>({40, 30, 20, 10}));
   check("cross-process cached generation and batched reads", RefreshAcrossProcesses(name));
   check("structured log delete, recreate, rotate, clear, rollover and long paths", LogRegressions());
+  check("per-process arm64-v8a ABI override without mutating shared area", AppAbiOverrideRegressions());
   std::printf("exec3 property host: %u checks, %u failed\n", checks, failed);
   return failed ? 1 : 0;
 }

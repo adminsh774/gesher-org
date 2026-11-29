@@ -122,9 +122,9 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
 - **360 Jiagu shells pick their library by the device's ABI**
   ([0095](decisions/0095-jiagu-shell-abi-selection.md)). The stub copies
   `libjgcge_x86.so`/`libjgcge_x64.so` from the APK's assets when
-  `Build.CPU_ABI` (and its other probes) say x86, as on Gesher and any x86-64
-  device with ARM translation. An app protected without Jiagu's x86 support
-  has no such assets and fails there, as it would on such a device.
+  `Build.CPU_ABI` (and its other probes) say x86. An app that ships only
+  `arm64-v8a` native libraries sees `arm64-v8a` as its ABI on Gesher (0095),
+  so the stub takes its arm64 library, which runs through translation.
 
 - **The bionic shim** (`compat/bionic/`, CMake target `gesher_bionic`,
   `gesher/bionic_shim.h`): the libc/libm/libdl/liblog/pthread symbols an app
