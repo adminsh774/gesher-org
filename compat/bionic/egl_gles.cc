@@ -85,6 +85,7 @@
 #include "egl_child_surface.h"  // surfaces track: windows without an HWND
 #include "egl_gles_version.h"   // the declared OpenGL ES version
 #include "egl_native_buffer.h"  // ADR 0089: native buffers and fences
+#include "window_surface_helper.h"
 
 #ifndef EGL_PLATFORM_ANGLE_ANGLE
 #define EGL_PLATFORM_ANGLE_ANGLE 0x3202
@@ -716,61 +717,6 @@ EGLBoolean BIONIC_SYSV GetConfigAttrib(EGLDisplay dpy, EGLConfig config, EGLint 
 }
 
 // --- window surfaces -----------------------------------------------------------------------------
-
-// While an EGL window surface is on a Gesher window, the window does not
-// paint its CPU back buffer (WM_PAINT would draw over the swap chain's
-// frames): the HWND is subclassed, from this thread (allowed within the
-// process), and restored when the last such surface goes.
-struct Takeover {
-  WNDPROC previous = nullptr;
-  int surfaces = 0;
-};
-std::mutex g_paint_mutex;
-std::unordered_map<HWND, Takeover>& Takeovers() {
-  static auto* map = new std::unordered_map<HWND, Takeover>();
-  return *map;
-}
-
-LRESULT CALLBACK GlWindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
-  WNDPROC previous = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(g_paint_mutex);
-    auto it = Takeovers().find(hwnd);
-    if (it != Takeovers().end()) previous = it->second.previous;
-  }
-  switch (msg) {
-    case WM_PAINT:
-      ValidateRect(hwnd, nullptr);  // the swap chain presents
-      return 0;
-    case WM_ERASEBKGND:
-      return 1;
-    default:
-      break;
-  }
-  return previous != nullptr ? CallWindowProcW(previous, hwnd, msg, wparam, lparam)
-                             : DefWindowProcW(hwnd, msg, wparam, lparam);
-}
-
-void TakeOverPainting(HWND hwnd) {
-  std::lock_guard<std::mutex> lock(g_paint_mutex);
-  Takeover& t = Takeovers()[hwnd];
-  if (t.surfaces++ == 0) {
-    t.previous = reinterpret_cast<WNDPROC>(
-        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&GlWindowProc)));
-  }
-}
-
-void GiveBackPainting(HWND hwnd) {
-  std::lock_guard<std::mutex> lock(g_paint_mutex);
-  auto it = Takeovers().find(hwnd);
-  if (it == Takeovers().end() || --it->second.surfaces > 0) return;
-  if (IsWindow(hwnd) && GetWindowLongPtrW(hwnd, GWLP_WNDPROC) ==
-                            reinterpret_cast<LONG_PTR>(&GlWindowProc)) {
-    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(it->second.previous));
-    InvalidateRect(hwnd, nullptr, FALSE);  // the back buffer shows again
-  }
-  Takeovers().erase(it);
-}
 
 struct WindowSurface {
   ANativeWindow* window;

@@ -362,14 +362,21 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
 - **Graphics** ([0023](decisions/0023-native-libs-ndk-graphics.md),
   `compat/bionic/ndk_graphics.cmake`: the OBJECT library
   `gesher_ndk_graphics`, linked into dalvikvm and `gl_window_test`):
-  - `vulkan_core.cc` exposes headless Vulkan 1.0 through typed guest ABI
-    thunks to the Windows system Vulkan loader. A real Windows ICD owns the
-    instances, devices, queues and memory. A missing loader returns
-    `VK_ERROR_INCOMPATIBLE_DRIVER` at instance creation. The bridge exposes zero
-    layers or extensions and supports the default allocator. Android surface
-    and swapchain presentation, external memory and synchronization, custom
-    allocation callbacks and framework Vulkan feature flags remain outside
-    this implementation. See [the focused contract](../tests/native/vulkan-core/README.md).
+  - `vulkan_core.cc` and `vulkan_wsi.cc` expose Vulkan 1.0 and WSI
+    (`VK_KHR_surface`, `VK_KHR_android_surface`, `VK_KHR_swapchain`) through
+    typed guest ABI thunks to the Windows system Vulkan loader. A real Windows
+    ICD owns the instances, devices, queues, surfaces, swapchains and memory.
+    A missing loader returns `VK_ERROR_INCOMPATIBLE_DRIVER` at instance
+    creation. When the host loader supports `VK_KHR_surface` and
+    `VK_KHR_win32_surface`, `VK_KHR_android_surface` translates
+    `ANativeWindow` surfaces to Win32 surfaces (taking over painting on
+    `Win32Surface` windows, or using a hidden helper window with staging-buffer
+    readback into `ANativeWindow_lock`/`ANativeWindow_unlockAndPost` for child
+    `ANativeWindow`s). Zero layers are exposed and only the default allocator
+    is supported; external memory and synchronization, custom allocation
+    callbacks and framework `android.hardware.vulkan.*` feature flags remain
+    outside this implementation. See
+    [the focused contract](../tests/native/vulkan-core/README.md).
   - `libandroid_window.cc`: `ANativeWindow_acquire`/`release`/`getWidth`/
     `getHeight`/`getFormat`/`setBuffersGeometry`/`lock`/`unlockAndPost`/
     `setBuffersTransform`/`setBuffersDataSpace`/`getBuffersDataSpace`/

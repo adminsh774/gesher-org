@@ -1,40 +1,23 @@
 // Copyright (C) 2026 The Gesher Authors
 // SPDX-License-Identifier: Apache-2.0
-// Vulkan 1.0 core dispatch from the Android guest to the installed Windows loader.
+// Vulkan 1.0 core + WSI dispatch from the Android guest to the installed Windows loader.
 
 #include "abi_types.h"
+#include "vulkan_wsi.h"
 
 #include <gesher/bionic_shim.h>
-
-#include <vulkan/vulkan_core.h>
-
-#include <windows.h>
 
 #include <algorithm>
 #include <cstring>
 #include <type_traits>
+#include <vector>
 
 namespace gesher::bionic {
 namespace {
 
-HMODULE Loader() {
-  // Windows manages the process-architecture loader. Do not search the app's
-  // directories or the current directory for a Windows DLL.
-  static const HMODULE module = []() -> HMODULE {
-    wchar_t path[MAX_PATH];
-    constexpr wchar_t suffix[] = L"\\vulkan-1.dll";
-    constexpr size_t suffix_length = sizeof(suffix) / sizeof(suffix[0]);
-    const UINT length = GetSystemDirectoryW(path, MAX_PATH);
-    if (length == 0 || length > MAX_PATH - suffix_length) return nullptr;
-    std::copy_n(suffix, suffix_length, path + length);
-    return LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-  }();
-  return module;
-}
-
 template <typename Function>
 Function Host(const char* name) {
-  if (HMODULE module = Loader()) {
+  if (HMODULE module = VulkanHostLoader()) {
     return reinterpret_cast<Function>(reinterpret_cast<void*>(GetProcAddress(module, name)));
   }
   return nullptr;
@@ -87,7 +70,6 @@ VkResult BIONIC_SYSV CreateInstance(const VkInstanceCreateInfo* info,
                                    const VkAllocationCallbacks* allocator, VkInstance* out) {
   if (info == nullptr || out == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
   if (info->enabledLayerCount != 0) return VK_ERROR_LAYER_NOT_PRESENT;
-  if (info->enabledExtensionCount != 0) return VK_ERROR_EXTENSION_NOT_PRESENT;
   if (allocator != nullptr) return VK_ERROR_OUT_OF_HOST_MEMORY;
   if (info->pNext != nullptr || info->flags != 0) return VK_ERROR_INITIALIZATION_FAILED;
   if (info->pApplicationInfo != nullptr) {
@@ -100,24 +82,62 @@ VkResult BIONIC_SYSV CreateInstance(const VkInstanceCreateInfo* info,
     }
     if (info->pApplicationInfo->pNext != nullptr) return VK_ERROR_INITIALIZATION_FAILED;
   }
+  std::vector<const char*> host_exts;
+  const VkResult ext_res = WsiTranslateInstanceExtensions(
+      info->enabledExtensionCount, info->ppEnabledExtensionNames, &host_exts);
+  if (ext_res != VK_SUCCESS) return ext_res;
   static const auto fn = Host<PFN_vkCreateInstance>("vkCreateInstance");
-  return fn != nullptr ? fn(info, nullptr, out) : VK_ERROR_INCOMPATIBLE_DRIVER;
+  if (fn == nullptr) return VK_ERROR_INCOMPATIBLE_DRIVER;
+  if (host_exts.empty()) return fn(info, nullptr, out);
+  VkInstanceCreateInfo host_info = *info;
+  host_info.enabledExtensionCount = static_cast<uint32_t>(host_exts.size());
+  host_info.ppEnabledExtensionNames = host_exts.data();
+  return fn(&host_info, nullptr, out);
 }
 
 VkResult BIONIC_SYSV CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
                                  const VkAllocationCallbacks* allocator, VkDevice* out) {
   if (info == nullptr || out == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
   // Deprecated device layers are ignored, as required by the current loader.
-  if (info->enabledExtensionCount != 0) return VK_ERROR_EXTENSION_NOT_PRESENT;
   if (allocator != nullptr) return VK_ERROR_OUT_OF_HOST_MEMORY;
   if (info->pNext != nullptr || info->flags != 0) return VK_ERROR_INITIALIZATION_FAILED;
+  if (info->queueCreateInfoCount > 0 && info->pQueueCreateInfos == nullptr) {
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
   for (uint32_t i = 0; i < info->queueCreateInfoCount; ++i) {
     if (info->pQueueCreateInfos[i].pNext != nullptr || info->pQueueCreateInfos[i].flags != 0) {
       return VK_ERROR_INITIALIZATION_FAILED;
     }
   }
+  const VkResult ext_res = WsiValidateDeviceExtensions(
+      physical, info->enabledExtensionCount, info->ppEnabledExtensionNames);
+  if (ext_res != VK_SUCCESS) return ext_res;
   static const auto fn = Host<PFN_vkCreateDevice>("vkCreateDevice");
-  return fn != nullptr ? fn(physical, info, nullptr, out) : VK_ERROR_INITIALIZATION_FAILED;
+  if (fn == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
+  const VkResult res = fn(physical, info, nullptr, out);
+  if (res == VK_SUCCESS && *out != VK_NULL_HANDLE) {
+    const uint32_t queue_family =
+        info->queueCreateInfoCount > 0 ? info->pQueueCreateInfos[0].queueFamilyIndex : 0;
+    WsiRegisterDevice(*out, physical, queue_family);
+  }
+  return res;
+}
+
+void BIONIC_SYSV DestroyDevice(VkDevice device, const VkAllocationCallbacks* allocator) {
+  if (allocator != nullptr) return;
+  WsiUnregisterDevice(device);
+  static const auto fn = Host<PFN_vkDestroyDevice>("vkDestroyDevice");
+  if (fn != nullptr) fn(device, nullptr);
+}
+
+void BIONIC_SYSV GetDeviceQueue(VkDevice device, uint32_t queue_family_index, uint32_t queue_index,
+                                VkQueue* queue) {
+  static const auto fn = Host<PFN_vkGetDeviceQueue>("vkGetDeviceQueue");
+  if (fn == nullptr) return;
+  fn(device, queue_family_index, queue_index, queue);
+  if (queue != nullptr && *queue != VK_NULL_HANDLE) {
+    WsiRegisterQueue(device, *queue, queue_family_index);
+  }
 }
 
 void BIONIC_SYSV GetPhysicalDeviceProperties(VkPhysicalDevice physical, VkPhysicalDeviceProperties* out) {
@@ -137,10 +157,8 @@ VkResult BIONIC_SYSV EnumerateInstanceLayerProperties(uint32_t* count, VkLayerPr
 }
 
 VkResult BIONIC_SYSV EnumerateInstanceExtensionProperties(const char* layer,
-                                                         uint32_t* count, VkExtensionProperties*) {
-  if (layer != nullptr) return VK_ERROR_LAYER_NOT_PRESENT;
-  *count = 0;
-  return VK_SUCCESS;
+                                                         uint32_t* count, VkExtensionProperties* props) {
+  return WsiEnumerateInstanceExtensionProperties(layer, count, props);
 }
 
 VkResult BIONIC_SYSV EnumerateDeviceLayerProperties(VkPhysicalDevice, uint32_t* count,
@@ -148,9 +166,9 @@ VkResult BIONIC_SYSV EnumerateDeviceLayerProperties(VkPhysicalDevice, uint32_t* 
   return EnumerateInstanceLayerProperties(count, props);
 }
 
-VkResult BIONIC_SYSV EnumerateDeviceExtensionProperties(VkPhysicalDevice, const char* layer,
+VkResult BIONIC_SYSV EnumerateDeviceExtensionProperties(VkPhysicalDevice physical, const char* layer,
                                                        uint32_t* count, VkExtensionProperties* props) {
-  return EnumerateInstanceExtensionProperties(layer, count, props);
+  return WsiEnumerateDeviceExtensionProperties(physical, layer, count, props);
 }
 
 VkResult BIONIC_SYSV CreateGraphicsPipelines(
@@ -200,9 +218,22 @@ const Command kCore[] = {
   VK_ENTRY(Instance, vkGetPhysicalDeviceProperties, GetPhysicalDeviceProperties)
   VK_ENTRY(Instance, vkEnumerateDeviceExtensionProperties, EnumerateDeviceExtensionProperties)
   VK_ENTRY(Instance, vkEnumerateDeviceLayerProperties, EnumerateDeviceLayerProperties)
+  VK_ENTRY(Instance, vkCreateAndroidSurfaceKHR, WsiCreateAndroidSurfaceKHR)
+  VK_ENTRY(Instance, vkDestroySurfaceKHR, WsiDestroySurfaceKHR)
+  VK_ENTRY(Instance, vkGetPhysicalDeviceSurfaceSupportKHR, WsiGetPhysicalDeviceSurfaceSupportKHR)
+  VK_ENTRY(Instance, vkGetPhysicalDeviceSurfaceCapabilitiesKHR, WsiGetPhysicalDeviceSurfaceCapabilitiesKHR)
+  VK_ENTRY(Instance, vkGetPhysicalDeviceSurfaceFormatsKHR, WsiGetPhysicalDeviceSurfaceFormatsKHR)
+  VK_ENTRY(Instance, vkGetPhysicalDeviceSurfacePresentModesKHR, WsiGetPhysicalDeviceSurfacePresentModesKHR)
+  VK_ENTRY(Device, vkDestroyDevice, DestroyDevice)
   VK_ENTRY(Device, vkGetDeviceProcAddr, GetDeviceProcAddr)
+  VK_ENTRY(Device, vkGetDeviceQueue, GetDeviceQueue)
   VK_ENTRY(Device, vkCreateGraphicsPipelines, CreateGraphicsPipelines)
   VK_ENTRY(Device, vkCreateComputePipelines, CreateComputePipelines)
+  VK_ENTRY(Device, vkCreateSwapchainKHR, WsiCreateSwapchainKHR)
+  VK_ENTRY(Device, vkDestroySwapchainKHR, WsiDestroySwapchainKHR)
+  VK_ENTRY(Device, vkGetSwapchainImagesKHR, WsiGetSwapchainImagesKHR)
+  VK_ENTRY(Device, vkAcquireNextImageKHR, WsiAcquireNextImageKHR)
+  VK_ENTRY(Device, vkQueuePresentKHR, WsiQueuePresentKHR)
 #undef VK_ENTRY
 #undef VK_DIRECT
 #undef VK_ALLOCATOR_VKRESULT
@@ -228,10 +259,13 @@ PFN_vkVoidFunction BIONIC_SYSV GetInstanceProcAddr(VkInstance instance, const ch
     return std::strcmp(name, "vkGetInstanceProcAddr") == 0 ? cmd->guest : nullptr;
   }
   static const auto fn = Host<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
-  return fn != nullptr && fn(instance, name) != nullptr ? cmd->guest : nullptr;
+  const char* host_name =
+      std::strcmp(name, "vkCreateAndroidSurfaceKHR") == 0 ? "vkCreateWin32SurfaceKHR" : name;
+  return fn != nullptr && fn(instance, host_name) != nullptr ? cmd->guest : nullptr;
 }
 
 PFN_vkVoidFunction BIONIC_SYSV GetDeviceProcAddr(VkDevice device, const char* name) {
+  if (device == VK_NULL_HANDLE) return nullptr;
   const auto* cmd = Find(name);
   if (cmd == nullptr || cmd->domain != Domain::Device) return nullptr;
   static const auto fn = Host<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");

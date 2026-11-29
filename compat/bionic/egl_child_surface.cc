@@ -10,6 +10,7 @@
 #include "display_refresh.h"
 #include "egl_readback_layout.h"
 #include "gpu_keepalive.h"
+#include "window_surface_helper.h"
 
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
@@ -26,7 +27,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -91,72 +91,9 @@ const Angle* GetAngle() {
   return angle;
 }
 
-// --- helper windows ------------------------------------------------------------------------------
-
-constexpr wchar_t kHelperClass[] = L"GesherEglChildSurface";
-
-struct Helper {
-  std::mutex mutex;
-  std::condition_variable cv;
-  bool done = false;
-  HWND hwnd = nullptr;
-  int width = 1, height = 1;
-};
-
-LRESULT CALLBACK HelperProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
-  switch (msg) {
-    case WM_DESTROY:
-      PostQuitMessage(0);
-      return 0;
-    case WM_PAINT:
-      ValidateRect(hwnd, nullptr);  // never shown; ANGLE's swap chain owns it
-      return 0;
-    case WM_ERASEBKGND:
-      return 1;
-    default:
-      return DefWindowProcW(hwnd, msg, wparam, lparam);
-  }
-}
-
-// The helper's thread: creates the window and pumps its messages (DXGI and
-// cross-thread SetWindowPos send it messages) until it is destroyed.
-void HelperThread(Helper* h) {
-  static const bool registered = [] {
-    WNDCLASSEXW wc = {};
-    wc.cbSize = sizeof wc;
-    wc.lpfnWndProc = HelperProc;
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = kHelperClass;
-    return RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
-  }();
-  HWND hwnd = nullptr;
-  if (registered) {
-    // A popup has no frame: its client area is its size. Placed off the
-    // desktop in case anything ever shows it; never shown here.
-    hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kHelperClass,
-                           L"Gesher EGL surface", WS_POPUP, -32000, -32000, h->width, h->height,
-                           nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-  }
-  {
-    std::lock_guard<std::mutex> lock(h->mutex);
-    h->hwnd = hwnd;
-    h->done = true;
-    // Under the lock: the creator deletes `h` once it sees `done`.
-    h->cv.notify_all();
-  }
-  if (hwnd == nullptr) return;
-  MSG msg;
-  while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-    TranslateMessage(&msg);
-    DispatchMessageW(&msg);
-  }
-}
-
 struct Child {
   ANativeWindow* window = nullptr;
   HWND helper = nullptr;
-  std::thread* thread = nullptr;
-  int helper_width = 0, helper_height = 0;
   std::chrono::steady_clock::time_point last_post{};
   DisplayRefresh refresh;
   EGLContext last_context = EGL_NO_CONTEXT;
@@ -171,10 +108,6 @@ struct Child {
 };
 
 std::mutex g_mutex;
-std::unordered_map<HWND, std::thread*>& Threads() {
-  static auto* map = new std::unordered_map<HWND, std::thread*>();
-  return *map;
-}
 std::unordered_map<EGLSurface, std::shared_ptr<Child>>& Children() {
   static auto* map = new std::unordered_map<EGLSurface, std::shared_ptr<Child>>();
   return *map;
@@ -208,24 +141,9 @@ void WaitUntil(std::chrono::steady_clock::time_point t) {
   std::this_thread::sleep_until(t);
 }
 
-void WindowSize(ANativeWindow* window, int* w, int* h) {
-  *w = ANativeWindow_getWidth(window);
-  *h = ANativeWindow_getHeight(window);
-  if (*w < 1) *w = 1;
-  if (*h < 1) *h = 1;
-}
-
-void DestroyHelperWindow(HWND hwnd, std::thread* thread) {
-  if (hwnd != nullptr) PostMessageW(hwnd, WM_CLOSE, 0, 0);  // DefWindowProc destroys it
-  if (thread != nullptr) {
-    if (thread->joinable()) thread->join();
-    delete thread;
-  }
-}
-
 Child::~Child() {
   // An in-flight swap retains this object even if DestroySurface retires it.
-  DestroyHelperWindow(helper, thread);
+  DestroyChildHelperWindow(helper);
   if (window != nullptr) ANativeWindow_release(window);
 }
 
@@ -235,37 +153,11 @@ Child::~Child() {
 HWND CreateChildHelper(ANativeWindow* window) {
   if (window == nullptr) return nullptr;
   if (GetAngle() == nullptr) return nullptr;
-  auto* h = new Helper();
-  WindowSize(window, &h->width, &h->height);
-  auto* thread = new std::thread(HelperThread, h);
-  HWND hwnd;
-  {
-    std::unique_lock<std::mutex> lock(h->mutex);
-    h->cv.wait(lock, [h] { return h->done; });
-    hwnd = h->hwnd;
-  }
-  if (hwnd == nullptr) {
-    thread->join();
-    delete thread;
-    delete h;
-    return nullptr;
-  }
-  delete h;  // the thread no longer touches it once the window exists
-  std::lock_guard<std::mutex> lock(g_mutex);
-  Threads()[hwnd] = thread;
-  return hwnd;
+  return CreateChildHelperWindow(window);
 }
 
 void DestroyChildHelper(HWND helper) {
-  std::thread* thread = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = Threads().find(helper);
-    if (it == Threads().end()) return;
-    thread = it->second;
-    Threads().erase(it);
-  }
-  DestroyHelperWindow(helper, thread);
+  DestroyChildHelperWindow(helper);
 }
 
 void ChildSurfaceCreated(EGLSurface surface, ANativeWindow* window, HWND helper) {
@@ -277,18 +169,14 @@ void ChildSurfaceCreated(EGLSurface surface, ANativeWindow* window, HWND helper)
   c->helper = helper;
   const char* direct = std::getenv("GESHER_EGL_DIRECT_READBACK");
   c->force_copy = direct != nullptr && std::strcmp(direct, "0") == 0;
-  WindowSize(window, &c->helper_width, &c->helper_height);
+  const int log_w = std::max(1, ANativeWindow_getWidth(window));
+  const int log_h = std::max(1, ANativeWindow_getHeight(window));
   std::fprintf(stderr,
                "gesher EGL: window surface on a %dx%d surface without a window of its own "
                "(a SurfaceView's or SurfaceTexture's): frames posted at each swap\n",
-               c->helper_width, c->helper_height);
+               log_w, log_h);
   std::fflush(stderr);
   std::lock_guard<std::mutex> lock(g_mutex);
-  auto it = Threads().find(helper);
-  if (it != Threads().end()) {
-    c->thread = it->second;
-    Threads().erase(it);
-  }
   Children()[surface] = c;
 }
 
@@ -330,16 +218,7 @@ bool ChildSurfaceBeforeSwap(EGLDisplay display, EGLSurface surface) {
 
   // The window's size now (setFixedSize, a resized view): the helper follows,
   // and ANGLE resizes its swap chain at this swap.
-  int ww, wh;
-  WindowSize(c->window, &ww, &wh);
-  bool resized = false;
-  if (ww != c->helper_width || wh != c->helper_height) {
-    c->helper_width = ww;
-    c->helper_height = wh;
-    SetWindowPos(c->helper, nullptr, 0, 0, ww, wh,
-                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    resized = true;
-  }
+  const bool resized = SyncChildHelperWindowSize(c->helper, c->window);
 
   EGLint w = 0, h = 0;
   gl->query_surface(display, surface, EGL_WIDTH, &w);
