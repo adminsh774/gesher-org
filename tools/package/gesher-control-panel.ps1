@@ -1575,20 +1575,40 @@ function Request-PanelUpdateCancellation {
     Update-PanelUpdateView
 }
 
+# A provenance rejection (gesher-update.ps1) names why the update was refused;
+# the installed version is untouched in every case.
+function Get-PanelUpdateRejectionKey([string] $reason) {
+    switch ($reason) {
+        'Digest' { 'cp_update_rejected_digest' }
+        'Signature' { 'cp_update_rejected_signature' }
+        'Revocation' { 'cp_update_rejected_revocation' }
+        'Publisher' { 'cp_update_rejected_publisher' }
+        'Unsigned' { 'cp_update_rejected_unsigned' }
+        default { 'cp_update_download_failed' }
+    }
+}
+
 function Complete-PanelUpdateWorker([switch] $Wait) {
     $state = $script:UpdateState
     $worker = $state.Worker
     if (-not $worker -or (-not $Wait -and -not $worker.Handle.IsCompleted)) { return }
-    $result = @(); $failure = $null
+    $result = @(); $failure = $null; $failureRecord = $null
     try {
         $result = @($worker.PowerShell.EndInvoke($worker.Handle))
-        if ($worker.PowerShell.HadErrors) { $failure = [string]$worker.PowerShell.Streams.Error[0] }
-    } catch { $failure = $_.Exception.Message }
+        if ($worker.PowerShell.HadErrors) {
+            $failureRecord = $worker.PowerShell.Streams.Error[0]
+            $failure = [string]$failureRecord
+        }
+    } catch { $failureRecord = $_; $failure = $_.Exception.Message }
     finally {
         $cancelled = $worker.CancelRequested -or $worker.Cancellation.IsCancellationRequested
         Dispose-PanelUpdateWorker $worker
         $state.Worker = $null
     }
+    # The rejection reason is the exception's structured data, never message text,
+    # which can contain server-supplied strings such as a certificate subject.
+    $rejection = if ($null -eq $failureRecord) { $null } else { Get-GesherUpdateProvenanceException $failureRecord }
+    $rejected = if ($rejection) { [string]$rejection.Data['GesherUpdateProvenance'] } else { $null }
     if ($worker.Operation -eq 'Install') {
         if (-not $failure -and $result.Count -eq 1 -and $result[0] -is [Diagnostics.Process]) {
             # A process returned after cancellation has already been explicitly
@@ -1597,26 +1617,46 @@ function Complete-PanelUpdateWorker([switch] $Wait) {
             $state.Phase = 'Installing'
             Set-PanelUpdateStatus 'cp_update_installing'
         } else {
-            if ($state.Closed -or $cancelled) {
+            if ($cancelled) { $rejected = $null }
+            # An unknown revocation status keeps the digest-verified download, so
+            # that a retry re-verifies it (including revocation) without downloading
+            # again. Every other provenance rejection discards it.
+            $discard = $rejected -and $rejected -cne 'Revocation'
+            if ($state.Closed -or $cancelled -or $discard) {
                 Remove-PanelUpdateDownload $state.Download
                 $state.Download = $null
                 $state.Phase = 'Available'
             } else { $state.Phase = 'Ready' }
             Set-PanelInstallationBusy $false
             if ($cancelled) { Set-PanelUpdateStatus 'cp_update_cancelled' }
+            elseif ($rejected) { Set-PanelUpdateStatus (Get-PanelUpdateRejectionKey $rejected) @() ([string]$failure) }
             else { Set-PanelUpdateStatus 'cp_update_install_failed' @() ([string]$failure) }
         }
         Update-PanelUpdateView
         return
     }
     if ($state.Closed -or $cancelled -or $failure -or $result.Count -ne 1) {
+        $staged = if ($rejection -and $worker.Operation -eq 'Download') { $rejection.Data['GesherUpdateDownload'] } else { $null }
+        if ($staged -and $rejected -ceq 'Revocation' -and -not $state.Closed -and -not $cancelled -and $result.Count -eq 0) {
+            # Digest, checksum list and version were verified; only the revocation
+            # status was unavailable. Keep the staged file for a retry; installing
+            # it re-runs every check, revocation included. No prompt is raised.
+            $state.Download = $staged
+            $state.Phase = 'Ready'
+            Set-PanelUpdateStatus 'cp_update_rejected_revocation' @() ([string]$failure)
+            Update-PanelUpdateView
+            return
+        }
         if ($worker.Operation -eq 'Download') {
             foreach ($download in $result) { Remove-PanelUpdateDownload $download }
+            if ($staged) { Remove-PanelUpdateDownload $staged }
         }
         $state.Phase = if ($state.Release) { 'Available' } else { 'Idle' }
         if ($cancelled -or $state.Closed) { Set-PanelUpdateStatus 'cp_update_cancelled' }
         else {
             $key = if ($worker.Operation -eq 'Check') { 'cp_update_check_failed' } else { 'cp_update_download_failed' }
+            if ($worker.Operation -ne 'Download') { $rejected = $null }
+            if ($rejected) { $key = Get-PanelUpdateRejectionKey $rejected }
             Set-PanelUpdateStatus $key @() ([string]$failure)
         }
         Update-PanelUpdateView

@@ -1015,6 +1015,26 @@
       "en": "The update could not be downloaded or verified. Please try again.",
       "he": "לא ניתן להוריד או לאמת את העדכון. נסה שוב."
     },
+    "cp_update_rejected_digest": {
+      "en": "The downloaded update does not match the checksums, size or version published with the release, so it was not installed. Your installed version is unchanged.",
+      "he": "העדכון שהורד אינו תואם לסכומי הביקורת, לגודל או לגרסה שפורסמו עם הגרסה, ולכן לא הותקן. הגרסה המותקנת לא שונתה."
+    },
+    "cp_update_rejected_signature": {
+      "en": "Windows does not trust the downloaded update's digital signature (it may be damaged, revoked, expired or without a valid timestamp), so the update was not installed. Your installed version is unchanged.",
+      "he": "Windows אינו סומך על החתימה הדיגיטלית של העדכון שהורד (ייתכן שהיא פגומה, מבוטלת, שפג תוקפה או שאין לה חותמת זמן תקפה), ולכן העדכון לא הותקן. הגרסה המותקנת לא שונתה."
+    },
+    "cp_update_rejected_revocation": {
+      "en": "The update was not installed because Windows could not check whether its signing certificate has been revoked. Check the network connection or content filter, then try again. Your installed version is unchanged.",
+      "he": "העדכון לא הותקן כי Windows לא הצליח לבדוק אם תעודת החתימה שלו בוטלה. בדוק את החיבור לרשת או את מסנן התוכן ונסה שוב. הגרסה המותקנת לא שונתה."
+    },
+    "cp_update_rejected_publisher": {
+      "en": "The downloaded update is not signed by Gesher's publisher, so it was not installed. Your installed version is unchanged.",
+      "he": "העדכון שהורד אינו חתום בידי המפרסם של גשר, ולכן לא הותקן. הגרסה המותקנת לא שונתה."
+    },
+    "cp_update_rejected_unsigned": {
+      "en": "The downloaded update is not digitally signed, and this version of Gesher accepts only signed updates, so it was not installed. Your installed version is unchanged.",
+      "he": "העדכון שהורד אינו חתום דיגיטלית, וגרסה זו של גשר מקבלת רק עדכונים חתומים, ולכן הוא לא הותקן. הגרסה המותקנת לא שונתה."
+    },
     "cp_update_download_ready": {
       "en": "Version \u2068{0}\u2069 is ready to install.",
       "he": "גרסה \u2068{0}\u2069 מוכנה להתקנה."

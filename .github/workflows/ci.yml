@@ -426,6 +426,7 @@ jobs:
           tests/windows/shell/ControlPanelSpecialAccessChecks.ps1
           tests/windows/shell/ControlPanelAccountsChecks.ps1
           tests/windows/shell/UpdateChecks.ps1
+          tests/windows/shell/UpdateSignatureChecks.ps1
           tests/windows/shell/UpdateTransportChecks.ps1
           tests/windows/shell/ControlPanelUpdateChecks.ps1
           tests/windows/shell/RuntimeFileChecks.ps1
@@ -1626,6 +1627,7 @@ jobs:
           tests/windows/shell/ControlPanelSpecialAccessChecks.ps1
           tests/windows/shell/ControlPanelAccountsChecks.ps1
           tests/windows/shell/UpdateChecks.ps1
+          tests/windows/shell/UpdateSignatureChecks.ps1
           tests/windows/shell/UpdateTransportChecks.ps1
           tests/windows/shell/ControlPanelUpdateChecks.ps1
           tests/windows/shell/RuntimeFileChecks.ps1
