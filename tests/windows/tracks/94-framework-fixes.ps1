@@ -886,6 +886,14 @@ Check 'services: MANAGE_EXTERNAL_STORAGE, policy persistence and StorageService.
   $externalStorageOut
 } @('ExternalStorageAccessTest passed')
 
+$pcStorageOut = FixesRun ($dvmFixes + 'gesher.services.ServiceFixtureRunner' +
+  'PcStorageAccessTest') 60
+$pcStorageCode = $LASTEXITCODE
+Check 'services: PC storage settings, volumes and access policy' {
+  $global:LASTEXITCODE = $pcStorageCode
+  $pcStorageOut
+} @('PcStorageAccessTest all passed:')
+
 $storagePublicationOut = FixesRun ($dvmFixes + 'gesher.services.ServiceFixtureRunner' +
   'ExternalStoragePolicyContractTest') 90
 $storagePublicationCode = $LASTEXITCODE
