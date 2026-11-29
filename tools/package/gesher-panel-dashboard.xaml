@@ -47,6 +47,19 @@
                 </Trigger>
             </Style.Triggers>
         </Style>
+        <Geometry x:Key="HeartGeometry">M 7,12 C 7,12 0,7.5 0,3.6 C 0,1.6 1.6,0 3.6,0 C 5.1,0 6.4,0.9 7,2.2 C 7.6,0.9 8.9,0 10.4,0 C 12.4,0 14,1.6 14,3.6 C 14,7.5 7,12 7,12 Z</Geometry>
+        <Style x:Key="SponsorButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <!-- White text keeps WCAG AA contrast (5.8:1 resting, 7.7:1 hover). -->
+            <Setter Property="Background" Value="#C11574"/>
+            <Setter Property="BorderBrush" Value="#C11574"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="#9E165F"/>
+                    <Setter Property="BorderBrush" Value="#9E165F"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
         <Style x:Key="DangerButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
             <Setter Property="Background" Value="#FFF1F3"/>
             <Setter Property="BorderBrush" Value="#FDA29B"/>
@@ -123,12 +136,20 @@
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0">
-                    <TextBlock Text="{DynamicResource Text_cp_title}" FontSize="20" FontWeight="Bold" Foreground="#101828"/>
-                    <TextBlock Text="{DynamicResource Text_cp_subtitle}" FontSize="13" Foreground="#667085" Margin="0,4,0,0"/>
+                    <TextBlock Text="{DynamicResource Text_cp_title}" FontSize="20" FontWeight="Bold" Foreground="#101828" TextWrapping="Wrap"/>
+                    <TextBlock Text="{DynamicResource Text_cp_subtitle}" FontSize="13" Foreground="#667085" Margin="0,4,0,0" TextWrapping="Wrap"/>
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                     <Border Name="DeviceIndicator" Width="12" Height="12" CornerRadius="6" Background="#98A2B3" Margin="0,0,8,0" VerticalAlignment="Center"/>
                     <TextBlock Name="DeviceStatusText" Text="{DynamicResource Text_cp_device_stopped}" FontSize="13" FontWeight="SemiBold" Foreground="#344054" VerticalAlignment="Center" Margin="0,0,16,0"/>
+                    <Button Name="BtnSponsorHeader" Style="{StaticResource SponsorButton}" Margin="0,0,8,0"
+                            AutomationProperties.Name="{DynamicResource Text_cp_btn_sponsor_header}">
+                        <StackPanel Orientation="Horizontal">
+                            <!-- Decorative heart: a shape, so screen readers read only the label. -->
+                            <Path Data="{StaticResource HeartGeometry}" Fill="#FFFFFF" Width="12" Height="11" Stretch="Uniform" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                            <TextBlock Text="{DynamicResource Text_cp_btn_sponsor_header}" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Button>
                     <Button Name="BtnToggleDevice" Content="{DynamicResource Text_cp_btn_start}"/>
                 </StackPanel>
             </Grid>
@@ -344,17 +365,21 @@
         <!-- Status & Progress Footer -->
         <Border Grid.Row="4" Margin="0,12,0,0">
             <StackPanel>
-            <Border Background="#FFF6FA" BorderBrush="#FCE7F0" BorderThickness="1" CornerRadius="8" Padding="14,10" Margin="0,0,0,12">
+            <Border Background="#FDF2FA" BorderBrush="#F9A8D4" BorderThickness="1" CornerRadius="10" Padding="16,12" Margin="0,0,0,12">
                 <Grid>
                     <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
-                        <TextBlock Text="{DynamicResource Text_cp_sponsor_title}" FontSize="13" FontWeight="SemiBold" Foreground="#101828" TextWrapping="Wrap"/>
-                        <TextBlock Text="{DynamicResource Text_cp_sponsor_description}" FontSize="12" Foreground="#475467" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                    <Border Width="36" Height="36" CornerRadius="18" Background="#FCE7F6" VerticalAlignment="Center" Margin="0,0,12,0">
+                        <Path Data="{StaticResource HeartGeometry}" Fill="#DD2590" Width="18" Height="16" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <StackPanel Grid.Column="1" Margin="0,0,16,0" VerticalAlignment="Center">
+                        <TextBlock Text="{DynamicResource Text_cp_sponsor_title}" FontSize="15" FontWeight="Bold" Foreground="#851651" TextWrapping="Wrap"/>
+                        <TextBlock Text="{DynamicResource Text_cp_sponsor_description}" FontSize="12" Foreground="#9E165F" Margin="0,3,0,0" TextWrapping="Wrap"/>
                     </StackPanel>
-                    <Button Name="BtnSponsor" Grid.Column="1" Content="{DynamicResource Text_cp_btn_sponsor}" FontSize="12" Foreground="#C11574" BorderBrush="#FCCEEE" VerticalAlignment="Center"/>
+                    <Button Name="BtnSponsor" Grid.Column="2" Style="{StaticResource SponsorButton}" Content="{DynamicResource Text_cp_btn_sponsor}" VerticalAlignment="Center"/>
                 </Grid>
             </Border>
             <Grid>

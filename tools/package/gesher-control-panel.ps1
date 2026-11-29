@@ -2745,14 +2745,20 @@ function Open-PanelLogsFolder([string] $logs) {
     Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList ('"' + $logs + '"')
 }
 
-$btnSponsor = $window.FindName('BtnSponsor')
-$btnSponsor.ToolTip = 'https://github.com/sponsors/palmoni5'
-$btnSponsor.Add_Click({
-    try { Start-Process -FilePath 'https://github.com/sponsors/palmoni5' }
+$sponsorUrl = 'https://github.com/sponsors/palmoni5'
+$openSponsorPage = {
+    try { Start-Process -FilePath $sponsorUrl }
     catch {
         Show-ModernMessageDialog -Title (Get-GesherText 'cp_title') -Message (Get-GesherText 'cp_sponsor_open_failed' @($_.Exception.Message)) -IsError $true
     }
-})
+}
+$btnSponsor = $window.FindName('BtnSponsor')
+$btnSponsor.ToolTip = $sponsorUrl
+$btnSponsor.Add_Click($openSponsorPage)
+# The header button puts support next to the main controls at the top of the panel.
+$btnSponsorHeader = $window.FindName('BtnSponsorHeader')
+$btnSponsorHeader.ToolTip = $sponsorUrl
+$btnSponsorHeader.Add_Click($openSponsorPage)
 
 $btnOpenLogs = $window.FindName('BtnOpenLogs')
 $btnOpenLogs.ToolTip = Join-Path $root 'logs'
