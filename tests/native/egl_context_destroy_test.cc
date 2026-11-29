@@ -76,12 +76,54 @@ int main() {
     std::printf("egl_context_destroy_test FAILED\n");
     return 1;
   }
-  // The program's own reference, as an app's eglInitialize takes it.
+  // An embedded Chromium (UC WebView's GPU process, #687) initializes its own
+  // ANGLE Direct3D 11 display through the pass-through before the default
+  // display is chosen. ANGLE gives the default display that same object, and
+  // the app's initialization counts: the display is not refused with
+  // EGL_NOT_INITIALIZED.
+  using GetPlatformDisplayExt = EGLDisplay(EGLAPIENTRY*)(EGLenum, void*, const EGLint*);
+  auto get_platform =
+      reinterpret_cast<GetPlatformDisplayExt>(gesher_egl_proc("eglGetPlatformDisplayEXT"));
+  const EGLint d3d11[] = {0x3203 /* EGL_PLATFORM_ANGLE_TYPE_ANGLE */,
+                          0x3208 /* EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE */, EGL_NONE};
+  EGLDisplay early = get_platform != nullptr
+                         ? get_platform(0x3202 /* EGL_PLATFORM_ANGLE_ANGLE */,
+                                        reinterpret_cast<void*>(EGL_DEFAULT_DISPLAY), d3d11)
+                         : EGL_NO_DISPLAY;
+  if (early == EGL_NO_DISPLAY || gesher_egl_initialize(early, nullptr, nullptr) != EGL_TRUE) {
+    std::printf("egl_context_destroy_test: FAILED: eglInitialize(an app's ANGLE display)\n");
+    std::printf("egl_context_destroy_test FAILED\n");
+    return 1;
+  }
   EGLDisplay display = gesher_egl_default_display();
+  const EGLint any[] = {EGL_NONE};
+  EGLint count = 0;
+  // Before the program's own eglInitialize: only the app's display's counts.
+  bool chose = display != EGL_NO_DISPLAY &&
+               gesher_egl_choose_config(display, any, nullptr, 0, &count) == EGL_TRUE && count > 0;
+  // The program's own reference, as an app's eglInitialize takes it.
   if (display == EGL_NO_DISPLAY || gesher_egl_initialize(display, nullptr, nullptr) != EGL_TRUE) {
     std::printf("egl_context_destroy_test: FAILED: eglInitialize(default display)\n");
     std::printf("egl_context_destroy_test FAILED\n");
     return 1;
+  }
+  if (early == display) {
+    // The program's reference stays; the app's display gives back its own.
+    bool terminated = gesher_egl_terminate(early) == EGL_TRUE;
+    count = 0;
+    chose = chose && gesher_egl_choose_config(display, any, nullptr, 0, &count) == EGL_TRUE &&
+            count > 0;
+    std::printf("egl_context_destroy_test: %s: an app's ANGLE display initialized before the "
+                "default display was chosen is the default display, initialized\n",
+                chose && terminated ? "ok" : "FAILED");
+    if (!chose || !terminated) {
+      std::printf("egl_context_destroy_test FAILED\n");
+      return 1;
+    }
+  } else {
+    std::printf("egl_context_destroy_test: info: ANGLE gave the default display another object "
+                "than the app's Direct3D 11 display\n");
+    gesher_egl_terminate(early);
   }
   return egl_context_destroy::RunAll(api, display, "egl_context_destroy_test");
 }
