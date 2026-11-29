@@ -5,9 +5,8 @@
 package com.gesher.server;
 
 import java.io.File;
-import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
@@ -107,62 +106,134 @@ public final class PcStorageSettings {
         return mDrives;
     }
 
+    /**
+     * The Windows user profile ({@code %USERPROFILE%}) as Gesher's Java code names it
+     * (see {@link #gesherPath}), or {@code null} when the variable is unset.
+     */
     public static File userProfileDir() {
-        String profile = System.getenv("USERPROFILE");
-        if (profile == null || profile.isEmpty()) {
-            return null;
-        }
-        return new File(profile);
+        String profile = gesherPath(System.getenv("USERPROFILE"));
+        return profile == null ? null : new File(profile);
     }
 
+    /** The root of Windows drive {@code drive}, as Gesher names it: {@code /mnt/<drive>}. */
     public static File driveRoot(char drive) {
         char upper = Character.toUpperCase(drive);
         if (upper < 'A' || upper > 'Z') {
             throw new IllegalArgumentException("Invalid drive letter: " + drive);
         }
-        return new File(upper + ":\\");
+        return new File("/mnt/" + Character.toLowerCase(upper));
     }
 
     /**
-     * Returns {@code true} if {@code canonPath} is a Windows system directory/file,
-     * a sensitive user-profile entry, or inside {@code dataDir} ({@code $ANDROID_DATA}).
+     * Gesher's Linux name for a Windows host path. Gesher's libcore is Linux's: a
+     * {@code java.nio} path splits only on {@code '/'} and knows no drives, so
+     * {@code X:\a\b} (or {@code X:/a/b}) becomes {@code /mnt/x/a/b}, the name the
+     * native path layer maps back to {@code X:\a\b} (compat/posix/src/path.cc
+     * DrivePath). A drive-less absolute name ({@code /a/b}) is on the current drive,
+     * as the native layer also reads it, and is kept. Returns {@code null} for an
+     * empty value.
      */
-    public static boolean isBlockedSystemPath(Path canonPath, Path dataDir) {
+    static String gesherPath(String host) {
+        if (host == null || host.isEmpty()) {
+            return null;
+        }
+        String path = host.replace('\\', '/');
+        char first = path.charAt(0);
+        boolean letter = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z');
+        if (letter && path.length() >= 2 && path.charAt(1) == ':'
+                && (path.length() == 2 || path.charAt(2) == '/')) {
+            path = "/mnt/" + Character.toLowerCase(first) + path.substring(2);
+        }
+        return path;
+    }
+
+    /**
+     * The real location of a host path in Gesher's naming: Windows syntax is
+     * converted ({@link #gesherPath}), {@code '..'} is resolved lexically, and the
+     * longest existing ancestor is replaced by its real path (junctions and links
+     * followed; the native layer reports the current drive without its
+     * {@code /mnt/<drive>} prefix).
+     */
+    static Path canonicalHostPath(Path path) {
+        return ExternalStorageAccess.resolveRealOrAncestor(Paths.get(gesherPath(path.toString())));
+    }
+
+    /** Component-wise, case-insensitive (as Windows names are) {@code path.startsWith(prefix)}. */
+    static boolean startsWithIgnoreCase(Path path, Path prefix) {
+        if (path.isAbsolute() != prefix.isAbsolute()) {
+            return false;
+        }
+        int count = prefix.getNameCount();
+        if (path.getNameCount() < count) {
+            return false;
+        }
+        for (int i = 0; i < count; i++) {
+            if (!path.getName(i).toString().equalsIgnoreCase(prefix.getName(i).toString())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Number of leading components naming the drive: 2 for {@code /mnt/<letter>},
+     * 0 for a name on the current drive.
+     */
+    private static int driveComponents(Path path) {
+        if (path.isAbsolute() && path.getNameCount() >= 2
+                && "mnt".equals(path.getName(0).toString())) {
+            String letter = path.getName(1).toString();
+            if (letter.length() == 1) {
+                char c = Character.toLowerCase(letter.charAt(0));
+                if (c >= 'a' && c <= 'z') {
+                    return 2;
+                }
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Returns {@code true} if {@code path} is a Windows system directory/file,
+     * a sensitive user-profile entry, or inside {@code dataDir} ({@code $ANDROID_DATA}).
+     * Paths may be given in Windows syntax ({@code C:\Windows}) or in Gesher's
+     * ({@code /mnt/c/Windows}, or {@code /Windows} on the current drive).
+     */
+    public static boolean isBlockedSystemPath(Path path, Path dataDir) {
         File profile = userProfileDir();
-        return isBlockedSystemPath(canonPath, dataDir, profile == null ? null : profile.toPath());
+        return isBlockedSystemPath(path, dataDir, profile == null ? null : profile.toPath());
     }
 
     /**
      * Overload accepting an explicit {@code userProfile} directory for custom
      * {@code USERPROFILE} locations and testing.
      */
-    public static boolean isBlockedSystemPath(Path canonPath, Path dataDir, Path userProfile) {
-        if (canonPath == null) {
+    public static boolean isBlockedSystemPath(Path path, Path dataDir, Path userProfile) {
+        if (path == null || path.toString().isEmpty()) {
             return true;
         }
-        Path normalized = canonPath.toAbsolutePath().normalize();
-        if (dataDir != null) {
-            Path normData = canonicalizeIfExists(dataDir);
-            if (normalized.startsWith(normData)) {
-                return true;
-            }
+        Path target = canonicalHostPath(path);
+        if (dataDir != null && !dataDir.toString().isEmpty()
+                && startsWithIgnoreCase(target, canonicalHostPath(dataDir))) {
+            return true;
         }
-        int count = normalized.getNameCount();
-        if (count >= 1) {
-            String first = normalized.getName(0).toString().toLowerCase(Locale.ROOT);
+        int skip = driveComponents(target);
+        int count = target.getNameCount();
+        if (count > skip) {
+            String first = target.getName(skip).toString().toLowerCase(Locale.ROOT);
             if (BLOCKED_ROOT_ENTRIES.contains(first)) {
                 return true;
             }
-            if (count >= 3 && "users".equals(first)
-                    && isBlockedUserEntry(normalized.getName(2).toString())) {
+            if (count > skip + 2 && "users".equals(first)
+                    && isBlockedUserEntry(target.getName(skip + 2).toString())) {
                 return true;
             }
         }
-        if (userProfile != null) {
-            Path normProfile = canonicalizeIfExists(userProfile);
-            int profileCount = normProfile.getNameCount();
-            if (normalized.startsWith(normProfile) && count > profileCount
-                    && isBlockedUserEntry(normalized.getName(profileCount).toString())) {
+        if (userProfile != null && !userProfile.toString().isEmpty()) {
+            Path profile = canonicalHostPath(userProfile);
+            int profileCount = profile.getNameCount();
+            if (startsWithIgnoreCase(target, profile) && count > profileCount
+                    && isBlockedUserEntry(target.getName(profileCount).toString())) {
                 return true;
             }
         }
@@ -172,16 +243,5 @@ public final class PcStorageSettings {
     private static boolean isBlockedUserEntry(String entry) {
         String lower = entry.toLowerCase(Locale.ROOT);
         return BLOCKED_USER_ENTRIES.contains(lower) || lower.startsWith("ntuser.dat");
-    }
-
-    private static Path canonicalizeIfExists(Path path) {
-        Path normalized = path.toAbsolutePath().normalize();
-        if (Files.exists(normalized)) {
-            try {
-                return normalized.toRealPath();
-            } catch (IOException ignored) {
-            }
-        }
-        return normalized;
     }
 }

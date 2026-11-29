@@ -63,6 +63,46 @@ public final class PcStorageAccessTest {
         }
     }
 
+    /**
+     * A Windows drive that exists on this PC. Gesher's libcore is Linux's, so host
+     * paths reach Java without a drive letter (the current drive) or as
+     * {@code /mnt/<drive>}; the drive is found through those names, as the native
+     * path layer maps them, starting with %SystemDrive%.
+     */
+    private static char existingDrive() {
+        String systemDrive = System.getenv("SystemDrive");
+        if (systemDrive != null && !systemDrive.isEmpty()) {
+            char c = Character.toUpperCase(systemDrive.charAt(0));
+            if (c >= 'A' && c <= 'Z'
+                    && new File("/mnt/" + Character.toLowerCase(c)).isDirectory()) {
+                return c;
+            }
+        }
+        for (char c = 'C'; c <= 'Z'; c++) {
+            if (new File("/mnt/" + Character.toLowerCase(c)).isDirectory()) return c;
+        }
+        throw new AssertionError("no Windows drive found under /mnt");
+    }
+
+    private static void testHostPathNames() {
+        check(new File("/mnt/d").equals(PcStorageSettings.driveRoot('d')),
+                "driveRoot('d') should be /mnt/d: " + PcStorageSettings.driveRoot('d'));
+        check(new File("/mnt/z").equals(PcStorageSettings.driveRoot('Z')),
+                "driveRoot('Z') should be /mnt/z: " + PcStorageSettings.driveRoot('Z'));
+        String profile = System.getenv("USERPROFILE");
+        File profileDir = PcStorageSettings.userProfileDir();
+        if (profile != null && profile.length() >= 3 && profile.charAt(1) == ':') {
+            String expected = "/mnt/" + Character.toLowerCase(profile.charAt(0))
+                    + profile.substring(2).replace('\\', '/');
+            check(profileDir != null && new File(expected).equals(profileDir),
+                    "userProfileDir should be Gesher's name for USERPROFILE: " + profileDir);
+            check(profileDir.isDirectory(), "userProfileDir should exist: " + profileDir);
+        }
+        char drive = existingDrive();
+        check(PcStorageSettings.driveRoot(drive).isDirectory(),
+                "driveRoot of an existing drive should be a directory: " + drive);
+    }
+
     private static void testSettingsParsing() throws Exception {
         Path temp = Files.createTempDirectory("pc-storage-settings-");
         try {
@@ -117,7 +157,14 @@ public final class PcStorageAccessTest {
                 "C:\\Users\\alice\\NTUSER.DAT",
                 "C:\\Users\\alice\\ntuser.dat.LOG1",
                 "D:\\gesher-data",
-                "D:\\gesher-data\\system\\packages.list"
+                "D:\\gesher-data\\system\\packages.list",
+                "d:/GESHER-DATA/system",
+                "C:\\Users\\alice\\Documents\\..\\.ssh\\id_rsa",
+                // Gesher's own names for the same host paths
+                "/mnt/c/Windows/System32",
+                "/mnt/e/Program Files/App",
+                "/mnt/c/Users/alice/AppData/Roaming",
+                "/mnt/d/gesher-data/system"
         };
         for (String p : blocked) {
             check(PcStorageSettings.isBlockedSystemPath(Paths.get(p), dataDir),
@@ -129,7 +176,10 @@ public final class PcStorageAccessTest {
                 "C:\\Users\\alice\\Documents\\AppData\\notes.txt",
                 "C:\\Users\\alice\\Downloads\\photo.jpg",
                 "D:\\",
-                "D:\\Projects\\notes.txt"
+                "D:\\Projects\\notes.txt",
+                "D:\\gesher-data-other\\notes.txt",
+                "/mnt/c/Users/alice/Documents/report.pdf",
+                "/mnt/d/Projects/notes.txt"
         };
         for (String p : allowed) {
             check(!PcStorageSettings.isBlockedSystemPath(Paths.get(p), dataDir),
@@ -176,9 +226,8 @@ public final class PcStorageAccessTest {
             check(service.getVolumeList(0, "gesher.services", 0).length == 1,
                     "disabled getVolumeList should return 1");
 
-            // Enabled with drive letter of temp dir (guaranteed to exist on Windows)
-            char drive = Character.toUpperCase(
-                    dataDir.getAbsolutePath().charAt(0));
+            // Enabled with a drive that exists on this PC
+            char drive = existingDrive();
             writeSettings(dataDir, "pc_storage_enabled=true\npc_drives=" + drive + "\n");
 
             File userProfile = PcStorageSettings.userProfileDir();
@@ -319,7 +368,7 @@ public final class PcStorageAccessTest {
         File dataDir = new File(Device.dataDir());
         File propsFile = new File(dataDir, "system/pc-storage.properties");
         byte[] previous = Files.exists(propsFile.toPath()) ? Files.readAllBytes(propsFile.toPath()) : null;
-        char drive = Character.toUpperCase(dataDir.getAbsolutePath().charAt(0));
+        char drive = existingDrive();
         char unlistedDrive = drive == 'Z' ? 'Y' : 'Z';
         try {
             // Disabled: even MANAGER is denied
@@ -389,6 +438,7 @@ public final class PcStorageAccessTest {
     }
 
     public static void main(String[] args) throws Exception {
+        testHostPathNames();
         testSettingsParsing();
         testBlockedSystemPaths();
         testStorageServiceVolumes();

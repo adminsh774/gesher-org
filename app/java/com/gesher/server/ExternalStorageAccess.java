@@ -331,7 +331,7 @@ public final class ExternalStorageAccess {
         return path;
     }
 
-    private static Path resolveRealOrAncestor(Path candidate) {
+    static Path resolveRealOrAncestor(Path candidate) {
         Path normalized = candidate.toAbsolutePath().normalize();
         if (Files.exists(normalized)) {
             try {
@@ -399,6 +399,8 @@ public final class ExternalStorageAccess {
             return null;
         }
 
+        // Host directories are Gesher's names for Windows paths (/mnt/<drive>/..., see
+        // PcStorageSettings.gesherPath); their real paths come back in the same naming.
         Path hostRoot = resolveRealOrAncestor(hostDir.toPath());
         java.util.Deque<String> segments = new java.util.ArrayDeque<>();
         for (String part : rest.split("/")) {
@@ -414,7 +416,7 @@ public final class ExternalStorageAccess {
             candidate = candidate.resolve(part);
         }
         Path target = resolveRealOrAncestor(candidate);
-        if (!target.startsWith(hostRoot)) {
+        if (!PcStorageSettings.startsWithIgnoreCase(target, hostRoot)) {
             return null;
         }
         if (PcStorageSettings.isBlockedSystemPath(target, dataDir)) {
