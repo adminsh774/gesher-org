@@ -56,6 +56,15 @@ public final class Exec3CommandsTest {
         Matcher path = Pattern.compile("(?m)^package:(.+)$").matcher(pathOutput);
         if (!path.find() || !new File(path.group(1)).isFile()) throw new AssertionError("pm path did not return actual installed code: " + pathOutput);
         command(1, "pm", "path", "com.gesher.exec3.missing");
+        // As Appdome's loader asks it (#683): through sh -c, for each user id.
+        String userPath = command(0, "/system/bin/sh", "-c", "/system/bin/pm path --user 0 " + target);
+        if (!userPath.equals(pathOutput)) throw new AssertionError("pm path --user 0 differs from pm path: " + userPath);
+        if (!command(1, "/system/bin/sh", "-c", "/system/bin/pm path --user 1 " + target).isEmpty()) {
+            throw new AssertionError("pm path --user 1 printed output for a user the device does not have");
+        }
+        if (!command(1, "pm", "path", "--user", "0", "com.gesher.exec3.missing").isEmpty()) {
+            throw new AssertionError("pm path of a missing package printed output");
+        }
         System.out.println("Exec3CommandsTest PASS pm list packages and path query the actual device package manager");
         command(0, "/system/bin/am", "start", "-n", target + "/gesher.TargetActivity");
         String started = waitForLog(targetLog, "Exec3Target READY pid=");

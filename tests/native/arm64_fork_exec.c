@@ -684,6 +684,30 @@ static void test_exec_from_child(void) {
   checkf(status != -1 && WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM,
          "fork + execve: the program's death by SIGTERM is the child's", "status=0x%lx %ld", status, 0);
 
+  // The raw system call (SVC #0, x8 = 221), as packers' loaders make it: the
+  // child's output goes to the parent through a pipe.
+  int raw[2];
+  if (pipe(raw) != 0) { check(0, "pipe"); return; }
+  fflush(stdout);
+  pid = fork();
+  if (pid == 0) {
+    close(raw[0]);
+    if (dup3(raw[1], 1, 0) != 1) _exit(95);
+    close(raw[1]);
+    char* av[] = {(char*)"arm64-fork-exec", (char*)"echo", NULL};
+    syscall(SYS_execve, g_self, av, environ);
+    _exit(94);
+  }
+  close(raw[1]);
+  char out[64] = {0};
+  ssize_t got = 0, part;
+  while ((part = read(raw[0], out + got, sizeof out - 1 - got)) > 0) got += part;
+  close(raw[0]);
+  status = reap(pid, 0);
+  checkf(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 7 && strstr(out, "spawned-ok") != NULL,
+         "fork + raw execve system call: the program runs with the pipe as its output",
+         "status=0x%lx %ld", status, (long)got);
+
   pid = fork();
   if (pid == 0) {
     execl("/no/such/program", "x", (char*)NULL);
