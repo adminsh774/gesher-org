@@ -40,10 +40,12 @@ The Android runtime (`compat/`), Java application/framework services (`app/`)
 and ARM64 translation keep their existing installation layout. Updates replace
 the complete runtime with the release installer, so binaries, boot images and
 framework files come from the same package. Maintainers must publish the installer
-that passed CI. The release pipeline produces no GitHub artifact attestation and
-no Authenticode signature today, so the updater can check neither; it checks the
-release's published digests (integrity) and runs a publisher check that is not
-yet enforced (see [Publisher verification](#publisher-verification-not-yet-enforced)).
+that passed CI. Official releases are not Authenticode-signed and carry no GitHub
+artifact attestation, and publisher verification is not required (maintainer decision, 2026-11-29).
+The shipped protection is the integrity checks below (size, GitHub digest,
+published checksum list and version). Authenticode verification remains
+available in the updater but is not enforced (see
+[Publisher verification](#publisher-verification-available-not-enforced-by-decision)).
 This feature does not apply APK updates or update individual DLLs independently.
 
 ## Release contract
@@ -82,14 +84,17 @@ come from the same release, over the same channel, as the installer they
 describe: they detect corruption, truncation and a replaced installer whose
 list was not replaced too, but anyone who can modify the release (a compromised
 maintainer account, token or release workflow) can replace the installer and
-its digests together. Until releases are signed and the installed updater
-requires a signature (`SignatureRequired`, below), such a compromise yields
-code execution on every Gesher that installs the update.
+its digests together, and such a compromise yields code execution on every
+Gesher that installs the update. The maintainer decided (maintainer decision, 2026-11-29)
+that releases will not be signed and that publisher verification is not
+required: these integrity checks are the shipped protection, and protecting the
+release account, tokens and workflow is what keeps releases authentic.
 
-### Publisher verification (not yet enforced)
+### Publisher verification (available, not enforced by decision)
 
-The updater implements publisher verification, but with no signed release it
-does not enforce it yet; see the table below for what is enforced today. Every
+The updater implements publisher verification, but by maintainer decision it is
+not enforced: `SignatureRequired` is off and no publisher is pinned. See the
+table below for what applies to downloaded installers. Every
 downloaded installer is checked with Windows `WinVerifyTrust`
 (`WINTRUST_ACTION_GENERIC_VERIFY_V2`, Authenticode policy including the
 code-signing usage) after the digest checks, both when the download completes
@@ -114,9 +119,10 @@ and again immediately before Setup starts:
   reason. The control center says that revocation could not be checked and
   asks to check the network or filter; it keeps the already digest-verified
   download, so a retry re-runs every check, revocation included, without
-  downloading again. There is no fallback to cached revocation data:
-  whether to accept a cached CRL/OCSP response when the network blocks
-  revocation is an open maintainer decision.
+  downloading again. There is no fallback to cached revocation data. Because
+  official releases are not signed (maintainer decision, 2026-11-29), this only
+  concerns an installer that carries a signature anyway, and no cached-revocation
+  fallback is planned.
 - **Timestamps.** Lifetime signing is not requested, so a signature with a
   trusted timestamp stays valid after its certificate expires, and a signature
   without one becomes invalid when the certificate expires. A signature that
@@ -136,9 +142,8 @@ and again immediately before Setup starts:
   (`Get-GesherUpdatePublisherPolicy` in `gesher-update.ps1`), never read from the
   release being installed, so a release cannot weaken the check that admits it.
 
-What is enforced now, while official releases are not Authenticode-signed (the
-release workflow has no signing step) and the shipped policy is
-`SignatureRequired = $false` with no pinned publisher:
+What applies, with official releases unsigned and the shipped policy
+`SignatureRequired = $false` with no pinned publisher (maintainer decision, 2026-11-29):
 
 | Downloaded installer | Result |
 |---|---|
@@ -147,18 +152,17 @@ release workflow has no signing step) and the shipped policy is
 | Signed, revocation status unknown | Rejected (retry keeps the download). |
 | Signed and trusted | Accepted after the integrity checks. No publisher is pinned, so this identifies no one; it is not publisher verification. |
 
-In this state publisher verification protects nothing against a compromised
+With this policy the Authenticode check does not protect against a compromised
 release: an attacker simply publishes an unsigned installer. A pin shipped with
 `SignatureRequired` off would not help either, because an attacker strips the
 signature.
 
-**Enabling enforcement.** The policy of release N is applied by the updater of
-release N-1, and N's own policy governs N+1. The first signed release may
-therefore ship its publisher pin and `SignatureRequired = $true` together,
-provided every later release is signed by that publisher. From then on an
-unsigned installer, a signature from any other publisher or CA, and a publisher
-signature without a verified timestamp are rejected. A policy that requires a
-signature without naming a publisher admits nothing.
+**If the decision changes.** Enforcement needs a signing step in the release
+workflow and a policy change in the updater. The policy of release N is applied
+by the updater of release N-1, and N's own policy governs N+1, so the first
+signed release may ship its publisher pin and `SignatureRequired = $true`
+together, provided every later release is signed by that publisher. A policy
+that requires a signature without naming a publisher admits nothing.
 
 A rejected update never starts Setup, and the installed version is left
 untouched. Except for an unknown revocation status (above), the download is

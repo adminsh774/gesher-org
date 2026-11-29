@@ -419,17 +419,19 @@ function Assert-GesherUpdateChecksums([object] $Release, [string] $Directory,
 # Update publisher policy. This is the policy of the installed Gesher, never of
 # the downloaded release, so a release cannot weaken the check that admits it.
 #
-# Official releases are not Authenticode-signed yet (docs/updates.md), so
-# publisher verification is NOT enforced: SignatureRequired is false and no
-# publisher is pinned. The digest checks above are integrity checks against
-# metadata from the same release, not proof of who published it; an installer
-# that carries a signature must still pass WinVerifyTrust.
+# By maintainer decision (2026-11-29, docs/updates.md) official releases are
+# not Authenticode-signed and publisher verification is not required, so it is
+# not enforced: SignatureRequired is false and no publisher is pinned. The
+# shipped protection is the integrity checks above (size, digest, checksum list,
+# version), which compare against metadata from the same release and do not
+# prove who published it. An installer that carries a signature must still pass
+# WinVerifyTrust.
 #
-# The policy of release N is applied by the updater of release N-1, and N's
-# policy governs N+1. So the first signed release may ship its publisher pin
-# and SignatureRequired = $true together, provided every later release is
-# signed. A pin without SignatureRequired protects nothing: an attacker can
-# strip the signature.
+# If the decision changes: the policy of release N is applied by the updater of
+# release N-1, and N's policy governs N+1, so the first signed release may ship
+# its publisher pin and SignatureRequired = $true together, provided every later
+# release is signed. A pin without SignatureRequired protects nothing: an
+# attacker can strip the signature.
 #
 # A publisher entry pins the signing certificate's subject distinguished name
 # (all RDNs, compared as a set, case-insensitive), which a CA keeps across
@@ -495,7 +497,9 @@ function Assert-GesherUpdatePublisher([string] $Path, [IO.Stream] $Stream) {
         }
         'Trusted' { }
         # Fail closed, but distinctly: the network or a filter may block the
-        # CRL/OCSP endpoints. There is no cached-revocation fallback.
+        # CRL/OCSP endpoints. There is no cached-revocation fallback; official
+        # releases are unsigned by decision, so this concerns only an installer
+        # that carries a signature anyway.
         'RevocationUnknown' { throw (New-GesherUpdateProvenanceError 'Revocation' "The revocation status of the installer's signature could not be checked ($code).") }
         default { throw (New-GesherUpdateProvenanceError 'Signature' "The installer's Authenticode signature is not trusted ($code).") }
     }
