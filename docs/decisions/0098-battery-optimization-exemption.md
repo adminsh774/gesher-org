@@ -47,7 +47,11 @@ Android 16 sources (android-16.0.0_r4):
    so an app's background work already runs. The switch changes what Android ties to the
    allowlist and nothing is reported that does not hold.
 4. **Storage** (`PackageChoiceStore`): rows bound to the installation's enabled-state
-   owner, so an update keeps the choice and an uninstall drops it. Commits are atomic and
+   owner, so an update keeps the choice and an uninstall drops it: the uninstall's
+   capability revocation removes the row before the removal commits and reports
+   `ACTION_POWER_SAVE_WHITELIST_CHANGED` for a member, and a reinstall's new owner never
+   matches an old row. A package that is only absent (skipped at boot) keeps its row.
+   Writes accept only the host shell or the server as the caller. Commits are atomic and
    synced; an unreadable file grants nothing; standalone in-process services keep the
    choice in memory only.
 
