@@ -364,6 +364,26 @@ public final class PcStorageAccessTest {
         ApkPackage scoped = makePackage(u, "com.pc.scoped", 10304, 34, false);
         admitPackages(pm, List.of(mgr, legacyRw, legacyRo, mediaRo, scoped));
         pm.appOps().setUidMode(AppOpsManager.OP_MANAGE_EXTERNAL_STORAGE, mgr.uid(), AppOpsManager.MODE_ALLOWED);
+        // Requested runtime permissions are not granted on admission: grant them as the
+        // user would, so that each package has the storage access mode it stands for.
+        pm.permissions().grantRuntimePermission(legacyRw.packageName,
+                Manifest.permission.READ_EXTERNAL_STORAGE, "default:0", 0);
+        pm.permissions().grantRuntimePermission(legacyRw.packageName,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE, "default:0", 0);
+        pm.permissions().grantRuntimePermission(legacyRo.packageName,
+                Manifest.permission.READ_EXTERNAL_STORAGE, "default:0", 0);
+        pm.permissions().grantRuntimePermission(mediaRo.packageName,
+                Manifest.permission.READ_MEDIA_IMAGES, "default:0", 0);
+        check(ExternalStorageAccess.computePolicy(pm, mgr).mode() == ExternalStorageAccess.Mode.MANAGER,
+                "com.pc.mgr should be MANAGER");
+        check(ExternalStorageAccess.computePolicy(pm, legacyRw).mode() == ExternalStorageAccess.Mode.LEGACY_RW,
+                "com.pc.legacyrw should be LEGACY_RW");
+        check(ExternalStorageAccess.computePolicy(pm, legacyRo).mode() == ExternalStorageAccess.Mode.LEGACY_RO,
+                "com.pc.legacyro should be LEGACY_RO");
+        check(ExternalStorageAccess.computePolicy(pm, mediaRo).mode() == ExternalStorageAccess.Mode.MEDIA_RO,
+                "com.pc.mediaro should be MEDIA_RO");
+        check(ExternalStorageAccess.computePolicy(pm, scoped).mode() == ExternalStorageAccess.Mode.SCOPED,
+                "com.pc.scoped should be SCOPED");
 
         File dataDir = new File(Device.dataDir());
         File propsFile = new File(dataDir, "system/pc-storage.properties");
