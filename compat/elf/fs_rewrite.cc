@@ -1441,30 +1441,58 @@ bool RewriteFsAccesses(const char* name, const uint8_t* file, size_t file_size,
         return std::min(s.end, e.end);
     return address;
   };
+  // The instruction starts the walk decoded: one bit per byte of each
+  // executable segment (file bytes), so a large object (libxul.so, ~30 M
+  // instructions) costs an eighth of its code size rather than a tree node
+  // and a region per instruction.
+  struct StartBits {
+    uint64_t start, end;
+    std::vector<uint64_t> bits;
+  };
+  std::vector<StartBits> starts;
+  for (const Region& e : exec) starts.push_back({e.start, e.end, std::vector<uint64_t>((e.end - e.start + 63) / 64)});
+  auto start_bits = [&](uint64_t address) -> StartBits* {
+    for (StartBits& s : starts) if (address >= s.start && address < s.end) return &s;
+    return nullptr;
+  };
+  auto is_start = [&](uint64_t address) {
+    const StartBits* s = start_bits(address);
+    if (s == nullptr) return false;
+    const uint64_t i = address - s->start;
+    return (s->bits[i / 64] >> (i % 64) & 1) != 0;
+  };
+  // Marks `address` as an instruction start; false if it was one already.
+  auto mark_start = [&](uint64_t address) {
+    StartBits* s = start_bits(address);
+    if (s == nullptr) return false;
+    const uint64_t i = address - s->start, bit = uint64_t{1} << (i % 64);
+    if (s->bits[i / 64] & bit) return false;
+    s->bits[i / 64] |= bit;
+    return true;
+  };
   auto branch = [&](uint64_t address, const X86Insn& in) {
     uint64_t target;
     if (!BranchTarget(load_bias + address, address, in, &target)) return;
-    if (!covered(target) && limit(target) > target) roots.push_back(target);
+    if (!covered(target) && !is_start(target) && limit(target) > target) roots.push_back(target);
   };
   if (has_metadata) {
     // Seed FDE starts (matching RewriteOnExecution) rather than linearly
     // sweeping FDE ranges, which may contain inline jump tables or data.
     for (const Region& r : code) roots.push_back(r.start);
   }
-  std::vector<Region> merged = coverage;
-  std::set<uint64_t> visited;
+  // Decoding only: no byte changes until the walk is complete, so every
+  // branch is read from the original instructions.
   for (size_t next = 0; next < roots.size(); next++) {
     uint64_t address = roots[next], end = limit(address);
-    while (address < end && !covered(address) && visited.insert(address).second) {
+    while (address < end && !covered(address) && mark_start(address)) {
       X86Insn in;
       if (!DecodeX86(load_bias + address, static_cast<size_t>(end - address), &in)) break;
-      merged.push_back({address, address + in.length});
       branch(address, in);
       if (EndsBlock(in)) break;
       address += in.length;
     }
   }
-  merged = coalesce(merged);
+  std::vector<uint64_t>().swap(roots);
 
   // The object's whole executable span, for stub placement and diagnostics.
   uintptr_t span_lo = UINTPTR_MAX, span_hi = 0;
@@ -1479,7 +1507,7 @@ bool RewriteFsAccesses(const char* name, const uint8_t* file, size_t file_size,
     code_segments.emplace_back(PageOf(bias + e.start), PageOf(bias + e.end + kPage - 1));
   }
   rewriter.SetLoadTimeCode(std::move(code_segments));
-  for (const Region& r : merged) {
+  for (const Region& r : coverage) {
     uint8_t* p = load_bias + r.start;
     uint8_t* end = load_bias + r.end;
     while (p < end) {
@@ -1493,6 +1521,34 @@ bool RewriteFsAccesses(const char* name, const uint8_t* file, size_t file_size,
       uint8_t* site = p;
       p += in.length;
       if (!rewriter.Rewrite(site, in)) return false;
+    }
+  }
+  // Exactly the instructions the walk decoded, in address order. Starts are
+  // never re-derived by a linear decode of a merged span: a jump into the
+  // middle of an instruction (an anti-disassembly idiom) leaves both
+  // decodings, and a linear pass would keep only the first. A start inside
+  // an instruction whose bytes were just changed no longer has its original
+  // bytes and is left as it is.
+  uint64_t changed_end = 0, limit_lo = 1, limit_hi = 0;
+  for (const StartBits& s : starts) {
+    for (size_t word = 0; word < s.bits.size(); ++word) {
+      for (uint64_t w = s.bits[word]; w != 0; w &= w - 1) {
+        const uint64_t address = s.start + word * 64 + static_cast<uint64_t>(__builtin_ctzll(w));
+        if (address < changed_end) continue;
+        if (address < limit_lo || address >= limit_hi) {
+          limit_lo = address;
+          limit_hi = limit(address);
+        }
+        uint8_t* site = load_bias + address;
+        X86Insn in;
+        if (address >= limit_hi ||
+            !DecodeX86(site, static_cast<size_t>(limit_hi - address), &in)) continue;
+        stats->bytes_decoded += in.length;
+        uint8_t before[16];
+        std::memcpy(before, site, in.length);
+        if (!rewriter.Rewrite(site, in)) return false;
+        if (std::memcmp(before, site, in.length) != 0) changed_end = address + in.length;
+      }
     }
   }
 
