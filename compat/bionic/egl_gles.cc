@@ -432,9 +432,14 @@ bool IsDefaultDisplay(EGLDisplay dpy) {
 
 enum class ObjectKind { kContext, kSurface };
 
+// The eglInitialize count of every display an app initialized through Gesher's
+// entry points, not only of the default display: the pass-through gives an app
+// the default display's ANGLE object before the default display is chosen (an
+// embedded Chromium asks for its ANGLE display first), and that initialization
+// counts once the same object becomes the default display.
 struct DefaultRefs {
   std::mutex mutex;
-  int refs = 0;
+  std::unordered_map<EGLDisplay, int> refs;
   std::unordered_map<void*, ObjectKind> objects;
 };
 
@@ -481,7 +486,8 @@ bool RefuseUninitialized(EGLDisplay dpy) {
   {
     DefaultRefs& r = Refs();
     std::lock_guard<std::mutex> lock(r.mutex);
-    if (r.refs > 0) return false;
+    auto it = r.refs.find(dpy);
+    if (it != r.refs.end() && it->second > 0) return false;
   }
   return SetEglError(EGL_NOT_INITIALIZED);
 }
@@ -489,10 +495,10 @@ bool RefuseUninitialized(EGLDisplay dpy) {
 EGLBoolean InitializeMs(EGLDisplay dpy, EGLint* major, EGLint* minor) {
   if (!AngleAvailable()) return EGL_FALSE;
   EGLBoolean ok = MS(eglInitialize)(dpy, major, minor);
-  if (ok == EGL_TRUE && IsDefaultDisplay(dpy)) {
+  if (ok == EGL_TRUE && dpy != EGL_NO_DISPLAY) {
     DefaultRefs& r = Refs();
     std::lock_guard<std::mutex> lock(r.mutex);
-    r.refs++;
+    r.refs[dpy]++;
   }
   return ok;
 }
@@ -508,7 +514,11 @@ EGLBoolean TerminateMs(EGLDisplay dpy) {
     {
       DefaultRefs& r = Refs();
       std::lock_guard<std::mutex> lock(r.mutex);
-      if (r.refs > 0 && --r.refs == 0) objects.swap(r.objects);
+      auto it = r.refs.find(dpy);
+      if (it != r.refs.end() && --it->second == 0) {
+        r.refs.erase(it);
+        objects.swap(r.objects);
+      }
     }
     SurfaceDestroyer destroy_surface = g_surface_destroyer.load(std::memory_order_acquire);
     for (const auto& [object, kind] : objects) {
@@ -525,7 +535,14 @@ EGLBoolean TerminateMs(EGLDisplay dpy) {
     return EGL_TRUE;
   }
   if (!AngleAvailable()) return EGL_FALSE;
-  return MS(eglTerminate)(dpy);
+  EGLBoolean ok = MS(eglTerminate)(dpy);
+  if (ok == EGL_TRUE) {
+    // ANGLE terminated it: none of its initializations is in effect any more.
+    DefaultRefs& r = Refs();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    r.refs.erase(dpy);
+  }
+  return ok;
 }
 
 EGLBoolean BIONIC_SYSV InitializeSysv(EGLDisplay dpy, EGLint* major, EGLint* minor) {
