@@ -49,11 +49,20 @@ static int pair(const char* first, const char* second, const char* dir) {
   }
   return bad;
 }
+#include <sys/stat.h>
 int main(int argc, char** argv) {
   record_lock_contract();
-  if (argc > 2) {
-    if (pair("holder", "waiter", argv[1])) { ++failures; printf("FAIL holder/waiter\n"); }
-    if (pair("cycle-a", "cycle-b", argv[2])) { ++failures; printf("FAIL cycle\n"); }
+  if (argc > 1) {
+    static const char* const pairs[][2] = {
+        {"holder", "waiter"}, {"cycle-a", "cycle-b"}, {"unlock-holder", "release-waiter"},
+        {"close-holder", "close-waiter"}, {"lockf-holder", "lockf-waiter"},
+        {"intr-holder", "intr-waiter"}, {"stop-holder", "stop-waiter"}};
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i) {
+      char dir[512];
+      snprintf(dir, sizeof(dir), "%s/pair%zu", argv[1], i);
+      mkdir(dir, 0700);
+      if (pair(pairs[i][0], pairs[i][1], dir)) { ++failures; printf("FAIL %s/%s\n", pairs[i][0], pairs[i][1]); }
+    }
   }
   printf("linux-reference: %d assertions, %d failures\n", assertions, failures);
   return failures ? 1 : 0;
@@ -81,15 +90,16 @@ def main() -> int:
         if args.sanitize:
             command += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
         subprocess.run(command, check=True, timeout=120)
-        holder = folder / "holder"
-        cycle = folder / "cycle"
-        holder.mkdir()
-        cycle.mkdir()
-        result = subprocess.run([str(executable), str(holder), str(cycle)], text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180, cwd=folder)
-        print(result.stdout, end="", flush=True)
+        pairs = folder / "pairs"
+        pairs.mkdir()
+        # Output streams as it is produced, so a hang still shows the last check.
+        try:
+            result = subprocess.run([str(executable), str(pairs)], timeout=240, cwd=folder)
+        except subprocess.TimeoutExpired:
+            print("FAIL linux-reference: timed out", flush=True)
+            return 1
         if result.returncode:
-            print("FAIL linux-reference\n" + result.stderr[:12000], flush=True)
+            print("FAIL linux-reference", flush=True)
             return 1
         print("PASS linux-reference", flush=True)
     return 0

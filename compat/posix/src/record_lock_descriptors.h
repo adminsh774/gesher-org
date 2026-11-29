@@ -30,8 +30,12 @@ int DescriptorFcntl(int descriptor, int command, void* user_flock);
 // owners waiting on each other fails with EDEADLK (Linux checks classic locks
 // only). `interrupt`, when not null, is the caller's signal-interrupt flag
 // (futex_interrupt.h's `requested`): once set it is consumed and the call
-// fails with EINTR, publishing no lock. POSIX result/errno.
-int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile long* interrupt);
+// fails with EINTR, publishing no lock, unless `restart` (called with
+// `context`, no lock held: it runs the signal handlers) returns nonzero: then
+// the wait goes on with the same queue position. The lock is tried before the
+// flag is looked at. POSIX result/errno.
+int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile long* interrupt,
+                        int (*restart)(void*) = nullptr, void* context = nullptr);
 
 // Hold across the ACTUAL CRT close/reopen/dup2 replacement, not merely an
 // attempted close. Finish inspects the captured FILE_OBJECT versus the fd's

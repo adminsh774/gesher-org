@@ -268,7 +268,7 @@ jobs:
             if (-not $worker.WaitForExit(120000)) { throw 'Blocking controller exceeded original120s bound' }
             $worker.Refresh()
             if ($worker.ExitCode -ne 0) { throw "Blocking controller exit=$($worker.ExitCode)" }
-            if (-not (Select-String -LiteralPath "$env:RUNNER_TEMP/blocking.stdout.txt" -Pattern '^BLOCKING_SUMMARY rows=12 failures=0 public_blocking_closed=true$' -Quiet)) { throw 'Missing exact finite blocking completion' }
+            if (-not (Select-String -LiteralPath "$env:RUNNER_TEMP/blocking.stdout.txt" -Pattern '^BLOCKING_SUMMARY rows=14 failures=0 public_blocking_closed=true$' -Quiet)) { throw 'Missing exact finite blocking completion' }
           } finally {
             if ($null -ne $worker) {
               if (-not $worker.HasExited) { $worker.Kill($true); if (-not $worker.WaitForExit(5000)) { throw 'Owned blocking process tree failed termination' } }

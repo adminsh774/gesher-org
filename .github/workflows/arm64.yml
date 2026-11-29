@@ -222,6 +222,10 @@ jobs:
           "$cc" -shared -fPIC -O2 \
             -Wl,-soname,libc_test.so \
             -o dist-arm64/libc_test_arm64.so tests/native/libc_test.c -llog -ldl -lm
+          # Blocking record locks (N36) from translated arm64 guest code.
+          "$cc" -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -Wl,-soname,librecord_lock_wait_test.so \
+            -o dist-arm64/record_lock_wait_test_arm64.so tests/native/record_lock_wait_test.c
           "$cc" -shared -fPIC -O2 -Wall -Wextra -Werror \
             -Wl,-soname,libfilesystem_contract.so \
             -o dist-arm64/filesystem_contract_arm64.so tests/native/filesystem_contract_guest.c

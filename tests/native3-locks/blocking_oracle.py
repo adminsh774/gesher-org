@@ -248,6 +248,29 @@ def run(executable, windows):
                 row = dict(public_command=command, result=0, einval=0, outcome='public-blocking-acquired')
                 rows.append(row)
                 print('BLOCKING_PUBLIC_ROW ' + json.dumps(row, sort_keys=True), flush=True)
+            # Public fcntl(F_SETLKW/F_OFD_SETLKW) against another process's
+            # lock: it waits until the holder unlocks, then acquires.
+            for command in (7, 38):
+                holder = Worker(executable, 'holder', path, command, 'normal')
+                waiter = None
+                try:
+                    assert holder.receive('held') == [str(holder.process.pid)]
+                    waiter = Worker(executable, 'public-wait', path, command, 'normal')
+                    assert waiter.receive('public-waiting') == ['1']
+                    time.sleep(0.5)
+                    assert waiter.lines.empty() and waiter.process.poll() is None, 'public wait returned early'
+                    holder.send('unlock')
+                    assert holder.receive('released') == ['0']
+                    assert waiter.receive('public-wait-result') == ['0']
+                    waiter.finish()
+                    holder.finish('exit')
+                finally:
+                    for child in (waiter, holder):
+                        if child is not None and child.process.poll() is None:
+                            child.finish(killed=True)
+                row = dict(public_command=command, contended=1, outcome='public-blocking-waited')
+                rows.append(row)
+                print('BLOCKING_PUBLIC_ROW ' + json.dumps(row, sort_keys=True), flush=True)
     return rows
 
 

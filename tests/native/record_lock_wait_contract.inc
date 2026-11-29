@@ -23,6 +23,12 @@ static void lock_sleep_ms(int ms) {
   nanosleep(&t, NULL);
 }
 
+static long lock_elapsed_ms(const struct timespec* since) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (now.tv_sec - since->tv_sec) * 1000 + (now.tv_nsec - since->tv_nsec) / 1000000;
+}
+
 static int lock_range(int fd, int command, short type, off_t start, off_t length) {
   struct flock request;
   memset(&request, 0, sizeof(request));
@@ -206,6 +212,23 @@ static void lock_on_signal(int sig) {
   lock_handled = 1;
 }
 
+struct lock_late_signal {
+  int fd, other;
+  volatile int spinning;
+  int first, first_error, second, second_error;
+};
+static void* lock_late_signal_main(void* raw) {
+  struct lock_late_signal* s = (struct lock_late_signal*)raw;
+  __atomic_store_n(&s->spinning, 1, __ATOMIC_SEQ_CST);
+  while (__atomic_load_n(&s->spinning, __ATOMIC_SEQ_CST) == 1) {
+  }
+  s->first = lock_range(s->fd, F_SETLKW, F_WRLCK, 0, 1);
+  s->first_error = errno;
+  s->second = lock_range(s->other, F_OFD_SETLKW, F_WRLCK, 2, 1);
+  s->second_error = errno;
+  return NULL;
+}
+
 static void lock_interrupt(void) {
   char path[64];
   int a = lock_open_fixture(path, sizeof(path));
@@ -236,9 +259,107 @@ static void lock_interrupt(void) {
   check("until the lock is released", lock_range(a, F_OFD_SETLK, F_UNLCK, 0, 10) == 0 &&
                                           lock_wait_return(&w, 3000) && w.result == 0);
   pthread_join(thread, NULL);
+
+  // A restarted wait keeps its place: the first waiter, interrupted and
+  // restarted, still comes before a later one.
+  int c = open(path, O_RDWR);
+  pthread_t second_thread;
+  struct lock_waiter second;
+  // The previous case's waiter (over b) still holds the range: release it.
+  check("restart order: held again", c >= 0 && lock_range(b, F_OFD_SETLK, F_UNLCK, 0, 10) == 0 &&
+                                         lock_range(a, F_OFD_SETLK, F_WRLCK, 0, 10) == 0);
+  check("restart order: a first waiter", lock_start(&thread, &w, b, F_OFD_SETLKW, F_WRLCK, 0, 10));
+  check("restart order: a second waiter", lock_start(&second_thread, &second, c, F_OFD_SETLKW, F_WRLCK, 0, 10));
+  lock_handled = 0;
+  check("restart order: the first is interrupted and restarts", pthread_kill(thread, SIGUSR1) == 0);
+  lock_sleep_ms(200);
+  check("restart order: both still wait", lock_handled && !lock_returned(&w) && !lock_returned(&second));
+  lock_range(a, F_OFD_SETLK, F_UNLCK, 0, 10);
+  lock_sleep_ms(500);
+  check("restart order: exactly one gets the lock", lock_returned(&w) + lock_returned(&second) == 1);
+#ifdef RECORD_LOCK_FIFO
+  check("restart order: the restarted first waiter keeps its place (Gesher)", lock_returned(&w));
+#endif
+  struct lock_waiter* winner = lock_returned(&w) ? &w : &second;
+  struct lock_waiter* other = winner == &w ? &second : &w;
+  check("restart order: the other follows", lock_range(winner->fd, F_OFD_SETLK, F_UNLCK, 0, 10) == 0 &&
+                                                lock_wait_return(other, 3000) && other->result == 0);
+  pthread_join(thread, NULL);
+  pthread_join(second_thread, NULL);
   signal(SIGUSR1, SIG_DFL);
   close(a);
   close(b);
+  if (c >= 0) close(c);
+  unlink(path);
+
+  // A signal directed at a thread just before its F_SETLKW (on Gesher this
+  // leaves the thread's interrupt request set) does not fail a request that
+  // is free now; the handler runs, and a later wait is not failed by it.
+  int d = lock_open_fixture(path, sizeof(path));
+  int e = open(path, O_RDWR);
+  action.sa_flags = 0;
+  sigaction(SIGUSR1, &action, NULL);
+  lock_handled = 0;
+  struct lock_late_signal late = {d, e, 0, -2, 0, -2, 0};
+  check("late signal: two descriptions", d >= 0 && e >= 0);
+  check("late signal: a thread about to lock", pthread_create(&thread, NULL, lock_late_signal_main, &late) == 0);
+  while (!__atomic_load_n(&late.spinning, __ATOMIC_SEQ_CST)) lock_sleep_ms(1);
+  check("late signal: a signal directed at it first", pthread_kill(thread, SIGUSR1) == 0);
+  lock_sleep_ms(100);
+  __atomic_store_n(&late.spinning, 2, __ATOMIC_SEQ_CST);
+  pthread_join(thread, NULL);
+  check("late signal: its F_SETLKW on a free range still succeeds", late.first == 0);
+  check("late signal: the handler ran", lock_handled);
+  check("late signal: a later free F_OFD_SETLKW is not failed by the old signal", late.second == 0);
+  signal(SIGUSR1, SIG_DFL);
+  if (d >= 0) close(d);
+  if (e >= 0) close(e);
+  unlink(path);
+}
+
+// Many waiters: the wait costs little CPU (a measurement, printed; the bound
+// is generous). Linux's waiters sleep in the kernel.
+static void lock_many_waiters(void) {
+  char path[64];
+  int a = lock_open_fixture(path, sizeof(path));
+  check("many waiters: holder", a >= 0 && lock_range(a, F_OFD_SETLK, F_WRLCK, 0, 10) == 0);
+  enum { kWaiters = 24 };
+  pthread_t threads[kWaiters];
+  struct lock_waiter waiters[kWaiters];
+  int fds[kWaiters];
+  int started = 1;
+  for (int i = 0; i < kWaiters; ++i) {
+    fds[i] = open(path, O_RDWR);
+    memset(&waiters[i], 0, sizeof(waiters[i]));
+    waiters[i].fd = fds[i];
+    waiters[i].command = F_OFD_SETLKW;
+    waiters[i].type = F_RDLCK;
+    waiters[i].start = 0;
+    waiters[i].length = 10;
+    if (fds[i] < 0 || pthread_create(&threads[i], NULL, lock_waiter_main, &waiters[i]) != 0) started = 0;
+  }
+  check("many waiters: 24 readers wait", started);
+  lock_sleep_ms(300);
+  struct timespec cpu_before, cpu_after, wall;
+  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu_before);
+  clock_gettime(CLOCK_MONOTONIC, &wall);
+  lock_sleep_ms(1000);
+  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu_after);
+  const long cpu_ms = (cpu_after.tv_sec - cpu_before.tv_sec) * 1000 +
+                      (cpu_after.tv_nsec - cpu_before.tv_nsec) / 1000000;
+  printf("  many waiters: %ld ms CPU in %ld ms waiting (24 waiters)\n", cpu_ms, lock_elapsed_ms(&wall));
+  check("many waiters: they cost under 300 ms CPU per second", cpu_ms < 300);
+  check("many waiters: one unlock lets every reader in", lock_range(a, F_OFD_SETLK, F_UNLCK, 0, 10) == 0);
+  int all = 1;
+  for (int i = 0; i < kWaiters; ++i) {
+    if (!lock_wait_return(&waiters[i], 5000) || waiters[i].result != 0) all = 0;
+  }
+  check("many waiters: all acquired their shared lock", all);
+  for (int i = 0; i < kWaiters; ++i) {
+    pthread_join(threads[i], NULL);
+    if (fds[i] >= 0) close(fds[i]);
+  }
+  close(a);
   unlink(path);
 }
 
@@ -254,14 +375,14 @@ static void lock_interrupt(void) {
 //   byte 1, so cycle-a's wait succeeds.
 
 static void lock_mark(const char* dir, const char* name) {
-  char path[512];
+  char path[1100];
   snprintf(path, sizeof(path), "%s/%s", dir, name);
   int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
   if (fd >= 0) close(fd);
 }
 
 static int lock_await(const char* dir, const char* name, int ms) {
-  char path[512];
+  char path[1100];
   snprintf(path, sizeof(path), "%s/%s", dir, name);
   for (int i = 0; i < ms / 5; ++i) {
     if (access(path, F_OK) == 0) return 1;
@@ -271,15 +392,139 @@ static int lock_await(const char* dir, const char* name, int ms) {
 }
 
 static int lock_open_shared(const char* dir) {
-  char path[512];
+  char path[1100];
   snprintf(path, sizeof(path), "%s/file", dir);
   return open(path, O_CREAT | O_RDWR, 0600);
+}
+
+static void lock_mark_pid(const char* dir, const char* name) {
+  char path[1100], text[32];
+  snprintf(path, sizeof(path), "%s/%s.tmp", dir, name);
+  int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+  if (fd < 0) return;
+  const int n = snprintf(text, sizeof(text), "%d\n", (int)getpid());
+  if (write(fd, text, (size_t)n) != n) { close(fd); return; }
+  close(fd);
+  char final_path[1100];
+  snprintf(final_path, sizeof(final_path), "%s/%s", dir, name);
+  rename(path, final_path);
+}
+
+static pid_t lock_read_pid(const char* dir, const char* name) {
+  char path[1100], text[32] = {0};
+  snprintf(path, sizeof(path), "%s/%s", dir, name);
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) return 0;
+  const ssize_t n = read(fd, text, sizeof(text) - 1);
+  close(fd);
+  return n > 0 ? (pid_t)atoi(text) : 0;
+}
+
+// A holder that releases its process lock while staying alive: by unlocking
+// (unlock-holder) or by closing its descriptor (close-holder); the other
+// process waits with F_SETLKW (release-waiter) or lockf(F_LOCK) (lockf-waiter).
+static void lock_release_holder(int fd, const char* dir, int by_close) {
+  check("holder: takes the process lock", lock_range(fd, F_SETLKW, F_WRLCK, 0, 10) == 0);
+  lock_mark(dir, "holding");
+  check("holder: the waiter has started", lock_await(dir, "waiting", 20000));
+  lock_sleep_ms(500);  // the waiter is blocked by now
+  if (by_close) check("holder: closes its descriptor, still running", close(fd) == 0);
+  else check("holder: unlocks, still running", lock_range(fd, F_SETLK, F_UNLCK, 0, 10) == 0);
+  check("holder: the waiter took the lock", lock_await(dir, "acquired", 20000));
+  int probe = lock_open_shared(dir);
+  pid_t owner = 0;
+  check("holder: F_GETLK now sees the waiter's lock",
+        probe >= 0 && lock_query(probe, F_GETLK, F_WRLCK, 0, 10, &owner) == F_WRLCK && owner != getpid());
+  if (probe >= 0) close(probe);
+  lock_mark(dir, "checked");
+}
+
+static void lock_release_waiter(int fd, const char* dir, int use_lockf) {
+  check("waiter: the holder holds the lock", lock_await(dir, "holding", 20000));
+  lock_mark(dir, "waiting");
+  struct timespec before;
+  clock_gettime(CLOCK_MONOTONIC, &before);
+  int result;
+  if (use_lockf) result = lseek(fd, 0, SEEK_SET) == 0 ? lockf(fd, F_LOCK, 10) : -1;
+  else result = lock_range(fd, F_SETLKW, F_WRLCK, 0, 10);
+  check(use_lockf ? "waiter: a contended lockf(F_LOCK) returns once released"
+                  : "waiter: F_SETLKW returns once the live holder releases", result == 0);
+  check("waiter: it waited for the release", lock_elapsed_ms(&before) >= 300);
+  lock_mark(dir, "acquired");
+  check("waiter: the holder checked", lock_await(dir, "checked", 20000));
+}
+
+struct lock_classic_waiter {
+  int fd, result, error;
+};
+static void* lock_classic_wait(void* raw) {
+  struct lock_classic_waiter* w = (struct lock_classic_waiter*)raw;
+  w->result = lock_range(w->fd, F_SETLKW, F_WRLCK, 0, 10);
+  w->error = errno;
+  return NULL;
 }
 
 static int record_lock_role(const char* role, const char* dir) {
   int fd = lock_open_shared(dir);
   check("role: the shared file opens", fd >= 0);
-  if (strcmp(role, "holder") == 0) {
+  if (strcmp(role, "unlock-holder") == 0 || strcmp(role, "close-holder") == 0 ||
+      strcmp(role, "lockf-holder") == 0) {
+    lock_release_holder(fd, dir, strcmp(role, "close-holder") == 0);
+    if (strcmp(role, "close-holder") == 0) fd = -1;
+  } else if (strcmp(role, "release-waiter") == 0 || strcmp(role, "close-waiter") == 0 ||
+             strcmp(role, "lockf-waiter") == 0) {
+    lock_release_waiter(fd, dir, strcmp(role, "lockf-waiter") == 0);
+  } else if (strcmp(role, "intr-holder") == 0) {
+    check("intr-holder: takes the process lock", lock_range(fd, F_SETLKW, F_WRLCK, 0, 10) == 0);
+    lock_mark(dir, "holding");
+    check("intr-holder: the waiter is done", lock_await(dir, "done", 20000));
+  } else if (strcmp(role, "intr-waiter") == 0) {
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = lock_on_signal;
+    sigemptyset(&action.sa_mask);
+    check("intr-waiter: a SIGUSR1 handler without SA_RESTART", sigaction(SIGUSR1, &action, NULL) == 0);
+    check("intr-waiter: the other process holds the lock", lock_await(dir, "holding", 20000));
+    struct lock_classic_waiter w = {fd, -2, 0};
+    pthread_t thread;
+    lock_handled = 0;
+    check("intr-waiter: a classic F_SETLKW blocks", pthread_create(&thread, NULL, lock_classic_wait, &w) == 0);
+    lock_sleep_ms(400);
+    check("intr-waiter: a signal directed at the waiting thread", pthread_kill(thread, SIGUSR1) == 0);
+    pthread_join(thread, NULL);
+    check("intr-waiter: the classic wait fails with EINTR after the handler",
+          w.result == -1 && w.error == EINTR && lock_handled);
+    signal(SIGUSR1, SIG_DFL);
+    lock_mark(dir, "done");
+  } else if (strcmp(role, "stop-holder") == 0) {
+    // The other process is the earliest waiter, then stopped: a later waiter
+    // (here a thread over another open file description) still gets the
+    // free range, as on Linux, where the first waiter to run wins.
+    int later = lock_open_shared(dir);
+    check("stop-holder: an OFD lock", later >= 0 && lock_range(fd, F_OFD_SETLKW, F_WRLCK, 0, 10) == 0);
+    lock_mark(dir, "holding");
+    check("stop-holder: the early waiter is waiting", lock_await(dir, "waiting", 20000));
+    lock_sleep_ms(500);
+    const pid_t early = lock_read_pid(dir, "waiting");
+    check("stop-holder: stops the early waiter", early > 0 && kill(early, SIGSTOP) == 0);
+    pthread_t thread;
+    struct lock_waiter w;
+    check("stop-holder: a later waiter", lock_start(&thread, &w, later, F_OFD_SETLKW, F_WRLCK, 0, 10));
+    check("stop-holder: releases", lock_range(fd, F_OFD_SETLK, F_UNLCK, 0, 10) == 0);
+    check("stop-holder: the later waiter is not held back by the stopped one",
+          lock_wait_return(&w, 3000) && w.result == 0);
+    pthread_join(thread, NULL);
+    check("stop-holder: the later waiter releases", lock_range(later, F_OFD_SETLK, F_UNLCK, 0, 10) == 0);
+    check("stop-holder: continues the early waiter", early > 0 && kill(early, SIGCONT) == 0);
+    check("stop-holder: which then gets the lock", lock_await(dir, "acquired", 20000));
+    close(later);
+  } else if (strcmp(role, "stop-waiter") == 0) {
+    check("stop-waiter: the other process holds the lock", lock_await(dir, "holding", 20000));
+    lock_mark_pid(dir, "waiting");
+    check("stop-waiter: its wait succeeds after it is continued",
+          lock_range(fd, F_OFD_SETLKW, F_WRLCK, 0, 10) == 0);
+    lock_mark(dir, "acquired");
+  } else if (strcmp(role, "holder") == 0) {
     check("holder: takes the process lock", lock_range(fd, F_SETLKW, F_WRLCK, 0, 10) == 0);
     lock_mark(dir, "holding");
     check("holder: the waiter has started", lock_await(dir, "waiting", 20000));
@@ -326,4 +571,5 @@ static void record_lock_contract(void) {
   lock_ofd_wakeups();
   lock_order();
   lock_interrupt();
+  lock_many_waiters();
 }
