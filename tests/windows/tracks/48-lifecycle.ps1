@@ -14,7 +14,9 @@
 #  - on the Gesher device also: an Activity with a translucent theme and one
 #    with a dialog theme leave the Activity below paused, not stopped, its
 #    window shown and drawn; an opaque one stops it (onSaveInstanceState) and
-#    hides its window until it finishes (onRestart, onStart, onResume).
+#    hides its window until it finishes (onRestart, onStart, onResume); an
+#    opaque one started from the translucent one stops both and hides both
+#    windows, and LifeActivity's shows again once it finishes.
 # Twice: gesher-app --single-process --hidden-window, and on the Gesher device.
 . "$PSScriptRoot/../graphics/WindowChecks.ps1"
 
@@ -275,6 +277,49 @@ function LifeAppScenario([IntPtr] $app, [scriptblock] $ReadLog, [switch] $Device
           while ((Get-Date) -lt $deadline -and -not [GesherWin32]::IsWindowVisible($app)) { Start-Sleep -Milliseconds 250 }
           if (-not [GesherWin32]::IsWindowVisible($app)) { $out += 'LifeActivity''s window did not come back' }
         }
+      }
+    }
+
+    # 7. An opaque Activity started from a translucent one stops both: LifeActivity's
+    #    window, kept shown only under the translucent Activity's popup, goes with it
+    #    (AliExpress' sign-in screen opening its challenge page left two windows, #687).
+    $mark = LogMark $ReadLog
+    $at = LifePoint $text 'translucent at (\d+),(\d+)'
+    [GesherWin32]::Click($app, $at[0], $at[1])
+    if (-not (WaitAfter $ReadLog $mark 'TranslucentActivity onResume')) { $out += 'no TranslucentActivity to start an opaque Activity from' } else {
+      $translucent = LifeWindow $ReadLog $mark 'Gesher translucent activity'
+      [void](WaitAfter $ReadLog $mark 'TranslucentActivity blue at' 30)
+      $blue = LifePoint (LogAfter $ReadLog $mark) 'TranslucentActivity blue at (\d+),(\d+)'
+      if ($translucent -eq [IntPtr]::Zero -or $null -eq $blue) { $out += 'no window or square for TranslucentActivity' } else {
+        Start-Sleep 2
+        # The square's display point in the translucent popup's client area.
+        $a = [GesherLifeWin32]::ClientOnScreen($app)
+        $t = [GesherLifeWin32]::ClientOnScreen($translucent)
+        $mark = LogMark $ReadLog
+        [GesherWin32]::Click($translucent, ($blue[0] + $a[0] - $t[0]), ($blue[1] + $a[1] - $t[1]))
+        if (-not (WaitAfter $ReadLog $mark 'OpaqueActivity onResume')) { $out += 'the translucent Activity''s square did not start OpaqueActivity' } else {
+          if (-not (WaitAfter $ReadLog $mark 'TranslucentActivity onStop' 30)) { $out += 'TranslucentActivity was not stopped under the opaque Activity' }
+          if (-not (WaitAfter $ReadLog $mark 'LifeActivity onStop' 30)) { $out += 'LifeActivity was not stopped under the opaque Activity' }
+          if (-not (LifeWaitGone $translucent 30)) { $out += 'TranslucentActivity''s window stayed shown under an opaque Activity' }
+          if (-not (LifeWaitGone $app 30)) { $out += 'LifeActivity''s window stayed shown under an opaque Activity started from a translucent one' }
+          $opaque = LifeWindow $ReadLog $mark 'Gesher opaque activity'
+          if ($opaque -eq [IntPtr]::Zero) { $out += 'no window for OpaqueActivity over TranslucentActivity' } else {
+            Start-Sleep 2
+            $mark = LogMark $ReadLog
+            [void][GesherWin32]::PostMessageW($opaque, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)  # WM_CLOSE
+            if (-not (WaitAfter $ReadLog $mark 'TranslucentActivity onResume')) { $out += 'TranslucentActivity was not resumed after OpaqueActivity finished' } else {
+              # Back under the translucent Activity: LifeActivity's window shows again.
+              $deadline = (Get-Date).AddSeconds(30)
+              while ((Get-Date) -lt $deadline -and -not [GesherWin32]::IsWindowVisible($app)) { Start-Sleep -Milliseconds 250 }
+              if (-not [GesherWin32]::IsWindowVisible($app)) { $out += 'LifeActivity''s window did not come back under TranslucentActivity' }
+            }
+          }
+        }
+        $mark = LogMark $ReadLog
+        if ([GesherWin32]::IsWindow($translucent)) {
+          [void][GesherWin32]::PostMessageW($translucent, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)  # WM_CLOSE
+        }
+        if (-not (WaitAfter $ReadLog $mark 'LifeActivity onResume')) { $out += 'LifeActivity was not resumed after TranslucentActivity finished' }
       }
     }
   }
