@@ -533,6 +533,87 @@ void TestChannel() {
   }
   check(injected, "gesher_input_inject: shift+A arrives with META_SHIFT_ON|META_SHIFT_LEFT_ON");
 
+  // Touchpad pinch (DirectManipulation WindowEvents -> MotionClassification::PINCH).
+  WindowEvent pinch_begin = Event(WindowEvent::kPinchBegin);
+  pinch_begin.x = 100;
+  pinch_begin.y = 80;
+  WindowEvent pinch_update = Event(WindowEvent::kPinchUpdate);
+  pinch_update.x = 100;
+  pinch_update.y = 80;
+  pinch_update.delta = 1.5f;
+  WindowEvent pinch_end = Event(WindowEvent::kPinchEnd);
+  pinch_end.x = 100;
+  pinch_end.y = 80;
+  gesher_input_inject(connection, &pinch_begin);
+  gesher_input_inject(connection, &pinch_update);
+  gesher_input_inject(connection, &pinch_end);
+  struct PinchRec {
+    int action = 0;
+    size_t pointers = 0;
+    android::MotionClassification cls = android::MotionClassification::NONE;
+    float scale = 0.0f;
+  };
+  std::vector<PinchRec> pinch_got;
+  for (int i = 0; i < 100 && pinch_got.size() < 5; i++) {
+    clientChannel->waitForMessage(std::chrono::milliseconds(50));
+    uint32_t seq_no = 0;
+    android::InputEvent* event = nullptr;
+    while (consumer.consume(&factory, true, -1, &seq_no, &event) == android::OK &&
+           event != nullptr) {
+      if (event->getType() == android::InputEventType::MOTION) {
+        auto* m = static_cast<android::MotionEvent*>(event);
+        if (m->getClassification() == android::MotionClassification::PINCH) {
+          pinch_got.push_back(
+              {m->getAction(), m->getPointerCount(), m->getClassification(),
+               m->getAxisValue(AMOTION_EVENT_AXIS_GESTURE_PINCH_SCALE_FACTOR, 0)});
+        }
+      }
+      consumer.sendFinishedSignal(seq_no, true);
+      event = nullptr;
+    }
+  }
+  bool dm_pinch_ok =
+      pinch_got.size() == 5 && pinch_got[0].action == AMOTION_EVENT_ACTION_DOWN &&
+      pinch_got[1].action == (AMOTION_EVENT_ACTION_POINTER_DOWN | (1 << 8)) &&
+      pinch_got[2].action == AMOTION_EVENT_ACTION_MOVE && pinch_got[2].pointers == 2 &&
+      Near(pinch_got[2].scale, 1.5f) &&
+      pinch_got[3].action == (AMOTION_EVENT_ACTION_POINTER_UP | (1 << 8)) &&
+      pinch_got[4].action == AMOTION_EVENT_ACTION_UP;
+  check(dm_pinch_ok, "touchpad pinch (DirectManipulation events): DOWN, POINTER_DOWN, MOVE "
+                     "(PINCH_SCALE_FACTOR 1.5), POINTER_UP, UP over InputChannel");
+
+  // Ctrl+WM_MOUSEWHEEL posted to the Win32 window stays the application's
+  // scroll (ACTION_SCROLL, META_CTRL_ON), not a synthetic pinch.
+  POINT ctrl_wheel_pt = {60, 70};
+  HWND win_hwnd = static_cast<HWND>(hwnd);
+  ClientToScreen(win_hwnd, &ctrl_wheel_pt);
+  PostMessageW(win_hwnd, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, WHEEL_DELTA),
+               MAKELPARAM(ctrl_wheel_pt.x, ctrl_wheel_pt.y));
+  bool ctrl_wheel_scroll = false, ctrl_wheel_pinch = false;
+  for (int i = 0; i < 100 && !ctrl_wheel_scroll; i++) {
+    clientChannel->waitForMessage(std::chrono::milliseconds(50));
+    uint32_t seq_no = 0;
+    android::InputEvent* event = nullptr;
+    while (consumer.consume(&factory, true, -1, &seq_no, &event) == android::OK &&
+           event != nullptr) {
+      if (event->getType() == android::InputEventType::MOTION) {
+        auto* m = static_cast<android::MotionEvent*>(event);
+        if (m->getClassification() == android::MotionClassification::PINCH) {
+          ctrl_wheel_pinch = true;
+        } else if (m->getAction() == AMOTION_EVENT_ACTION_SCROLL &&
+                   (m->getMetaState() & AMETA_CTRL_ON) != 0 &&
+                   Near(m->getAxisValue(AMOTION_EVENT_AXIS_VSCROLL, 0), 1.0f)) {
+          ctrl_wheel_scroll = true;
+        }
+      }
+      consumer.sendFinishedSignal(seq_no, true);
+      event = nullptr;
+    }
+  }
+  check(ctrl_wheel_scroll && !ctrl_wheel_pinch,
+        "Ctrl+WM_MOUSEWHEEL through real HWND and InputChannel: ACTION_SCROLL with "
+        "META_CTRL_ON (the application's Ctrl+scroll), no synthetic pinch");
+
   // The window's own WM_POINTER handling, with a synthetic touch device:
   // informational, as it needs an interactive desktop (touch_inject.cc).
   unsigned long inject_error = ProbeInjectTouch(hwnd, 50, 60);

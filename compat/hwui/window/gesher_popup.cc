@@ -60,6 +60,9 @@ bool IsPointer(int32_t type) {
     case WindowEvent::kTouchUp:
     case WindowEvent::kTouchCancel:
     case WindowEvent::kMouseLeave:
+    case WindowEvent::kPinchBegin:
+    case WindowEvent::kPinchUpdate:
+    case WindowEvent::kPinchEnd:
       return true;
     default:
       return false;
@@ -95,9 +98,10 @@ bool Window::RouteEvent(const WindowEvent& event) {
   // where it started, as InputDispatcher keeps a touch with its window.
   const bool mouse_start = event.type == WindowEvent::kMouseDown && !gesture_active_;
   const bool touch_start = event.type == WindowEvent::kTouchDown && gesture_touches_ == 0;
+  const bool pinch_start = event.type == WindowEvent::kPinchBegin && !gesture_active_;
   bool routed;
   Window* target;
-  if (mouse_start || touch_start) {
+  if (mouse_start || touch_start || pinch_start) {
     gesture_active_ = true;
     gesture_target_ = route_pointer_ != this ? route_pointer_ : nullptr;
     gesture_routed_ = gesture_target_ != nullptr;
@@ -124,10 +128,13 @@ bool Window::RouteEvent(const WindowEvent& event) {
       gesture_touches_ > 0) {
     gesture_touches_--;
   }
-  if (gesture_active_ && gesture_touches_ == 0 && buttons_ == 0 &&
+  if (event.type == WindowEvent::kPinchBegin) gesture_pinch_ = true;
+  if (event.type == WindowEvent::kPinchEnd) gesture_pinch_ = false;
+  if (gesture_active_ && gesture_touches_ == 0 && buttons_ == 0 && !gesture_pinch_ &&
       (event.type == WindowEvent::kMouseUp || event.type == WindowEvent::kMouseCancel ||
        event.type == WindowEvent::kTouchUp ||
-       event.type == WindowEvent::kTouchCancel)) {
+       event.type == WindowEvent::kTouchCancel ||
+       event.type == WindowEvent::kPinchEnd)) {
     gesture_active_ = false;
     gesture_target_ = nullptr;
   }

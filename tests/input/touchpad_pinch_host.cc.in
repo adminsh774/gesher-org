@@ -1,0 +1,281 @@
+// Exact production pinch translation and popup routing bodies on host seams.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <mutex>
+#include <vector>
+
+@EVENT@
+constexpr int kMouseDeviceId = 1, AINPUT_SOURCE_MOUSE = 0x2002;
+constexpr int AMOTION_EVENT_ACTION_DOWN = 0, AMOTION_EVENT_ACTION_UP = 1,
+    AMOTION_EVENT_ACTION_MOVE = 2, AMOTION_EVENT_ACTION_CANCEL = 3,
+    AMOTION_EVENT_ACTION_POINTER_DOWN = 5, AMOTION_EVENT_ACTION_POINTER_UP = 6,
+    AMOTION_EVENT_ACTION_HOVER_MOVE = 7, AMOTION_EVENT_ACTION_SCROLL = 8,
+    AMOTION_EVENT_ACTION_HOVER_ENTER = 9, AMOTION_EVENT_ACTION_HOVER_EXIT = 10,
+    AMOTION_EVENT_ACTION_BUTTON_PRESS = 11, AMOTION_EVENT_ACTION_BUTTON_RELEASE = 12;
+constexpr int AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT = 8;
+constexpr int AMOTION_EVENT_FLAG_CANCELED = 32;
+constexpr int AMETA_CTRL_ON = 0x1000;
+constexpr int AMOTION_EVENT_AXIS_X = 0, AMOTION_EVENT_AXIS_Y = 1,
+    AMOTION_EVENT_AXIS_PRESSURE = 2, AMOTION_EVENT_AXIS_VSCROLL = 9,
+    AMOTION_EVENT_AXIS_HSCROLL = 10,
+    AMOTION_EVENT_AXIS_GESTURE_PINCH_SCALE_FACTOR = 52;
+namespace android {
+enum class MotionClassification { NONE = 0, PINCH = 5 };
+enum class ToolType { FINGER = 1, MOUSE = 3 };
+}  // namespace android
+using android::ToolType;
+struct Properties {
+  int id = 0;
+  ToolType toolType = ToolType::MOUSE;
+  void clear() { id = 0; toolType = ToolType::MOUSE; }
+};
+struct Coords {
+  float axes[64]{};
+  void clear() { for (float& value : axes) value = 0; }
+  void setAxisValue(int axis, float value) { axes[axis] = value; }
+  float getAxisValue(int axis) const { return axes[axis]; }
+};
+struct AndroidEvent {
+  enum Kind { kKey, kMotion, kFocus, kText } kind = kKey;
+  int device_id = 0, source = 0, action = 0, flags = 0,
+      meta_state = 0, button_state = 0, pointer_count = 0, action_button = 0;
+  android::MotionClassification classification = android::MotionClassification::NONE;
+  int64_t down_time = 0, event_time = 0;
+  float cursor_x = 0, cursor_y = 0;
+  bool has_focus = false;
+  Properties properties[2];
+  Coords coords[2];
+  bool IsCoalescibleMove() const;
+};
+int32_t MetaState(int32_t value) { return value; }
+struct KeyHistory { void Reset() {} };
+@CONSTANTS@
+class Translator {
+ public:
+  void Translate(const WindowEvent&, int64_t, std::vector<AndroidEvent>*);
+  static bool IsInput(const WindowEvent&);
+  void Mouse(const WindowEvent&, int64_t, std::vector<AndroidEvent>*);
+  void PinchEvent(const WindowEvent&, int64_t, std::vector<AndroidEvent>*);
+  void CancelPinch(int64_t, int32_t, std::vector<AndroidEvent>*);
+  AndroidEvent MouseMotion(int32_t, float, float, int64_t, int32_t) const;
+  AndroidEvent PinchMotion(int32_t, uint32_t, float, float, int64_t, int32_t) const;
+  void Key(const WindowEvent&, int64_t, std::vector<AndroidEvent>*) {}
+  void TouchEvent(const WindowEvent&, int64_t, std::vector<AndroidEvent>*) {}
+  void Outside(const WindowEvent&, int64_t, std::vector<AndroidEvent>*) {}
+  float X(float x) const { return x * 2 + 5; }
+  float Y(float y) const { return y * 2; }
+  int buttons_ = 0;
+  bool hovering_ = false, has_last_ = false;
+  float last_x_ = 0, last_y_ = 0;
+  int64_t mouse_down_time_ = 0;
+  bool pinching_ = false;
+  float pinch_anchor_x_ = 0, pinch_anchor_y_ = 0;
+  float pinch_half_span_ = 250.0f;
+  int64_t pinch_down_time_ = 0;
+  KeyHistory key_history_;
+};
+@IS_COALESCIBLE@
+@MOUSE_MOTION@
+@MOUSE@
+@PINCH_MOTION@
+@PINCH_EVENT@
+@CANCEL_PINCH@
+@TRANSLATE@
+@IS_INPUT@
+
+using HWND = void*;
+class Window {
+ public:
+  void* hwnd_ = this;
+  int buttons_ = 0, gesture_touches_ = 0;
+  Window *route_pointer_ = nullptr, *route_keys_ = nullptr, *gesture_target_ = nullptr;
+  bool gesture_active_ = false, gesture_routed_ = false, gesture_pinch_ = false;
+  std::vector<Window*> route_outside_;
+  std::vector<WindowEvent> received;
+  bool RouteEvent(const WindowEvent&);
+  void QueueOwn(const WindowEvent& e) { received.push_back(e); }
+  void Queue(const WindowEvent& e) { if (!RouteEvent(e)) QueueOwn(e); }
+};
+std::mutex& RegistryMutex() { static std::mutex mutex; return mutex; }
+WindowEvent Translated(const WindowEvent& e, HWND, HWND) { return e; }
+@IS_POINTER@
+@IS_KEY@
+@ROUTE@
+
+int checks = 0, failures = 0;
+void check(bool ok, const char* name) {
+  ++checks;
+  if (!ok) { ++failures; std::printf("FAIL %s\n", name); }
+}
+bool near(float a, float b, float eps = 1e-3f) { return std::fabs(a - b) <= eps; }
+float span(const AndroidEvent& e) {
+  return std::fabs(e.coords[1].getAxisValue(AMOTION_EVENT_AXIS_X) -
+                   e.coords[0].getAxisValue(AMOTION_EVENT_AXIS_X));
+}
+WindowEvent MakeEvent(int type, float x = 100, float y = 80, float delta = 0, int mods = 0) {
+  WindowEvent e;
+  e.type = type;
+  e.x = x;
+  e.y = y;
+  e.delta = delta;
+  e.modifiers = mods;
+  return e;
+}
+
+int main() {
+  check(Translator::IsInput(MakeEvent(WindowEvent::kPinchBegin)), "kPinchBegin is input");
+  check(Translator::IsInput(MakeEvent(WindowEvent::kPinchUpdate)), "kPinchUpdate is input");
+  check(Translator::IsInput(MakeEvent(WindowEvent::kPinchEnd)), "kPinchEnd is input");
+
+  // 1. DirectManipulation pinch sequence while hovering.
+  Translator t;
+  std::vector<AndroidEvent> out;
+  t.Translate(MakeEvent(WindowEvent::kMouseMove, 50, 60), 10, &out);
+  check(out.size() == 1 && out[0].action == AMOTION_EVENT_ACTION_HOVER_ENTER,
+        "hover starts before pinch");
+  out.clear();
+
+  t.Translate(MakeEvent(WindowEvent::kPinchBegin, 100, 80), 100, &out);
+  check(out.size() == 3, "pinch begin exits hover and emits DOWN + POINTER_DOWN");
+  if (out.size() == 3) {
+    check(out[0].action == AMOTION_EVENT_ACTION_HOVER_EXIT, "hover exits before pinch DOWN");
+    check(out[1].action == AMOTION_EVENT_ACTION_DOWN && out[1].pointer_count == 1 &&
+          out[1].classification == android::MotionClassification::PINCH &&
+          out[1].properties[0].toolType == ToolType::FINGER &&
+          near(out[1].cursor_x, 205) && near(out[1].cursor_y, 160) &&
+          near(out[1].coords[0].getAxisValue(AMOTION_EVENT_AXIS_X), 205.0f) &&
+          near(out[1].coords[0].getAxisValue(AMOTION_EVENT_AXIS_Y), 160.0f),
+          "pinch DOWN hits exact cursor position with PINCH classification and FINGER tool");
+    check(out[2].action == (AMOTION_EVENT_ACTION_POINTER_DOWN | (1 << 8)) &&
+          out[2].pointer_count == 2 && near(span(out[2]), 500.0f) &&
+          near(0.5f * (out[2].coords[0].getAxisValue(AMOTION_EVENT_AXIS_X) +
+                       out[2].coords[1].getAxisValue(AMOTION_EVENT_AXIS_X)), 205.0f),
+          "pinch POINTER_DOWN places 2 symmetric fingers centered on cursor");
+  }
+
+  // Mouse moves during pinch must not emit hover events.
+  out.clear();
+  t.Translate(MakeEvent(WindowEvent::kMouseMove, 110, 90), 105, &out);
+  check(out.empty(), "mouse move during active pinch does not emit hover");
+
+  // Ctrl+wheel during active DirectManipulation pinch is suppressed (no mixed stream).
+  t.Translate(MakeEvent(WindowEvent::kWheel, 100, 80, 1.0f, AMETA_CTRL_ON), 106, &out);
+  check(out.empty(), "Ctrl+wheel during active pinch is suppressed");
+
+  // Pinch zoom in and zoom out updates.
+  t.Translate(MakeEvent(WindowEvent::kPinchUpdate, 100, 80, 1.5f), 110, &out);
+  t.Translate(MakeEvent(WindowEvent::kPinchUpdate, 100, 80, 0.5f), 120, &out);
+  check(out.size() == 2, "two pinch updates produce two MOVE events");
+  if (out.size() == 2) {
+    check(out[0].action == AMOTION_EVENT_ACTION_MOVE &&
+          out[0].classification == android::MotionClassification::PINCH &&
+          !out[0].IsCoalescibleMove() &&
+          near(span(out[0]), 750.0f) &&
+          near(out[0].coords[0].getAxisValue(AMOTION_EVENT_AXIS_GESTURE_PINCH_SCALE_FACTOR), 1.5f) &&
+          out[0].down_time == 100 && out[0].event_time == 110,
+          "first pinch update scales span to 750, sets PINCH_SCALE_FACTOR 1.5, non-coalescible");
+    check(out[1].action == AMOTION_EVENT_ACTION_MOVE &&
+          near(span(out[1]), 375.0f) &&
+          near(out[1].coords[0].getAxisValue(AMOTION_EVENT_AXIS_GESTURE_PINCH_SCALE_FACTOR), 0.5f),
+          "second pinch update scales span to 375, sets PINCH_SCALE_FACTOR 0.5");
+  }
+
+  // Invalid factors (0, negative, NaN) are ignored.
+  out.clear();
+  t.Translate(MakeEvent(WindowEvent::kPinchUpdate, 100, 80, 0.0f), 121, &out);
+  t.Translate(MakeEvent(WindowEvent::kPinchUpdate, 100, 80, -2.0f), 122, &out);
+  t.Translate(MakeEvent(WindowEvent::kPinchUpdate, 100, 80, std::numeric_limits<float>::quiet_NaN()),
+              123, &out);
+  check(out.empty(), "invalid scale factors are ignored");
+
+  // End pinch.
+  t.Translate(MakeEvent(WindowEvent::kPinchEnd, 100, 80), 130, &out);
+  check(out.size() == 2 &&
+        out[0].action == (AMOTION_EVENT_ACTION_POINTER_UP | (1 << 8)) && out[0].pointer_count == 2 &&
+        out[1].action == AMOTION_EVENT_ACTION_UP && out[1].pointer_count == 1 &&
+        out[1].down_time == 100,
+        "pinch end emits POINTER_UP + UP preserving down_time");
+
+  // 2. Focus loss during active pinch cancels cleanly before focus event.
+  out.clear();
+  t.Translate(MakeEvent(WindowEvent::kPinchBegin, 40, 50), 200, &out);
+  out.clear();
+  WindowEvent focus_lost = MakeEvent(WindowEvent::kFocus);
+  focus_lost.button = 0;
+  t.Translate(focus_lost, 210, &out);
+  check(out.size() == 2 &&
+        out[0].kind == AndroidEvent::kMotion &&
+        out[0].action == AMOTION_EVENT_ACTION_CANCEL &&
+        (out[0].flags & AMOTION_EVENT_FLAG_CANCELED) &&
+        out[0].classification == android::MotionClassification::PINCH &&
+        out[1].kind == AndroidEvent::kFocus && !out[1].has_focus,
+        "focus loss cancels active pinch before focus event");
+
+  // 3. Mouse down during active pinch cancels pinch before starting click.
+  out.clear();
+  t.Translate(MakeEvent(WindowEvent::kPinchBegin, 40, 50), 300, &out);
+  out.clear();
+  WindowEvent click = MakeEvent(WindowEvent::kMouseDown, 40, 50);
+  click.button = 1;
+  t.Translate(click, 310, &out);
+  check(out.size() == 3 &&
+        out[0].action == AMOTION_EVENT_ACTION_CANCEL &&
+        out[0].classification == android::MotionClassification::PINCH &&
+        out[1].action == AMOTION_EVENT_ACTION_DOWN &&
+        out[1].classification == android::MotionClassification::NONE &&
+        out[2].action == AMOTION_EVENT_ACTION_BUTTON_PRESS,
+        "mouse down cancels active pinch before click");
+  // While mouse button is held, pinch begin is ignored.
+  out.clear();
+  t.Translate(MakeEvent(WindowEvent::kPinchBegin, 40, 50), 315, &out);
+  check(out.empty(), "pinch begin ignored while mouse button held");
+  WindowEvent up = MakeEvent(WindowEvent::kMouseUp, 40, 50);
+  up.button = 1;
+  t.Translate(up, 320, &out);
+
+  // 4. Ctrl+wheel keeps ACTION_SCROLL with META_CTRL_ON: the application's own
+  // Ctrl+scroll is not replaced by a pinch.
+  out.clear();
+  t.Translate(MakeEvent(WindowEvent::kWheel, 60, 70, 1.0f, AMETA_CTRL_ON), 415, &out);
+  check(out.size() == 1 && out[0].action == AMOTION_EVENT_ACTION_SCROLL &&
+            (out[0].meta_state & AMETA_CTRL_ON) != 0 &&
+            out[0].coords[0].getAxisValue(AMOTION_EVENT_AXIS_VSCROLL) == 1.0f,
+        "real Ctrl+wheel emits ACTION_SCROLL with META_CTRL_ON, not a pinch");
+
+  // 5. Plain wheel (no Ctrl) and Ctrl+horizontal wheel keep ACTION_SCROLL.
+  out.clear();
+  t.Translate(MakeEvent(WindowEvent::kWheel, 60, 70, 1.0f, 0), 420, &out);
+  check(out.size() == 1 && out[0].action == AMOTION_EVENT_ACTION_SCROLL &&
+        out[0].classification == android::MotionClassification::NONE &&
+        near(out[0].coords[0].getAxisValue(AMOTION_EVENT_AXIS_VSCROLL), 1.0f),
+        "plain wheel still emits ACTION_SCROLL");
+  out.clear();
+  WindowEvent hwheel = MakeEvent(WindowEvent::kWheel, 60, 70, 0.0f, AMETA_CTRL_ON);
+  hwheel.delta_x = 1.0f;
+  t.Translate(hwheel, 430, &out);
+  check(out.size() == 1 && out[0].action == AMOTION_EVENT_ACTION_SCROLL &&
+        near(out[0].coords[0].getAxisValue(AMOTION_EVENT_AXIS_HSCROLL), 1.0f),
+        "Ctrl+horizontal wheel still emits ACTION_SCROLL");
+
+  // 6. Popup routing keeps a pinch gesture on its starting target until kPinchEnd.
+  Window owner, popup_a, popup_b;
+  owner.route_pointer_ = &popup_a;
+  owner.Queue(MakeEvent(WindowEvent::kPinchBegin, 50, 50));
+  owner.route_pointer_ = &popup_b;
+  owner.Queue(MakeEvent(WindowEvent::kPinchUpdate, 50, 50, 1.25f));
+  owner.Queue(MakeEvent(WindowEvent::kPinchEnd, 50, 50));
+  owner.Queue(MakeEvent(WindowEvent::kPinchBegin, 50, 50));
+  check(popup_a.received.size() == 3 &&
+        popup_a.received[0].type == WindowEvent::kPinchBegin &&
+        popup_a.received[1].type == WindowEvent::kPinchUpdate &&
+        popup_a.received[2].type == WindowEvent::kPinchEnd,
+        "routed pinch stays with original popup through kPinchEnd");
+  check(popup_b.received.size() == 1 && popup_b.received[0].type == WindowEvent::kPinchBegin,
+        "next pinch after kPinchEnd routes to updated target");
+
+  std::printf("touchpad pinch contracts: %d checks, %d failures\n", checks, failures);
+  return failures == 0 ? 0 : 1;
+}

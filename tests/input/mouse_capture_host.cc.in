@@ -13,6 +13,7 @@ constexpr int AMOTION_EVENT_ACTION_DOWN = 0, AMOTION_EVENT_ACTION_UP = 1,
     AMOTION_EVENT_ACTION_HOVER_ENTER = 9, AMOTION_EVENT_ACTION_HOVER_EXIT = 10,
     AMOTION_EVENT_ACTION_BUTTON_PRESS = 11, AMOTION_EVENT_ACTION_BUTTON_RELEASE = 12;
 constexpr int AMOTION_EVENT_FLAG_CANCELED = 32;
+constexpr int AMETA_CTRL_ON = 0x1000;
 constexpr int AMOTION_EVENT_AXIS_X = 0, AMOTION_EVENT_AXIS_Y = 1,
     AMOTION_EVENT_AXIS_PRESSURE = 2, AMOTION_EVENT_AXIS_VSCROLL = 9,
     AMOTION_EVENT_AXIS_HSCROLL = 10;
@@ -47,11 +48,13 @@ class Translator {
   AndroidEvent MouseMotion(int32_t, float, float, int64_t, int32_t) const;
   void Key(const WindowEvent&, int64_t, std::vector<AndroidEvent>*) {}
   void TouchEvent(const WindowEvent&, int64_t, std::vector<AndroidEvent>*) {}
+  void PinchEvent(const WindowEvent&, int64_t, std::vector<AndroidEvent>*) {}
+  void CancelPinch(int64_t, int32_t, std::vector<AndroidEvent>*) {}
   void Outside(const WindowEvent&, int64_t, std::vector<AndroidEvent>*) {}
   float X(float x) const { return x * 2 + 5; }
   float Y(float y) const { return y * 2; }
   int buttons_ = 0;
-  bool hovering_ = false, has_last_ = false;
+  bool hovering_ = false, has_last_ = false, pinching_ = false;
   float last_x_ = 0, last_y_ = 0;
   int64_t mouse_down_time_ = 0;
   KeyHistory key_history_;
@@ -76,7 +79,9 @@ class Window {
   void* hwnd_ = this;
   int buttons_ = 0, gesture_touches_ = 0;
   Window *route_pointer_ = nullptr, *route_keys_ = nullptr, *gesture_target_ = nullptr;
-  bool gesture_active_ = false, gesture_routed_ = false;
+  bool gesture_active_ = false, gesture_routed_ = false, gesture_pinch_ = false;
+  struct TouchpadPinchStub { void Cancel() {} };
+  TouchpadPinchStub* touchpad_pinch_ = nullptr;
   std::vector<Window*> route_outside_;
   std::vector<WindowEvent> received;
   int Modifiers() const { return 0; }

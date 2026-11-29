@@ -287,7 +287,7 @@ status_t Connection::Publish(uint32_t seq, const AndroidEvent& e) {
       return publisher_.publishMotionEvent(
           seq, event_id, e.device_id, e.source, display, android::INVALID_HMAC, e.action,
           e.action_button, e.flags, e.meta_state, e.button_state,
-          android::MotionClassification::NONE, identity, 1.0f, 1.0f, e.cursor_x, e.cursor_y,
+          e.classification, identity, 1.0f, 1.0f, e.cursor_x, e.cursor_y,
           identity, e.down_time, e.event_time, e.pointer_count, e.properties, e.coords);
     }
     case AndroidEvent::kFocus:

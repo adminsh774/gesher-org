@@ -153,6 +153,7 @@ SCRIPT_GROUPS = {
     'tools/test_mman_zeroing_mappings.py': {'native'},
     'tools/test_mmap_noreplace_contracts.py': {'native'},
     'tools/test_mouse_capture_contracts.py': {'platform'},
+    'tools/test_touchpad_pinch_contracts.py': {'platform'},
     'tools/test_msync_contracts.py': {'native'},
     'tools/test_native_library_paths.py': {'java'},
     'tools/test_native_metadata_hot_paths.py': {'native'},

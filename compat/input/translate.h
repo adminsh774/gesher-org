@@ -43,6 +43,7 @@ struct AndroidEvent {
   // Motions.
   int32_t action_button = 0;
   int32_t button_state = 0;
+  android::MotionClassification classification = android::MotionClassification::NONE;
   float cursor_x = 0, cursor_y = 0;  // AMOTION_EVENT_INVALID_CURSOR_POSITION for touch
   uint32_t pointer_count = 0;
   android::PointerProperties properties[MAX_POINTERS];
@@ -96,9 +97,13 @@ class Translator {
   void Mouse(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out);
   void Key(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out);
   void TouchEvent(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out);
+  void PinchEvent(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out);
+  void CancelPinch(int64_t t, int32_t meta, std::vector<AndroidEvent>* out);
   void Outside(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out);
   AndroidEvent MouseMotion(int32_t action, float x, float y, int64_t t, int32_t meta) const;
   AndroidEvent TouchMotion(int32_t action, int64_t t, int32_t meta) const;
+  AndroidEvent PinchMotion(int32_t action, uint32_t pointer_count, float half_span,
+                           float scale_factor, int64_t t, int32_t meta) const;
   float X(float x) const { return x * options_.scale + options_.offset_x; }
   float Y(float y) const { return y * options_.scale + options_.offset_y; }
 
@@ -109,6 +114,11 @@ class Translator {
   bool has_last_ = false;
   float last_x_ = 0, last_y_ = 0;  // window pixels
   int64_t mouse_down_time_ = 0;
+  // Touchpad pinch.
+  bool pinching_ = false;
+  float pinch_anchor_x_ = 0, pinch_anchor_y_ = 0;  // window pixels
+  float pinch_half_span_ = 250.0f;                 // Android pixels
+  int64_t pinch_down_time_ = 0;
   // Keys.
   KeyHistory key_history_;
   // Touch.

@@ -7,7 +7,7 @@
 set(_win ${CMAKE_SOURCE_DIR}/compat/hwui/window)
 
 add_library(gesher_window STATIC ${_win}/gesher_window.cc ${_win}/gesher_popup.cc
-  ${_win}/input_pane.cc)
+  ${_win}/input_pane.cc ${_win}/touchpad_pinch.cc)
 target_include_directories(gesher_window PUBLIC ${_win} ${CMAKE_SOURCE_DIR}/compat/windows)
 target_compile_options(gesher_window PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(gesher_window PUBLIC user32 gdi32 ole32 shell32)

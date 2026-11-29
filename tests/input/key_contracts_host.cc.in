@@ -35,7 +35,7 @@ bool EditorAction(int modifiers) { return @GUARD@; }
 struct WindowEvent {
  enum { kMouseDown=1,kMouseUp=2,kMouseMove=3,kWheel=4,kKeyDown=5,kKeyUp=6,
  kFocus=9,kTouchDown=11,kTouchMove=12,kTouchUp=13,kTouchCancel=14,kMouseLeave=15,kOutside=17,
- kMouseCancel=19 };
+ kMouseCancel=19,kPinchBegin=32,kPinchUpdate=33,kPinchEnd=34 };
  int type=kKeyDown,key=0,scan=0,modifiers=0,repeat=0,button=0;
 };
 struct AndroidEvent {
@@ -53,7 +53,10 @@ class Translator {
  void Translate(const WindowEvent&,int64_t,std::vector<AndroidEvent>*);
  void Mouse(const WindowEvent&,int64_t,std::vector<AndroidEvent>*) {}
  void TouchEvent(const WindowEvent&,int64_t,std::vector<AndroidEvent>*) {}
+ void PinchEvent(const WindowEvent&,int64_t,std::vector<AndroidEvent>*) {}
+ void CancelPinch(int64_t,int32_t,std::vector<AndroidEvent>*) {}
  void Outside(const WindowEvent&,int64_t,std::vector<AndroidEvent>*) {}
+ bool pinching_=false;
  void LoseFocus() { WindowEvent e;e.type=WindowEvent::kFocus;std::vector<AndroidEvent> out;Translate(e,0,&out); }
 @FIELDS@
 };

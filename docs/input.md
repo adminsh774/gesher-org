@@ -54,6 +54,21 @@ on a device. Work happens on branch `wip/input`; ADR 0027 has the decisions.
     SCROLL with `AXIS_VSCROLL` (notches, + away from the user) and
     `AXIS_HSCROLL` (+ right, WM_MOUSEHWHEEL). A move at the same place is
     dropped.
+  - Touchpad pinch-to-zoom (`compat/hwui/window/touchpad_pinch.{h,cc}`,
+    `compat/input/translate.cc`): Windows DirectManipulation (`DM_POINTERHITTEST`
+    for `PT_TOUCHPAD` contacts only, zoom-only viewport so 2-finger scrolling
+    continues via `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL` and touchscreen/pen contacts
+    continue via `WM_POINTER*`) produces `kPinchBegin`/`kPinchUpdate`/`kPinchEnd`,
+    translated to a 2-finger `SOURCE_MOUSE` `MotionEvent` stream centered on the
+    cursor with `MotionClassification::PINCH`, `ToolType::FINGER`, and
+    `AXIS_GESTURE_PINCH_SCALE_FACTOR` (never coalesced so incremental scale
+    factors are preserved). Focus loss during a pinch cancels it
+    (`ACTION_CANCEL`). Ctrl+wheel (`WM_MOUSEWHEEL` with `MK_CONTROL`, from a
+    mouse or a non-Precision touchpad driver) stays an `ACTION_SCROLL` with
+    `META_CTRL_ON`, as Android delivers it: a wheel notch is not turned into a
+    synthetic pinch, which would replace the application's own Ctrl+scroll (a
+    discrete pinch's priming and scaling MOVEs are also batched into one event
+    by InputConsumer, so ScaleGestureDetector would not apply its scale).
   - Touch (`SOURCE_TOUCHSCREEN`, device 2, tool FINGER) from WM_POINTER*
     for `PT_TOUCH` (a pointer Windows does not know, as in a posted message,
     is taken as a finger); pen is `SOURCE_STYLUS|SOURCE_TOUCHSCREEN`, device
@@ -380,7 +395,7 @@ holds no state of the window session's, so it is usable from there as is.
   `max_in_flight`).
 - Not built: MotionPredictor, InputFlags, the Rust InputVerifier,
   InputQueue (NativeActivity's input), InputDevice natives
-  (`android_view_InputDevice` is not registered), touchpad gestures,
+  (`android_view_InputDevice` is not registered), non-pinch touchpad gestures,
   pointer capture, drag events, `WM_POINTER` for the mouse
   (EnableMouseInPointer is off).
 - Event ids are a counter per connection; no HMAC (`INVALID_HMAC`), so
