@@ -35,6 +35,17 @@ including:
 - `Windows`
 - `Program Files` and `Program Files (x86)`
 - `ProgramData`
-- `AppData` (and other hidden/application-internal profile directories)
-- `$Recycle.Bin`, `System Volume Information`, `Recovery`, and `PerfLogs`
-- Gesher's own runtime and data directories
+- in the user profile (and in `<drive>:\Users\<name>`): `AppData`, `.ssh`,
+  `.gnupg`, `.aws`, `.kube`, `.azure`, `.android`, `.docker`, `.config`,
+  `.git-credentials`, `.netrc`, `_netrc` and `ntuser.dat*`
+- `$Recycle.Bin`, `System Volume Information`, `Recovery`, `Boot`, `EFI`,
+  `PerfLogs`, `MSOCache`, and the drive-root files `pagefile.sys`,
+  `hiberfil.sys`, `swapfile.sys`, `bootmgr`, `BOOTNXT` and `bootmgr.efi`
+- Gesher's data directory (`$ANDROID_DATA`) apart from shared storage and the
+  app's own private directories; `$ANDROID_ROOT` is read-only
+
+This list is not exhaustive protection. Other files in the profile and on a
+selected drive stay writable to an app with all-files access (MANAGER or
+LEGACY_RW), including files that Windows programs run or trust, such as scripts,
+shortcuts, `Documents\WindowsPowerShell` profiles, `.gitconfig` or `.bashrc`.
+Turn the setting on only for apps you trust with your Windows account's files.
