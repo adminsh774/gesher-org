@@ -2911,6 +2911,7 @@ public final class WindowSession extends IWindowSession.Stub {
             if (outSurface != null) {
                 outSurface.copyFrom(w.surfaceControl, "WindowSession.relayout");
             }
+            if (oldFlags != w.attrs.flags) updateNoActivate(w);
             if (w.drawn && !w.shown) {
                 showWindow(w);
             } else if (w.shown && w.popup && oldFlags != w.attrs.flags) {
@@ -2976,7 +2977,18 @@ public final class WindowSession extends IWindowSession.Stub {
         } else {
             ensureNativeWindow(w, frame.width(), frame.height());
         }
+        if (oldFlags != w.attrs.flags) updateNoActivate(w);
         if (w.shown && w.popup && oldFlags != w.attrs.flags) updateGroup(root(w));
+    }
+
+    /**
+     * A popup's activation follows its current flags: a window made focusable after it
+     * was created takes the activation on a click, and one made not focusable
+     * (PopupWindow.setFocusable(false) and update()) no longer takes it.
+     */
+    private static void updateNoActivate(AppWindow w) {
+        NativeWindow nw = w.popup ? w.nativeWindow : null;
+        if (nw != null) nw.setNoActivate(!w.focusable(), !w.touchable());
     }
 
     @Override
