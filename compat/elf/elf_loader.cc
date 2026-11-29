@@ -300,7 +300,9 @@ class LoaderMutex {
   static bool HeldByThisThread() { return held_ > 0; }
 
   // Application code called under the lock (the tables are complete): a
-  // fork from another thread may run meanwhile.
+  // fork from another thread may run meanwhile. IFUNC resolvers are not
+  // released so: they run in the middle of relocation, and a resolver that
+  // waits for a thread calling fork() still holds that fork off.
   class AppCode {
    public:
     explicit AppCode(LoaderMutex& m) : m_(m), from_(busy_from_) {
@@ -323,6 +325,9 @@ class LoaderMutex {
 
   // The fork set's operations. The forking thread may itself be inside the
   // loader (an IFUNC resolver): it already excludes every other thread then.
+  // While a fork holds the set, its own thread must not lock() this (busy_ is
+  // not recursive, and mutex_ may be another thread's, in a constructor):
+  // the fork path and the Child callbacks never enter the loader.
   bool TryForFork() {
     fork_self_ = busy_from_ != 0;
     return fork_self_ || busy_.try_lock();
@@ -1919,6 +1924,14 @@ class LoadTransaction {
       lib->file_phnum = 0;
       Loaded().push_back(lib);
       ++g_load_count;
+      // An object in a caller's reservation is one munmap and MAP_FIXED look
+      // for before its constructors run: a fork from another thread while
+      // they run (LoaderMutex::AppCode) copies the complete tables.
+      if (lib->mapped_by_caller) {
+        std::lock_guard<std::mutex> lock(g_reserved_mutex);
+        g_reserved_objects.push_back(lib);
+        ++g_reserved_count;
+      }
     }
     // The graph is complete before a constructor can re-enter the loader.
     for (const auto& node : nodes_) node->library.release();
@@ -2102,13 +2115,7 @@ class LoadTransaction {
 Library* LoadCommon(const char* name, const char* path, const uint8_t* data, size_t size, int fd,
                     std::string* error, const LoadOptions& options) {
   LoadTransaction transaction;
-  Library* lib = transaction.Load(name, path, data, size, fd, options, error);
-  if (lib != nullptr && lib->mapped_by_caller) {
-    std::lock_guard<std::mutex> lock(g_reserved_mutex);
-    g_reserved_objects.push_back(lib);
-    ++g_reserved_count;
-  }
-  return lib;
+  return transaction.Load(name, path, data, size, fd, options, error);
 }
 
 }  // namespace
