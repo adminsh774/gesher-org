@@ -237,7 +237,10 @@ public class FeaturesActivity extends Activity {
             @Override
             public void onReceivedClientCertRequest(WebView view, ClientCertRequest request) {
                 say("onReceivedClientCertRequest: " + request.getHost() + ":" + request.getPort());
-                request.ignore();
+                // WebViewClient's default (and Cordova's): Android's WebView goes on
+                // without a certificate rather than failing the request. ignore()
+                // reaches the same WebView2 answer.
+                request.cancel();
             }
         });
         FrameLayout.LayoutParams navParams = new FrameLayout.LayoutParams(

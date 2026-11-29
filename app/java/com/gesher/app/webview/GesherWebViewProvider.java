@@ -82,6 +82,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -107,6 +108,20 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
     private static final String TAG = GesherWebView.TAG;
     /** WebView.setWebContentsDebuggingEnabled. */
     static volatile boolean sDevTools;
+    /**
+     * host:port pairs whose client certificate request an app cancelled: like Android's
+     * WebView, later requests from them go on without a certificate without asking the
+     * app again, until WebView.clearClientCertPreferences. WebView2 keeps its own
+     * no-certificate answer per host for the browser process's lifetime and cannot be
+     * told to forget it, so after a clear such a host may still not ask again.
+     */
+    private static final Set<String> sDeniedClientCerts = ConcurrentHashMap.newKeySet();
+
+    /** WebView.clearClientCertPreferences. */
+    static void clearClientCertPreferences() {
+        sDeniedClientCerts.clear();
+    }
+
     /** The process's first page load is logged (tests/e2e: expectLog). */
     private static boolean sFirstPage;
     /** Main-frame loads finished in this process, numbered in their log lines. */
@@ -2995,11 +3010,18 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
     /**
      * A server asks for a client certificate: WebViewClient.onReceivedClientCertRequest (its
      * default cancels). WebView2 takes certificates from Windows' store only, so proceed()
-     * selects the store's certificate equal to the chain's first; ignore() goes on without one.
+     * selects the store's certificate equal to the chain's first. As in Android's WebView,
+     * ignore() and cancel() both go on without a certificate (the server decides whether it
+     * needs one); cancel() also answers later requests from the same host:port that way.
      */
     private void clientCert(long id, int port, String hostName, String certsJson, String casJson) {
         final WebView2Host host = mHost;
         if (host == null) return;
+        final String hostPort = hostName + ":" + port;
+        if (sDeniedClientCerts.contains(hostPort)) {
+            host.completeClientCert(id, -1);
+            return;
+        }
         final List<byte[]> ders = new ArrayList<>();
         try {
             JSONArray certs = new JSONArray(certsJson);
@@ -3068,7 +3090,9 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
 
             @Override
             public void cancel() {
-                if (done.compareAndSet(false, true)) host.completeClientCert(id, -2);
+                if (!done.compareAndSet(false, true)) return;
+                sDeniedClientCerts.add(hostPort);
+                host.completeClientCert(id, -1);
             }
         };
         mClient.onReceivedClientCertRequest(mView, request);

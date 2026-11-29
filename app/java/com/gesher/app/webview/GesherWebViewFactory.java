@@ -187,6 +187,7 @@ final class GesherWebViewFactory implements WebViewFactoryProvider {
 
         @Override
         public void clearClientCertPreferences(Runnable onCleared) {
+            GesherWebViewProvider.clearClientCertPreferences();
             if (onCleared != null) onCleared.run();
         }
 
