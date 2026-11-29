@@ -4,7 +4,7 @@
 
 #include <string>
 #include <windows.h>
-#include <gesher/storage_policy.h>
+#include "../include/gesher/storage_policy.h"
 
 namespace gesher {
 

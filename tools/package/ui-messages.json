@@ -1220,6 +1220,38 @@
       "en": "Could not save the camera setting: {0}",
       "he": "שמירת הגדרת המצלמה נכשלה: {0}"
     },
+    "cp_pc_storage_title": {
+      "en": "PC Storage",
+      "he": "אחסון במחשב"
+    },
+    "cp_pc_storage_desc": {
+      "en": "Expose non-system Windows folders and selected drives to Android apps that have storage permission.",
+      "he": "חשיפת תיקיות Windows שאינן תיקיות מערכת וכוננים נבחרים ליישומי Android בעלי הרשאת אחסון."
+    },
+    "cp_pc_storage_enable": {
+      "en": "Allow Android apps to access PC non-system storage (/storage/PC-USER)",
+      "he": "אפשר ליישומי Android לגשת לאחסון שאינו מערכת במחשב (/storage/PC-USER)"
+    },
+    "cp_pc_storage_enable_hint": {
+      "en": "Off by default. When on, Android apps with storage access can browse your Windows user folders (such as Documents, Pictures, Music, and Downloads) and any drives selected below.",
+      "he": "כבוי כברירת מחדל. כשהאפשרות פועלת, יישומי Android בעלי הרשאת אחסון יכולים לגשת לתיקיות המשתמש שלך ב-Windows (כגון מסמכים, תמונות, מוזיקה והורדות) ולכוננים המסומנים להלן."
+    },
+    "cp_pc_storage_drives": {
+      "en": "Pre-selected drives (/storage/PC-<DRIVE>)",
+      "he": "כוננים שנבחרו מראש (/storage/PC-<DRIVE>)"
+    },
+    "cp_pc_storage_blocked_note": {
+      "en": "Note: Windows system and sensitive paths (Windows, Program Files, AppData, etc.) are always blocked.",
+      "he": "הערה: נתיבי מערכת ונתיבים רגישים ב-Windows‏ (Windows, Program Files, AppData וכו') חסומים תמיד."
+    },
+    "cp_pc_storage_saved": {
+      "en": "PC storage settings saved.",
+      "he": "הגדרות האחסון במחשב נשמרו."
+    },
+    "cp_pc_storage_failed": {
+      "en": "Could not save PC storage settings: {0}",
+      "he": "שמירת הגדרות האחסון במחשב נכשלה: {0}"
+    },
     "install_confirm_title": {
       "en": "Install Android app",
       "he": "התקנת יישום Android"

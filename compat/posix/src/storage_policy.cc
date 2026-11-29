@@ -3,7 +3,9 @@
 
 #include "storage_policy.h"
 
+#include <ctype.h>
 #include <errno.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -15,10 +17,17 @@
 #include <string_view>
 #include <vector>
 
-#include "internal.h"
-
 namespace gesher {
 namespace {
+
+std::wstring Widen(const char* utf8) {
+  if (utf8 == nullptr || *utf8 == '\0') return {};
+  int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
+  if (n <= 0) return {};
+  std::wstring out(n - 1, L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out.data(), n);
+  return out;
+}
 
 enum class StorageMode {
   kScoped,
@@ -43,6 +52,27 @@ struct PolicyCache {
 
 PolicyCache& GetPolicyCache() {
   static PolicyCache* cache = new PolicyCache();
+  return *cache;
+}
+
+struct PcStorageConfig {
+  bool enabled = false;
+  uint32_t drives_mask = 0;
+};
+
+struct PcStorageConfigCache {
+  std::mutex mu;
+  bool valid = false;
+  std::wstring config_path;
+  DWORD mtime_low = 0;
+  DWORD mtime_high = 0;
+  DWORD size_low = 0;
+  DWORD size_high = 0;
+  PcStorageConfig config;
+};
+
+PcStorageConfigCache& GetPcStorageConfigCache() {
+  static PcStorageConfigCache* cache = new PcStorageConfigCache();
   return *cache;
 }
 
@@ -78,6 +108,32 @@ bool EqualsIgnoreCase(std::wstring_view a, std::wstring_view b) {
 
 bool StartsWithIgnoreCase(std::wstring_view s, std::wstring_view prefix) {
   return s.size() >= prefix.size() && _wcsnicmp(s.data(), prefix.data(), prefix.size()) == 0;
+}
+
+bool IsPathUnder(std::wstring_view path, std::wstring_view root) {
+  if (root.empty()) return false;
+  if (!root.empty() && root.back() == L'\\') {
+    return StartsWithIgnoreCase(path, root);
+  }
+  return EqualsIgnoreCase(path, root) ||
+         (path.size() > root.size() && path[root.size()] == L'\\' &&
+          _wcsnicmp(path.data(), root.data(), root.size()) == 0);
+}
+
+wchar_t ExtractDriveLetterUpper(std::wstring_view path) {
+  if (path.size() >= 3 && IsDriveLetterW(path[0]) && path[1] == L':' && path[2] == L'\\') {
+    return static_cast<wchar_t>(towupper(path[0]));
+  }
+  return 0;
+}
+
+std::wstring WideEnvDirToWindows(const wchar_t* env_val) {
+  if (env_val == nullptr || env_val[0] == L'\0') return {};
+  std::wstring out(env_val);
+  for (wchar_t& c : out) {
+    if (c == L'/') c = L'\\';
+  }
+  return out;
 }
 
 bool IsUnsafeDeviceOrLoopbackPath(std::wstring_view p) {
@@ -218,6 +274,10 @@ struct ProcessIdentity {
   std::string uid;
   std::wstring data_root;
   std::wstring media_root;
+  std::wstring android_root;
+  std::wstring user_profile;
+  std::wstring system_fonts_dir;
+  std::vector<std::wstring> temp_dirs;
 };
 
 extern "C" __declspec(dllexport) ProcessIdentity* gesher_storage_policy_owner_v1() {
@@ -229,9 +289,27 @@ extern "C" __declspec(dllexport) ProcessIdentity* gesher_storage_policy_owner_v1
     if (package) value->package = package;
     const char* uid = getenv("GESHER_UID");
     if (uid) value->uid = uid;
-    value->data_root = EnvDirToWindows(getenv("ANDROID_DATA"));
+    value->data_root = CanonicalizeWindowsPath(EnvDirToWindows(getenv("ANDROID_DATA")));
     if (!value->data_root.empty())
       value->media_root = CanonicalizeWindowsPath(value->data_root + L"\\media\\0");
+    value->android_root = CanonicalizeWindowsPath(EnvDirToWindows(getenv("ANDROID_ROOT")));
+    value->user_profile = CanonicalizeWindowsPath(WideEnvDirToWindows(_wgetenv(L"USERPROFILE")));
+    std::wstring sys_root = WideEnvDirToWindows(_wgetenv(L"SystemRoot"));
+    if (sys_root.empty()) {
+      wchar_t win_dir[MAX_PATH];
+      UINT win_len = GetWindowsDirectoryW(win_dir, MAX_PATH);
+      if (win_len > 0 && win_len < MAX_PATH) {
+        sys_root.assign(win_dir, win_len);
+      }
+    }
+    if (!sys_root.empty()) {
+      value->system_fonts_dir = CanonicalizeWindowsPath(sys_root + L"\\Fonts");
+    }
+    static constexpr const wchar_t* kTempVars[] = {L"TMP", L"TEMP", L"TMPDIR"};
+    for (const wchar_t* var : kTempVars) {
+      std::wstring dir = CanonicalizeWindowsPath(WideEnvDirToWindows(_wgetenv(var)));
+      if (!dir.empty()) value->temp_dirs.push_back(std::move(dir));
+    }
     return value;
   }();
   return identity;
@@ -391,6 +469,122 @@ void LoadPolicy(const std::wstring& policy_path, std::string_view app_pkg, std::
   *out_media_mask = media_mask;
 }
 
+std::string_view TrimAscii(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+  return s;
+}
+
+bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (tolower(static_cast<unsigned char>(a[i])) != tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+PcStorageConfig ParsePcStorageConfig(std::string_view content) {
+  PcStorageConfig cfg;
+  size_t pos = 0;
+  while (pos < content.size()) {
+    size_t nl = content.find('\n', pos);
+    std::string_view line =
+        nl == std::string_view::npos ? content.substr(pos) : content.substr(pos, nl - pos);
+    pos = nl == std::string_view::npos ? content.size() : nl + 1;
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    line = TrimAscii(line);
+    if (line.empty() || line[0] == '#') continue;
+    size_t eq = line.find('=');
+    if (eq == std::string_view::npos) continue;
+    std::string_view key = TrimAscii(line.substr(0, eq));
+    std::string_view val = TrimAscii(line.substr(eq + 1));
+    if (key == "pc_storage_enabled") {
+      cfg.enabled = EqualsIgnoreCaseAscii(val, "true");
+    } else if (key == "pc_drives") {
+      size_t dpos = 0;
+      while (dpos < val.size()) {
+        size_t comma = val.find(',', dpos);
+        std::string_view tok = TrimAscii(
+            comma == std::string_view::npos ? val.substr(dpos) : val.substr(dpos, comma - dpos));
+        dpos = comma == std::string_view::npos ? val.size() : comma + 1;
+        if ((tok.size() == 1 || (tok.size() == 2 && tok[1] == ':')) &&
+            IsDriveLetterChar(tok[0])) {
+          char upper = static_cast<char>(toupper(static_cast<unsigned char>(tok[0])));
+          cfg.drives_mask |= (1u << (upper - 'A'));
+        }
+      }
+    }
+  }
+  return cfg;
+}
+
+PcStorageConfig LoadPcStorageConfig(const std::wstring& config_path) {
+  PcStorageConfigCache& cache = GetPcStorageConfigCache();
+  std::lock_guard<std::mutex> lock(cache.mu);
+
+  HANDLE h = CreateFileW(config_path.c_str(), GENERIC_READ,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    cache.valid = false;
+    return {};
+  }
+
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(h, &info) ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    CloseHandle(h);
+    cache.valid = false;
+    return {};
+  }
+
+  FILETIME now_ft{};
+  GetSystemTimeAsFileTime(&now_ft);
+  ULARGE_INTEGER now_u{{now_ft.dwLowDateTime, now_ft.dwHighDateTime}};
+  ULARGE_INTEGER mtime_u{{info.ftLastWriteTime.dwLowDateTime, info.ftLastWriteTime.dwHighDateTime}};
+  const bool recent_write =
+      now_u.QuadPart >= mtime_u.QuadPart && (now_u.QuadPart - mtime_u.QuadPart) < 20000000ULL;
+
+  if (!recent_write && cache.valid && cache.config_path == config_path &&
+      cache.mtime_low == info.ftLastWriteTime.dwLowDateTime &&
+      cache.mtime_high == info.ftLastWriteTime.dwHighDateTime &&
+      cache.size_low == info.nFileSizeLow && cache.size_high == info.nFileSizeHigh) {
+    CloseHandle(h);
+    return cache.config;
+  }
+
+  PcStorageConfig cfg;
+  bool read_complete = false;
+  if (info.nFileSizeHigh == 0 && info.nFileSizeLow <= 65536) {
+    std::string buf(info.nFileSizeLow, '\0');
+    DWORD total = 0;
+    while (total < info.nFileSizeLow) {
+      DWORD chunk = 0;
+      if (!ReadFile(h, buf.data() + total, info.nFileSizeLow - total, &chunk, nullptr) ||
+          chunk == 0) {
+        break;
+      }
+      total += chunk;
+    }
+    read_complete = total == info.nFileSizeLow;
+    if (read_complete) {
+      cfg = ParsePcStorageConfig(buf);
+    }
+  }
+  CloseHandle(h);
+
+  cache.valid = !recent_write && read_complete;
+  cache.config_path = config_path;
+  cache.mtime_low = info.ftLastWriteTime.dwLowDateTime;
+  cache.mtime_high = info.ftLastWriteTime.dwHighDateTime;
+  cache.size_low = info.nFileSizeLow;
+  cache.size_high = info.nFileSizeHigh;
+  cache.config = cfg;
+  return cfg;
+}
+
 bool MatchesExtensionList(std::wstring_view ext, const wchar_t* const* list, size_t count) {
   for (size_t i = 0; i < count; ++i) {
     if (EqualsIgnoreCase(ext, list[i])) return true;
@@ -460,6 +654,21 @@ bool AllowSharedStorage(const std::wstring& canon_path, bool is_root_or_android_
   return false;
 }
 
+bool CheckSharedStoragePolicy(const ProcessIdentity& identity, const std::wstring& canon_path,
+                              bool is_root_or_android_dir, AccessKind kind) {
+  std::wstring pkg_w = Widen(identity.package.c_str());
+  std::wstring policy_path = identity.data_root + L"\\system\\storage-policy\\" + pkg_w;
+  StorageMode mode = StorageMode::kScoped;
+  int media_mask = 0;
+  LoadPolicy(policy_path, identity.package, identity.uid, &mode, &media_mask);
+
+  if (!AllowSharedStorage(canon_path, is_root_or_android_dir, mode, media_mask, kind)) {
+    errno = EACCES;
+    return false;
+  }
+  return true;
+}
+
 bool CheckCanonicalPath(const ProcessIdentity& identity, const std::wstring& canon_path,
                         AccessKind kind) {
   const std::wstring& media_root = identity.media_root;
@@ -467,6 +676,8 @@ bool CheckCanonicalPath(const ProcessIdentity& identity, const std::wstring& can
     errno = EACCES;
     return false;
   }
+
+  std::wstring pkg_w = Widen(identity.package.c_str());
 
   std::wstring_view rel;
   if (canon_path.size() == media_root.size() &&
@@ -477,7 +688,60 @@ bool CheckCanonicalPath(const ProcessIdentity& identity, const std::wstring& can
              _wcsnicmp(canon_path.c_str(), media_root.c_str(), media_root.size()) == 0) {
     rel = std::wstring_view(canon_path).substr(media_root.size() + 1);
   } else {
-    return true;  // Outside $ANDROID_DATA/media/0.
+    // Outside $ANDROID_DATA/media/0:
+    // 1. Allow the app's own private storage, temp dirs, and ANDROID_ROOT.
+    if (!pkg_w.empty() && !identity.data_root.empty()) {
+      std::wstring app_data = identity.data_root + L"\\data\\" + pkg_w;
+      std::wstring app_data_de = identity.data_root + L"\\user_de\\0\\" + pkg_w;
+      if (IsPathUnder(canon_path, app_data) || IsPathUnder(canon_path, app_data_de)) {
+        return true;
+      }
+    }
+    if (identity.data_root.empty() || !IsPathUnder(canon_path, identity.data_root)) {
+      for (const std::wstring& tmp : identity.temp_dirs) {
+        if (IsPathUnder(canon_path, tmp)) return true;
+      }
+    }
+    if (!identity.android_root.empty() && IsPathUnder(canon_path, identity.android_root)) {
+      return true;
+    }
+    if (kind != AccessKind::kWrite) {
+      if (!identity.data_root.empty() &&
+          (IsPathUnder(canon_path, identity.data_root + L"\\app") ||
+           IsPathUnder(canon_path, identity.data_root + L"\\dalvik-cache"))) {
+        return true;
+      }
+      if (!identity.system_fonts_dir.empty() &&
+          IsPathUnder(canon_path, identity.system_fonts_dir)) {
+        return true;
+      }
+    }
+
+    // 2. Always block Windows system paths and internal $ANDROID_DATA dirs.
+    if (IsBlockedPcSystemPath(canon_path, identity.data_root, identity.user_profile)) {
+      errno = EACCES;
+      return false;
+    }
+
+    // 3. Enforce PC storage drive allow-list and StorageMode when enabled.
+    PcStorageConfig pc =
+        LoadPcStorageConfig(identity.data_root + L"\\system\\pc-storage.properties");
+    if (!pc.enabled) {
+      errno = EACCES;
+      return false;
+    }
+
+    const bool in_user_profile =
+        !identity.user_profile.empty() && IsPathUnder(canon_path, identity.user_profile);
+    const wchar_t drive_upper = ExtractDriveLetterUpper(canon_path);
+    const bool in_allowed_drive =
+        drive_upper != 0 && (pc.drives_mask & (1u << (drive_upper - L'A'))) != 0;
+    if (!in_user_profile && !in_allowed_drive) {
+      errno = EACCES;
+      return false;
+    }
+
+    return CheckSharedStoragePolicy(identity, canon_path, false, kind);
   }
 
   std::vector<std::wstring_view> comps;
@@ -489,8 +753,6 @@ bool CheckCanonicalPath(const ProcessIdentity& identity, const std::wstring& can
     pos = next == std::wstring_view::npos ? rel.size() : next + 1;
     if (!part.empty()) comps.push_back(part);
   }
-
-  std::wstring pkg_w = Widen(identity.package.c_str());
 
   // Android/data, Android/obb, and Android/media handling.
   bool is_root_or_android_dir = comps.empty();
@@ -512,27 +774,134 @@ bool CheckCanonicalPath(const ProcessIdentity& identity, const std::wstring& can
     }
   }
 
-  std::wstring policy_path = identity.data_root + L"\\system\\storage-policy\\" + pkg_w;
-  StorageMode mode = StorageMode::kScoped;
-  int media_mask = 0;
-  LoadPolicy(policy_path, identity.package, identity.uid, &mode, &media_mask);
-
-  if (!AllowSharedStorage(canon_path, is_root_or_android_dir, mode, media_mask, kind)) {
-    errno = EACCES;
-    return false;
-  }
-  return true;
+  return CheckSharedStoragePolicy(identity, canon_path, is_root_or_android_dir, kind);
 }
 
 }  // namespace
 
 extern "C" void gesher_storage_policy_anchor_v1() {}
 
+namespace {
+
+bool IsBlockedUserProfileEntry(std::wstring_view entry) {
+  static constexpr const wchar_t* kBlockedUserEntries[] = {
+      L"AppData", L".ssh", L".gnupg", L".aws", L".kube", L".azure",
+  };
+  return MatchesExtensionList(entry, kBlockedUserEntries,
+                              sizeof(kBlockedUserEntries) / sizeof(kBlockedUserEntries[0])) ||
+         StartsWithIgnoreCase(entry, L"ntuser.dat");
+}
+
+}  // namespace
+
+bool IsBlockedPcSystemPath(const std::wstring& canon_path, const std::wstring& data_root) {
+  return IsBlockedPcSystemPath(canon_path, data_root, L"");
+}
+
+bool IsBlockedPcSystemPath(const std::wstring& canon_path, const std::wstring& data_root,
+                           const std::wstring& user_profile) {
+  if (canon_path.empty()) return false;
+  std::wstring norm_path = LexicalCanonicalize(canon_path);
+  if (norm_path.empty()) return false;
+
+  if (!data_root.empty()) {
+    std::wstring norm_data = LexicalCanonicalize(data_root);
+    if (!norm_data.empty() && IsPathUnder(norm_path, norm_data)) {
+      if (EqualsIgnoreCase(norm_path, norm_data)) return true;
+      size_t start = norm_data.back() == L'\\' ? norm_data.size() : norm_data.size() + 1;
+      std::wstring_view rel = std::wstring_view(norm_path).substr(start);
+      size_t slash = rel.find(L'\\');
+      std::wstring_view first = slash == std::wstring_view::npos ? rel : rel.substr(0, slash);
+      static constexpr const wchar_t* kBlockedAndroidDataDirs[] = {
+          L"data",         L"user_de",  L"system",   L"app",        L"dalvik-cache",
+          L"misc",         L"cache",    L"local",    L"property",   L"anr",
+          L"tombstones",   L"user",     L"system_ce", L"system_de", L"vendor_ce",
+          L"vendor_de",    L"resource-cache",
+      };
+      if (MatchesExtensionList(first, kBlockedAndroidDataDirs,
+                               sizeof(kBlockedAndroidDataDirs) /
+                                   sizeof(kBlockedAndroidDataDirs[0]))) {
+        return true;
+      }
+    }
+  }
+
+  if (!user_profile.empty()) {
+    std::wstring norm_profile = LexicalCanonicalize(user_profile);
+    if (!norm_profile.empty() && IsPathUnder(norm_path, norm_profile) &&
+        !EqualsIgnoreCase(norm_path, norm_profile)) {
+      size_t start = norm_profile.back() == L'\\' ? norm_profile.size() : norm_profile.size() + 1;
+      std::wstring_view rel = std::wstring_view(norm_path).substr(start);
+      size_t slash = rel.find(L'\\');
+      std::wstring_view first = slash == std::wstring_view::npos ? rel : rel.substr(0, slash);
+      if (IsBlockedUserProfileEntry(first)) {
+        return true;
+      }
+    }
+  }
+
+  if (ExtractDriveLetterUpper(norm_path) == 0) return false;
+
+  std::vector<std::wstring_view> comps;
+  std::wstring_view view(norm_path);
+  size_t pos = 3;
+  while (pos < view.size()) {
+    size_t next = view.find(L'\\', pos);
+    std::wstring_view part =
+        next == std::wstring_view::npos ? view.substr(pos) : view.substr(pos, next - pos);
+    pos = next == std::wstring_view::npos ? view.size() : next + 1;
+    if (!part.empty()) comps.push_back(part);
+  }
+  if (comps.empty()) return false;
+
+  static constexpr const wchar_t* kBlockedRootDirs[] = {
+      L"Windows",
+      L"Program Files",
+      L"Program Files (x86)",
+      L"ProgramData",
+      L"Recovery",
+      L"$Recycle.Bin",
+      L"System Volume Information",
+      L"Boot",
+      L"EFI",
+      L"PerfLogs",
+      L"MSOCache",
+  };
+  if (MatchesExtensionList(comps[0], kBlockedRootDirs,
+                           sizeof(kBlockedRootDirs) / sizeof(kBlockedRootDirs[0]))) {
+    return true;
+  }
+
+  if (comps.size() == 1) {
+    static constexpr const wchar_t* kBlockedRootFiles[] = {
+        L"pagefile.sys", L"hiberfil.sys", L"swapfile.sys",
+        L"bootmgr",      L"BOOTNXT",      L"bootmgr.efi",
+    };
+    if (MatchesExtensionList(comps[0], kBlockedRootFiles,
+                             sizeof(kBlockedRootFiles) / sizeof(kBlockedRootFiles[0]))) {
+      return true;
+    }
+  }
+
+  if (comps.size() >= 3 && EqualsIgnoreCase(comps[0], L"Users") &&
+      IsBlockedUserProfileEntry(comps[2])) {
+    return true;
+  }
+
+  return false;
+}
+
 void InitializeExternalStoragePolicy() { (void)Identity(); }
 
 std::wstring ExternalStorageDataRoot() {
   const ProcessIdentity& identity = Identity();
   return identity.package.empty() ? EnvDirToWindows(getenv("ANDROID_DATA")) : identity.data_root;
+}
+
+std::wstring ExternalStorageUserProfile() {
+  const ProcessIdentity& identity = Identity();
+  return identity.package.empty() ? WideEnvDirToWindows(_wgetenv(L"USERPROFILE"))
+                                  : identity.user_profile;
 }
 
 std::wstring ExternalStorageChildEnvironment(const wchar_t* environment) {
@@ -580,4 +949,5 @@ bool CheckExternalStorageHandle(HANDLE handle, AccessKind kind) {
 // The policy cache is process-local state. Rebuild its lock in a forked child
 // just like the filesystem caches registered by the rest of gesher_posix.
 GESHER_FORK_LOCK(gesher::kForkOrderSubsystem, std::mutex, gesher::GetPolicyCache().mu);
+GESHER_FORK_LOCK(gesher::kForkOrderSubsystem, std::mutex, gesher::GetPcStorageConfigCache().mu);
 #endif
