@@ -274,10 +274,10 @@ struct ProcessIdentity {
   std::string uid;
   std::wstring data_root;
   std::wstring media_root;
-  std::wstring android_root;
+  // Used only for accesses made through /storage/PC-* paths.
+  std::wstring data_root_canonical;
   std::wstring user_profile;
-  std::wstring system_fonts_dir;
-  std::vector<std::wstring> temp_dirs;
+  std::vector<std::wstring> runtime_roots;
 };
 
 extern "C" __declspec(dllexport) ProcessIdentity* gesher_storage_policy_owner_v1() {
@@ -289,26 +289,35 @@ extern "C" __declspec(dllexport) ProcessIdentity* gesher_storage_policy_owner_v1
     if (package) value->package = package;
     const char* uid = getenv("GESHER_UID");
     if (uid) value->uid = uid;
-    value->data_root = CanonicalizeWindowsPath(EnvDirToWindows(getenv("ANDROID_DATA")));
+    value->data_root = EnvDirToWindows(getenv("ANDROID_DATA"));
     if (!value->data_root.empty())
       value->media_root = CanonicalizeWindowsPath(value->data_root + L"\\media\\0");
-    value->android_root = CanonicalizeWindowsPath(EnvDirToWindows(getenv("ANDROID_ROOT")));
+    value->data_root_canonical = CanonicalizeWindowsPath(value->data_root);
     value->user_profile = CanonicalizeWindowsPath(WideEnvDirToWindows(_wgetenv(L"USERPROFILE")));
-    std::wstring sys_root = WideEnvDirToWindows(_wgetenv(L"SystemRoot"));
-    if (sys_root.empty()) {
-      wchar_t win_dir[MAX_PATH];
-      UINT win_len = GetWindowsDirectoryW(win_dir, MAX_PATH);
-      if (win_len > 0 && win_len < MAX_PATH) {
-        sys_root.assign(win_dir, win_len);
+    // Gesher's runtime (install directory, system image, ICU, time zones, logs)
+    // is never reachable through a PC volume, wherever the user keeps it.
+    std::vector<std::wstring> roots;
+    for (const char* name : {"ANDROID_ROOT", "ANDROID_ART_ROOT", "ANDROID_I18N_ROOT",
+                             "ANDROID_TZDATA_ROOT", "GESHER_LOGS"}) {
+      roots.push_back(EnvDirToWindows(getenv(name)));
+    }
+    if (!value->data_root.empty()) roots.push_back(value->data_root + L"\\..\\logs");
+    wchar_t exe[MAX_PATH];
+    DWORD exe_len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (exe_len > 0 && exe_len < MAX_PATH) {
+      std::wstring dir(exe, exe_len);
+      size_t slash = dir.find_last_of(L"\\/");
+      if (slash != std::wstring::npos) roots.push_back(dir.substr(0, slash));
+    }
+    for (const std::wstring& root : roots) {
+      std::wstring canonical = CanonicalizeWindowsPath(root);
+      // A drive root or a directory holding the whole profile would hide every
+      // PC volume; such a layout keeps only the other blocks.
+      if (canonical.size() <= 3 ||
+          (!value->user_profile.empty() && IsPathUnder(value->user_profile, canonical))) {
+        continue;
       }
-    }
-    if (!sys_root.empty()) {
-      value->system_fonts_dir = CanonicalizeWindowsPath(sys_root + L"\\Fonts");
-    }
-    static constexpr const wchar_t* kTempVars[] = {L"TMP", L"TEMP", L"TMPDIR"};
-    for (const wchar_t* var : kTempVars) {
-      std::wstring dir = CanonicalizeWindowsPath(WideEnvDirToWindows(_wgetenv(var)));
-      if (!dir.empty()) value->temp_dirs.push_back(std::move(dir));
+      value->runtime_roots.push_back(std::move(canonical));
     }
     return value;
   }();
@@ -688,62 +697,7 @@ bool CheckCanonicalPath(const ProcessIdentity& identity, const std::wstring& can
              _wcsnicmp(canon_path.c_str(), media_root.c_str(), media_root.size()) == 0) {
     rel = std::wstring_view(canon_path).substr(media_root.size() + 1);
   } else {
-    // Outside $ANDROID_DATA/media/0:
-    // 1. Allow the app's own private storage, temp dirs, and ANDROID_ROOT.
-    if (!pkg_w.empty() && !identity.data_root.empty()) {
-      std::wstring app_data = identity.data_root + L"\\data\\" + pkg_w;
-      std::wstring app_data_de = identity.data_root + L"\\user_de\\0\\" + pkg_w;
-      if (IsPathUnder(canon_path, app_data) || IsPathUnder(canon_path, app_data_de)) {
-        return true;
-      }
-    }
-    if (identity.data_root.empty() || !IsPathUnder(canon_path, identity.data_root)) {
-      for (const std::wstring& tmp : identity.temp_dirs) {
-        if (IsPathUnder(canon_path, tmp)) return true;
-      }
-    }
-    if (kind != AccessKind::kWrite) {
-      // ANDROID_ROOT (build.prop, framework-res.apk) is shared by every app and
-      // the system server: read-only, as /system is on Android.
-      if (!identity.android_root.empty() && IsPathUnder(canon_path, identity.android_root)) {
-        return true;
-      }
-      if (!identity.data_root.empty() &&
-          (IsPathUnder(canon_path, identity.data_root + L"\\app") ||
-           IsPathUnder(canon_path, identity.data_root + L"\\dalvik-cache"))) {
-        return true;
-      }
-      if (!identity.system_fonts_dir.empty() &&
-          IsPathUnder(canon_path, identity.system_fonts_dir)) {
-        return true;
-      }
-    }
-
-    // 2. Always block Windows system paths and internal $ANDROID_DATA dirs.
-    if (IsBlockedPcSystemPath(canon_path, identity.data_root, identity.user_profile)) {
-      errno = EACCES;
-      return false;
-    }
-
-    // 3. Enforce PC storage drive allow-list and StorageMode when enabled.
-    PcStorageConfig pc =
-        LoadPcStorageConfig(identity.data_root + L"\\system\\pc-storage.properties");
-    if (!pc.enabled) {
-      errno = EACCES;
-      return false;
-    }
-
-    const bool in_user_profile =
-        !identity.user_profile.empty() && IsPathUnder(canon_path, identity.user_profile);
-    const wchar_t drive_upper = ExtractDriveLetterUpper(canon_path);
-    const bool in_allowed_drive =
-        drive_upper != 0 && (pc.drives_mask & (1u << (drive_upper - L'A'))) != 0;
-    if (!in_user_profile && !in_allowed_drive) {
-      errno = EACCES;
-      return false;
-    }
-
-    return CheckSharedStoragePolicy(identity, canon_path, false, kind);
+    return true;  // Outside $ANDROID_DATA/media/0.
   }
 
   std::vector<std::wstring_view> comps;
@@ -779,9 +733,86 @@ bool CheckCanonicalPath(const ProcessIdentity& identity, const std::wstring& can
   return CheckSharedStoragePolicy(identity, canon_path, is_root_or_android_dir, kind);
 }
 
+// An access made through a /storage/PC-* path (docs/pc-storage.md), on the
+// canonical object it reaches: a junction or symbolic link inside a PC volume
+// is judged by where it leads. CheckCanonicalPath has already applied shared
+// storage's own rules; other paths keep that function's behaviour alone.
+bool CheckPcStoragePath(const ProcessIdentity& identity, const std::wstring& canon_path,
+                        AccessKind kind) {
+  if (canon_path.empty()) return errno = EACCES, false;
+  if (!identity.media_root.empty() && IsPathUnder(canon_path, identity.media_root)) return true;
+  std::wstring pkg_w = Widen(identity.package.c_str());
+  const std::wstring& data_root = identity.data_root_canonical;
+  if (!pkg_w.empty() && !data_root.empty() &&
+      (IsPathUnder(canon_path, data_root + L"\\data\\" + pkg_w) ||
+       IsPathUnder(canon_path, data_root + L"\\user_de\\0\\" + pkg_w))) {
+    return true;
+  }
+  if (IsBlockedPcSystemPath(canon_path, data_root, identity.user_profile)) {
+    return errno = EACCES, false;
+  }
+  for (const std::wstring& root : identity.runtime_roots) {
+    if (IsPathUnder(canon_path, root)) return errno = EACCES, false;
+  }
+  PcStorageConfig pc = LoadPcStorageConfig(identity.data_root + L"\\system\\pc-storage.properties");
+  if (!pc.enabled) return errno = EACCES, false;
+  const bool in_user_profile =
+      !identity.user_profile.empty() && IsPathUnder(canon_path, identity.user_profile);
+  const wchar_t drive = ExtractDriveLetterUpper(canon_path);
+  const bool in_allowed_drive = drive != 0 && (pc.drives_mask & (1u << (drive - L'A'))) != 0;
+  if (!in_user_profile && !in_allowed_drive) return errno = EACCES, false;
+  // A volume's root is visible to stat, as shared storage's root is.
+  const bool volume_root = (in_user_profile && EqualsIgnoreCase(canon_path, identity.user_profile)) ||
+                           (in_allowed_drive && canon_path.size() == 3);
+  return CheckSharedStoragePolicy(identity, canon_path, volume_root, kind);
+}
+
+// Mapped Windows names of recent /storage/PC-* paths on this thread, so the
+// policy check that follows a mapping knows the access came through a PC
+// volume; a later handle check of the same operation applies the PC rules to
+// the object actually opened.
+struct PcStorageAccess {
+  std::wstring mapped[4];
+  unsigned next = 0;
+  bool handle_pending = false;
+};
+
+PcStorageAccess& ThreadPcStorageAccess() {
+  thread_local PcStorageAccess access;
+  return access;
+}
+
+bool TakePcStorageMapping(const std::wstring& windows_path) {
+  for (std::wstring& mapped : ThreadPcStorageAccess().mapped) {
+    if (!mapped.empty() && mapped == windows_path) {
+      mapped.clear();
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 extern "C" void gesher_storage_policy_anchor_v1() {}
+
+void NotePcStorageMapping(const std::wstring& windows_path) {
+  PcStorageAccess& access = ThreadPcStorageAccess();
+  access.mapped[access.next++ % 4] = windows_path;
+}
+
+bool PcStorageVolumeExposed(std::string_view volume) {
+  std::wstring data_root = ExternalStorageDataRoot();
+  if (data_root.empty()) return false;
+  while (!data_root.empty() && (data_root.back() == L'\\' || data_root.back() == L'/')) {
+    data_root.pop_back();
+  }
+  PcStorageConfig pc = LoadPcStorageConfig(data_root + L"\\system\\pc-storage.properties");
+  if (!pc.enabled) return false;
+  if (volume == "USER") return true;
+  return volume.size() == 1 && volume[0] >= 'A' && volume[0] <= 'Z' &&
+         (pc.drives_mask & (1u << (volume[0] - 'A'))) != 0;
+}
 
 namespace {
 
@@ -918,8 +949,14 @@ std::wstring ExternalStorageChildEnvironment(const wchar_t* environment) {
 
 bool CheckExternalStorageAccess(const std::wstring& windows_path, AccessKind kind) {
   const ProcessIdentity& identity = Identity();
+  // Each path check starts an operation's authorization; only a path mapped
+  // from /storage/PC-* carries the PC rules on to that operation's handle check.
+  const bool via_pc = TakePcStorageMapping(windows_path);
+  ThreadPcStorageAccess().handle_pending = via_pc;
   if (identity.package.empty()) return true;
-  return CheckCanonicalPath(identity, CanonicalizeWindowsPath(windows_path), kind);
+  const std::wstring canon = CanonicalizeWindowsPath(windows_path);
+  if (!CheckCanonicalPath(identity, canon, kind)) return false;
+  return !via_pc || CheckPcStoragePath(identity, canon, kind);
 }
 
 bool CheckExternalStorageHandle(HANDLE handle, AccessKind kind) {
@@ -929,7 +966,9 @@ bool CheckExternalStorageHandle(HANDLE handle, AccessKind kind) {
   DWORD length = GetFinalPathNameByHandleW(handle, path, 32768,
                                            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
   if (!length || length >= 32768) return errno = EACCES, false;
-  return CheckCanonicalPath(identity, LexicalCanonicalize(std::wstring(path, length)), kind);
+  const std::wstring canon = LexicalCanonicalize(std::wstring(path, length));
+  if (!CheckCanonicalPath(identity, canon, kind)) return false;
+  return !ThreadPcStorageAccess().handle_pending || CheckPcStoragePath(identity, canon, kind);
 }
 
 }  // namespace gesher

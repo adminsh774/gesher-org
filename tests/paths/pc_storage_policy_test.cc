@@ -79,12 +79,20 @@ void TestMapPcStoragePath() {
   Check(gesher::MapPcStoragePath("/storage/PC-D", user_profile, &out) && out == L"D:\\",
         "/storage/PC-D maps to D:\\");
 
-  Check(gesher::MapPcStoragePath("/storage/PC-d/", user_profile, &out) && out == L"D:\\",
-        "/storage/PC-d/ maps to D:\\");
+  Check(!gesher::MapPcStoragePath("/storage/PC-d/", user_profile, &out),
+        "/storage/PC-d is not a PC volume (case-sensitive, like the StorageVolume)");
+  Check(!gesher::MapPcStoragePath("/storage/PC-user", user_profile, &out),
+        "/storage/PC-user is not a PC volume");
+  Check(gesher::PcStorageVolumeTag("/storage/PC-USER/x") == "USER" &&
+            gesher::PcStorageVolumeTag("/storage/PC-E") == "E" &&
+            gesher::PcStorageVolumeTag("/storage/PC-e").empty() &&
+            gesher::PcStorageVolumeTag("/storage/PC-DE").empty() &&
+            gesher::PcStorageVolumeTag("/sdcard/PC-D").empty(),
+        "PcStorageVolumeTag");
 
-  Check(gesher::MapPcStoragePath("/storage/PC-d/Games/../Saves/./save.dat", user_profile, &out) &&
+  Check(gesher::MapPcStoragePath("/storage/PC-D/Games/../Saves/./save.dat", user_profile, &out) &&
             out == L"D:\\Saves\\save.dat",
-        "/storage/PC-d normalizes . and ..");
+        "/storage/PC-D normalizes . and ..");
 
   Check(gesher::MapPcStoragePath("/storage/PC-D/../../../Windows", user_profile, &out) &&
             out == L"D:\\Windows",
@@ -220,130 +228,116 @@ void TestIsBlockedPcSystemPath() {
         "Custom profile Documents\\AppData allowed");
 }
 
+// Maps a guest path as path.cc's PcStoragePath does (exposure, mapping, then
+// the thread's PC-mapping note) and runs the production policy check.
+bool PcAccess(const std::string& guest, const std::wstring& user_profile, gesher::AccessKind kind) {
+  std::wstring mapped;
+  std::string_view volume = gesher::PcStorageVolumeTag(guest);
+  if (volume.empty() || !gesher::PcStorageVolumeExposed(volume) ||
+      !gesher::MapPcStoragePath(guest, user_profile.c_str(), &mapped)) {
+    errno = ENOENT;
+    return false;
+  }
+  gesher::NotePcStorageMapping(mapped);
+  return gesher::CheckExternalStorageAccess(mapped, kind);
+}
+
+bool Denied(bool result) { return !result && errno == EACCES; }
+
 int RunChildChecks(const std::string& mode, const std::wstring& data_root,
                    const std::wstring& user_profile) {
   gesher::InitializeExternalStoragePolicy();
 
-  const std::wstring user_doc = user_profile + L"\\Documents\\doc.txt";
-  const std::wstring user_pic = user_profile + L"\\Pictures\\photo.jpg";
-  const std::wstring user_appdata = user_profile + L"\\AppData\\Local\\secret.txt";
-  const std::wstring allowed_drive_file = L"D:\\Games\\save.dat";
-  const std::wstring allowed_drive_pic = L"D:\\Photos\\pic.png";
-  const std::wstring disallowed_drive_file = L"E:\\Other\\file.txt";
-  const std::wstring windows_file = L"C:\\Windows\\win.ini";
-  const std::wstring own_private = data_root + L"\\data\\com.test.pcstorage\\files\\a.txt";
-  const std::wstring other_private = data_root + L"\\data\\com.other.app\\files\\a.txt";
-  const std::wstring sys_prop = data_root + L"\\system\\pc-storage.properties";
-  const std::wstring app_apk = data_root + L"\\app\\base.apk";
-  const std::wstring dalvik_art = data_root + L"\\dalvik-cache\\boot.art";
-  // Outside %TEMP% (which the policy admits on its own); never created.
-  const std::wstring android_root_prop = L"C:\\gesher_pc_storage_test_root\\system\\build.prop";
   wchar_t win_dir[MAX_PATH] = {};
   UINT win_len = GetWindowsDirectoryW(win_dir, MAX_PATH);
   Check(win_len > 0 && win_len < MAX_PATH, "GetWindowsDirectoryW");
-  const std::wstring system_font = std::wstring(win_dir, win_len) + L"\\Fonts\\arial.ttf";
+  const std::wstring windows_file = std::wstring(win_dir, win_len) + L"\\win.ini";
 
   Check(_wcsicmp(gesher::ExternalStorageUserProfile().c_str(), user_profile.c_str()) == 0,
         "ExternalStorageUserProfile returns frozen USERPROFILE");
 
-  // Always allowed for own private data; always blocked for system/other-app paths.
-  Check(gesher::CheckExternalStorageAccess(own_private, gesher::AccessKind::kWrite),
-        "app own private data allowed");
-  Check(!gesher::CheckExternalStorageAccess(other_private, gesher::AccessKind::kRead) &&
-            errno == EACCES,
-        "other app private data blocked");
-  Check(!gesher::CheckExternalStorageAccess(sys_prop, gesher::AccessKind::kRead) &&
-            errno == EACCES,
-        "ANDROID_DATA\\system blocked");
-  Check(!gesher::CheckExternalStorageAccess(windows_file, gesher::AccessKind::kRead) &&
-            errno == EACCES,
-        "C:\\Windows blocked");
-  Check(!gesher::CheckExternalStorageAccess(user_appdata, gesher::AccessKind::kRead) &&
-            errno == EACCES,
-        "AppData blocked");
-
-  // Read/stat allowed for app APKs, dalvik-cache, and SystemRoot\Fonts; writes denied.
-  Check(gesher::CheckExternalStorageAccess(app_apk, gesher::AccessKind::kRead),
-        "ANDROID_DATA\\app read allowed");
-  Check(gesher::CheckExternalStorageAccess(app_apk, gesher::AccessKind::kStat),
-        "ANDROID_DATA\\app stat allowed");
-  Check(!gesher::CheckExternalStorageAccess(app_apk, gesher::AccessKind::kWrite) &&
-            errno == EACCES,
-        "ANDROID_DATA\\app write denied");
-  Check(gesher::CheckExternalStorageAccess(dalvik_art, gesher::AccessKind::kRead),
-        "ANDROID_DATA\\dalvik-cache read allowed");
-  Check(!gesher::CheckExternalStorageAccess(dalvik_art, gesher::AccessKind::kWrite) &&
-            errno == EACCES,
-        "ANDROID_DATA\\dalvik-cache write denied");
-  Check(gesher::CheckExternalStorageAccess(system_font, gesher::AccessKind::kRead),
-        "SystemRoot\\Fonts read allowed");
-  Check(gesher::CheckExternalStorageAccess(system_font, gesher::AccessKind::kStat),
-        "SystemRoot\\Fonts stat allowed");
-  Check(!gesher::CheckExternalStorageAccess(system_font, gesher::AccessKind::kWrite) &&
-            errno == EACCES,
-        "SystemRoot\\Fonts write denied");
-  Check(gesher::CheckExternalStorageAccess(android_root_prop, gesher::AccessKind::kRead),
-        "ANDROID_ROOT read allowed");
-  Check(!gesher::CheckExternalStorageAccess(android_root_prop, gesher::AccessKind::kWrite) &&
-            errno == EACCES,
-        "ANDROID_ROOT write denied");
+  // Paths not reached through /storage/PC-* keep the ordinary policy: outside
+  // shared storage nothing changes, whatever the setting.
+  Check(gesher::CheckExternalStorageAccess(windows_file, gesher::AccessKind::kRead),
+        "non-PC Windows path keeps the ordinary policy");
+  Check(gesher::CheckExternalStorageAccess(L"D:\\file.txt", gesher::AccessKind::kWrite),
+        "non-PC /mnt/d path keeps the ordinary policy");
+  Check(gesher::CheckExternalStorageAccess(data_root + L"\\data\\com.other.app\\a",
+                                           gesher::AccessKind::kRead),
+        "non-PC ANDROID_DATA path keeps the ordinary policy");
+  Check(gesher::CheckExternalStorageAccess(user_profile + L"\\AppData\\x",
+                                           gesher::AccessKind::kRead),
+        "non-PC profile path keeps the ordinary policy");
 
   if (mode == "DISABLED") {
-    std::wstring mapped_user;
-    std::wstring mapped_drive;
-    Check(gesher::MapPcStoragePath("/storage/PC-USER/Documents/doc.txt", user_profile.c_str(),
-                                   &mapped_user),
-          "MapPcStoragePath /storage/PC-USER");
-    Check(gesher::MapPcStoragePath("/storage/PC-D/file.txt", user_profile.c_str(), &mapped_drive),
-          "MapPcStoragePath /storage/PC-D");
-    Check(!gesher::CheckExternalStorageAccess(mapped_user, gesher::AccessKind::kRead) &&
-              errno == EACCES,
-          "DISABLED: /storage/PC-USER denied even for MANAGER");
-    Check(!gesher::CheckExternalStorageAccess(mapped_drive, gesher::AccessKind::kRead) &&
-              errno == EACCES,
-          "DISABLED: /storage/PC-D denied even for MANAGER");
-    Check(!gesher::CheckExternalStorageAccess(L"D:\\file.txt", gesher::AccessKind::kRead) &&
-              errno == EACCES,
-          "DISABLED: D:\\file.txt denied even for MANAGER");
+    Check(!gesher::PcStorageVolumeExposed("USER"), "DISABLED: PC-USER not exposed");
+    Check(!gesher::PcStorageVolumeExposed("D"), "DISABLED: PC-D not exposed");
+    Check(!PcAccess("/storage/PC-USER/Documents/doc.txt", user_profile, gesher::AccessKind::kStat) &&
+              errno == ENOENT,
+          "DISABLED: /storage/PC-USER does not exist");
     return 0;
   }
 
+  Check(gesher::PcStorageVolumeExposed("USER"), "PC-USER exposed");
+  Check(gesher::PcStorageVolumeExposed("D"), "selected PC-D exposed");
+  Check(!gesher::PcStorageVolumeExposed("E"), "unselected PC-E not exposed");
+  Check(!gesher::PcStorageVolumeExposed("d"), "lower-case volume tag not exposed");
+
+  const std::string user_doc = "/storage/PC-USER/Documents/doc.txt";
+  const std::string user_pic = "/storage/PC-USER/Pictures/photo.jpg";
+  const std::string drive_file = "/storage/PC-D/Games/save.dat";
+  const std::string drive_pic = "/storage/PC-D/Photos/pic.png";
+
+  // Blocked through a PC volume for every mode, MANAGER included.
+  Check(Denied(PcAccess("/storage/PC-USER/AppData/Local/secret.txt", user_profile,
+                        gesher::AccessKind::kRead)),
+        "PC-USER AppData blocked");
+  Check(Denied(PcAccess("/storage/PC-USER/.ssh/id_rsa", user_profile, gesher::AccessKind::kRead)),
+        "PC-USER .ssh blocked");
+  Check(Denied(PcAccess("/storage/PC-D/Windows/win.ini", user_profile, gesher::AccessKind::kRead)),
+        "PC-D Windows blocked");
+  Check(Denied(PcAccess("/storage/PC-E/Other/file.txt", user_profile, gesher::AccessKind::kRead)) ||
+            errno == ENOENT,
+        "unselected PC-E denied");
+
+  // A PC access judges the object actually opened: a junction escape to a
+  // blocked place fails on the handle; the next ordinary check ends that.
+  HANDLE win = CreateFileW(windows_file.c_str(), FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  Check(win != INVALID_HANDLE_VALUE, "open win.ini handle");
+  (void)PcAccess(user_doc, user_profile, gesher::AccessKind::kStat);
+  Check(Denied(gesher::CheckExternalStorageHandle(win, gesher::AccessKind::kStat)),
+        "handle reached through a PC path into Windows is blocked");
+  Check(gesher::CheckExternalStorageAccess(L"D:\\file.txt", gesher::AccessKind::kStat),
+        "ordinary path check");
+  Check(gesher::CheckExternalStorageHandle(win, gesher::AccessKind::kStat),
+        "ordinary handle check keeps the ordinary policy");
+  CloseHandle(win);
+
   if (mode == "MANAGER") {
-    Check(gesher::CheckExternalStorageAccess(user_doc, gesher::AccessKind::kRead),
-          "MANAGER: USERPROFILE doc read allowed");
-    Check(gesher::CheckExternalStorageAccess(user_doc, gesher::AccessKind::kWrite),
-          "MANAGER: USERPROFILE doc write allowed");
-    Check(gesher::CheckExternalStorageAccess(allowed_drive_file, gesher::AccessKind::kRead),
-          "MANAGER: D: drive read allowed");
-    Check(gesher::CheckExternalStorageAccess(allowed_drive_file, gesher::AccessKind::kWrite),
-          "MANAGER: D: drive write allowed");
-    Check(!gesher::CheckExternalStorageAccess(disallowed_drive_file, gesher::AccessKind::kRead) &&
-              errno == EACCES,
-          "MANAGER: E: drive (not in pc_drives) denied");
+    Check(PcAccess(user_doc, user_profile, gesher::AccessKind::kRead), "MANAGER: PC-USER read");
+    Check(PcAccess(user_doc, user_profile, gesher::AccessKind::kWrite), "MANAGER: PC-USER write");
+    Check(PcAccess(drive_file, user_profile, gesher::AccessKind::kRead), "MANAGER: PC-D read");
+    Check(PcAccess(drive_file, user_profile, gesher::AccessKind::kWrite), "MANAGER: PC-D write");
   } else if (mode == "SCOPED") {
-    Check(!gesher::CheckExternalStorageAccess(user_doc, gesher::AccessKind::kRead) &&
-              errno == EACCES,
-          "SCOPED: USERPROFILE doc read denied");
-    Check(!gesher::CheckExternalStorageAccess(user_doc, gesher::AccessKind::kStat) &&
-              errno == EACCES,
-          "SCOPED: USERPROFILE doc stat denied");
-    Check(!gesher::CheckExternalStorageAccess(allowed_drive_file, gesher::AccessKind::kRead) &&
-              errno == EACCES,
-          "SCOPED: D: drive read denied");
+    Check(Denied(PcAccess(user_doc, user_profile, gesher::AccessKind::kRead)),
+          "SCOPED: PC-USER read denied");
+    Check(Denied(PcAccess(user_doc, user_profile, gesher::AccessKind::kStat)),
+          "SCOPED: PC-USER stat denied");
+    Check(PcAccess("/storage/PC-USER", user_profile, gesher::AccessKind::kStat),
+          "SCOPED: PC-USER volume root stat allowed");
+    Check(Denied(PcAccess(drive_file, user_profile, gesher::AccessKind::kRead)),
+          "SCOPED: PC-D read denied");
   } else if (mode == "MEDIA_RO") {
-    Check(gesher::CheckExternalStorageAccess(user_pic, gesher::AccessKind::kRead),
-          "MEDIA_RO: USERPROFILE image read allowed");
-    Check(!gesher::CheckExternalStorageAccess(user_pic, gesher::AccessKind::kWrite) &&
-              errno == EACCES,
-          "MEDIA_RO: USERPROFILE image write denied");
-    Check(!gesher::CheckExternalStorageAccess(user_doc, gesher::AccessKind::kRead) &&
-              errno == EACCES,
-          "MEDIA_RO: USERPROFILE non-media doc read denied");
-    Check(gesher::CheckExternalStorageAccess(allowed_drive_pic, gesher::AccessKind::kRead),
-          "MEDIA_RO: D: image read allowed");
-    Check(!gesher::CheckExternalStorageAccess(allowed_drive_file, gesher::AccessKind::kRead) &&
-              errno == EACCES,
-          "MEDIA_RO: D: non-media file read denied");
+    Check(PcAccess(user_pic, user_profile, gesher::AccessKind::kRead), "MEDIA_RO: image read");
+    Check(Denied(PcAccess(user_pic, user_profile, gesher::AccessKind::kWrite)),
+          "MEDIA_RO: image write denied");
+    Check(Denied(PcAccess(user_doc, user_profile, gesher::AccessKind::kRead)),
+          "MEDIA_RO: document read denied");
+    Check(PcAccess(drive_pic, user_profile, gesher::AccessKind::kRead), "MEDIA_RO: PC-D image read");
+    Check(Denied(PcAccess(drive_file, user_profile, gesher::AccessKind::kRead)),
+          "MEDIA_RO: PC-D non-media read denied");
   } else {
     return 2;
   }
@@ -363,7 +357,6 @@ void SpawnAndVerifyMode(const std::wstring& exe_path, const std::string& mode, i
   SetEnvironmentVariableW(L"GESHER_UID", L"10001");
   SetEnvironmentVariableW(L"ANDROID_DATA", data_root.c_str());
   SetEnvironmentVariableW(L"USERPROFILE", user_profile.c_str());
-  SetEnvironmentVariableW(L"ANDROID_ROOT", L"C:\\gesher_pc_storage_test_root\\system");
 
   std::wstring cmd = L"\"" + exe_path + L"\" --child " +
                      std::wstring(mode.begin(), mode.end()) + L" \"" + data_root + L"\" \"" +
@@ -411,12 +404,12 @@ void TestCheckExternalStorageAccess() {
   SpawnAndVerifyMode(exe_path, "SCOPED", 0, data_root, user_profile);
   SpawnAndVerifyMode(exe_path, "MEDIA_RO", 1, data_root, user_profile);
 
-  // When pc_storage_enabled=false, even MANAGER is denied PC storage.
+  // When pc_storage_enabled=false, no PC volume exists, even for MANAGER.
   WriteTextFile(data_root + L"\\system\\pc-storage.properties",
                 "pc_storage_enabled=false\npc_drives=D\n");
   SpawnAndVerifyMode(exe_path, "DISABLED", 0, data_root, user_profile, "MANAGER");
 
-  // When pc-storage.properties is missing, even MANAGER is denied PC storage.
+  // When pc-storage.properties is missing, no PC volume exists either.
   DeleteFileW((data_root + L"\\system\\pc-storage.properties").c_str());
   SpawnAndVerifyMode(exe_path, "DISABLED", 0, data_root, user_profile, "MANAGER");
 

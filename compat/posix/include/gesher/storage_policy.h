@@ -2,6 +2,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 namespace gesher {
 
@@ -20,6 +21,15 @@ std::wstring ExternalStorageUserProfile();
 // An application's ProcessBuilder/exec environment cannot change the child's
 // storage identity. A trusted system process can still launch new identities.
 std::wstring ExternalStorageChildEnvironment(const wchar_t* environment);
+
+// True when the PC storage setting is on and `volume` ("USER", or an upper-case
+// drive letter listed in pc_drives) is exposed as /storage/PC-<volume>.
+bool PcStorageVolumeExposed(std::string_view volume);
+
+// Records that `windows_path` was mapped from a /storage/PC-* path on this
+// thread: the next policy check of that name applies the PC storage rules
+// (docs/pc-storage.md). Other paths keep the ordinary policy.
+void NotePcStorageMapping(const std::wstring& windows_path);
 
 // Returns true if `canon_path` is a blocked Windows/PC system path or
 // internal $ANDROID_DATA path that applications may never access.

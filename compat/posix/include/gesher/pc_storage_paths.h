@@ -86,36 +86,39 @@ inline void LengthenWindowsPath(std::wstring* path) {
   *path = full.rfind(L"\\\\", 0) == 0 ? L"\\\\?\\UNC\\" + full.substr(2) : L"\\\\?\\" + full;
 }
 
+// The volume of a /storage/PC-USER[/...] or /storage/PC-<X>[/...] path ("USER"
+// or the drive letter), empty for any other path. Volume names are case
+// sensitive, as Android's paths and the system server's StorageVolumes are:
+// only upper-case drive letters name a PC volume.
+inline std::string_view PcStorageVolumeTag(std::string_view path) {
+  constexpr std::string_view kPrefix = "/storage/PC-";
+  if (!path.starts_with(kPrefix)) return {};
+  std::string_view rest = path.substr(kPrefix.size());
+  std::string_view tag = rest.substr(0, rest.find('/'));
+  if (tag == "USER") return tag;
+  if (tag.size() == 1 && tag[0] >= 'A' && tag[0] <= 'Z') return tag;
+  return {};
+}
+
 // Maps /storage/PC-USER[/<rest>] -> %USERPROFILE%[\<rest>] and
 // /storage/PC-<X>[/<rest>] -> <X>:\[<rest>] with traversal clamped,
-// reserved names encoded, and long-path prefixing applied.
+// reserved names encoded, and long-path prefixing applied. It does not decide
+// whether the volume is exposed (PcStorageVolumeExposed, storage_policy.h).
 inline bool MapPcStoragePath(std::string_view path, const wchar_t* user_profile,
                              std::wstring* windows) {
-  constexpr std::string_view kUserPrefix = "/storage/PC-USER";
-  if (path.starts_with(kUserPrefix) &&
-      (path.size() == kUserPrefix.size() || path[kUserPrefix.size()] == '/')) {
+  std::string_view tag = PcStorageVolumeTag(path);
+  if (tag.empty()) return false;
+  std::string_view rest = path.substr(std::string_view("/storage/PC-").size() + tag.size());
+  if (tag == "USER") {
     if (user_profile == nullptr || user_profile[0] == L'\0') return false;
-    *windows = ClampPcRelativePath(user_profile, path.substr(kUserPrefix.size()));
-    LengthenWindowsPath(windows);
-    return true;
+    *windows = ClampPcRelativePath(user_profile, rest);
+  } else {
+    std::wstring base(1, static_cast<wchar_t>(tag[0]));
+    base += L":\\";
+    *windows = ClampPcRelativePath(std::move(base), rest);
   }
-
-  constexpr std::string_view kDrivePrefix = "/storage/PC-";
-  if (path.size() >= kDrivePrefix.size() + 1 && path.starts_with(kDrivePrefix)) {
-    char drive = path[kDrivePrefix.size()];
-    if (detail::IsAsciiDriveLetter(drive) &&
-        (path.size() == kDrivePrefix.size() + 1 || path[kDrivePrefix.size() + 1] == '/')) {
-      wchar_t upper = static_cast<wchar_t>(
-          drive >= 'a' && drive <= 'z' ? drive - 'a' + 'A' : drive);
-      std::wstring base(1, upper);
-      base += L":\\";
-      *windows = ClampPcRelativePath(std::move(base), path.substr(kDrivePrefix.size() + 1));
-      LengthenWindowsPath(windows);
-      return true;
-    }
-  }
-
-  return false;
+  LengthenWindowsPath(windows);
+  return true;
 }
 
 }  // namespace gesher

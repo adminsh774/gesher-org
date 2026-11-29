@@ -437,11 +437,22 @@ static int SystemFontPath(const char* path, std::wstring* windows) {
   return 1;
 }
 
-bool ExternalStoragePath(const char* path, std::wstring* windows) {
+// /storage/PC-USER and /storage/PC-<X>, the PC volumes (docs/pc-storage.md):
+// 1 when mapped, -1 when the volume is not exposed (the setting is off or the
+// drive is not selected, so the name does not exist), 0 for any other path.
+int PcStoragePath(const char* path, std::wstring* windows) {
+  std::string_view volume = PcStorageVolumeTag(path);
+  if (volume.empty()) return 0;
+  if (!PcStorageVolumeExposed(volume)) return -1;
   std::wstring user_profile = ExternalStorageUserProfile();
-  if (MapPcStoragePath(path, user_profile.empty() ? nullptr : user_profile.c_str(), windows)) {
-    return true;
+  if (!MapPcStoragePath(path, user_profile.empty() ? nullptr : user_profile.c_str(), windows)) {
+    return -1;
   }
+  NotePcStorageMapping(*windows);
+  return 1;
+}
+
+bool ExternalStoragePath(const char* path, std::wstring* windows) {
   static constexpr std::string_view kPrefixes[] = {
       "/sdcard",
       "/storage/emulated/0",
@@ -492,6 +503,8 @@ PathKind MapPath(const char* path, std::wstring* windows) {
     }
     int font = SystemFontPath(path, windows);
     if (font != 0) return font > 0 ? PathKind::kFile : PathKind::kMissing;
+    int pc = PcStoragePath(path, windows);
+    if (pc != 0) return pc > 0 ? PathKind::kFile : PathKind::kMissing;
     if (ExternalStoragePath(path, windows)) return PathKind::kFile;
     if (DrivePath(path, windows)) {
       reserved_names::Encode(windows);
