@@ -163,6 +163,18 @@ void TestIsBlockedPcSystemPath() {
         "ANDROID_DATA\\app blocked");
   Check(gesher::IsBlockedPcSystemPath(L"D:\\GesherData\\dalvik-cache\\boot.art", data_root),
         "ANDROID_DATA\\dalvik-cache blocked");
+  Check(gesher::IsBlockedPcSystemPath(L"D:\\GesherData\\media\\obb\\x", data_root),
+        "any other ANDROID_DATA directory blocked");
+  Check(gesher::IsBlockedPcSystemPath(L"D:\\GesherData", data_root), "ANDROID_DATA itself blocked");
+  Check(gesher::IsBlockedPcSystemPath(L"C:\\Users\\alice\\.android\\adbkey", data_root),
+        ".android blocked");
+  Check(gesher::IsBlockedPcSystemPath(L"C:\\Users\\alice\\.docker\\config.json", data_root),
+        ".docker blocked");
+  Check(gesher::IsBlockedPcSystemPath(L"C:\\Users\\alice\\.config\\gh\\hosts.yml", data_root),
+        ".config blocked");
+  Check(gesher::IsBlockedPcSystemPath(L"C:\\Users\\alice\\.git-credentials", data_root),
+        ".git-credentials blocked");
+  Check(gesher::IsBlockedPcSystemPath(L"C:\\Users\\alice\\_netrc", data_root), "_netrc blocked");
 
   // Allowed non-system paths.
   Check(!gesher::IsBlockedPcSystemPath(L"C:\\Users\\alice\\Documents\\report.pdf", data_root),
@@ -224,6 +236,8 @@ int RunChildChecks(const std::string& mode, const std::wstring& data_root,
   const std::wstring sys_prop = data_root + L"\\system\\pc-storage.properties";
   const std::wstring app_apk = data_root + L"\\app\\base.apk";
   const std::wstring dalvik_art = data_root + L"\\dalvik-cache\\boot.art";
+  // Outside %TEMP% (which the policy admits on its own); never created.
+  const std::wstring android_root_prop = L"C:\\gesher_pc_storage_test_root\\system\\build.prop";
   wchar_t win_dir[MAX_PATH] = {};
   UINT win_len = GetWindowsDirectoryW(win_dir, MAX_PATH);
   Check(win_len > 0 && win_len < MAX_PATH, "GetWindowsDirectoryW");
@@ -268,6 +282,11 @@ int RunChildChecks(const std::string& mode, const std::wstring& data_root,
   Check(!gesher::CheckExternalStorageAccess(system_font, gesher::AccessKind::kWrite) &&
             errno == EACCES,
         "SystemRoot\\Fonts write denied");
+  Check(gesher::CheckExternalStorageAccess(android_root_prop, gesher::AccessKind::kRead),
+        "ANDROID_ROOT read allowed");
+  Check(!gesher::CheckExternalStorageAccess(android_root_prop, gesher::AccessKind::kWrite) &&
+            errno == EACCES,
+        "ANDROID_ROOT write denied");
 
   if (mode == "DISABLED") {
     std::wstring mapped_user;
@@ -344,6 +363,7 @@ void SpawnAndVerifyMode(const std::wstring& exe_path, const std::string& mode, i
   SetEnvironmentVariableW(L"GESHER_UID", L"10001");
   SetEnvironmentVariableW(L"ANDROID_DATA", data_root.c_str());
   SetEnvironmentVariableW(L"USERPROFILE", user_profile.c_str());
+  SetEnvironmentVariableW(L"ANDROID_ROOT", L"C:\\gesher_pc_storage_test_root\\system");
 
   std::wstring cmd = L"\"" + exe_path + L"\" --child " +
                      std::wstring(mode.begin(), mode.end()) + L" \"" + data_root + L"\" \"" +

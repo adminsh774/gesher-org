@@ -702,10 +702,12 @@ bool CheckCanonicalPath(const ProcessIdentity& identity, const std::wstring& can
         if (IsPathUnder(canon_path, tmp)) return true;
       }
     }
-    if (!identity.android_root.empty() && IsPathUnder(canon_path, identity.android_root)) {
-      return true;
-    }
     if (kind != AccessKind::kWrite) {
+      // ANDROID_ROOT (build.prop, framework-res.apk) is shared by every app and
+      // the system server: read-only, as /system is on Android.
+      if (!identity.android_root.empty() && IsPathUnder(canon_path, identity.android_root)) {
+        return true;
+      }
       if (!identity.data_root.empty() &&
           (IsPathUnder(canon_path, identity.data_root + L"\\app") ||
            IsPathUnder(canon_path, identity.data_root + L"\\dalvik-cache"))) {
@@ -786,6 +788,7 @@ namespace {
 bool IsBlockedUserProfileEntry(std::wstring_view entry) {
   static constexpr const wchar_t* kBlockedUserEntries[] = {
       L"AppData", L".ssh", L".gnupg", L".aws", L".kube", L".azure",
+      L".android", L".docker", L".config", L".git-credentials", L".netrc", L"_netrc",
   };
   return MatchesExtensionList(entry, kBlockedUserEntries,
                               sizeof(kBlockedUserEntries) / sizeof(kBlockedUserEntries[0])) ||
@@ -806,24 +809,10 @@ bool IsBlockedPcSystemPath(const std::wstring& canon_path, const std::wstring& d
 
   if (!data_root.empty()) {
     std::wstring norm_data = LexicalCanonicalize(data_root);
-    if (!norm_data.empty() && IsPathUnder(norm_path, norm_data)) {
-      if (EqualsIgnoreCase(norm_path, norm_data)) return true;
-      size_t start = norm_data.back() == L'\\' ? norm_data.size() : norm_data.size() + 1;
-      std::wstring_view rel = std::wstring_view(norm_path).substr(start);
-      size_t slash = rel.find(L'\\');
-      std::wstring_view first = slash == std::wstring_view::npos ? rel : rel.substr(0, slash);
-      static constexpr const wchar_t* kBlockedAndroidDataDirs[] = {
-          L"data",         L"user_de",  L"system",   L"app",        L"dalvik-cache",
-          L"misc",         L"cache",    L"local",    L"property",   L"anr",
-          L"tombstones",   L"user",     L"system_ce", L"system_de", L"vendor_ce",
-          L"vendor_de",    L"resource-cache",
-      };
-      if (MatchesExtensionList(first, kBlockedAndroidDataDirs,
-                               sizeof(kBlockedAndroidDataDirs) /
-                                   sizeof(kBlockedAndroidDataDirs[0]))) {
-        return true;
-      }
-    }
+    // Everything under $ANDROID_DATA is Gesher's internal state (other apps'
+    // private data, settings, property areas), as PcStorageSettings treats it;
+    // callers admit shared storage and the app's own directories first.
+    if (!norm_data.empty() && IsPathUnder(norm_path, norm_data)) return true;
   }
 
   if (!user_profile.empty()) {

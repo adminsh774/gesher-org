@@ -48,7 +48,13 @@ public final class PcStorageSettings {
             ".gnupg",
             ".aws",
             ".kube",
-            ".azure");
+            ".azure",
+            ".android",
+            ".docker",
+            ".config",
+            ".git-credentials",
+            ".netrc",
+            "_netrc");
 
     private final boolean mEnabled;
     private final List<Character> mDrives;
