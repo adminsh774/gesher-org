@@ -763,6 +763,13 @@ telemetry.
   the same process the client gets the object itself), destroy when nothing
   keeps the service; `setServiceForeground` posts the notification to the
   stand-in `notification` service (new: `INotificationManager` stub).
+  `startForegroundService` gives an app targeting O or later 30 seconds to call
+  `startForeground`; each later foreground start arms its own deadline. A
+  missed deadline ends the started lifetime and reports
+  `ForegroundServiceDidNotStartInTimeException` to the app, at teardown when an
+  auto-create binding keeps the instance. Known gaps: no ANR stage precedes the
+  crash, and a process under a debugger is not exempt (Gesher does not track
+  debugger attachment).
 - Broadcasts: registered receivers for implicit broadcasts
   (`scheduleRegisteredReceiver`), manifest receivers for explicit ones and
   implicit ones to their package (`scheduleReceiver`); not ordered, not
