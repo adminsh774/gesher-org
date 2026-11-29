@@ -723,7 +723,7 @@ void CALLBACK BridgeTimeouts(HWND, UINT, UINT_PTR, DWORD) {
   for (Impl* impl : g_live) {
     if (impl->auth_setup_pending && now >= impl->auth_setup_deadline) {
       impl->auth_setup_pending = false;
-      impl->listener->OnNetworkEvent(L"auth-unavailable", L"{}");
+      impl->listener->OnNetworkEvent(L"auth-unavailable", L"{\"reason\":\"setup-timeout\"}");
       impl->Report(kAuthExtension, 0, HRESULT_FROM_WIN32(ERROR_TIMEOUT));
       StartNetworkObserver(impl->shared_from_this());
     }
@@ -1925,7 +1925,7 @@ bool AddHandlers(const std::shared_ptr<Impl>& shared) {
                         args->get_ProcessFailedKind(&kind);
                         impl->auth_ready = false;
                         impl->auth_setup_pending = false;
-                        impl->listener->OnNetworkEvent(L"auth-unavailable", L"{}");
+                        impl->listener->OnNetworkEvent(L"auth-unavailable", L"{\"reason\":\"process-failed\"}");
                         impl->network_capture = false;
                         impl->network_navigations.clear();
                         impl->listener->OnNetworkEvent(L"clear", L"{}");

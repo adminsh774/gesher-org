@@ -21,6 +21,8 @@ final class WebViewAuthBridge {
         void command(String session, String method, String parameters, long token);
         void session(String session, String target);
         void ready(boolean available);
+        /** The bridge is unavailable; reason names the failed stage, never protocol or auth data. */
+        default void unavailable(String reason) { ready(false); }
     }
     interface Scheduler {
         void post(Runnable work);
@@ -51,7 +53,13 @@ final class WebViewAuthBridge {
         }
         void installed(int status, String extensionId) {
             if (closed.get()) return;
-            if (status < 0 || !EXTENSION.equals(extensionId)) { transport.ready(false); return; }
+            if (status < 0 || !EXTENSION.equals(extensionId)) {
+                // HRESULT_FROM_WIN32(ERROR_TIMEOUT): the native setup deadline, not an install failure.
+                transport.unavailable(status == 0x800705B4 ? "extension setup not finished within 15 s"
+                        : status < 0 ? "extension install failed (0x" + Integer.toHexString(status) + ")"
+                        : "installed extension has another identity");
+                return;
+            }
             Broker current;
             synchronized (WebViewAuthBridge.class) {
                 if (broker == null) broker = new Broker(coordinator);
@@ -76,10 +84,10 @@ final class WebViewAuthBridge {
             Broker current = assigned;
             if (current != null) current.scheduler.post(() -> current.remove(this));
         }
-        void unavailable() {
+        void unavailable(String reason) {
             generation.incrementAndGet(); replies.clear(); offered.clear();
             Broker current = assigned;
-            if (current != null) current.scheduler.post(current::unavailable);
+            if (current != null) current.scheduler.post(() -> current.unavailable(reason));
         }
         void offer(JSONObject message) throws JSONException {
             String ticket = message.getString("ticket");
@@ -148,7 +156,7 @@ final class WebViewAuthBridge {
         }
         void command(Endpoint endpoint, String sessionId, String method, JSONObject params, Completion callback) {
             if (endpoint == null || endpoint.closed.get()) return;
-            if (commands.size() >= 256) { unavailable(); return; }
+            if (commands.size() >= 256) { unavailable("too many DevTools commands in flight"); return; }
             long id = ++token;
             commands.put(id, new Command(endpoint, callback, round, !method.equals("Target.getTargetInfo")));
             endpoint.transport.command(sessionId, method, params.toString(), id);
@@ -161,7 +169,7 @@ final class WebViewAuthBridge {
             wakeAttempts = 0;
             epoch = UUID.randomUUID().toString(); session = ""; workerTarget = ""; context = 0;
             long attempt = ++round;
-            scheduler.later(() -> { if (attempt == round && !ready) unavailable(); }, 10000);
+            scheduler.later(() -> { if (attempt == round && !ready) unavailable("extension worker not ready within 10 s"); }, 10000);
             command(owner, "", "Target.setDiscoverTargets", object("discover", true), result -> discover(attempt));
         }
         void discover(long attempt) {
@@ -215,7 +223,7 @@ final class WebViewAuthBridge {
                     "globalThis.gesherAuthDispatch(" + message + ")", "returnByValue", true,
                     "contextId", context), result -> {
                 if (result.has("exceptionDetails")) {
-                    if (starting) scheduler.later(this::hello, 100); else unavailable();
+                    if (starting) scheduler.later(this::hello, 100); else unavailable("worker dispatch raised an exception");
                 }
             });
         }
@@ -230,7 +238,7 @@ final class WebViewAuthBridge {
                     Command pending = commands.remove(id);
                     if (pending == null || pending.endpoint != endpoint || endpoint.closed.get()
                             || pending.fenced && pending.round != round) return;
-                    if (status < 0 && !method.equals("ServiceWorker.startWorker")) { unavailable(); return; }
+                    if (status < 0 && !method.equals("ServiceWorker.startWorker")) { unavailable("DevTools " + method + " failed (" + status + ")"); return; }
                     pending.completion.done(status < 0 ? object() : new JSONObject(json));
                     return;
                 }
@@ -268,19 +276,19 @@ final class WebViewAuthBridge {
                     for (Endpoint view : endpoints) register(view);
                     return;
                 }
-                if (kind.equals("unavailable")) { unavailable(); return; }
+                if (kind.equals("unavailable")) { unavailable("worker could not list DevTools targets"); return; }
                 Endpoint view = targets.get(message.optString("targetId"));
                 if (view == null || view.closed.get()) return;
                 if (kind.equals("registered")) {
                     view.registered = true; view.transport.ready(true);
                 } else if (kind.equals("registrationFailed")) {
-                    view.transport.ready(false);
+                    view.transport.unavailable("worker refused the view registration");
                 } else if (kind.equals("auth") && view.registered) {
                     view.offer(message);
                 } else if (kind.equals("ended")) view.replies.remove(message.optString("ticket"));
             } catch (JSONException | RuntimeException failure) {
                 // Never log raw protocol/authentication data or parse exception text.
-                unavailable();
+                unavailable("a bridge message could not be handled");
             }
         }
         void cancel(Endpoint endpoint, boolean remove) {
@@ -307,13 +315,13 @@ final class WebViewAuthBridge {
             }
             start();
         }
-        void unavailable() {
+        void unavailable(String reason) {
             if (!starting && !ready) return;
             retire();
             ++round; starting = false; ready = false; commands.clear();
             for (Endpoint endpoint : endpoints) {
                 endpoint.generation.incrementAndGet(); endpoint.replies.clear(); endpoint.registered = false;
-                endpoint.transport.ready(false);
+                endpoint.transport.unavailable(reason);
             }
         }
         void retire() {

@@ -229,3 +229,62 @@ test('repeated last-owner shutdown releases channel and native binding capacity'
   assert.equal(f.dispatch({op:'shutdown',channel,epoch}),true);
  }
 });
+
+test('a challenge delivered twice prompts once and answers every delivery',()=>{
+ const f=fixture();f.start();
+ const first=f.auth(10,'twice'),second=f.auth(10,'twice',{},false);
+ const prompts=f.emitted.filter(e=>e.event==='auth');
+ assert.equal(prompts.length,1,'the same blocked request was prompted twice');
+ assert.equal(f.dispatch(response('epoch-1','target-A',prompts[0].ticket,{proceed:true,user:'download',password:'wrong'})),true);
+ const wrong=[{authCredentials:{username:'download',password:'wrong'}}];
+ assert.deepEqual(first,wrong);assert.deepEqual(second,wrong);
+ assert.equal(f.dispatch(response('epoch-1','target-A',prompts[0].ticket,{proceed:true,user:'late',password:'late'})),false);
+ // The server rejects the answer: the retried request is a new challenge with its own ticket.
+ const retry=f.auth(10,'twice',{},false);
+ const retried=f.emitted.filter(e=>e.event==='auth');
+ assert.equal(retried.length,2);assert.notEqual(retried[1].ticket,retried[0].ticket);
+ assert.equal(f.dispatch(response('epoch-1','target-A',retried[1].ticket,{proceed:true,user:'download',password:'secret'})),true);
+ assert.deepEqual(retry,[{authCredentials:{username:'download',password:'secret'}}]);
+ assert.deepEqual(first,wrong,'an answered delivery was answered again');
+});
+
+test('a joined duplicate is cancelled with its challenge and never joins another view',()=>{
+ const f=fixture();f.start();
+ // A request ID claimed by view A is refused in view B before any join, so B's
+ // challenge neither reaches A's prompt nor shares its answer.
+ const first=f.auth(10,'shared-id'),second=f.auth(10,'shared-id',{},false),other=f.auth(20,'shared-id');
+ assert.deepEqual(f.emitted.filter(e=>e.event==='auth').map(e=>e.targetId),['target-A']);
+ assert.deepEqual(other,[{cancel:true}]);assert.deepEqual(first,[]);assert.deepEqual(second,[]);
+ assert.equal(f.dispatch({op:'cancelTarget',epoch:'epoch-1',targetId:'target-A'}),true);
+ assert.deepEqual(first,[{cancel:true}]);assert.deepEqual(second,[{cancel:true}]);assert.deepEqual(other,[{cancel:true}]);
+ // A duplicate after the request ended starts a fresh challenge instead of a dead ticket.
+ const g=fixture();g.start();g.auth(10,'ended');g.handlers.completed({requestId:'ended'});
+ g.before(10,'ended');const fresh=g.auth(10,'ended',{},false);
+ assert.equal(g.emitted.filter(e=>e.event==='auth').length,2);assert.deepEqual(fresh,[]);
+});
+
+test('a duplicate during the pending target lookup joins it and settles with its outcome',()=>{
+ const f=fixture();f.start();f.defer();
+ const first=f.auth(10,'lookup'),second=f.auth(10,'lookup',{},false);
+ assert.equal(f.queued.length,1,'the duplicate started its own lookup');
+ f.flush();
+ const prompts=f.emitted.filter(e=>e.event==='auth');assert.equal(prompts.length,1);
+ assert.equal(f.dispatch(response('epoch-1','target-A',prompts[0].ticket,{proceed:false})),true);
+ assert.deepEqual(first,[{cancel:true}]);assert.deepEqual(second,[{cancel:true}]);
+ // A lookup that loses its target cancels every joined delivery.
+ const g=fixture();g.start();g.defer();
+ const a=g.auth(10,'gone'),b=g.auth(10,'gone',{},false);g.targets.length=0;g.flush();
+ assert.deepEqual(a,[{cancel:true}]);assert.deepEqual(b,[{cancel:true}]);
+ assert.equal(g.emitted.some(e=>e.event==='auth'),false);
+});
+
+test('epoch replacement and shutdown cancel every joined delivery',()=>{
+ for(const op of ['hello','shutdown']){
+  const f=fixture();f.start();
+  const first=f.auth(10,'joined'),second=f.auth(10,'joined',{},false);
+  const ticket=f.emitted.find(e=>e.event==='auth').ticket;
+  f.dispatch(op==='hello'?{op,epoch:'epoch-2'}:{op,epoch:'epoch-1'});
+  assert.deepEqual(first,[{cancel:true}],op);assert.deepEqual(second,[{cancel:true}],op);
+  assert.equal(f.dispatch(response('epoch-1','target-A',ticket,{proceed:true,user:'stale',password:'stale'})),false,op);
+ }
+});
