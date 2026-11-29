@@ -11,6 +11,18 @@
   -EvidenceDirectory (Join-Path $Dir 'realtime-signals-evidence/guest')
 if ($LASTEXITCODE -ne 0) { $failed++ }
 
+# Alternate signal stacks for NDK programs: x86_64 handlers on a switched host
+# stack, ARM64 handlers with the translator's guest stack pointer there
+# (tests/exec/altstack_contract.c, built by exec.yml). Faults are not
+# delivered to an ELF program's handlers, so its overflow case is not run.
+foreach ($abi in 'x86_64', 'arm64-v8a') {
+  $altstack = NoDrive "$Dir/altstack-$abi"
+  foreach ($case in 'contract', 'deliver', 'nested', 'longjmp', 'autodisarm', 'load') {
+    Check "altstack $($case): NDK $abi" { & "$Dir/gesher-exec.exe" --elf $altstack 'altstack' $case }.GetNewClosure() @(
+      "altstack contract: $case", 'altstack contract: 0 failures')
+  }
+}
+
 if (-not (Test-Path "$Dir/libexectest.so")) {
   Write-Host 'FAIL  exec: the exec artifact (libexectest.so) is missing'
   $failed++

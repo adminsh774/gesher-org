@@ -51,7 +51,23 @@
 //    overflow on the thread is an access violation there. The handler runs
 //    below the probing frame, ART_STACK_OVERFLOW_GAP (32 KiB) above the
 //    region: no alternate stack is needed.
+//    Native code that overflows (a push, a call) leaves no stack to run a
+//    handler on: it is delivered only to an SA_ONSTACK handler while the
+//    thread has an alternate signal stack, as on Linux, and otherwise goes
+//    to Windows' own handling.
+//
+// 4. Alternate signal stacks (sigaltstack, gesher/signal_stack.h). A handler
+//    with SA_ONSTACK runs on the thread's alternate stack, with its siginfo
+//    and ucontext there, as the kernel builds the frame, unless the faulting
+//    code already ran on it. Windows dispatches the exception on the faulting
+//    stack; this handler switches before it builds the frame. While the
+//    handler runs, the thread's TEB stack limits span both stacks
+//    (gesher_call_on_stack), so frame-based exception dispatch from inside
+//    it (SEH, C++ exceptions, the crash report of a second fault) works.
+//    A delivered native overflow puts a guard page back (RearmStackGuard),
+//    so the thread's next overflow is delivered too.
 
+#include <gesher/signal_stack.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -310,10 +326,107 @@ void FromUcontext(const ucontext_t* uc, CONTEXT* c) {
 }
 #endif
 
+uintptr_t InterruptedSp(const CONTEXT* c) {
+#if defined(__x86_64__)
+  return c->Rsp;
+#elif defined(__aarch64__)
+  return c->Sp;
+#else
+  return 0;
+#endif
+}
+
+// One fault for its handler. Its frame (siginfo, ucontext) is where the
+// handler runs: on the alternate stack when the dispatcher switched to it.
+struct Delivery {
+  EXCEPTION_POINTERS* info;
+  struct sigaction act;
+  int signo;
+  int code;
+  void* addr;
+  LONG result;
+};
+
+__attribute__((noinline)) void Deliver(Delivery* d) {
+  const EXCEPTION_RECORD* rec = d->info->ExceptionRecord;
+  const struct sigaction& act = d->act;
+  const int signo = d->signo;
+  siginfo_t si;
+  memset(&si, 0, sizeof(si));
+  si.si_signo = signo;
+  si.si_code = d->code;
+  si.si_addr = d->addr;
+  ucontext_t uc;
+  memset(&uc, 0, sizeof(uc));
+  ToUcontext(d->info->ContextRecord, rec, &uc);
+  gesher::signals::SavedAltStack saved_stack;
+  saved_stack.Save(&gesher::signals::ThreadAltStack(), &uc.uc_stack);
+  pthread_sigmask(SIG_SETMASK, nullptr, &uc.uc_sigmask);
+  sigset_t mask = uc.uc_sigmask | act.sa_mask;
+  if ((act.sa_flags & SA_NODEFER) == 0) sigaddset(&mask, signo);
+  pthread_sigmask(SIG_SETMASK, &mask, nullptr);
+  const bool saved_unhandled = t_unhandled;
+  t_unhandled = false;
+  ++t_depth;
+  // ART's fatal handler can exit without returning to our ordinary trace or
+  // Windows' crash reporter. Capture this observed shutdown fault first; it
+  // remains env-gated, separately bounded, and does not change disposition.
+  if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+      reinterpret_cast<uintptr_t>(d->addr) == ~uintptr_t{0}) {
+    Trace(rec, d->info->ContextRecord, "invalid sentinel before signal handler", true);
+  }
+  if ((act.sa_flags & SA_SIGINFO) != 0) {
+    act.sa_sigaction(signo, &si, &uc);
+  } else {
+    act.sa_handler(signo);
+  }
+  --t_depth;
+  const bool unhandled = t_unhandled;
+  t_unhandled = saved_unhandled;
+  pthread_sigmask(SIG_SETMASK, &uc.uc_sigmask, nullptr);
+  // sigreturn: the frame's uc_stack is applied again.
+  saved_stack.Restore(&gesher::signals::ThreadAltStack(),
+                      gesher::signals::ThreadAltStack().On(reinterpret_cast<uintptr_t>(&si)),
+                      &uc.uc_stack, MINSIGSTKSZ);
+  if (unhandled) {
+    Trace(rec, d->info->ContextRecord, "not taken by the handler");
+    d->result = EXCEPTION_CONTINUE_SEARCH;
+    return;
+  }
+  Trace(rec, d->info->ContextRecord, "taken by the handler");
+  FromUcontext(&uc, d->info->ContextRecord);
+  d->result = EXCEPTION_CONTINUE_EXECUTION;
+}
+
+// After EXCEPTION_STACK_OVERFLOW Windows leaves the bottom of the stack
+// committed without a guard page, so a second overflow would find no stack
+// at all to report on. A guard page goes back in, as _resetstkoflw puts one:
+// on the page above the one the faulting code's stack pointer is in, clear of
+// the exception dispatch running below it. Returning up through it later is
+// ordinary stack growth that moves it down below the stack pointer, so the
+// thread's next overflow raises EXCEPTION_STACK_OVERFLOW again. (A handler
+// that returns to the faulting code without changing its context overflows
+// again, as on Linux.)
+void RearmStackGuard(uintptr_t sp) {
+  const uintptr_t page = (sp & ~(kPage - 1)) + kPage;
+  NT_TIB* tib = reinterpret_cast<NT_TIB*>(NtCurrentTeb());
+  if (page + kPage >= reinterpret_cast<uintptr_t>(tib->StackBase)) return;
+  DWORD old;
+  if (VirtualProtect(reinterpret_cast<void*>(page), kPage, PAGE_READWRITE | PAGE_GUARD, &old)) {
+    tib->StackLimit = reinterpret_cast<void*>(page + kPage);
+  }
+}
+
+// Kept small: for a native stack overflow it runs on the few pages Windows
+// leaves, before switching to the alternate stack.
 LONG CALLBACK Dispatch(EXCEPTION_POINTERS* info) {
+  // A handler left the alternate stack by a jump: the thread's own stack
+  // limits first, which GrowStack reads.
+  gesher_signal_stack_fixup();
   const EXCEPTION_RECORD* rec = info->ExceptionRecord;
   int signo;
   int code = 0;
+  bool native_overflow = false;
   void* addr = rec->ExceptionAddress;
   switch (rec->ExceptionCode) {
     case EXCEPTION_ACCESS_VIOLATION:
@@ -337,24 +450,14 @@ LONG CALLBACK Dispatch(EXCEPTION_POINTERS* info) {
       break;
     case EXCEPTION_STACK_OVERFLOW:
       // The last guard page at the bottom of the stack was touched (3. above):
-      // an access violation at that address for ART's handler. Only for a
-      // probe well below the stack pointer, as compiled code and nterp make:
-      // native code that overflows (a push, a call) is left to Windows' own
-      // handling and the crash report, as the few pages left are all the
-      // stack there is to handle it on.
-#if defined(__x86_64__)
-      if (rec->NumberParameters < 2 ||
-          info->ContextRecord->Rsp - rec->ExceptionInformation[1] <= kPage ||
-          info->ContextRecord->Rsp < rec->ExceptionInformation[1]) {
-        return EXCEPTION_CONTINUE_SEARCH;
-      }
-#elif defined(__aarch64__)
-      if (rec->NumberParameters < 2 ||
-          info->ContextRecord->Sp - rec->ExceptionInformation[1] <= kPage ||
-          info->ContextRecord->Sp < rec->ExceptionInformation[1]) {
-        return EXCEPTION_CONTINUE_SEARCH;
-      }
-#endif
+      // an access violation at that address for ART's handler. For a probe
+      // well below the stack pointer, as compiled code and nterp make; native
+      // code that overflows (a push, a call) only for an SA_ONSTACK handler
+      // with an alternate stack (below), as the few pages left are all the
+      // stack there is otherwise: Windows' own handling and the crash report.
+      if (rec->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+      native_overflow = InterruptedSp(info->ContextRecord) < rec->ExceptionInformation[1] ||
+                        InterruptedSp(info->ContextRecord) - rec->ExceptionInformation[1] <= kPage;
       signo = SIGSEGV;
       code = SEGV_ACCERR;
       addr = reinterpret_cast<void*>(rec->ExceptionInformation[1]);
@@ -371,7 +474,13 @@ LONG CALLBACK Dispatch(EXCEPTION_POINTERS* info) {
       return EXCEPTION_CONTINUE_SEARCH;
   }
 
-  struct sigaction act;
+  Delivery d;
+  d.info = info;
+  d.signo = signo;
+  d.code = code;
+  d.addr = addr;
+  d.result = EXCEPTION_CONTINUE_SEARCH;
+  struct sigaction& act = d.act;
   if (gesher_sigaction_raw(signo, nullptr, &act) != 0) return EXCEPTION_CONTINUE_SEARCH;
   if ((act.sa_flags & SA_SIGINFO) == 0 &&
       (act.sa_handler == SIG_DFL || act.sa_handler == SIG_IGN)) {
@@ -384,46 +493,20 @@ LONG CALLBACK Dispatch(EXCEPTION_POINTERS* info) {
   // A fault in a handler that is handling a fault on this thread: once more
   // (libsigchain passes such a fault to the next handler), then give up.
   if (t_depth >= 2) return EXCEPTION_CONTINUE_SEARCH;
-
-  siginfo_t si;
-  memset(&si, 0, sizeof(si));
-  si.si_signo = signo;
-  si.si_code = code;
-  si.si_addr = addr;
-  ucontext_t uc;
-  memset(&uc, 0, sizeof(uc));
-  ToUcontext(info->ContextRecord, rec, &uc);
-  pthread_sigmask(SIG_SETMASK, nullptr, &uc.uc_sigmask);
-  sigset_t mask = uc.uc_sigmask | act.sa_mask;
-  if ((act.sa_flags & SA_NODEFER) == 0) sigaddset(&mask, signo);
-  pthread_sigmask(SIG_SETMASK, &mask, nullptr);
-
-  const bool saved_unhandled = t_unhandled;
-  t_unhandled = false;
-  ++t_depth;
-  // ART's fatal handler can exit without returning to our ordinary trace or
-  // Windows' crash reporter. Capture this observed shutdown fault first; it
-  // remains env-gated, separately bounded, and does not change disposition.
-  if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
-      reinterpret_cast<uintptr_t>(addr) == ~uintptr_t{0}) {
-    Trace(rec, info->ContextRecord, "invalid sentinel before signal handler", true);
-  }
-  if ((act.sa_flags & SA_SIGINFO) != 0) {
-    act.sa_sigaction(signo, &si, &uc);
+  // Where the handler runs (4. above): the alternate stack for SA_ONSTACK,
+  // unless the faulting code was already on it.
+  gesher::signals::AltStack& alt = gesher::signals::ThreadAltStack();
+  const uintptr_t top = alt.DeliveryTop((act.sa_flags & SA_ONSTACK) != 0,
+                                        alt.On(InterruptedSp(info->ContextRecord)));
+  if (native_overflow && top == 0) return EXCEPTION_CONTINUE_SEARCH;
+  if (native_overflow) RearmStackGuard(InterruptedSp(info->ContextRecord));
+  if (top != 0) {
+    gesher_call_on_stack(reinterpret_cast<void*>(alt.sp), reinterpret_cast<void*>(top),
+                         [](void* raw) { Deliver(static_cast<Delivery*>(raw)); }, &d);
   } else {
-    act.sa_handler(signo);
+    Deliver(&d);
   }
-  --t_depth;
-  const bool unhandled = t_unhandled;
-  t_unhandled = saved_unhandled;
-  pthread_sigmask(SIG_SETMASK, &uc.uc_sigmask, nullptr);
-  if (unhandled) {
-    Trace(rec, info->ContextRecord, "not taken by the handler");
-    return EXCEPTION_CONTINUE_SEARCH;
-  }
-  Trace(rec, info->ContextRecord, "taken by the handler");
-  FromUcontext(&uc, info->ContextRecord);
-  return EXCEPTION_CONTINUE_EXECUTION;
+  return d.result;
 }
 
 }  // namespace

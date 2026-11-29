@@ -854,8 +854,12 @@ see "After that" for what is left._
   `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGTRAP`) do not reach the `.so`'s handlers
   (a crash reporter's): Windows exceptions in loaded code go to ART's fault
   handling and the loader's diagnostics; the handler gets no machine context
-  (`ucontext` is zeroed); `alarm`/`setitimer` timers; `sigaltstack` is only
-  recorded; `kill` of other processes is `ESRCH`. A `SIG_DFL` that would
+  (`ucontext` is zeroed); `alarm`/`setitimer` timers; `kill` of other
+  processes is `ESRCH`. `sigaltstack` follows Linux (`SS_ONSTACK` while in
+  use, `EPERM` for a change then, `SS_DISABLE`, `SS_AUTODISARM`,
+  `MINSIGSTKSZ`/`ENOMEM`), and an `SA_ONSTACK` handler runs on the supplied
+  stack: an x86-64 handler on a switched stack, a translated ARM64 handler
+  with its guest stack pointer there (`gesher/signal_stack.h`). A `SIG_DFL` that would
   terminate does (`abort()` for the core-dumping signals).
 - **libandroid stand-ins**: sensors (none), tracing (off), performance hints
   (unsupported; `APerformanceHint_getManager` returns `nullptr`, sessions

@@ -51,6 +51,15 @@ jobs:
           cp work/realtime-reference/linux-results.json dist-exec/realtime-signals-linux.json
           cp work/realtime-reference/isolated-storage.json dist-exec/realtime-signals-storage.json
 
+      - name: Ordinary Linux alternate-signal-stack reference
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          cc -O2 -g -Wall -Wextra -Werror -pthread -o work/altstack-linux tests/exec/altstack_contract.c
+          for case in contract deliver nested longjmp autodisarm load overflow; do
+            timeout 60 work/altstack-linux "$case"
+          done
+
       - name: Cache the Android NDK
         id: ndk
         uses: actions/cache@v4
@@ -113,6 +122,11 @@ jobs:
             -o dist-exec/realtime-signals-x86_64 tests/exec/realtime_signals_contract.c
           "$bin/aarch64-linux-android34-clang" -std=c11 -O2 -g -Wall -Wextra -Werror \
             -o dist-exec/realtime-signals-arm64-v8a tests/exec/realtime_signals_contract.c
+          # Alternate signal stacks (SA_ONSTACK), x86_64 and translated arm64.
+          "$bin/x86_64-linux-android34-clang" -O2 -g -Wall -Wextra -Werror \
+            -o dist-exec/altstack-x86_64 tests/exec/altstack_contract.c
+          "$bin/aarch64-linux-android34-clang" -O2 -g -Wall -Wextra -Werror \
+            -o dist-exec/altstack-arm64-v8a tests/exec/altstack_contract.c
           python3 - <<'PY'
           import hashlib, json, os
           from pathlib import Path

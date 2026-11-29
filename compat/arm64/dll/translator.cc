@@ -1670,8 +1670,14 @@ class Env final : public A64::UserCallbacks {
     jit->SetFpsr(fpsr);
     uint64_t saved_stack_cur = stack_cur_;
     uint64_t sp = (stack_cur_ - 256 - nstack * 8) & ~uint64_t{15};
-    if (stack_base_ == nullptr || sp < reinterpret_cast<uint64_t>(stack_base_) + 0x20000 ||
-        (OnGuestStack(sp) && !EnsureStackCommitted(sp))) {
+    if (sp > signal_low_ && sp <= signal_high_) {
+      // A signal handler's frames on the application's alternate signal
+      // stack (EnterSignalStack): its own memory, which it sized.
+      if (sp - signal_low_ < 256) {
+        GuestCrash(kSigSegv, 2, "SEGV_ACCERR", sp, "alternate signal stack exhausted");
+      }
+    } else if (stack_base_ == nullptr || sp < reinterpret_cast<uint64_t>(stack_base_) + 0x20000 ||
+               (OnGuestStack(sp) && !EnsureStackCommitted(sp))) {
       GuestCrash(kSigSegv, 2, "SEGV_ACCERR", sp, "guest stack exhausted (nested callbacks)");
     }
     if (nstack != 0) std::memcpy(reinterpret_cast<void*>(sp), stack_args, nstack * 8);
@@ -1942,6 +1948,11 @@ class Env final : public A64::UserCallbacks {
     // live frames.
     uint64_t saved_stack_cur = stack_cur_;
     stack_cur_ = gsp;
+    // Guest code calling the host from off the alternate signal stack it was
+    // entered on has left that handler by siglongjmp.
+    if (signal_high_ != 0 && !(gsp > signal_low_ && gsp <= signal_high_)) {
+      signal_low_ = signal_high_ = 0;
+    }
     // For fault reports: which host function the guest is in, called from where.
     void* saved_host_fn = host_fn_;
     uint64_t saved_host_caller = host_caller_;
@@ -1982,6 +1993,9 @@ class Env final : public A64::UserCallbacks {
   uint8_t* stack_base_ = nullptr;
   uint64_t stack_top_ = 0;
   uint64_t stack_cur_ = 0;
+  // The alternate signal stack a guest handler runs on (EnterSignalStack);
+  // both 0 when none.
+  uint64_t signal_low_ = 0, signal_high_ = 0;
   std::atomic<uintptr_t> stack_committed_low_{0};
   A64::Vector last_v0_{0, 0};
   A64::Vector last_v1_{0, 0};
@@ -2026,6 +2040,33 @@ class Env final : public A64::UserCallbacks {
       state[1] = jit->GetFpsr();
     }
     return true;
+  }
+
+  // The stack pointer of the guest code that called the host function this
+  // thread is in (where a signal taken now interrupts it): false if none.
+  bool GuestStackPointer(uint64_t* sp) const {
+    if (depth_ == 0 || t_guest_running) return false;
+    *sp = stack_cur_;
+    return true;
+  }
+
+  // Around a guest signal handler with SA_ONSTACK (signal_bionic.cc): the
+  // next guest code entered on this thread, and what it calls back into,
+  // runs on the application's alternate stack [low, high); saved[3] keeps
+  // what LeaveSignalStack puts back. A handler that leaves by siglongjmp
+  // continues on its own frames below the entry, as for any callback.
+  void EnterSignalStack(uint64_t low, uint64_t high, uint64_t saved[3]) {
+    saved[0] = stack_cur_;
+    saved[1] = signal_low_;
+    saved[2] = signal_high_;
+    signal_low_ = low;
+    signal_high_ = high;
+    stack_cur_ = high & ~uint64_t{15};
+  }
+  void LeaveSignalStack(const uint64_t saved[3]) {
+    stack_cur_ = saved[0];
+    signal_low_ = saved[1];
+    signal_high_ = saved[2];
   }
 
   // The guest registers of the code running on this thread, or that called
@@ -3501,6 +3542,29 @@ extern "C" __declspec(dllexport) void gesher_arm64_print_guest_state() { PrintGu
 extern "C" __declspec(dllexport) int gesher_arm64_guest_context(void* sc) {
   Env* env = t_env_raw;
   return env != nullptr && env->GuestContext(static_cast<A64Sigcontext*>(sc)) ? 1 : 0;
+}
+
+// For signal_bionic.cc (sigaltstack's SS_ONSTACK, SA_ONSTACK delivery): the
+// stack pointer of the guest code that called into the host on this thread.
+// 0 if no guest code is under way on it.
+extern "C" __declspec(dllexport) int gesher_arm64_guest_sp(uint64_t* sp) {
+  Env* env = t_env_raw;
+  return env != nullptr && env->GuestStackPointer(sp) ? 1 : 0;
+}
+
+// For signal_bionic.cc, around a guest SA_ONSTACK handler: enter (1) runs
+// the next guest code entered on this thread on the alternate stack
+// [low, high), saving the previous state in saved[3]; enter (0) restores it.
+extern "C" __declspec(dllexport) int gesher_arm64_signal_stack(int enter, uint64_t low,
+                                                               uint64_t high, uint64_t* saved) {
+  if (enter != 0) {
+    ThreadEnv()->EnterSignalStack(low, high, saved);
+    return 1;
+  }
+  Env* env = t_env_raw;
+  if (env == nullptr) return 0;
+  env->LeaveSignalStack(saved);
+  return 1;
 }
 
 // For signal_bionic.cc, around a guest signal handler: saves (restore = 0)

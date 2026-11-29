@@ -338,8 +338,9 @@ static void PendingDelivery() {
 
 static void UnsupportedPreflight() {
   phase = "unsupported action preflight";
+  // SA_ONSTACK with an alternate stack is delivered there (SupportedActions).
   for (bool process : {false, true}) for (bool process_queue : {false, true})
-      for (int kind = 0; kind < 3; ++kind) {
+      for (int kind : {0, 2}) {
     variation = 6 * process + 3 * process_queue + kind;
     const int sig = kind == 2 ? 20 : 64;
     const uint64_t initial = timer_bit | low_bit | Bit(sig);
@@ -352,7 +353,6 @@ static void UnsupportedPreflight() {
       action.handler = kTranslatedHandler;
       action.sa_flags = kSaSiginfo;
     }
-    if (kind == 1) { action.sa_flags = kSaOnstack; state.alt_stack.ss_flags = 0; }
     if (kind == 2) action.handler = kSigDfl;
     action.sa_flags |= static_cast<int32_t>(kSaResethand);
     const auto saved_action = action;
@@ -378,7 +378,7 @@ static void UnsupportedPreflight() {
 
 static void SupportedActions() {
   phase = "supported action boundaries";
-  for (int kind = 0; kind < 5; ++kind) {
+  for (int kind = 0; kind < 6; ++kind) {
     variation = kind;
     Reset(timer_bit | high_bit);
     Queue(false, 64, 501);
@@ -388,6 +388,7 @@ static void SupportedActions() {
     if (kind == 2) action.sa_flags = static_cast<int32_t>(kSaResethand);
     if (kind == 3) action.sa_flags = kSaSiginfo;
     if (kind == 4) action.sa_flags = static_cast<int32_t>(kSaSiginfo | kSaResethand);
+    if (kind == 5) { action.sa_flags = kSaOnstack; state.alt_stack.ss_flags = 0; }  // enabled
     const auto saved_action = action;
     uint64_t input = high_bit;
     errno = ERANGE;

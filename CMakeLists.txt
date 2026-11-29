@@ -390,6 +390,13 @@ add_executable(realtime_signal_contract_test tests/exec/realtime_signals_contrac
 target_compile_options(realtime_signal_contract_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(realtime_signal_contract_test PRIVATE gesher_posix)
 
+# Alternate signal stacks of the actual POSIX layer: SA_ONSTACK delivery on
+# the supplied stack, nesting, siglongjmp, load and a real stack overflow
+# (the same fixture runs on Linux and as NDK ELF programs, exec.yml).
+add_executable(altstack_contract_test tests/exec/altstack_contract.c)
+target_compile_options(altstack_contract_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(altstack_contract_test PRIVATE gesher_posix)
+
 add_library(futex_test_module SHARED tests/native/futex_test_module.cc)
 set_target_properties(futex_test_module PROPERTIES PREFIX "")
 target_compile_options(futex_test_module PRIVATE -Wall -Wextra -Werror)

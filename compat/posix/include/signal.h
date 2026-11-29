@@ -189,6 +189,7 @@ typedef struct {
 
 #define SS_ONSTACK 1
 #define SS_DISABLE 2
+#define SS_AUTODISARM (1U << 31)
 #define MINSIGSTKSZ 2048
 #define SIGSTKSZ    8192
 
