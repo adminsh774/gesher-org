@@ -7,7 +7,6 @@ package com.gesher.app;
 import android.app.Activity;
 import android.app.GesherAppDriver;
 import android.app.GesherAppProcess;
-import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
@@ -232,7 +231,7 @@ public final class Main {
             // Android's INTERNET permission for this app process (docs/network.md).
             com.gesher.server.ConnectivityService.applyInternetPermission(
                     pm.getPackageInfo(packageName, PackageManager.GET_PERMISSIONS, 0));
-            Intent intent = launchIntent(packageName, activity);
+            Intent intent = Launcher.launchIntent(pm, packageName, activity);
             for (java.util.Map.Entry<String, Boolean> e : extras.entrySet()) {
                 intent.putExtra(e.getKey(), (boolean) e.getValue());
             }
@@ -446,21 +445,6 @@ public final class Main {
                     lite.getException());
         }
         return lite.getResult().getPackageName();
-    }
-
-    /**
-     * The launch intent, as the launcher makes it: MAIN/LAUNCHER in the package (as
-     * getLaunchIntentForPackage), or {@code requested} explicitly.
-     */
-    private static Intent launchIntent(String packageName, String requested) {
-        Intent intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        if (requested == null) {
-            return intent.setPackage(packageName);
-        }
-        String name = requested.startsWith(".") ? packageName + requested
-                : requested.indexOf('.') < 0 ? packageName + "." + requested : requested;
-        return intent.setComponent(new ComponentName(packageName, name));
     }
 
     private static String value(String[] args, int i, String option) {
