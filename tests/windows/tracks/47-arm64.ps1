@@ -296,6 +296,12 @@ Check 'arm64: a library constructor forks; the loader works in both processes' {
     'ctor', (NoDrive "$a64/libarm64forkctor.so")) 120
   Remove-Item Env:LD_LIBRARY_PATH
 } @('loader usable after: ok')
+Check 'arm64: a library constructor waits for a thread that forks (#683); the loader works in both processes' {
+  $env:LD_LIBRARY_PATH = NoDrive $a64
+  A64Run "$a64/gesher-exec.exe" @('--elf', "$a64/arm64-fork-adversarial", 'arm64-fork-adversarial',
+    'ctorthread', (NoDrive "$a64/libarm64forkctor.so")) 120
+  Remove-Item Env:LD_LIBRARY_PATH
+} @('ctorthread: forks from a thread a constructor waits for: 5 of 5 children ok', 'loader usable after: ok')
 Check 'arm64: a fork while another thread is in a dl_iterate_phdr callback; the child unmaps the reservation' {
   $env:LD_LIBRARY_PATH = NoDrive $a64
   A64Run "$a64/gesher-exec.exe" @('--elf', "$a64/arm64-fork-adversarial", 'arm64-fork-adversarial',

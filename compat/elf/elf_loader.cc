@@ -271,26 +271,92 @@ namespace {
 // while constructors and IFUNC callbacks may re-enter on the same thread.
 // A recursive mutex that knows whether the calling thread holds it
 // (ForgetReservedMappings must not wait for other threads while it does).
+//
+// A fork (gesher/fork.h) needs the loader's tables consistent, not the whole
+// operation finished: bionic's fork does not wait for dlopen at all. While
+// the holder runs application code (AppCode: constructors, finalizers) the
+// tables are complete, and that code may wait for another thread that forks
+// (a constructor that joins a thread calling fork). So the fork set holds
+// `busy_`, which the holder of `mutex_` keeps except while application code
+// runs; a re-entry from that code takes it again at its own depth.
 class LoaderMutex {
  public:
   void lock() {
     mutex_.lock();
     ++held_;
+    if (busy_from_ == 0) {
+      busy_.lock();
+      busy_from_ = held_;
+    }
   }
   void unlock() {
+    if (busy_from_ == held_) {
+      busy_from_ = 0;
+      busy_.unlock();
+    }
     --held_;
     mutex_.unlock();
   }
   static bool HeldByThisThread() { return held_ > 0; }
-  // The lock itself, for the fork set (gesher/fork.h): the fork only tries
-  // it, and the forking thread's own count stays right in the child.
-  std::recursive_mutex& native() { return mutex_; }
+
+  // Application code called under the lock (the tables are complete): a
+  // fork from another thread may run meanwhile. IFUNC resolvers are not
+  // released so: they run in the middle of relocation, and a resolver that
+  // waits for a thread calling fork() still holds that fork off.
+  class AppCode {
+   public:
+    explicit AppCode(LoaderMutex& m) : m_(m), from_(busy_from_) {
+      if (from_ == 0) return;
+      busy_from_ = 0;
+      m_.busy_.unlock();
+    }
+    ~AppCode() {
+      if (from_ == 0) return;
+      m_.busy_.lock();
+      busy_from_ = from_;
+    }
+    AppCode(const AppCode&) = delete;
+    AppCode& operator=(const AppCode&) = delete;
+
+   private:
+    LoaderMutex& m_;
+    const int from_;
+  };
+
+  // The fork set's operations. The forking thread may itself be inside the
+  // loader (an IFUNC resolver): it already excludes every other thread then.
+  // While a fork holds the set, its own thread must not lock() this (busy_ is
+  // not recursive, and mutex_ may be another thread's, in a constructor):
+  // the fork path and the Child callbacks never enter the loader.
+  bool TryForFork() {
+    fork_self_ = busy_from_ != 0;
+    return fork_self_ || busy_.try_lock();
+  }
+  void UnlockForFork() {
+    if (!fork_self_) busy_.unlock();
+    fork_self_ = false;
+  }
+  // The child has the forking thread only. `mutex_` may be held by a parent
+  // thread that is running a constructor: the child's copy is made anew,
+  // held by this thread at its own depth (outer frames of a fork from a
+  // constructor release it normally). `busy_` is this thread's as it was.
+  void ChildAfterFork() {
+    new (&mutex_) std::recursive_mutex();
+    for (int i = 0; i < held_; ++i) mutex_.lock();
+    new (&busy_) std::mutex();
+    if (fork_self_) busy_.lock();
+    fork_self_ = false;
+  }
 
  private:
   std::recursive_mutex mutex_;
+  std::mutex busy_;
+  bool fork_self_ = false;  // the current fork round's thread holds busy_
   static thread_local int held_;
+  static thread_local int busy_from_;  // the depth that took busy_; 0: not held
 };
 thread_local int LoaderMutex::held_ = 0;
+thread_local int LoaderMutex::busy_from_ = 0;
 LoaderMutex g_mutex;
 std::vector<Library*>& Loaded() {
   static std::vector<Library*> v;
@@ -1727,6 +1793,7 @@ using InitFn = void (SYSV*)(int, char**, char**);
 
 void CallInit(void (SYSV* f)()) {
   if (f == nullptr || f == reinterpret_cast<void (SYSV*)()>(-1)) return;
+  LoaderMutex::AppCode app(g_mutex);
   reinterpret_cast<InitFn>(f)(g_init_argc, g_init_argv, g_init_envp);
 }
 
@@ -1740,6 +1807,7 @@ void RunInit(Library* lib) {
                         reinterpret_cast<uint64_t>(g_init_envp)};
     auto guest_init = [&](void (SYSV* f)()) {
       if (f == nullptr || f == reinterpret_cast<void (SYSV*)()>(-1)) return;
+      LoaderMutex::AppCode app(g_mutex);
       gesher::arm64::Call(reinterpret_cast<void*>(f), args, 3);
     };
     for (size_t i = 0; i < lib->preinit_array_count; ++i) guest_init(lib->preinit_array[i]);
@@ -1856,6 +1924,14 @@ class LoadTransaction {
       lib->file_phnum = 0;
       Loaded().push_back(lib);
       ++g_load_count;
+      // An object in a caller's reservation is one munmap and MAP_FIXED look
+      // for before its constructors run: a fork from another thread while
+      // they run (LoaderMutex::AppCode) copies the complete tables.
+      if (lib->mapped_by_caller) {
+        std::lock_guard<std::mutex> lock(g_reserved_mutex);
+        g_reserved_objects.push_back(lib);
+        ++g_reserved_count;
+      }
     }
     // The graph is complete before a constructor can re-enter the loader.
     for (const auto& node : nodes_) node->library.release();
@@ -2039,13 +2115,7 @@ class LoadTransaction {
 Library* LoadCommon(const char* name, const char* path, const uint8_t* data, size_t size, int fd,
                     std::string* error, const LoadOptions& options) {
   LoadTransaction transaction;
-  Library* lib = transaction.Load(name, path, data, size, fd, options, error);
-  if (lib != nullptr && lib->mapped_by_caller) {
-    std::lock_guard<std::mutex> lock(g_reserved_mutex);
-    g_reserved_objects.push_back(lib);
-    ++g_reserved_count;
-  }
-  return lib;
+  return transaction.Load(name, path, data, size, fd, options, error);
 }
 
 }  // namespace
@@ -2323,6 +2393,7 @@ void Close(Library* library) {
   }
   auto finish = [library](void (SYSV* function)()) {
     if (function == nullptr || function == reinterpret_cast<void (SYSV*)()>(-1)) return;
+    LoaderMutex::AppCode app(g_mutex);
     if (library->is_aarch64) {
       gesher::arm64::Call(reinterpret_cast<void*>(function), nullptr, 0);
     } else {
@@ -2451,9 +2522,19 @@ FsRewriteCounts FsRewrites(Library* library) {
 
 #ifdef GESHER_FORK_LOCK
 // fork (gesher/fork.h): the list of loaded objects is complete in a forked
-// child. A fork from a library constructor holds the recursive lock in outer
+// child. The set holds the loader's tables (LoaderMutex's busy lock), not a
+// whole operation: another thread's constructor may be waiting for this fork.
+// A fork from a library constructor holds the recursive lock in outer
 // frames: the child's thread is given it at that depth.
-GESHER_FORK_LOCK(gesher::kForkOrderLoader, std::recursive_mutex, gesher::elf::g_mutex.native());
+namespace gesher {
+template <>
+struct ForkLockTraits<elf::LoaderMutex> {
+  static bool TryLock(void* l) { return static_cast<elf::LoaderMutex*>(l)->TryForFork(); }
+  static void Unlock(void* l) { static_cast<elf::LoaderMutex*>(l)->UnlockForFork(); }
+  static void Child(void* l) { static_cast<elf::LoaderMutex*>(l)->ChildAfterFork(); }
+};
+}  // namespace gesher
+GESHER_FORK_LOCK(gesher::kForkOrderLoader, gesher::elf::LoaderMutex, gesher::elf::g_mutex);
 GESHER_FORK_LOCK(gesher::kForkOrderLoader, std::mutex, gesher::elf::g_data_mutex);
 // Objects in a caller's reservation (munmap and MAP_FIXED look them up), and
 // the wait for their callbacks.

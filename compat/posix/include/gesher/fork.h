@@ -214,10 +214,10 @@ struct ForkLockTraits<SRWLOCK> {
   static void Child(void* l) { InitializeSRWLock(static_cast<SRWLOCK*>(l)); }
 };
 // std::recursive_mutex is a CRITICAL_SECTION (libc++ on Windows). The forking
-// thread may itself hold it in outer frames (a fork from a library
-// constructor, under the ELF loader's lock): the child's copy is rebuilt
+// thread may itself hold it in outer frames: the child's copy is rebuilt
 // owned by the child's thread at that same depth, so those frames' guards
-// release it normally.
+// release it normally. (The ELF loader's lock has its own operations,
+// elf_loader.cc's LoaderMutex.)
 void RecursiveMutexChild(void* lock);
 template <>
 struct ForkLockTraits<std::recursive_mutex> {
