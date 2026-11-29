@@ -10,10 +10,12 @@ import android.content.pm.ProviderInfo;
 import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.net.Uri;
+import android.os.Binder;
 import android.os.CancellationSignal;
 import android.os.FileUtils;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
+import android.util.Log;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import android.provider.DocumentsContract.Root;
@@ -22,11 +24,19 @@ import android.provider.DocumentsProvider;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.nio.file.ClosedWatchServiceException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardWatchEventKinds;
+import java.nio.file.WatchKey;
+import java.nio.file.WatchService;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * The local filesystem behind the Windows document picker. The framework's
@@ -46,6 +56,9 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
     private final ProviderInfo mInfo;
     private final UriGrants mGrants;
     private final CallerIdentity mCallers;
+    private final Map<String, DirectoryQueries> mChildQueries = new HashMap<>();
+    private final Map<WatchKey, Set<DirectoryQueries>> mChildWatchKeys = new HashMap<>();
+    private WatchService mChildWatchService;
     final ContentProviders.RegisteredProvider registration;
 
     DocumentsStorageProvider(ContentProviders providers, UriGrants grants) {
@@ -224,20 +237,210 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
         return result;
     }
 
+    /**
+     * The directory's subscription and all cursors sharing it. Guarded by mChildQueries.
+     * Cursors are held weakly: one an app never closes is collected, and its cleaner
+     * retires the subscription it kept.
+     */
+    private final class DirectoryQueries {
+        final Set<ChildrenCursor> cursors = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+        WatchKey key;
+    }
+
+    private static final class CursorCleaner {
+        static final java.lang.ref.Cleaner CLEANER = java.lang.ref.Cleaner.create();
+    }
+
+    /** Retires a directory's subscription once no live cursor uses it. */
+    private void retireUnusedDirectory(String parentId) {
+        synchronized (mChildQueries) {
+            DirectoryQueries queries = mChildQueries.get(parentId);
+            if (queries == null || !queries.cursors.isEmpty()) return;
+            mChildQueries.remove(parentId);
+            if (queries.key != null) {
+                Set<DirectoryQueries> directories = mChildWatchKeys.get(queries.key);
+                if (directories != null) {
+                    directories.remove(queries);
+                    if (directories.isEmpty()) {
+                        mChildWatchKeys.remove(queries.key);
+                        queries.key.cancel();
+                    }
+                }
+                if (mChildWatchKeys.isEmpty()) closeWatchServiceLocked();
+            }
+        }
+    }
+
+    private final class ChildrenCursor extends MatrixCursor {
+        private final String parentId;
+        private final java.lang.ref.Cleaner.Cleanable cleanup;
+
+        ChildrenCursor(File parent, String[] projection) {
+            super(projection);
+            parentId = parent.getPath();
+            Uri uri = DocumentsContract.buildChildDocumentsUri(AUTHORITY, parentId);
+            // The directory subscription delivers each change directly to its active cursors.
+            // No self observer is registered, so the resolver notification for the same
+            // change (dispatchChildrenChanged) does not reach this cursor a second time.
+            setNotificationUris(getContext().getContentResolver(), List.of(uri),
+                    getContext().getUserId(), false);
+            synchronized (mChildQueries) {
+                DirectoryQueries queries = mChildQueries.computeIfAbsent(parentId, path -> new DirectoryQueries());
+                queries.cursors.add(this);
+                if (queries.key == null) watchDirectoryLocked(parent.toPath(), queries);
+            }
+            // The action must not capture this cursor (an inner-class call would, through
+            // its outer reference), or the cursor could never become unreachable.
+            String directory = parentId;
+            DocumentsStorageProvider provider = DocumentsStorageProvider.this;
+            cleanup = CursorCleaner.CLEANER.register(this, () -> provider.retireUnusedDirectory(directory));
+        }
+
+        @Override public void close() {
+            synchronized (mChildQueries) {
+                DirectoryQueries queries = mChildQueries.get(parentId);
+                if (queries != null) queries.cursors.remove(this);
+            }
+            cleanup.clean();
+            super.close();
+        }
+
+        void childrenChanged() {
+            if (!isClosed()) onChange(false);
+        }
+
+        String parentId() { return parentId; }
+    }
+
+    private void watchDirectoryLocked(Path directory, DirectoryQueries queries) {
+        try {
+            if (mChildWatchService == null) {
+                WatchService watcher = directory.getFileSystem().newWatchService();
+                Thread worker = new Thread(() -> readDirectoryChanges(watcher), "documents-watch");
+                worker.setDaemon(true);
+                mChildWatchService = watcher;
+                worker.start();
+            }
+            queries.key = directory.register(mChildWatchService, StandardWatchEventKinds.ENTRY_CREATE,
+                    StandardWatchEventKinds.ENTRY_DELETE, StandardWatchEventKinds.ENTRY_MODIFY);
+            mChildWatchKeys.computeIfAbsent(queries.key, key -> new HashSet<>()).add(queries);
+        } catch (IOException | UnsupportedOperationException | SecurityException unavailable) {
+            // Some directories (including virtual roots) cannot be watched. The
+            // provider can still list them and report its own completed operations.
+            if (mChildWatchKeys.isEmpty()) closeWatchServiceLocked();
+        }
+    }
+
+    private void closeWatchServiceLocked() {
+        WatchService watcher = mChildWatchService;
+        mChildWatchService = null;
+        if (watcher != null) {
+            try { watcher.close(); }
+            catch (IOException error) { Log.w("DocumentsStorageProvider", "Cannot close directory watcher"); }
+        }
+    }
+
+    private void readDirectoryChanges(WatchService watcher) {
+        try {
+            while (true) {
+                WatchKey key = watcher.take();
+                boolean changed = !key.pollEvents().isEmpty();
+                boolean valid = key.reset();
+                List<ChildrenCursor> snapshot = new ArrayList<>();
+                synchronized (mChildQueries) {
+                    Set<DirectoryQueries> directories = mChildWatchKeys.get(key);
+                    if (directories == null) continue;
+                    if (changed || !valid) {
+                        for (DirectoryQueries directory : directories) snapshot.addAll(directory.cursors);
+                    }
+                    if (!valid) {
+                        mChildWatchKeys.remove(key);
+                        for (DirectoryQueries directory : directories) directory.key = null;
+                        if (mChildWatchKeys.isEmpty()) closeWatchServiceLocked();
+                    }
+                }
+                dispatchChildrenChanged(snapshot, null);
+            }
+        } catch (ClosedWatchServiceException closed) {
+            // The last watched directory was retired.
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } finally {
+            synchronized (mChildQueries) {
+                if (mChildWatchService == watcher) {
+                    for (DirectoryQueries directory : mChildQueries.values()) directory.key = null;
+                    mChildWatchKeys.clear();
+                    closeWatchServiceLocked();
+                }
+            }
+        }
+    }
+
+    private void notifyChildrenChanged(String parentId, boolean onlyUnwatched) {
+        List<ChildrenCursor> snapshot;
+        synchronized (mChildQueries) {
+            DirectoryQueries queries = mChildQueries.get(parentId);
+            // A live directory watch reports this change itself, to cursors and resolver alike.
+            if (queries != null && onlyUnwatched && queries.key != null && queries.key.isValid()) return;
+            snapshot = queries == null ? List.of() : List.copyOf(queries.cursors);
+        }
+        dispatchChildrenChanged(snapshot, parentId);
+    }
+
+    /**
+     * Notifies the open child cursors directly, then every ContentResolver observer of the
+     * changed directories' child-documents URIs (DocumentsProvider's notifyChange contract).
+     */
+    private void dispatchChildrenChanged(List<ChildrenCursor> snapshot, String changedParent) {
+        Set<String> parents = new java.util.LinkedHashSet<>();
+        if (changedParent != null) parents.add(changedParent);
+        for (ChildrenCursor cursor : snapshot) parents.add(cursor.parentId());
+        if (parents.isEmpty()) return;
+        long token = Binder.clearCallingIdentity();
+        try {
+            for (ChildrenCursor cursor : snapshot) {
+                try {
+                    cursor.childrenChanged();
+                } catch (RuntimeException error) {
+                    // Observer failure cannot undo a committed filesystem operation.
+                    Log.w("DocumentsStorageProvider", "Document observer callback failed");
+                }
+            }
+            android.content.Context context = getContext();
+            android.content.ContentResolver resolver = context == null ? null : context.getContentResolver();
+            if (resolver == null) return;
+            for (String parent : parents) {
+                try {
+                    resolver.notifyChange(DocumentsContract.buildChildDocumentsUri(AUTHORITY, parent), null, 0);
+                } catch (RuntimeException error) {
+                    Log.w("DocumentsStorageProvider", "Document change notification failed");
+                }
+            }
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
+    }
+
     @Override public Cursor queryChildDocuments(String parentId, String[] projection, String sortOrder)
             throws FileNotFoundException {
         File parent = file(parentId);
         if (!parent.isDirectory()) throw new FileNotFoundException("Document is not a directory");
-        File[] children = parent.listFiles();
-        if (children == null) throw new FileNotFoundException("Cannot list document children");
-        MatrixCursor result = new MatrixCursor(projection == null ? DOCUMENT_COLUMNS : projection);
-        if (DocumentPicker.blockedAndroidDirectory(parent)) return result;
-        for (File child : children) {
-            if (DocumentPicker.blockedAndroidDirectory(child)) continue;
-            try { row(result, file(child.getAbsolutePath())); }
-            catch (FileNotFoundException absentOrLink) { /* Never fabricate a disappearing child. */ }
+        String[] columns = projection == null ? DOCUMENT_COLUMNS : projection;
+        if (DocumentPicker.blockedAndroidDirectory(parent)) return new MatrixCursor(columns);
+        ChildrenCursor result = new ChildrenCursor(parent, columns);
+        try {
+            File[] children = parent.listFiles();
+            if (children == null) throw new FileNotFoundException("Cannot list document children");
+            for (File child : children) {
+                if (DocumentPicker.blockedAndroidDirectory(child)) continue;
+                try { row(result, file(child.getAbsolutePath())); }
+                catch (FileNotFoundException absentOrLink) { /* Never fabricate a disappearing child. */ }
+            }
+            return result;
+        } catch (FileNotFoundException | RuntimeException failure) {
+            result.close();
+            throw failure;
         }
-        return result;
     }
 
     @Override public boolean isChildDocument(String parentId, String childId) {
@@ -291,7 +494,9 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
             try {
                 if (Document.MIME_TYPE_DIR.equals(mimeType)) Files.createDirectory(target.toPath());
                 else Files.createFile(target.toPath());
-                return file(target.getCanonicalPath()).getPath();
+                String createdId = file(target.getCanonicalPath()).getPath();
+                notifyChildrenChanged(parent.getPath(), true);
+                return createdId;
             } catch (java.nio.file.FileAlreadyExistsException collision) {
                 // Another creator won; choose another Android unique name.
             } catch (IOException error) { throw missing("Cannot create document", error); }
@@ -307,30 +512,36 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
         if (source.equals(target)) return null;
         try {
             Files.move(source.toPath(), target.toPath()); // No REPLACE_EXISTING.
-            return file(target.getCanonicalPath()).getPath();
+            File renamed = file(target.getCanonicalPath());
+            notifyChildrenChanged(parent.getPath(), true);
+            if (renamed.isDirectory()) notifyChildrenChanged(source.getPath(), false);
+            return renamed.getPath();
         } catch (IOException error) { throw missing("Cannot rename document", error); }
     }
 
     @Override public void deleteDocument(String documentId) throws FileNotFoundException {
         File file = file(documentId);
         if (isFilesystemRoot(file)) throw new FileNotFoundException("Cannot delete a volume root");
-        try { deleteTree(file); }
+        Set<String> changedDirectories = new HashSet<>();
+        try { deleteTree(file, changedDirectories); }
         catch (IOException error) { throw missing("Cannot delete document", error); }
+        finally { changedDirectories.forEach(parent -> notifyChildrenChanged(parent, true)); }
     }
 
-    private void deleteTree(File file) throws IOException {
+    private void deleteTree(File file, Set<String> changedDirectories) throws IOException {
         file = file(file.getPath()); // Refuse symlinks/reparse aliases outside the tree.
         if (file.isDirectory()) {
             File[] children = file.listFiles();
             if (children == null) throw new IOException("Cannot list directory for deletion");
             for (File child : children) {
-                deleteTree(child);
+                deleteTree(child, changedDirectories);
                 // DocumentsProvider retires the requested document after return;
                 // retire each side-effect deletion now, even if a later delete fails.
                 revokeDocumentPermission(child.getPath());
             }
         }
         Files.delete(file.toPath());
+        if (file.getParent() != null) changedDirectories.add(file.getParent());
     }
 
     private static FileNotFoundException missing(String message, Exception error) {

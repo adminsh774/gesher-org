@@ -203,6 +203,8 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
     private boolean mBusy;
     private boolean mIdleReported = true;
     private boolean mDisconnected;
+    /** A device open is in flight (guarded by mLock); a disconnect waits for it to settle. */
+    private boolean mOpening;
     /** endConfigure asks the capture thread to open the device at the session's size. */
     private boolean mOpenWanted;
     private Thread mThread;
@@ -265,6 +267,7 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
                 }
             }
         }
+        checkConnected();
         return new int[0];
     }
 
@@ -610,16 +613,55 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
 
     @Override
     public void disconnect() {
+        disconnect(ICameraDeviceCallbacks.ERROR_CAMERA_INVALID_ERROR, true);
+    }
+
+    /** The bound on a disconnect's wait for a device open under way, as LegacyCamera's. */
+    private static final long DISCONNECT_OPEN_WAIT_MS = 5_000;
+
+    /**
+     * Called by a disconnect with mLock held. An open already under way cannot be cancelled
+     * inside Media Foundation: wait for it, at most {@code waitMs}, so the device it opens is
+     * closed before camera access is finished. Past the bound the disconnect proceeds (a hung
+     * driver must not hold the app's close); the open still sees mDisconnected and closes its
+     * device when it returns, but after camera access was finished. That case is logged and
+     * returns false.
+     */
+    private boolean awaitOpenLocked(Thread capture, long waitMs) {
+        long deadline = SystemClock.uptimeMillis() + waitMs;
+        while (mOpening && capture != Thread.currentThread()) {
+            long left = deadline - SystemClock.uptimeMillis();
+            if (left <= 0) {
+                CameraService.log("disconnect " + mCameraId + ": a device open did not finish in "
+                        + waitMs + " ms; it closes the device when it returns");
+                return false;
+            }
+            try {
+                mLock.wait(left);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void disconnect(int error, boolean waitForCapture) {
         Thread thread;
         synchronized (mLock) {
             if (mDisconnected) return;
             mDisconnected = true;
+            if (error != ICameraDeviceCallbacks.ERROR_CAMERA_INVALID_ERROR) {
+                mCallbackQueue.deviceError(error, extras(-1, 0, -1));
+            }
             flush();
             thread = mThread;
             mLock.notifyAll();
+            awaitOpenLocked(thread, DISCONNECT_OPEN_WAIT_MS);
         }
         mCallbackQueue.close();
-        if (thread != null && thread != Thread.currentThread()) {
+        if (waitForCapture && thread != null && thread != Thread.currentThread()) {
+            // Finish OP_CAMERA only after the capture thread has stopped using the camera.
             try {
                 thread.join(5000);
             } catch (InterruptedException e) {
@@ -632,8 +674,12 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
 
     /** Another client opened this camera. */
     void evicted() {
-        mCallbackQueue.disconnected(extras(-1, 0, -1));
-        disconnect();
+        disconnect(ICameraDeviceCallbacks.ERROR_CAMERA_DISCONNECTED, true);
+    }
+
+    /** Policy changes retire the client without waiting on an in-flight native read. */
+    void disabled() {
+        disconnect(ICameraDeviceCallbacks.ERROR_CAMERA_DISABLED, false);
     }
 
     private void checkConnected() {
@@ -778,6 +824,7 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
                                     target.size.getWidth(), target.size.getHeight(),
                                     quality != null ? quality & 0xff : 95);
                         }
+                        if (f.callbacks.terminal()) break;
                         if (timing != null) ++timing.deliveries;
                         int delivered = CameraFrames.deliver(target.surface, nv12, mCapture.width,
                                 mCapture.height, timestamp, jpeg);
@@ -866,7 +913,7 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
         }
         try {
             open(size);
-        } catch (WindowsCamera.OpenException e) {
+        } catch (WindowsCamera.OpenException | ServiceSpecificException e) {
             CameraService.log(e.getMessage());
         }
     }
@@ -874,8 +921,40 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
     /** Opens the device at its offered size nearest to {@code size}, as mCapture. */
     private void open(Size size) throws WindowsCamera.OpenException {
         long start = SystemClock.elapsedRealtime();
-        WindowsCamera.Capture capture = CameraImageSource.open(mDevice.id, size.getWidth(),
-                size.getHeight(), mSourceChoice);
+        if (!mService.startCapture(mCameraId, this)) {
+            disabled();
+            throw new ServiceSpecificException(ICameraService.ERROR_DISABLED,
+                    "camera access no longer allowed");
+        }
+        synchronized (mLock) {
+            if (mDisconnected) {
+                mService.captureFailedToOpen(mCameraId, this);
+                throw new ServiceSpecificException(ICameraService.ERROR_DISABLED, "camera disconnected");
+            }
+            mOpening = true;
+        }
+        WindowsCamera.Capture capture = null;
+        boolean disconnected;
+        try {
+            capture = CameraImageSource.open(mDevice.id, size.getWidth(), size.getHeight(), mSourceChoice);
+        } catch (WindowsCamera.OpenException | RuntimeException | Error e) {
+            mService.captureFailedToOpen(mCameraId, this);
+            throw e;
+        } finally {
+            synchronized (mLock) {
+                disconnected = mDisconnected;
+            }
+            // A disconnect during the open: close the device before the disconnect proceeds.
+            if (disconnected && capture != null) capture.close();
+            synchronized (mLock) {
+                mOpening = false;
+                mLock.notifyAll();
+            }
+        }
+        if (disconnected) {
+            mService.captureFailedToOpen(mCameraId, this);
+            throw new ServiceSpecificException(ICameraService.ERROR_DISABLED, "camera disconnected");
+        }
         mCapture = capture;
         mCaptureFor = size;
         startAutoFocus(capture);

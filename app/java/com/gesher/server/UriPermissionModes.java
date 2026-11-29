@@ -110,6 +110,12 @@ final class UriPermissionModes<T> {
         }
     }
 
+    /** Moves {@code from}'s owned modes to {@code to}. */
+    void transferOwner(T from, T to) {
+        if (readOwners != null && readOwners.remove(from)) readOwners.add(to);
+        if (writeOwners != null && writeOwners.remove(from)) writeOwners.add(to);
+    }
+
     boolean ownedBy(T owner) {
         return (readOwners != null && readOwners.contains(owner))
                 || (writeOwners != null && writeOwners.contains(owner));

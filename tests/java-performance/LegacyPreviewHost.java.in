@@ -2,6 +2,7 @@
 package com.gesher.server;
 
 import java.lang.management.ManagementFactory;
+import java.lang.ref.Cleaner;
 import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -60,6 +61,11 @@ public final class LegacyPreviewHost {
         if (s == null) throw new RuntimeException("unknown camera");
         return s;
     }
+    /** The production lookup's boundary: null once the session was retired by revocation. */
+    private static Session opened(Camera camera) {
+        Session s = session(camera);
+        return s.retired ? null : s;
+    }
     private static final class WindowsCamera {
         static final class Device {
             final String name = "host";
@@ -87,6 +93,11 @@ public final class LegacyPreviewHost {
             }
         }
     }
+    // This fixture drives buffer delivery without a camera service or AppOps.
+    private static final class CameraService {
+        static final class CameraAccess {}
+    }
+
     /** The session's camera-or-image answer (the image-picker setting); unused here. */
     private static final class CameraImageSource {
         static final class Choice {}

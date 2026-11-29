@@ -989,6 +989,11 @@ public final class Launcher {
         if (intent == null) {
             intent = launchIntent(IPackageManager.Stub.asInterface(
                     ServiceManager.getService("package")), pkg, activity);
+            if (activity == null && shortcutId == null) {
+                // LauncherApps uses task reset for the app icon, honoring the root's
+                // and its activities' manifest policy when a matching task is reopened.
+                intent.addFlags(Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            }
         } else {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         }

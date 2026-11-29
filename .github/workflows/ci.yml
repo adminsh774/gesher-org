@@ -1614,6 +1614,11 @@ jobs:
             .github/workflows
             tools/fonts
             tools/binder
+            tests/apps/activity-launch-reset-signed
+            tests/apps/activity-restore-signed
+            tests/apps/service-rebind-signed
+            tests/apps/storage-migration-signed
+            tests/apps/keystore
 
       - name: Verify PowerShell UI translations
         shell: powershell
@@ -1715,6 +1720,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Crash dialog host/Windows checks failed' }
           python tools/test_app_crash_runtime.py --runtime "$app" --fixture dist/crashnotice.apk --output out/crash-notice-art
           if ($LASTEXITCODE -ne 0) { throw 'Crash notice Windows/ART checks failed' }
+          # Signed fixtures on disposable copies of the installed runtime (tests/apps/*/run-windows.ps1).
+          foreach ($fixture in 'activity-launch-reset-signed', 'activity-restore-signed', 'service-rebind-signed', 'storage-migration-signed', 'keystore') {
+            & (Join-Path $PWD "tests/apps/$fixture/run-windows.ps1") -PortableApp $app -Apk (Join-Path $PWD "dist/$fixture.apk")
+            if (-not $?) { throw "Signed fixture $fixture failed" }
+          }
           foreach ($file in 'webview-auth-extension/manifest.json', 'webview-auth-extension/worker.js', 'gesher-update.ps1', 'gesher-version.ini', 'gesher-runtime-files.ps1', 'gesher-panel-actions.ps1', 'gesher-panel-view.ps1', 'gesher-panel-dashboard.xaml', 'gesher-panel-confirm.xaml', 'gesher-panel-message.xaml') {
             if (-not (Test-Path -LiteralPath (Join-Path $app $file) -PathType Leaf)) { throw "The installer left out $file" }
           }

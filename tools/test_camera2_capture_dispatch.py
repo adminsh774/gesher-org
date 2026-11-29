@@ -44,10 +44,17 @@ def main() -> None:
     has_capture_failure = capture_failure in source
     if has_capture_failure:
         exact += '\n' + method(source, capture_failure)
+    open_wait = 'private boolean awaitOpenLocked(Thread capture, long waitMs)'
+    has_open_wait = open_wait in source
+    if has_open_wait:
+        exact += '\n' + method(source, open_wait)
     print('Camera2 capture dispatch production SHA256', hashlib.sha256(exact.encode()).hexdigest(), flush=True)
     fixture = (ROOT / 'tests/java-performance/Camera2CaptureDispatchHost.java.in').read_text(encoding='utf-8')
+    if not has_open_wait:  # an older source: the fixture's open-wait checks are skipped
+        exact += '\n    private boolean awaitOpenLocked(Thread capture, long waitMs) { throw new AssertionError(); }'
     fixture = fixture.replace('@PRODUCTION@', exact).replace('@SCAN_GATE@', str(not args.measure).lower())
     fixture = fixture.replace('@POST_CAPTURE_ERROR@', '4' if has_capture_failure else '3')
+    fixture = fixture.replace('@OPEN_WAIT@', str(has_open_wait).lower())
     fixture = fixture.replace('@ADMITTED_TARGETS@', str('f.request.targets' in exact).lower())
     with tempfile.TemporaryDirectory(prefix='gesher-camera2-dispatch-') as temporary:
         work = Path(temporary)

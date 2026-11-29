@@ -1020,17 +1020,17 @@ void LegacyCamera_release(JNIEnv* env, jobject thiz) {
   LegacyVoid(env, "release", "(" LEGACY_CAMERA ")V", thiz);
 }
 
-// unlock, lock, reconnect, stopSmoothZoom, stopFaceDetection, setDisplayOrientation,
-// enableFocusMoveCallback, setPreviewCallbackSurface: nothing to do for an open camera
-// (one process, no focus-move callbacks, frames are not rotated).
-void LegacyCamera_check(JNIEnv* env, jobject thiz) {
-  LegacyVoid(env, "check", "(" LEGACY_CAMERA ")V", thiz);
+// lock, unlock, reconnect: nothing to do while open; they fail once disconnected.
+void LegacyCamera_lock(JNIEnv* env, jobject thiz) {
+  LegacyVoid(env, "lock", "(" LEGACY_CAMERA ")V", thiz);
 }
 
-void LegacyCamera_checkInt(JNIEnv* env, jobject thiz, jint) { LegacyCamera_check(env, thiz); }
+void LegacyCamera_unlock(JNIEnv* env, jobject thiz) {
+  LegacyVoid(env, "unlock", "(" LEGACY_CAMERA ")V", thiz);
+}
 
-void LegacyCamera_checkObject(JNIEnv* env, jobject thiz, jobject) {
-  LegacyCamera_check(env, thiz);
+void LegacyCamera_reconnect(JNIEnv* env, jobject thiz) {
+  LegacyVoid(env, "reconnect", "(" LEGACY_CAMERA ")V", thiz);
 }
 
 void LegacyCamera_setPreviewSurface(JNIEnv* env, jobject thiz, jobject surface) {
@@ -1084,9 +1084,29 @@ void LegacyCamera_startFaceDetection(JNIEnv* env, jobject thiz, jint type) {
   LegacyVoid(env, "startFaceDetection", "(" LEGACY_CAMERA "I)V", thiz, type);
 }
 
-jboolean LegacyCamera_enableShutterSound(JNIEnv* env, jobject thiz, jboolean) {
-  LegacyCamera_check(env, thiz);
-  return JNI_TRUE;
+jboolean LegacyCamera_enableShutterSound(JNIEnv* env, jobject thiz, jboolean enabled) {
+  jmethodID m = LegacyMethod(env, "enableShutterSound", "(" LEGACY_CAMERA "Z)Z");
+  return m != nullptr ? env->CallStaticBooleanMethod(LegacyClass(env), m, thiz, enabled) : JNI_FALSE;
+}
+
+void LegacyCamera_setDisplayOrientation(JNIEnv* env, jobject thiz, jint degrees) {
+  LegacyVoid(env, "setDisplayOrientation", "(" LEGACY_CAMERA "I)V", thiz, degrees);
+}
+
+void LegacyCamera_stopSmoothZoom(JNIEnv* env, jobject thiz) {
+  LegacyVoid(env, "stopSmoothZoom", "(" LEGACY_CAMERA ")V", thiz);
+}
+
+void LegacyCamera_stopFaceDetection(JNIEnv* env, jobject thiz) {
+  LegacyVoid(env, "stopFaceDetection", "(" LEGACY_CAMERA ")V", thiz);
+}
+
+void LegacyCamera_enableFocusMoveCallback(JNIEnv* env, jobject thiz, jint enable) {
+  LegacyVoid(env, "enableFocusMoveCallback", "(" LEGACY_CAMERA "I)V", thiz, enable);
+}
+
+void LegacyCamera_setPreviewCallbackSurface(JNIEnv* env, jobject thiz, jobject surface) {
+  LegacyVoid(env, "setPreviewCallbackSurface", "(" LEGACY_CAMERA "Landroid/view/Surface;)V", thiz, surface);
 }
 
 void LegacyCamera_setParameters(JNIEnv* env, jobject thiz, jstring params) {
@@ -1119,9 +1139,9 @@ const JNINativeMethod gLegacyCameraMethods[] = {
      "(Ljava/lang/Object;ILandroid/content/res/CameraCompatibilityInfo;ZLandroid/os/Parcel;I)I",
      GESHER_JNI(LegacyCamera_setup)},
     {"native_release", "()V", GESHER_JNI(LegacyCamera_release)},
-    {"unlock", "()V", GESHER_JNI(LegacyCamera_check)},
-    {"lock", "()V", GESHER_JNI(LegacyCamera_check)},
-    {"reconnect", "()V", GESHER_JNI(LegacyCamera_check)},
+    {"unlock", "()V", GESHER_JNI(LegacyCamera_unlock)},
+    {"lock", "()V", GESHER_JNI(LegacyCamera_lock)},
+    {"reconnect", "()V", GESHER_JNI(LegacyCamera_reconnect)},
     {"setPreviewSurface", "(Landroid/view/Surface;)V", GESHER_JNI(LegacyCamera_setPreviewSurface)},
     {"setPreviewTexture", "(Landroid/graphics/SurfaceTexture;)V",
      GESHER_JNI(LegacyCamera_setPreviewTexture)},
@@ -1131,17 +1151,17 @@ const JNINativeMethod gLegacyCameraMethods[] = {
     {"setHasPreviewCallback", "(ZZ)V", GESHER_JNI(LegacyCamera_setHasPreviewCallback)},
     {"_addCallbackBuffer", "([BI)V", GESHER_JNI(LegacyCamera_addCallbackBuffer)},
     {"setPreviewCallbackSurface", "(Landroid/view/Surface;)V",
-     GESHER_JNI(LegacyCamera_checkObject)},
+     GESHER_JNI(LegacyCamera_setPreviewCallbackSurface)},
     {"native_autoFocus", "()V", GESHER_JNI(LegacyCamera_autoFocus)},
     {"native_cancelAutoFocus", "()V", GESHER_JNI(LegacyCamera_cancelAutoFocus)},
-    {"enableFocusMoveCallback", "(I)V", GESHER_JNI(LegacyCamera_checkInt)},
+    {"enableFocusMoveCallback", "(I)V", GESHER_JNI(LegacyCamera_enableFocusMoveCallback)},
     {"native_takePicture", "(I)V", GESHER_JNI(LegacyCamera_takePicture)},
     {"startSmoothZoom", "(I)V", GESHER_JNI(LegacyCamera_startSmoothZoom)},
-    {"stopSmoothZoom", "()V", GESHER_JNI(LegacyCamera_check)},
-    {"setDisplayOrientation", "(I)V", GESHER_JNI(LegacyCamera_checkInt)},
+    {"stopSmoothZoom", "()V", GESHER_JNI(LegacyCamera_stopSmoothZoom)},
+    {"setDisplayOrientation", "(I)V", GESHER_JNI(LegacyCamera_setDisplayOrientation)},
     {"_enableShutterSound", "(Z)Z", GESHER_JNI(LegacyCamera_enableShutterSound)},
     {"_startFaceDetection", "(I)V", GESHER_JNI(LegacyCamera_startFaceDetection)},
-    {"_stopFaceDetection", "()V", GESHER_JNI(LegacyCamera_check)},
+    {"_stopFaceDetection", "()V", GESHER_JNI(LegacyCamera_stopFaceDetection)},
     {"native_setParameters", "(Ljava/lang/String;)V", GESHER_JNI(LegacyCamera_setParameters)},
     {"native_getParameters", "()Ljava/lang/String;", GESHER_JNI(LegacyCamera_getParameters)},
     {"setAudioRestriction", "(I)V", GESHER_JNI(LegacyCamera_setAudioRestriction)},

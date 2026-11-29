@@ -2,27 +2,39 @@
 package gesher.services;
 
 import android.Manifest;
+import android.app.ActivityThread;
 import android.app.AppOpsManager;
+import android.app.AsyncNotedAppOp;
 import android.app.IApplicationThread;
 import android.app.SyncNotedAppOp;
 import android.content.AttributionSourceState;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.PermissionInfo;
 import android.content.pm.Signature;
+import android.hardware.Camera;
+import android.hardware.ICameraService;
+import android.hardware.camera2.ICameraDeviceCallbacks;
+import android.hardware.camera2.ICameraDeviceUser;
+import android.hardware.camera2.impl.CaptureResultExtras;
 import android.os.Binder;
 import android.os.IBinder;
 import android.os.IInterface;
 import android.os.Parcel;
 import android.os.RemoteException;
+import android.os.ServiceManager;
 import android.permission.IPermissionChecker;
+import com.android.internal.app.IAppOpsAsyncNotedCallback;
 import com.android.internal.app.IAppOpsCallback;
 import com.android.internal.app.IAppOpsService;
 import com.android.internal.pm.parsing.pkg.PackageImpl;
 import com.android.internal.pm.pkg.component.ParsedAttributionImpl;
 import com.gesher.server.ApkPackage;
 import com.gesher.server.AppOpsService;
+import com.gesher.server.CameraService;
+import com.gesher.server.LegacyCamera;
 import com.gesher.server.PackageManagerService;
 import com.gesher.server.StandIn;
 import java.io.File;
@@ -119,14 +131,21 @@ public final class AppOpsContractTest {
         };
     }
     private static final class Harness {
-        final ApkPackage owner = pkg(NAME, UID, (byte)7), peer = pkg(PEER, UID + 1, (byte)8);
+        final int uid, pid;
+        final ApkPackage owner, peer;
         final PackageManagerService pm;
         final Object atm, am, process;
         final AppOpsService service;
         final IAppOpsService ops;
         final IPermissionChecker checker;
         Harness() throws Exception { this(null); }
-        @SuppressWarnings("unchecked") Harness(Integer ownerTarget, String... permissions) throws Exception {
+        Harness(Integer ownerTarget, String... permissions) throws Exception {
+            this(UID, PID, ownerTarget, permissions);
+        }
+        /** An owner whose UID and PID are this process's, for clients that use their own identity. */
+        @SuppressWarnings("unchecked") Harness(int ownerUid, int ownerPid, Integer ownerTarget, String... permissions) throws Exception {
+            uid = ownerUid; pid = ownerPid;
+            owner = pkg(NAME, ownerUid, (byte)7); peer = pkg(PEER, ownerUid + 1, (byte)8);
             // Metadata must be final before the install reconciles the UID's
             // legacy/runtime grant basis. Mutating an installed owner is not an install.
             if (ownerTarget != null) requested(owner, ownerTarget, permissions);
@@ -187,8 +206,8 @@ public final class AppOpsContractTest {
             IApplicationThread thread = new IApplicationThread.Default() { final Binder token = new Binder(); @Override public IBinder asBinder() { return token; } };
             long identity = Binder.clearCallingIdentity();
             try {
-                Binder.restoreCallingIdentity(((long)UID << 32) | PID);
-                process = make(type("ActivityTaskManagerService$ProcessRecord"), new Class<?>[]{atm.getClass(), int.class, IApplicationThread.class}, atm, PID, thread);
+                Binder.restoreCallingIdentity(((long)uid << 32) | pid);
+                process = make(type("ActivityTaskManagerService$ProcessRecord"), new Class<?>[]{atm.getClass(), int.class, IApplicationThread.class}, atm, pid, thread);
             } finally { Binder.restoreCallingIdentity(identity); }
             set(process, "packageName", NAME); set(process, "processName", NAME); set(process, "packageCode", owner); set(process, "ready", true);
             ((List<Object>)get(atm, "mProcesses")).add(process);
@@ -196,7 +215,7 @@ public final class AppOpsContractTest {
         }
         void asApp(Checked action) throws Exception {
             long identity = Binder.clearCallingIdentity();
-            try { Binder.restoreCallingIdentity(((long)UID << 32) | PID); action.run(); }
+            try { Binder.restoreCallingIdentity(((long)uid << 32) | pid); action.run(); }
             finally { Binder.restoreCallingIdentity(identity); }
         }
         @SuppressWarnings("unchecked") void visible(boolean visible) throws Exception {
@@ -207,7 +226,7 @@ public final class AppOpsContractTest {
                 Object activity = make(type("ActivityTaskManagerService$ActivityRecord"),
                         new Class<?>[]{atm.getClass(), ActivityInfo.class, Intent.class, int.class, int.class, String.class,
                             type("ActivityTaskManagerService$ActivityRecord"), String.class, int.class},
-                        atm, info, new Intent(), 1, PID, NAME, null, null, 0);
+                        atm, info, new Intent(), 1, pid, NAME, null, null, 0);
                 set(activity, "app", process);
                 Class state = type("ActivityTaskManagerService$State");
                 set(activity, "state", Enum.valueOf(state, "RESUMED")); activities.add(activity);
@@ -539,11 +558,252 @@ public final class AppOpsContractTest {
         h.ops.resetAllModes(0, NAME); awaitCount(watcher.calls, 2);
         h.service.stopWatchingMode(watcher); check(watcher.token.recipients.isEmpty(), "Unwatch releases the death recipient");
     }
+    private static void watcherAdmission(Harness h) throws Exception {
+        Token activeToken = new Token(), startedToken = new Token(), notedToken = new Token();
+        AtomicInteger active = new AtomicInteger(), started = new AtomicInteger(), noted = new AtomicInteger();
+        var activeCallback = new com.android.internal.app.IAppOpsActiveCallback.Default() {
+            @Override public IBinder asBinder() { return activeToken; }
+            @Override public void opActiveChanged(int op, int uid, String name, String tag, int device,
+                    boolean running, int attributionFlags, int chain) { active.incrementAndGet(); }
+        };
+        var startedCallback = new com.android.internal.app.IAppOpsStartedCallback.Default() {
+            @Override public IBinder asBinder() { return startedToken; }
+            @Override public void opStarted(int op, int uid, String name, String tag, int device, int flags,
+                    int mode, int type, int attributionFlags, int chain) { started.incrementAndGet(); }
+        };
+        var notedCallback = new com.android.internal.app.IAppOpsNotedCallback.Default() {
+            @Override public IBinder asBinder() { return notedToken; }
+            @Override public void opNoted(int op, int uid, String name, String tag, int device, int flags,
+                    int mode) { noted.incrementAndGet(); }
+        };
+        for (int[] invalid : new int[][]{null, new int[0]}) {
+            rejects(IllegalArgumentException.class, () -> h.service.startWatchingStarted(invalid, startedCallback));
+            rejects(IllegalArgumentException.class, () -> h.service.startWatchingNoted(invalid, notedCallback));
+        }
+        rejects(NullPointerException.class, () -> h.ops.stopWatchingStarted(null));
+        rejects(NullPointerException.class, () -> h.ops.stopWatchingNoted(null));
+        h.ops.startWatchingActive(new int[]{OP_VIBRATE}, null);
+        h.ops.stopWatchingActive(null);
+        h.service.startWatchingActive(new int[0], activeCallback);
+        check(activeToken.links == 0 && startedToken.links == 0 && notedToken.links == 0,
+                "No callback or death registration is created for an empty operation set");
+
+        int[] ops = {OP_VIBRATE};
+        h.service.startWatchingActive(ops, activeCallback);
+        h.service.startWatchingStarted(ops, startedCallback);
+        h.service.startWatchingNoted(ops, notedCallback);
+        Token client = new Token();
+        try {
+            check(start(h.ops, client, "one", false).getOpMode() == MODE_ALLOWED, "Valid start for admitted callbacks");
+            check(h.ops.noteOperation(OP_VIBRATE, UID, NAME, "one", false, null, false).getOpMode() == MODE_ALLOWED,
+                    "Valid note for admitted callbacks");
+            h.ops.finishOperation(client, OP_VIBRATE, UID, NAME, "one");
+            drain(h);
+            check(active.get() == 2 && started.get() == 1 && noted.get() == 1,
+                    "Admitted watchers receive one start and note plus both active transitions");
+        } finally {
+            h.service.stopWatchingActive(activeCallback);
+            h.service.stopWatchingStarted(startedCallback);
+            h.service.stopWatchingNoted(notedCallback);
+            client.die();
+        }
+        check(activeToken.recipients.isEmpty() && startedToken.recipients.isEmpty() && notedToken.recipients.isEmpty(),
+                "Stopping valid watchers releases their death registrations");
+    }
+    private static final class AsyncWatcher extends IAppOpsAsyncNotedCallback.Default {
+        final Token token = new Token();
+        final List<String> messages = new ArrayList<>();
+        boolean fail;
+        @Override public IBinder asBinder() { return token; }
+        @Override public void opNoted(AsyncNotedAppOp event) throws RemoteException {
+            if (fail) throw new RemoteException("fixture delivery failure");
+            messages.add(event.getMessage());
+        }
+    }
+
+    private static void requireAsync(boolean condition, String message) {
+        if (!condition) throw new AssertionError(message);
+    }
+
+    private static void asyncNote(Harness h, String message) throws Exception {
+        requireAsync(h.ops.noteOperation(OP_VIBRATE, UID, NAME, "one", true, message, false)
+                .getOpMode() == MODE_ALLOWED, "Async note must use an allowed real operation");
+    }
+
+    private static void asyncWatchers(Harness h) throws Exception {
+        // Callbacks use local test endpoints. Notes and extraction retain the fixture's
+        // normal service transport (generated Binder on ART).
+        AsyncWatcher first = new AsyncWatcher(), last = new AsyncWatcher();
+        h.service.startWatchingAsyncNoted(NAME, first);
+        h.service.startWatchingAsyncNoted(NAME, last);
+        h.service.stopWatchingAsyncNoted(NAME, first);
+        asyncNote(h, "surviving watcher");
+        drain(h);
+        requireAsync(first.token.recipients.isEmpty() && first.messages.isEmpty()
+                && last.messages.equals(List.of("surviving watcher")),
+                "Removing one watcher must keep delivering only to the live watcher");
+
+        last.fail = true;
+        asyncNote(h, "while monitored");
+        drain(h);
+        h.service.stopWatchingAsyncNoted(NAME, last);
+        asyncNote(h, "after stop");
+        drain(h);
+        List<AsyncNotedAppOp> pending = h.ops.extractAsyncOps(NAME);
+        requireAsync(last.token.recipients.isEmpty() && pending != null && pending.size() == 2
+                && "while monitored".equals(pending.get(0).getMessage())
+                && "after stop".equals(pending.get(1).getMessage()),
+                "Android keeps a failed delivery and a note made without an observer, in order");
+        requireAsync(h.ops.extractAsyncOps(NAME) == null, "Extraction hands each kept note over once");
+
+        // AppOpsService.MAX_UNFORWARDED_OPS: only the newest ten notes wait for an observer.
+        for (int i = 0; i < 12; i++) asyncNote(h, "unobserved " + i);
+        drain(h);
+        List<AsyncNotedAppOp> capped = h.ops.extractAsyncOps(NAME);
+        requireAsync(capped != null && capped.size() == 10
+                && "unobserved 2".equals(capped.get(0).getMessage())
+                && "unobserved 11".equals(capped.get(9).getMessage()),
+                "Unforwarded notes must keep the newest ten in order");
+
+        // The next registration (AppOpsManager.setOnOpNotedCallback) extracts the backlog
+        // and then receives new notes directly.
+        asyncNote(h, "before registration");
+        drain(h);
+        AsyncWatcher next = new AsyncWatcher();
+        h.service.startWatchingAsyncNoted(NAME, next);
+        List<AsyncNotedAppOp> backlog = h.ops.extractAsyncOps(NAME);
+        asyncNote(h, "after registration");
+        drain(h);
+        requireAsync(backlog != null && backlog.size() == 1
+                && "before registration".equals(backlog.get(0).getMessage())
+                && next.messages.equals(List.of("after registration")),
+                "A new observer must extract the earlier note and receive later ones");
+        h.service.stopWatchingAsyncNoted(NAME, next);
+
+        AsyncWatcher dying = new AsyncWatcher();
+        h.service.startWatchingAsyncNoted(NAME, dying);
+        dying.token.die();
+        asyncNote(h, "after death");
+        drain(h);
+        List<AsyncNotedAppOp> afterDeath = h.ops.extractAsyncOps(NAME);
+        requireAsync(dying.messages.isEmpty() && afterDeath != null && afterDeath.size() == 1
+                && "after death".equals(afterDeath.get(0).getMessage()),
+                "Death of the final callback retires the subscription and keeps later notes");
+
+        // Pause the event executor, change the installed generation and register
+        // its observer before allowing the old generation's queued event to run.
+        AsyncWatcher old = new AsyncWatcher(), replacement = new AsyncWatcher();
+        h.service.startWatchingAsyncNoted(NAME, old);
+        old.fail = true;
+        asyncNote(h, "old backlog");
+        drain(h);
+        old.fail = false;
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        var executor = (java.util.concurrent.ScheduledThreadPoolExecutor)get(h.service, "mEvents");
+        var blocker = executor.submit(() -> {
+            entered.countDown();
+            if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("Async note fixture timed out");
+            return null;
+        });
+        try {
+            requireAsync(entered.await(5, TimeUnit.SECONDS), "Could not pause the event executor");
+            asyncNote(h, "old queued note");
+            ApkPackage replacementCode = pkg(NAME, UID, (byte)7);
+            call(replacementCode, "setRestrictedPermissionAllowlist",
+                    new Class<?>[]{Collection.class}, (Object)null);
+            call(h.pm, "add", new Class<?>[]{ApkPackage.class}, replacementCode);
+            requireAsync(h.pm.get(NAME) == replacementCode
+                    && h.ops.extractAsyncOps(NAME) == null,
+                    "The new generation must not inherit undelivered notes even before registering");
+            h.asApp(() -> {
+                try {
+                    h.service.startWatchingAsyncNoted(NAME, new AsyncWatcher());
+                    throw new AssertionError("The old process registered as the replacement's observer");
+                } catch (SecurityException expected) { }
+            });
+            h.service.startWatchingAsyncNoted(NAME, replacement);
+            asyncNote(h, "new queued note");
+        } finally {
+            release.countDown();
+        }
+        blocker.get(5, TimeUnit.SECONDS);
+        drain(h);
+        requireAsync(replacement.messages.equals(List.of("new queued note")) && old.messages.isEmpty(),
+                "An async note scheduled for the old generation must not reach the replacement");
+        h.service.stopWatchingAsyncNoted(NAME, replacement);
+
+        // A note from a new generation can be queued before the package-change callback
+        // retires the old generation's subscription list; the new generation must never
+        // attach to that list.
+        // State left by that race: the backlog owner is the current generation while the
+        // subscription list is still a replaced generation's (built with the service's own
+        // list class). Neither delivery nor a new registration may use that list.
+        ApkPackage current = h.pm.get(NAME);
+        ApkPackage retired = pkg(NAME, UID, (byte)7);
+        Class<?> listType = type("AppOpsService$AsyncNotedCallbacks");
+        java.lang.reflect.Constructor<?> listConstructor =
+                listType.getDeclaredConstructor(AppOpsService.class, ApkPackage.class);
+        listConstructor.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        android.os.RemoteCallbackList<IAppOpsAsyncNotedCallback> staleList =
+                (android.os.RemoteCallbackList<IAppOpsAsyncNotedCallback>) listConstructor.newInstance(h.service, retired);
+        AsyncWatcher before = new AsyncWatcher(), after = new AsyncWatcher();
+        staleList.register(before);
+        Object lock = get(h.service, "mLock");
+        synchronized (lock) {
+            @SuppressWarnings("unchecked") java.util.Map<String, Object> async = (java.util.Map<String, Object>) get(h.service, "mAsync");
+            @SuppressWarnings("unchecked") java.util.Map<String, ApkPackage> owners = (java.util.Map<String, ApkPackage>) get(h.service, "mAsyncOwners");
+            async.put(NAME, staleList);
+            owners.put(NAME, current);
+        }
+        asyncNote(h, "current generation with a stale list");
+        drain(h);
+        h.service.startWatchingAsyncNoted(NAME, after);
+        List<AsyncNotedAppOp> early = h.ops.extractAsyncOps(NAME);
+        asyncNote(h, "current generation after registration");
+        drain(h);
+        requireAsync(before.messages.isEmpty() && staleList.getRegisteredCallbackCount() == 0
+                        && after.messages.equals(List.of("current generation after registration"))
+                        && early != null && early.size() == 1
+                        && "current generation with a stale list".equals(early.get(0).getMessage()),
+                "The current generation used a replaced generation's async subscription list");
+        h.service.stopWatchingAsyncNoted(NAME, after);
+        System.out.println("AppOps async watcher lifecycle contracts passed");
+    }
+
+    @SuppressWarnings("unchecked")
     private static void foreground(Harness h) throws Exception {
         h.pm.permissions().grantRuntimePermission(NAME, Manifest.permission.CAMERA, "default:0", 0);
         check(h.ops.checkOperationRaw(OP_CAMERA, UID, NAME, null) == MODE_FOREGROUND,
                 "The manifest background permission produces foreground-only camera access");
         check(h.ops.checkOperation(OP_CAMERA, UID, NAME) == MODE_IGNORED, "A cached registered process has no camera foreground capability");
+        h.visible(true);
+        Object launching = ((List<?>) get(h.process, "activities")).get(0);
+        Object launchingState = field(type("ActivityTaskManagerService$State"), "LAUNCHING").get(null);
+        set(launching, "state", launchingState);
+        set(launching, "launchingPaused", true);
+        List<Object> activities = (List<Object>) get(h.atm, "mActivities");
+        activities.add(launching);
+        try {
+            check(h.ops.checkOperation(OP_CAMERA, UID, NAME) == MODE_IGNORED,
+                    "An activity launching paused does not contribute camera foreground capability");
+            set(launching, "launchingPaused", false);
+            check(h.ops.checkOperation(OP_CAMERA, UID, NAME) == MODE_ALLOWED,
+                    "A visible activity can open the camera from onCreate before resume acknowledgement");
+        } finally {
+            activities.remove(launching);
+        }
+        h.visible(false);
+        set(h.process, "inProcessActivityState", launchingState);
+        try {
+            var states = (java.util.Map<?, ?>) call(h.atm, "appOpsUidStates", new Class<?>[0]);
+            int capabilities = (int) call(states.get(UID), "capabilities", new Class<?>[0]);
+            check((capabilities & android.app.ActivityManager.PROCESS_CAPABILITY_FOREGROUND_CAMERA) != 0,
+                    "The admitted standalone foreground launch also contributes camera capability");
+        } finally {
+            set(h.process, "inProcessActivityState", null);
+        }
         h.visible(true);
         check(h.ops.checkOperation(OP_CAMERA, UID, NAME) == MODE_ALLOWED, "A resumed activity contributes actual foreground capability");
         Token token = new Token();
@@ -1563,6 +1823,118 @@ public final class AppOpsContractTest {
         call(service, "attach", new Class<?>[]{type("CallerIdentity"), Supplier.class}, get(h.am, "mCallers"), states);
         return service;
     }
+
+    private static Object cameraFixtureDevice(String id) throws Exception {
+        Class<?> deviceClass = Class.forName("com.gesher.server.WindowsCamera$Device");
+        Constructor<?> constructor = deviceClass.getDeclaredConstructor(String.class, String.class,
+                List.class, boolean.class);
+        constructor.setAccessible(true);
+        return constructor.newInstance("appops-camera-" + id, "AppOps camera fixture " + id,
+                List.of(new android.util.Size(320, 240)), false);
+    }
+
+    /** An app's android.hardware.Camera with its real event handler and error callback. */
+    private static Camera appCamera(android.os.Looper looper, Camera.ErrorCallback callback) throws Exception {
+        Camera camera = (Camera)UNSAFE.allocateInstance(Camera.class);
+        Class<?> handlerType = Class.forName("android.hardware.Camera$EventHandler");
+        Constructor<?> handler = null;
+        for (Constructor<?> candidate : handlerType.getDeclaredConstructors()) {
+            if (candidate.getParameterCount() == 3) handler = candidate;
+        }
+        check(handler != null, "Camera.EventHandler(Camera, Camera, Looper) exists");
+        handler.setAccessible(true);
+        field(Camera.class, "mEventHandler").set(camera, handler.newInstance(camera, camera, looper));
+        // The detailed callback receives the service's error code unchanged; the public
+        // ErrorCallback sees CAMERA_ERROR_DISABLED as CAMERA_ERROR_EVICTED, as on Android.
+        Method detailed = Camera.class.getDeclaredMethod("setDetailedErrorCallback", Camera.ErrorCallback.class);
+        detailed.setAccessible(true);
+        detailed.invoke(camera, callback);
+        return camera;
+    }
+
+    /**
+     * The production revocation path a backgrounded app sees: the real AppOps policy commits
+     * the UID's background transition after the settle interval, notifies the camera
+     * clients' WATCH_FOREGROUND_CHANGES watchers asynchronously, and each client delivers
+     * its disabled error through the app-facing callback.
+     */
+    @SuppressWarnings("unchecked")
+    private static void cameraRevocation() throws Exception {
+        Harness h = new Harness(android.os.Process.myUid(), android.os.Process.myPid(), null);
+        h.pm.permissions().grantRuntimePermission(NAME, Manifest.permission.CAMERA, "default:0", 0);
+        check(h.ops.checkOperationRaw(OP_CAMERA, h.uid, NAME, null) == MODE_FOREGROUND,
+                "Camera access is foreground-only for the app under test");
+        Field manager = field(ActivityThread.class, "sPackageManager");
+        Field current = field(ActivityThread.class, "sCurrentActivityThread");
+        Object oldManager = manager.get(null), oldThread = current.get(null);
+        java.util.Map<String, IBinder> registry =
+                (java.util.Map<String, IBinder>)field(ServiceManager.class, "sCache").get(null);
+        Binder opsBinder = new Binder();
+        opsBinder.attachInterface(h.service, IAppOpsService.class.getName());
+        IBinder oldOps = registry.put(Context.APP_OPS_SERVICE, opsBinder);
+        CameraService cameras = CameraService.get();
+        Field devices = field(CameraService.class, "mDevices");
+        Object oldDevices = devices.get(cameras);
+        android.os.HandlerThread events = new android.os.HandlerThread("appops-camera-events");
+        events.start();
+        ICameraDeviceUser camera2 = null;
+        Camera legacy = null;
+        try {
+            manager.set(null, h.pm);
+            Object thread = UNSAFE.allocateInstance(ActivityThread.class);
+            Class<?> boundClass = Class.forName("android.app.ActivityThread$AppBindData");
+            Object bound = UNSAFE.allocateInstance(boundClass);
+            android.content.pm.ApplicationInfo application = new android.content.pm.ApplicationInfo();
+            application.packageName = NAME; application.uid = h.uid;
+            field(boundClass, "appInfo").set(bound, application);
+            field(ActivityThread.class, "mBoundApplication").set(thread, bound);
+            current.set(null, thread);
+            devices.set(cameras, List.of(cameraFixtureDevice("0"), cameraFixtureDevice("1")));
+
+            h.visible(true);
+            check(h.ops.checkOperation(OP_CAMERA, h.uid, NAME) == MODE_ALLOWED, "A visible app may use the camera");
+            java.util.concurrent.CountDownLatch camera2Error = new java.util.concurrent.CountDownLatch(1);
+            AtomicInteger camera2Code = new AtomicInteger(-1);
+            AttributionSourceState attribution = new AttributionSourceState();
+            attribution.uid = ICameraService.USE_CALLING_UID; attribution.pid = ICameraService.USE_CALLING_PID;
+            attribution.packageName = NAME;
+            camera2 = cameras.connectDevice(new ICameraDeviceCallbacks.Default() {
+                @Override public void onDeviceError(int error, CaptureResultExtras extras) {
+                    camera2Code.compareAndSet(-1, error); camera2Error.countDown();
+                }
+            }, "0", 0, 36, null, attribution, 0, false);
+            check(camera2 != null, "Camera2 opens while the app is visible");
+
+            java.util.concurrent.CountDownLatch legacyError = new java.util.concurrent.CountDownLatch(1);
+            AtomicInteger legacyCode = new AtomicInteger(-1);
+            legacy = appCamera(events.getLooper(), (error, source) -> {
+                legacyCode.compareAndSet(-1, error); legacyError.countDown();
+            });
+            check(LegacyCamera.setup(legacy, new java.lang.ref.WeakReference<>(legacy), 1) == 0,
+                    "The legacy camera opens while the app is visible");
+
+            // The app leaves the foreground; ActivityTaskManagerService reports the change.
+            h.visible(false);
+            call(h.service, "requestUidStateRefresh", new Class<?>[0]);
+            check(camera2Error.await(15, TimeUnit.SECONDS)
+                            && camera2Code.get() == ICameraDeviceCallbacks.ERROR_CAMERA_DISABLED,
+                    "Camera2 reports ERROR_CAMERA_DISABLED after the background transition, got " + camera2Code.get());
+            check(legacyError.await(15, TimeUnit.SECONDS) && legacyCode.get() == Camera.CAMERA_ERROR_DISABLED,
+                    "The legacy camera reports CAMERA_ERROR_DISABLED after the background transition, got " + legacyCode.get());
+            check(!LegacyCamera.previewEnabled(legacy), "A disabled legacy camera has no preview");
+            LegacyCamera.stopPreview(legacy);
+            check(((java.util.Map<?, ?>)field(CameraService.class, "mOpen").get(cameras)).isEmpty(),
+                    "The background transition retires the Camera2 owner");
+        } finally {
+            if (legacy != null) LegacyCamera.release(legacy);
+            if (camera2 != null) camera2.disconnect();
+            events.quitSafely();
+            if (oldOps == null) registry.remove(Context.APP_OPS_SERVICE); else registry.put(Context.APP_OPS_SERVICE, oldOps);
+            manager.set(null, oldManager);
+            current.set(null, oldThread);
+            devices.set(cameras, oldDevices);
+        }
+    }
     public static int run(boolean parcel) throws Exception {
         FixtureServiceContext.Scope previous = serviceContexts;
         try (FixtureServiceContext.Scope owned = new FixtureServiceContext.Scope()) {
@@ -1576,6 +1948,9 @@ public final class AppOpsContractTest {
         Harness h = new Harness(); fixedModeRefreshCost(h); modes(h); lifetimes(h); watchers(h); foreground(h); restrictions(h); delivery(h); persistence(h);
         permissionCheckerEdges();
         foregroundServiceExit();
+        asyncWatchers(h);
+        watcherAdmission(new Harness());
+        cameraRevocation();
         return checks;
     }
     public static void main(String[] args) throws Exception {

@@ -5,10 +5,14 @@
 package com.gesher.server;
 
 import android.app.ActivityThread;
+import android.app.Application;
 import android.hardware.Camera;
+import android.os.Binder;
+import android.os.RemoteException;
 import android.util.Size;
 import android.view.Surface;
 
+import java.lang.ref.Cleaner;
 import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.Arrays;
@@ -103,6 +107,16 @@ public final class LegacyCamera {
         Thread preview;
         volatile boolean previewing;
         WindowsCamera.Capture capture;
+        WindowsCamera.Capture picture;
+        CameraService.CameraAccess access;
+        Cleaner.Cleanable cleanup;
+        volatile boolean retired;
+        boolean openingPreview;
+        /** Device opens in flight; retire waits for them so their devices close first. */
+        int opening;
+        boolean takingPicture;
+        long previewGeneration;
+        int sourceUsers;
         /** The camera-or-image answer (CameraImageSource), kept until the camera's release. */
         final CameraImageSource.Choice sourceChoice = new CameraImageSource.Choice();
         int audioRestriction;
@@ -125,12 +139,35 @@ public final class LegacyCamera {
 
     private static final Map<Camera, Session> sSessions = new WeakHashMap<>();
 
-    private static Session session(Camera camera) {
+    private static final class Cleanup {
+        static final Cleaner CLEANER = Cleaner.create();
+    }
+
+    /**
+     * The open session, or null once the camera service disconnected it (revoked access,
+     * {@code CAMERA_ERROR_DISABLED}). Only a released camera throws here, as Android's JNI.
+     */
+    private static Session opened(Camera camera) {
         synchronized (sSessions) {
             Session s = sSessions.get(camera);
             if (s == null) throw new RuntimeException("Camera is being used after Camera.release() was called");
-            return s;
+            return s.retired ? null : s;
         }
+    }
+
+    /**
+     * The session for a call whose Android JNI fails on a disconnected camera: the call
+     * throws {@code failure}, as android.hardware.Camera does once its service connection
+     * is gone.
+     */
+    private static Session session(Camera camera, String failure) {
+        Session s = opened(camera);
+        if (s == null) throw new RuntimeException(failure);
+        return s;
+    }
+
+    private static Session session(Camera camera) {
+        return session(camera, "Camera is disconnected");
     }
 
     private static Method sPost;
@@ -161,7 +198,9 @@ public final class LegacyCamera {
                     s.frameInFlight = false;
                 }
             }
-            log("posting event " + what + " failed: " + e);
+            Throwable cause = e instanceof java.lang.reflect.InvocationTargetException && e.getCause() != null
+                    ? e.getCause() : e;
+            log("posting event " + what + " failed: " + cause);
         }
     }
 
@@ -249,8 +288,30 @@ public final class LegacyCamera {
         }
         Session s = new Session(weakThis, d.get(id));
         defaults(s);
-        synchronized (sSessions) {
-            sSessions.put(camera, s);
+        Application application = ActivityThread.currentApplication();
+        long identity = Binder.clearCallingIdentity();
+        try {
+            s.access = CameraService.newCameraAccess(pkg,
+                    application == null ? null : application.getAttributionTag());
+            synchronized (s.access) {
+                s.access.watch();
+                s.access.onRevoked = () -> retire(s, true);
+                // Weak session keys can be cleared before Camera.finalize() calls
+                // native_release. The camera itself is never retained by this action.
+                if (camera != null) s.cleanup = Cleanup.CLEANER.register(camera, () -> retire(s, false));
+                synchronized (sSessions) {
+                    sSessions.put(camera, s);
+                }
+            }
+        } catch (RemoteException | RuntimeException e) {
+            if (s.access != null) s.access.close();
+            log("camera policy denied " + pkg + ": " + e);
+            return -EACCES;
+        } catch (Error e) {
+            if (s.access != null) s.access.close();
+            throw e;
+        } finally {
+            Binder.restoreCallingIdentity(identity);
         }
         log("open " + id + " (" + s.device.name + ") for " + pkg);
         return 0;
@@ -261,13 +322,60 @@ public final class LegacyCamera {
         synchronized (sSessions) {
             s = sSessions.remove(camera);
         }
-        if (s != null) stop(s);
+        if (s == null) return;
+        if (s.cleanup != null) s.cleanup.clean();
+        else retire(s, false);
+    }
+
+    private static void retire(Session s, boolean disabled) {
+        WindowsCamera.Capture picture;
+        synchronized (s) {
+            if (s.retired) return;
+            s.retired = true;
+            picture = s.picture;
+        }
+        try {
+            try {
+                if (picture != null) picture.close();
+            } finally {
+                stop(s, !disabled);
+            }
+        } finally {
+            awaitOpens(s);
+            s.access.close();
+            if (disabled) post(s, MSG_ERROR, Camera.CAMERA_ERROR_DISABLED, 0, null);
+        }
+    }
+
+    /**
+     * A device open cannot be cancelled inside Media Foundation. Wait, at most 5 s, for opens
+     * in flight; each sees the retirement and closes its device before it finishes. Past the
+     * bound (a hung driver) the retirement proceeds and is logged; the late open still closes
+     * its device when it returns, but after camera access was finished.
+     */
+    private static void awaitOpens(Session s) {
+        synchronized (s) {
+            long deadline = android.os.SystemClock.uptimeMillis() + 5_000;
+            while (s.opening > 0) {
+                long left = deadline - android.os.SystemClock.uptimeMillis();
+                if (left <= 0) {
+                    log("retire: a device open did not finish in time");
+                    return;
+                }
+                try {
+                    s.wait(left);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
     }
 
     // --- parameters -----------------------------------------------------------------------
 
     public static String getParameters(Camera camera) {
-        Session s = session(camera);
+        Session s = session(camera, "getParameters failed (empty parameters)");
         StringBuilder b = new StringBuilder();
         synchronized (s) {
             for (Map.Entry<String, String> e : s.params.entrySet()) {
@@ -279,7 +387,7 @@ public final class LegacyCamera {
     }
 
     public static void setParameters(Camera camera, String flattened) {
-        Session s = session(camera);
+        Session s = session(camera, "setParameters failed");
         Map<String, String> p = new LinkedHashMap<>();
         for (String kv : flattened.split(";")) {
             int eq = kv.indexOf('=');
@@ -335,8 +443,9 @@ public final class LegacyCamera {
 
     // --- preview ------------------------------------------------------------------------
 
-    public static void setPreviewSurface(Camera camera, Surface surface) {
-        Session s = session(camera);
+    public static void setPreviewSurface(Camera camera, Surface surface) throws java.io.IOException {
+        Session s = opened(camera);
+        if (s == null) throw new java.io.IOException("setPreviewDisplay failed");
         synchronized (s) {
             releaseTextureSurface(s);
             s.previewSurface = surface;
@@ -345,8 +454,9 @@ public final class LegacyCamera {
 
     // Surfaces track (ADR 0056): a SurfaceTexture's producer Surface takes the frames, as
     // setPreviewDisplay's does (a TextureView shows them).
-    public static void setPreviewTexture(Camera camera, Object surfaceTexture) {
-        Session s = session(camera);
+    public static void setPreviewTexture(Camera camera, Object surfaceTexture) throws java.io.IOException {
+        Session s = opened(camera);
+        if (s == null) throw new java.io.IOException("setPreviewTexture failed");
         synchronized (s) {
             releaseTextureSurface(s);
             if (surfaceTexture instanceof android.graphics.SurfaceTexture) {
@@ -368,7 +478,8 @@ public final class LegacyCamera {
     }
 
     public static void setHasPreviewCallback(Camera camera, boolean installed, boolean manual) {
-        Session s = session(camera);
+        Session s = opened(camera);
+        if (s == null) return;  // nothing to deliver to after a disconnect
         synchronized (s) {
             if (s.callback != installed || s.manualBuffers != manual) ++s.callbackGeneration;
             s.callback = installed;
@@ -379,7 +490,8 @@ public final class LegacyCamera {
     }
 
     public static void addCallbackBuffer(Camera camera, byte[] buffer, int msgType) {
-        Session s = session(camera);
+        Session s = opened(camera);
+        if (s == null) return;  // no more frames after a disconnect
         if (msgType != MSG_PREVIEW_FRAME || buffer == null) return;  // no raw images
         synchronized (s) {
             s.buffers.add(buffer);
@@ -387,7 +499,8 @@ public final class LegacyCamera {
     }
 
     public static boolean previewEnabled(Camera camera) {
-        return session(camera).previewing;
+        Session s = opened(camera);
+        return s != null && s.previewing;
     }
 
     private static WindowsCamera.Capture open(Session s, Size size) {
@@ -401,7 +514,7 @@ public final class LegacyCamera {
     }
 
     public static void startPreview(Camera camera) {
-        Session s = session(camera);
+        Session s = session(camera, "startPreview failed");
         // The camera-or-image question (asked once) waits for the user: not under the
         // session's lock, which preview frames and the app's other calls take. A cancel
         // fails this start, as an unavailable camera does, and the app's next start asks again.
@@ -415,18 +528,77 @@ public final class LegacyCamera {
             s.sourceChoice.resetCancelled();
             throw new RuntimeException("startPreview failed");
         }
+        Size size;
+        long generation;
         synchronized (s) {
-            if (s.previewing) return;
-            Size size = size(s, "preview-size");
-            s.capture = open(s, size);
-            if (s.capture == null) throw new RuntimeException("startPreview failed");
-            s.previewing = true;
-            WindowsCamera.Capture capture = s.capture;
-            s.preview = new Thread(() -> previewLoop(s, capture, size), "legacy-camera-preview");
-            s.preview.setDaemon(true);
-            s.preview.start();
+            if (s.previewing || s.openingPreview) return;
+            size = size(s, "preview-size");
+            if (!beginSource(s)) throw new RuntimeException("startPreview failed");
+            s.openingPreview = true;
+            s.opening++;
+            generation = s.previewGeneration;
         }
-        log("preview started at " + size(s, "preview-size"));
+        WindowsCamera.Capture capture = null;
+        boolean started = false;
+        try {
+            capture = open(s, size);
+            synchronized (s) {
+                if (capture == null || s.retired || generation != s.previewGeneration) {
+                    throw new RuntimeException("startPreview failed");
+                }
+                WindowsCamera.Capture current = capture;
+                Thread preview = new Thread(() -> runPreview(s, current, size), "legacy-camera-preview");
+                preview.setDaemon(true);
+                s.capture = capture;
+                s.preview = preview;
+                s.previewing = true;
+                try {
+                    preview.start();
+                    started = true;
+                } finally {
+                    if (!started) clearPreview(s);
+                }
+            }
+        } finally {
+            try {
+                if (!started && capture != null) capture.close();
+            } finally {
+                synchronized (s) {
+                    s.openingPreview = false;
+                    s.opening--;
+                    s.notifyAll();
+                    if (!started) finishSource(s);
+                }
+            }
+        }
+        log("preview started at " + size);
+    }
+
+    private static void runPreview(Session s, WindowsCamera.Capture capture, Size size) {
+        try {
+            previewLoop(s, capture, size);
+        } finally {
+            try {
+                capture.close();
+            } finally {
+                synchronized (s) {
+                    if (s.capture == capture) clearPreview(s);
+                    finishSource(s);
+                }
+            }
+        }
+    }
+
+    // Both preview and still capture may own the source while transitioning.
+    // The AppOps token stays active until the last of their resources is retired.
+    private static boolean beginSource(Session s) {
+        if (s.retired || !s.access.startCapture()) return false;
+        ++s.sourceUsers;
+        return true;
+    }
+
+    private static void finishSource(Session s) {
+        if (--s.sourceUsers == 0) s.access.finishCapture();
     }
 
     /** The Camera2 AF mode of a legacy focus mode (OFF: no autofocus). */
@@ -461,7 +633,7 @@ public final class LegacyCamera {
                 || state == android.hardware.camera2.CameraMetadata
                         .CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
         synchronized (s) {
-            if (!s.previewing || s.capture != capture) return;
+            if (s.retired || !s.previewing || s.capture != capture) return;
             s.focusLocked = locked;
             if (s.focusPending && locked && s.afTrigger != AF_TRIGGER_CANCEL
                     && s.focusStarted == s.focusRequest) {
@@ -482,13 +654,13 @@ public final class LegacyCamera {
                 : null;
         while (true) {
             synchronized (s) {
-                if (!s.previewing || s.capture != capture) break;
+                if (s.retired || !s.previewing || s.capture != capture) break;
             }
             int hr = capture.read(nv12);
             synchronized (s) {
                 // A blocked read can outlive stop's bounded join and a restart.
                 // Its old capture must not publish into the replacement preview.
-                if (!s.previewing || s.capture != capture) break;
+                if (s.retired || !s.previewing || s.capture != capture) break;
                 if (hr != 0) post(s, MSG_ERROR, 1 /* CAMERA_ERROR_UNKNOWN */, 0, null);
             }
             if (hr != 0) {
@@ -504,7 +676,7 @@ public final class LegacyCamera {
             boolean inFlight;
             long callbackGeneration;
             synchronized (s) {
-                if (!s.previewing || s.capture != capture) break;
+                if (s.retired || !s.previewing || s.capture != capture) break;
                 surface = s.previewSurface;
                 callback = s.callback;
                 manual = s.manualBuffers;
@@ -525,14 +697,14 @@ public final class LegacyCamera {
             }
             synchronized (s) {
                 // Native surface delivery can also outlive the bounded stop join.
-                if (!s.previewing || s.capture != capture) break;
+                if (s.retired || !s.previewing || s.capture != capture) break;
             }
             if (callback && (manual || !inFlight)) {
                 byte[] frame = frame(s, nv12, capture.width, capture.height, w, h, manual,
                         capture, callbackGeneration);
                 if (frame != null) {
                     synchronized (s) {
-                        if (!s.previewing || s.capture != capture) break;
+                        if (s.retired || !s.previewing || s.capture != capture) break;
                         if (!s.callback || s.callbackGeneration != callbackGeneration) continue;
                         // Camera.postEventFromNative only enqueues a Handler message;
                         // keep admission atomic with stop/restart, never conversion.
@@ -551,7 +723,7 @@ public final class LegacyCamera {
         synchronized (s) {
             // Recheck while reserving a buffer, including a restart immediately
             // after the post-delivery check above.
-            if (!s.previewing || s.capture != capture) return null;
+            if (s.retired || !s.previewing || s.capture != capture) return null;
             if (!s.callback || s.callbackGeneration != callbackGeneration) return null;
             format = s.params.get("preview-format");
             buffer = manual ? s.buffers.poll() : null;
@@ -594,41 +766,51 @@ public final class LegacyCamera {
     }
 
     public static void stopPreview(Camera camera) {
-        stop(session(camera));
+        // Disconnecting already stopped the preview; stopping it again does nothing.
+        Session s = opened(camera);
+        if (s != null) stop(s);
     }
 
     private static void stop(Session s) {
+        stop(s, true);
+    }
+
+    private static void stop(Session s, boolean waitForPreview) {
         Thread t;
         WindowsCamera.Capture capture;
         synchronized (s) {
-            if (!s.previewing && s.capture == null) return;
-            s.previewing = false;
-            s.frameInFlight = false;
-            // A stopped preview runs no scan: a pending autoFocus is not answered.
-            s.focusPending = false;
-            s.afTrigger = AF_TRIGGER_IDLE;
+            ++s.previewGeneration;
             t = s.preview;
             capture = s.capture;
-            s.preview = null;
-            s.capture = null;
+            clearPreview(s);
         }
-        // The preview thread ends after the frame it is reading (a closed capture must not
-        // be read from), then the capture closes.
-        if (t != null && t != Thread.currentThread()) {
+        if (capture == null) return;
+        // A blocked read retains its native handle and closes it on exit. Closing
+        // here immediately prevents a new read, including during policy revocation.
+        capture.close();
+        if (waitForPreview && t != null && t != Thread.currentThread()) {
             try {
                 t.join(3000);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
         }
-        if (capture != null) capture.close();
         log("preview stopped");
+    }
+
+    private static void clearPreview(Session s) {
+        s.previewing = false;
+        s.frameInFlight = false;
+        s.focusPending = false;
+        s.afTrigger = AF_TRIGGER_IDLE;
+        s.preview = null;
+        s.capture = null;
     }
 
     // --- pictures -------------------------------------------------------------------------
 
     public static void autoFocus(Camera camera) {
-        Session s = session(camera);
+        Session s = session(camera, "autoFocus failed");
         synchronized (s) {
             // A selected image has nothing to focus: success at once, as for fixed focus.
             if (s.device.autofocus && !s.sourceChoice.image() && CameraAutoFocus.isAutofocusMode(
@@ -642,11 +824,11 @@ public final class LegacyCamera {
             }
         }
         // No autofocus in this mode: success at once, as Android documents for fixed focus.
-        post(s, MSG_FOCUS, 1 /* success */, 0, null);
+        postWhileOpen(s, MSG_FOCUS, 1 /* success */, null);
     }
 
     public static void cancelAutoFocus(Camera camera) {
-        Session s = session(camera);
+        Session s = session(camera, "cancelAutoFocus failed");
         synchronized (s) {
             s.focusPending = false;
             if (s.device.autofocus) s.afTrigger = AF_TRIGGER_CANCEL;
@@ -654,63 +836,132 @@ public final class LegacyCamera {
     }
 
     public static void takePicture(Camera camera, int msgType) {
-        Session s = session(camera);
-        if (!s.previewing) throw new RuntimeException("takePicture failed");
+        Session s = session(camera, "takePicture failed");
         Size picture = size(s, "picture-size");
         int quality = intParam(s, "jpeg-quality", 90);
-        Thread t = new Thread(() -> {
-            // The frame comes from a capture at the picture size; the preview stops, as
-            // a picture ends it on Android.
+        synchronized (s) {
+            if (!s.previewing || s.takingPicture || !beginSource(s)) {
+                throw new RuntimeException("takePicture failed");
+            }
+            s.takingPicture = true;
+            try {
+                Thread t = new Thread(() -> capturePicture(s, picture, quality, msgType),
+                        "legacy-camera-picture");
+                t.setDaemon(true);
+                t.start();
+            } catch (RuntimeException | Error failure) {
+                s.takingPicture = false;
+                finishSource(s);
+                throw failure;
+            }
+        }
+    }
+
+    private static void capturePicture(Session s, Size picture, int quality, int msgType) {
+        try {
             boolean keepFocus;
             synchronized (s) {
                 keepFocus = s.device.autofocus && s.focusLocked;
             }
             stop(s);
-            WindowsCamera.Capture c = open(s, picture);
-            if (c == null) {
-                post(s, MSG_ERROR, 1, 0, null);
-                return;
+            synchronized (s) {
+                if (s.retired) return;
+                s.opening++;
             }
-            // A locked focus stays locked for the picture's capture.
-            if (keepFocus) c.focus(WindowsCamera.Capture.FOCUS_LOCK, null);
-            byte[] nv12 = new byte[c.width * c.height * 3 / 2];
-            int hr;
             try {
-                hr = c.read(nv12);
+            try (WindowsCamera.Capture c = open(s, picture)) {
+                if (c == null) {
+                    postWhileOpen(s, MSG_ERROR, 1, null);
+                    return;
+                }
+                synchronized (s) {
+                    if (s.retired) return;
+                    s.picture = c;
+                }
+                // A locked focus stays locked for the picture's capture.
+                if (keepFocus) c.focus(WindowsCamera.Capture.FOCUS_LOCK, null);
+                byte[] nv12 = new byte[c.width * c.height * 3 / 2];
+                if (c.read(nv12) != 0) {
+                    postWhileOpen(s, MSG_ERROR, 1, null);
+                    return;
+                }
+                if (s.retired) return;
+                if ((msgType & MSG_SHUTTER) != 0) postWhileOpen(s, MSG_SHUTTER, 0, null);
+                if ((msgType & MSG_RAW_IMAGE) != 0) postWhileOpen(s, MSG_RAW_IMAGE, 0, null);
+                if ((msgType & MSG_POSTVIEW_FRAME) != 0) {
+                    postWhileOpen(s, MSG_POSTVIEW_FRAME, 0,
+                            CameraFrames.nv21(nv12, c.width, c.height, c.width, c.height));
+                }
+                if ((msgType & MSG_COMPRESSED_IMAGE) != 0) {
+                    byte[] jpeg = CameraFrames.jpeg(nv12, c.width, c.height, picture.getWidth(),
+                            picture.getHeight(), quality);
+                    postWhileOpen(s, MSG_COMPRESSED_IMAGE, 0, jpeg);
+                }
+            }
             } finally {
-                c.close();
+                // The still's device is closed (try-with-resources) before retire may proceed.
+                synchronized (s) {
+                    s.opening--;
+                    s.notifyAll();
+                }
             }
-            if (hr != 0) {
-                post(s, MSG_ERROR, 1, 0, null);
-                return;
+        } finally {
+            synchronized (s) {
+                s.picture = null;
+                s.takingPicture = false;
+                finishSource(s);
             }
-            if ((msgType & MSG_SHUTTER) != 0) post(s, MSG_SHUTTER, 0, 0, null);
-            if ((msgType & MSG_RAW_IMAGE) != 0) post(s, MSG_RAW_IMAGE, 0, 0, null);
-            if ((msgType & MSG_POSTVIEW_FRAME) != 0) {
-                post(s, MSG_POSTVIEW_FRAME, 0, 0,
-                        CameraFrames.nv21(nv12, c.width, c.height, c.width, c.height));
-            }
-            if ((msgType & MSG_COMPRESSED_IMAGE) != 0) {
-                byte[] jpeg = CameraFrames.jpeg(nv12, c.width, c.height, picture.getWidth(),
-                        picture.getHeight(), quality);
-                log("picture taken: " + picture + ", JPEG " + jpeg.length + " bytes");
-                post(s, MSG_COMPRESSED_IMAGE, 0, 0, jpeg);
-            }
-        }, "legacy-camera-picture");
-        t.setDaemon(true);
-        t.start();
+        }
+    }
+
+    private static void postWhileOpen(Session s, int message, int arg1, Object value) {
+        synchronized (s) {
+            if (!s.retired) post(s, message, arg1, 0, value);
+        }
     }
 
     // --- what a fixed-focus camera without zoom or face detection answers --------------------
 
     public static void startSmoothZoom(Camera camera, int value) {
-        session(camera);
+        opened(camera);
         throw new RuntimeException("start smooth zoom failed");
     }
 
     public static void startFaceDetection(Camera camera, int type) {
-        session(camera);
+        opened(camera);
         throw new RuntimeException("start face detection failed");
+    }
+
+    // Commands Android's JNI sends to the camera service (sendCommand); an open camera has
+    // nothing to do for them, a disconnected one fails them as the service does.
+
+    public static void setDisplayOrientation(Camera camera, int degrees) {
+        session(camera, "set display orientation failed");
+    }
+
+    public static void stopSmoothZoom(Camera camera) {
+        session(camera, "stop smooth zoom failed");
+    }
+
+    public static void stopFaceDetection(Camera camera) {
+        session(camera, "stop face detection failed");
+    }
+
+    public static void enableFocusMoveCallback(Camera camera, int enable) {
+        session(camera, "enable focus move callback failed");
+    }
+
+    public static void setPreviewCallbackSurface(Camera camera, Surface surface) throws java.io.IOException {
+        if (opened(camera) == null) throw new java.io.IOException("setPreviewCallbackTarget failed");
+    }
+
+    /**
+     * Camera._enableShutterSound: true while open (the shutter sound is the app's to play
+     * here); false once disconnected. Android's JNI may also throw for a service error other
+     * than PERMISSION_DENIED; Gesher reports the refusal as false.
+     */
+    public static boolean enableShutterSound(Camera camera, boolean enabled) {
+        return opened(camera) != null;
     }
 
     public static void setAudioRestriction(Camera camera, int mode) {
@@ -727,9 +978,19 @@ public final class LegacyCamera {
         }
     }
 
-    /** Whether {@code camera} is open (the natives' check for the calls that do nothing). */
-    public static void check(Camera camera) {
-        session(camera);
+    /** Camera.lock(): nothing to lock in one process; fails once disconnected, as Android's. */
+    public static void lock(Camera camera) {
+        session(camera, "lock failed");
+    }
+
+    /** Camera.unlock(): fails once disconnected, as Android's. */
+    public static void unlock(Camera camera) {
+        session(camera, "unlock failed");
+    }
+
+    /** Camera.reconnect(): fails with IOException once disconnected, as Android's. */
+    public static void reconnect(Camera camera) throws java.io.IOException {
+        if (opened(camera) == null) throw new java.io.IOException("reconnect failed");
     }
 
 }

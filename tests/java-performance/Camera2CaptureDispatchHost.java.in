@@ -18,9 +18,11 @@ public final class Camera2CaptureDispatchHost {
     private final ArrayDeque<Frame> frames = new ArrayDeque<>();
     private final String mCameraId = "test";
     private final Device mDevice = new Device();
+    private final CameraService mService = new CameraService();
     private final Callbacks mCallbacks = new Callbacks();
     private WindowsCamera.Capture mCapture;
     private Size mCaptureFor;
+    private boolean mDisconnected, mOpening;
     private final CameraImageSource.Choice mSourceChoice = new CameraImageSource.Choice();
 
     private Frame next(CaptureTiming timing) { return frames.poll(); }
@@ -42,6 +44,7 @@ public final class Camera2CaptureDispatchHost {
     private static final int AF_STATE_MASK = 0xff, AF_LENS_MOVING = 0x100;
     private int autoFocusFrame(CameraMetadataNative settings, byte[] nv12) { return 0; }
     private void startAutoFocus(WindowsCamera.Capture capture) {}
+    private void disabled() { throw new AssertionError("The dispatch fixture admits camera access"); }
     private void stopAutoFocus() {}
     private static void event(String value) { if (record) EVENTS.add(value); }
     private static void check(boolean condition, String message) {
@@ -120,16 +123,26 @@ public final class Camera2CaptureDispatchHost {
         static CameraMetadataNative metadata(CameraMetadataNative value) { return value; }
     }
     private static final class RemoteException extends Exception {}
+    private static final class ServiceSpecificException extends RuntimeException {
+        ServiceSpecificException(int code, String message) { super(message); }
+    }
+    private static final class ICameraService { static final int ERROR_DISABLED = 6; }
     private static final class ICameraDeviceCallbacks {
         static final int ERROR_CAMERA_DEVICE = 1, ERROR_CAMERA_BUFFER = 5, ERROR_CAMERA_REQUEST = 3, ERROR_CAMERA_RESULT = 4;
     }
     private static final class SystemClock {
         static long elapsedRealtimeNanos() { return 1234567; }
         static long elapsedRealtime() { return 0; }
+        static long uptimeMillis() { return System.nanoTime() / 1_000_000; }
     }
     private static final class CameraService {
         static final int HAL_BLOB = 33;
-        static void log(String message) {}
+        static String lastLog;
+        static void log(String message) { lastLog = message; }
+        // This fixture measures capture dispatch after successful admission. CameraPermissionContractTest
+        // exercises the actual AppOps service boundary, including denial and capture cleanup.
+        boolean startCapture(String id, Camera2CaptureDispatchHost owner) { return true; }
+        void captureFailedToOpen(String id, Camera2CaptureDispatchHost owner) {}
     }
     private static final class WindowsCamera {
         static final class OpenException extends Exception {}
@@ -292,8 +305,49 @@ public final class Camera2CaptureDispatchHost {
                 "capture uses resolved targets without extra stream map lookups");
     }
 
-    public static void main(String[] args) {
-        behavior(); measurement();
+    private static final boolean OPEN_WAIT = @OPEN_WAIT@;
+
+    /** A disconnect's bounded wait for an open under way on the capture thread. */
+    private static void openWait() throws Exception {
+        if (!OPEN_WAIT) return;
+        Camera2CaptureDispatchHost f = fixture();
+        Thread capture = new Thread(() -> {});
+        f.mOpening = true;
+        CameraService.lastLog = null;
+        long start = System.nanoTime();
+        boolean finished;
+        synchronized (f.mLock) {
+            finished = f.awaitOpenLocked(capture, 200);
+        }
+        long waited = (System.nanoTime() - start) / 1_000_000;
+        check(!finished && waited >= 190 && CameraService.lastLog != null
+                        && CameraService.lastLog.contains("did not finish in 200 ms"),
+                "a hung open ends the wait at its bound and is logged (waited " + waited + " ms)");
+
+        Camera2CaptureDispatchHost g = fixture();
+        g.mOpening = true;
+        CameraService.lastLog = null;
+        Thread opener = new Thread(() -> {
+            try { Thread.sleep(50); } catch (InterruptedException e) { return; }
+            synchronized (g.mLock) { g.mOpening = false; g.mLock.notifyAll(); }
+        });
+        opener.start();
+        synchronized (g.mLock) {
+            finished = g.awaitOpenLocked(capture, 5_000);
+        }
+        opener.join();
+        check(finished && CameraService.lastLog == null, "an open that returns ends the wait without a log");
+
+        Camera2CaptureDispatchHost h = fixture();
+        h.mOpening = true;
+        synchronized (h.mLock) {
+            finished = h.awaitOpenLocked(Thread.currentThread(), 5_000);
+        }
+        check(finished, "the capture thread does not wait for its own open");
+    }
+
+    public static void main(String[] args) throws Exception {
+        behavior(); measurement(); openWait();
         System.out.println("Camera2 capture dispatch checks passed: " + checks);
     }
 }

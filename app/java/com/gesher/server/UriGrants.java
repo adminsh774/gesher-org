@@ -760,6 +760,15 @@ public final class UriGrants {
         if (grant != null) publish(owner, List.of(grant));
     }
 
+    List<Grant> prepareClipboard(int uid, String target, List<Uri> uris) {
+        List<Grant> result = new ArrayList<>();
+        for (Uri uri : uris) {
+            Grant grant = prepare(uid, target, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION, 0, 0);
+            if (grant != null) result.add(grant);
+        }
+        return result;
+    }
+
     List<Grant> prepareIntent(int uid, String target, Intent root) {
         List<Grant> result = new ArrayList<>();
         if (root == null) return result;
@@ -839,6 +848,21 @@ public final class UriGrants {
                     if (owner != null) mOwned.computeIfAbsent(owner, unused -> new HashSet<>()).add(permission);
                 }
             }
+        }
+    }
+
+    /**
+     * Moves a published batch from a staging owner to its final owner (an activity token).
+     * It takes only this table's monitor, so the activity service calls it under its own
+     * (lock order: the activity monitor, then this); publication validated the batch.
+     */
+    synchronized void transferOwner(IBinder from, IBinder to) {
+        if (from == null || to == null || from == to) return;
+        Set<Permission> permissions = mOwned.remove(from);
+        if (permissions == null) return;
+        for (Permission permission : permissions) {
+            permission.modes.transferOwner(from, to);
+            if (permission.modes.ownedBy(to)) mOwned.computeIfAbsent(to, unused -> new HashSet<>()).add(permission);
         }
     }
 

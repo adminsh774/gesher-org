@@ -485,6 +485,7 @@ final class ActiveServices {
         IntentBindRecord b;
         IBinder published = null;
         boolean received;
+        long generation;
         ConnectionRecord connectionRecord;
         synchronized (this) {
             if (!sender.acceptance.getAsBoolean() || target == null
@@ -501,6 +502,7 @@ final class ActiveServices {
             b.connections.add(c);
             mConnections.computeIfAbsent(connection.asBinder(), k -> new ArrayList<>()).add(c);
             received = b.received;
+            generation = r.bindingGeneration;
             if (received) published = b.binder;
             // A new client: the idle reaper must not take this as an unused process.
             if (r.app != null) r.app.markActive(SystemClock.uptimeMillis());
@@ -514,7 +516,7 @@ final class ActiveServices {
             // onBind may have completed with null. That is a published null binding,
             // not a pending bind: every later client must receive onNullBinding too.
             if (received) {
-                connected(connectionRecord, published);
+                deliverPublishedBinding(connectionRecord, published, generation);
                 // The Binder (including a published null) survives ordinary unbinding.
                 // A callback may have unbound again before this point.
                 synchronized (this) { requestBindingLocked(r, b, true); }
@@ -528,21 +530,38 @@ final class ActiveServices {
 
     void publishService(IBinder token, IBinder bindToken, IBinder service) {
         ServiceRecord r;
+        long generation;
         List<ConnectionRecord> clients = new ArrayList<>();
         synchronized (this) {
             r = byToken(token);
             if (r == null || !(bindToken instanceof IntentBindRecord)) return;
             requireServiceOwner(r);
             IntentBindRecord b = (IntentBindRecord) bindToken;
-            if (b.service != r) return;
+            // An onBind result, including null, belongs to this process and
+            // Intent binding until its cache is reset. onRebind has no result.
+            if (b.service != r || b.received) return;
             b.binder = service;
             b.received = true;
-            for (ConnectionRecord c : b.connections) clients.add(c);
+            generation = r.bindingGeneration;
+            clients.addAll(b.connections);
         }
         SystemServer.log("publishService " + r + ": "
                 + (service != null ? service.getClass().getSimpleName() : "null") + " to "
                 + clients.size() + " connection(s)");
-        for (ConnectionRecord client : clients) connected(client, service);
+        for (ConnectionRecord client : clients) deliverPublishedBinding(client, service, generation);
+    }
+
+    private void deliverPublishedBinding(ConnectionRecord connection, IBinder binder, long generation) {
+        IntentBindRecord binding = connection.binding;
+        ServiceRecord service = binding.service;
+        synchronized (this) {
+            // A prior callback can unbind another client or replace the service process.
+            // Revalidate each ordinary publication, including a published null.
+            List<ConnectionRecord> registered = mConnections.get(connection.conn.asBinder());
+            if (service.bindingGeneration != generation || mServices.get(service.name) != service
+                    || registered == null || !registered.contains(connection) || !serviceCurrent(service)) return;
+        }
+        connected(connection, binder);
     }
 
     private void connected(ConnectionRecord connection, IBinder service) {
@@ -615,9 +634,10 @@ final class ActiveServices {
             r = token instanceof ServiceRecord ? (ServiceRecord) token : null;
             if (r != null) requireServiceOwner(r);
             if (r != null && type == 1 && res != Service.START_REDELIVER_INTENT) {
+                // Returning from onStartCommand ends redelivery bookkeeping, but
+                // the service may still be using the start's URIs asynchronously.
+                // The start ID or the service lifetime retires the grant owner.
                 r.deliveredStarts.remove(startId);
-                IBinder owner = r.startGrantOwners.remove(startId);
-                if (owner != null && mAtm.uriGrants() != null) mAtm.uriGrants().revokeByOwner(owner);
             }
             if (r != null && type == 1 && startId == r.lastStartId) {
                 r.startResult = res;

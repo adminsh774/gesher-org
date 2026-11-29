@@ -3,6 +3,7 @@
 
 #include "encoder.h"
 
+#include <bit>
 #include <cstdlib>
 #include <cstring>
 
@@ -25,10 +26,16 @@ bool SoftVideoOnly() {
 const std::vector<EncoderInfo>& AvailableEncoders() {
   static const std::vector<EncoderInfo> encoders = [] {
     std::vector<EncoderInfo> all;
-    if (!SoftVideoOnly() && MfH264EncoderAvailable()) {
-      all.push_back({"video/avc", "mf", true});
+    const int mf_profiles = SoftVideoOnly() ? 0 : MfH264EncoderProfiles();
+    if (mf_profiles != 0) {
+      // Baseline and Constrained Baseline come from the negotiated MFT, or from the built-in
+      // libavc fallback that VideoEncoder::Create uses when the MFT rejects them; nothing
+      // else is advertised.
+      const int baseline_fallback =
+          kSoftAvcEncoder ? kAvcProfileBaseline | kAvcProfileConstrainedBaseline : 0;
+      all.push_back({"video/avc", "mf", true, mf_profiles | baseline_fallback});
     } else if (kSoftAvcEncoder) {
-      all.push_back({"video/avc", "soft", true});
+      all.push_back({"video/avc", "soft", true, kAvcProfileBaseline | kAvcProfileConstrainedBaseline});
     }
     if (MfAacEncoderAvailable()) all.push_back({"audio/mp4a-latm", "mf", false});
     all.push_back({"audio/opus", "soft", false});
@@ -50,15 +57,30 @@ std::unique_ptr<VideoEncoder> VideoEncoder::Create(const std::string& mime, cons
     *error = "unsupported size " + std::to_string(p.width) + "x" + std::to_string(p.height);
     return nullptr;
   }
+  const VideoEncoderParams& params = p;
   for (const EncoderInfo& e : AvailableEncoders()) {
     if (e.mime != mime) continue;
+    if (params.profile != 0 && (!std::has_single_bit(static_cast<unsigned>(params.profile)) ||
+                                (e.avc_profiles & params.profile) == 0)) {
+      *error = "unsupported AVC encoder profile " + std::to_string(p.profile);
+      return nullptr;
+    }
     if (e.backend == "mf") {
       std::string mf_error;
-      auto enc = CreateMfH264Encoder(p, &mf_error);
+      auto enc = CreateMfH264Encoder(params, &mf_error);
       if (enc != nullptr) return enc;
+      if (params.profile != 0 && params.profile != kAvcProfileBaseline
+          && params.profile != kAvcProfileConstrainedBaseline) {
+        // The software fallback cannot produce Main or High.
+        *error = mf_error;
+        return nullptr;
+      }
       MEDIA_LOGW("H.264 encoder: Media Foundation's: %s; libavc's instead", mf_error.c_str());
     }
-    return CreateSoftAvcEncoder(p, error);
+    // libavc's Baseline stream is also Constrained Baseline (see encoder.h).
+    VideoEncoderParams soft = params;
+    if (soft.profile == kAvcProfileConstrainedBaseline) soft.profile = kAvcProfileBaseline;
+    return CreateSoftAvcEncoder(soft, error);
   }
   *error = "no video encoder for " + mime;
   return nullptr;

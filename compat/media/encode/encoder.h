@@ -31,10 +31,22 @@ struct EncodedPacket {
   bool config = false;  // BUFFER_FLAG_CODEC_CONFIG
 };
 
+// MediaCodecInfo.CodecProfileLevel values shared by admission and enumeration.
+inline constexpr int kAvcProfileBaseline = 0x01;
+inline constexpr int kAvcProfileMain = 0x02;
+inline constexpr int kAvcProfileHigh = 0x08;
+// Constrained Baseline: a Baseline stream whose SPS sets constraint_set1_flag. Media
+// Foundation's encoder is configured with eAVEncH264VProfile_ConstrainedBase for it and
+// advertises it only when that type negotiates; libavc's Baseline SPS sets
+// constraint_set0_flag and constraint_set1_flag (ih264e_encode_header.c), so it serves it.
+inline constexpr int kAvcProfileConstrainedBaseline = 0x10000;
+inline constexpr int kAvcLevel41 = 0x1000;
+
 struct EncoderInfo {
   std::string mime;
   std::string backend;  // "mf", "soft"
   bool video = false;
+  int avc_profiles = 0;
 };
 
 // The encoders this machine has, one per MIME type.
@@ -89,7 +101,7 @@ class AudioEncoder {
 };
 
 // Media Foundation (mf_encoder.cc).
-bool MfH264EncoderAvailable();
+int MfH264EncoderProfiles();
 bool MfAacEncoderAvailable();
 std::unique_ptr<VideoEncoder> CreateMfH264Encoder(const VideoEncoderParams& p, std::string* error);
 std::unique_ptr<AudioEncoder> CreateMfAacEncoder(const AudioEncoderParams& p, std::string* error);
