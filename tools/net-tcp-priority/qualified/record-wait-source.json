@@ -1,0 +1,17 @@
+{
+  "baseline": "9277ba9520b656e5cd88699ec0c7668a6685914b",
+  "files": {
+    "compat/bionic/posix_bionic.cc": {
+      "patch": "record-wait-posix-bionic.patch",
+      "patch_sha256": "67def3d5b67d5d7dc9197a690103fef1722f040fb5c00369510c5235b4e51de0",
+      "before_sha256": "9ba77321ff4a4fedd64b9dfc433a5c93349daf6eef90552bda95763b0ef3a531",
+      "after_sha256": "7416d9501a73270a2fa2ecf1478c7dd43c6f2eef1b6b0b9dc8770dc7c90498e1"
+    },
+    "compat/posix/src/system.cc": {
+      "patch": "record-wait-system.patch",
+      "patch_sha256": "00d66b9ddebc23180a4881c1bf3b0811017f257a9f0d9332538cdfc0dad4d8a0",
+      "before_sha256": "1e5d11307de07c4bd12cb796cfc90c2aadac0ad723209d96c66272b885b6aae6",
+      "after_sha256": "cd9715f531cfd6ef2442ce9c39df416fb4077f911dda14eb2392c0327d0130de"
+    }
+  }
+}

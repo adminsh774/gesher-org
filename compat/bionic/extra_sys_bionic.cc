@@ -14,6 +14,8 @@
 #include <gesher/procfs_fd.h>
 #include <gesher/ptrace_state.h>
 #include <gesher/xattr.h>
+#include <gesher/futex_interrupt.h>
+#include <gesher/record_locks.h>
 
 #include <windows.h>
 // bcrypt.h needs windows.h first.
@@ -45,6 +47,22 @@
 extern "C" int gesher_is_socket(int fd);  // gesher-base (socket.cc)
 
 namespace gesher::bionic {
+
+// fcntl F_SETLKW/F_OFD_SETLKW (shim_internal.h): the wait in gesher-base
+// watches this thread's signal-interrupt flag; signals run here, and the
+// call restarts or fails with EINTR as Linux's -ERESTARTSYS does.
+int BlockingRecordLock(int fd, int command, void* lock) {
+  for (;;) {
+    ::gesher_futex_interrupt* cell = AttachSignalInterrupt();
+    const int result = gesher_fcntl_lock_wait(fd, command, lock, cell != nullptr ? &cell->requested : nullptr);
+    const int error = errno;
+    if (cell == nullptr) return errno = error, result;
+    DetachSignalInterrupt();
+    const int ran = DeliverAfterInterrupt();
+    if (result != -1 || error != EINTR) return errno = error, result;
+    if (ran == kHandlersWithoutRestart) return errno = EINTR, -1;
+  }
+}
 
 namespace {
 
@@ -628,8 +646,7 @@ int BIONIC_SYSV Dup3(int oldfd, int newfd, int flags) {
   return dup3(oldfd, newfd, flags);
 }
 int BIONIC_SYSV Flock(int fd, int op) { return flock(fd, op); }
-// lockf shares fcntl's process-owned record locks. The production descriptor
-// path implements nonblocking operations; blocking F_SETLKW is not wired yet.
+// lockf shares fcntl's process-owned record locks; F_LOCK is F_SETLKW's wait.
 int BIONIC_SYSV Lockf(int fd, int cmd, int64_t length) {
   static_assert(sizeof(off_t) == sizeof(length));
   struct flock lock{};
@@ -639,9 +656,9 @@ int BIONIC_SYSV Lockf(int fd, int cmd, int64_t length) {
     case 0:  // F_ULOCK
       lock.l_type = F_UNLCK;
       return fcntl(fd, F_SETLK, &lock);
-    case 1:  // F_LOCK: never report success without acquiring the lock.
-      if (fcntl(fd, F_GETFD, 0) < 0) return -1;
-      return errno = kENOSYS, -1;
+    case 1:  // F_LOCK: waits for the range, as bionic's fcntl(F_SETLKW).
+      lock.l_type = F_WRLCK;
+      return BlockingRecordLock(fd, F_SETLKW, &lock);
     case 2:  // F_TLOCK
       lock.l_type = F_WRLCK;
       return fcntl(fd, F_SETLK, &lock);

@@ -12,6 +12,11 @@
 #include <unistd.h>
 
 namespace gesher::bionic {
+// The Linux kernel's own blocking lock is this envelope's F_SETLKW backend
+// (production: extra_sys_bionic.cc over gesher-base's waiter registry).
+int BlockingRecordLock(int fd, int command, void* lock) {
+  return fcntl(fd, command, static_cast<struct flock*>(lock));
+}
 namespace {
 @SYSTEM_IMPLEMENTATION@
 }

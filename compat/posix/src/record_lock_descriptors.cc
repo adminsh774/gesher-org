@@ -2,7 +2,9 @@
 #include "record_lock_duplicate.h"
 #include "internal.h"
 #include <bcrypt.h>
+#include <sddl.h>
 #include <cstdlib>
+#include <cwchar>
 #include <new>
 // The fork set (gesher/fork.h); absent where a host test compiles this file alone.
 #if __has_include(<gesher/fork.h>)
@@ -332,7 +334,207 @@ int ClosingDescriptor::Finish(bool closed_or_replaced) {
   return error;
 }
 
+namespace {
+// The waiter's event name: record_lock_wait.cc's, so that every registry
+// commit (NotifyRecordWaiters) and every waiter's pruning treat it alike.
+void WaitEventName(const WaitingRequest& request, wchar_t (&name)[128]) {
+  std::swprintf(name, 128, L"Global\\Gesher.RecordWait.v1.%016llx.%016llx",
+    static_cast<unsigned long long>(request.token_low), static_cast<unsigned long long>(request.token_high));
+}
+bool SameWait(const WaitingRequest& a, const WaitingRequest& b) {
+  return a.token_low == b.token_low && a.token_high == b.token_high;
+}
+// Index of this waiter in the queue, or wait_count when absent.
+size_t FindWait(const RegistryState& state, const WaitingRequest& request) {
+  for (size_t i = 0; i < state.wait_count; ++i) if (SameWait(state.waits[i], request)) return i;
+  return state.wait_count;
+}
+bool RemoveWait(RegistryState* state, const WaitingRequest& request) {
+  size_t kept = 0;
+  for (size_t i = 0; i < state->wait_count; ++i)
+    if (!SameWait(state->waits[i], request)) state->waits[kept++] = state->waits[i];
+  const bool removed = kept != state->wait_count;
+  state->wait_count = static_cast<uint32_t>(kept);
+  return removed;
+}
+// Arrival order: an earlier waiter whose request conflicts with this one and
+// that no held lock blocks now takes the range first. Waiters still blocked
+// by a held lock do not hold back requests that do not conflict with it.
+bool EarlierWaiterFirst(const RegistryState& state, const Record& requested, size_t before) {
+  for (size_t i = 0; i < before && i < state.wait_count; ++i) {
+    const Record& earlier = state.waits[i].requested;
+    if (earlier.owner == requested.owner || earlier.kind == Kind::kUnlock) continue;
+    if (Conflicts(earlier, requested) && !FindConflict(state.locks, earlier)) return true;
+  }
+  return false;
+}
+// Would this process-owned request wait on a chain of process owners that is
+// itself waiting on the requester? As Linux's posix_locks_deadlock: classic
+// locks only, a bounded walk of the wait-for graph.
+bool Deadlock(const RegistryState& state, const Record& requested) {
+  std::array<Owner, 64> pending{};
+  size_t count = 0, visited = 0;
+  auto push = [&](const Owner& owner) {
+    for (size_t i = 0; i < count; ++i) if (pending[i] == owner) return;
+    if (count < pending.size()) pending[count++] = owner;
+  };
+  for (const Record& held : state.locks)
+    if (held.owner.kind == Ownership::kProcess && Conflicts(held, requested)) push(held.owner);
+  while (visited < count) {
+    const Owner blocker = pending[visited++];
+    for (size_t w = 0; w < state.wait_count; ++w) {
+      const Record& waiting = state.waits[w].requested;
+      if (!(waiting.owner == blocker)) continue;
+      for (const Record& held : state.locks) {
+        if (held.owner.kind != Ownership::kProcess || !Conflicts(held, waiting)) continue;
+        if (held.owner == requested.owner) return true;
+        push(held.owner);
+      }
+    }
+  }
+  return false;
+}
+struct WaitEvent {
+  HANDLE value = nullptr;
+  ~WaitEvent() { if (value) CloseHandle(value); }
+};
+}  // namespace
+
+int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile long* interrupt) {
+  if (command != 7 && command != 38) return errno = EINVAL, -1;
+  const int nonblocking = command == 7 ? 6 : 37;  // F_SETLK / F_OFD_SETLK
+  const int saved_errno = errno;
+  // One snapshot of the caller's request for the whole wait, as Linux copies
+  // struct flock once.
+  LinuxFlock snapshot{};
+  SIZE_T copied = 0;
+  if (!user_flock || !ReadProcessMemory(GetCurrentProcess(), user_flock, &snapshot, sizeof(snapshot), &copied) ||
+      copied != sizeof(snapshot)) return errno = EFAULT, -1;
+  // An unlock never waits.
+  if (snapshot.type == 2) return DescriptorFcntl(descriptor, nonblocking, &snapshot);
+
+  PreparedOperation prepared{};
+  {
+    DescriptorGuard guard;
+    HANDLE file = gesher::HandleFromFd(descriptor);
+    if (file == INVALID_HANDLE_VALUE) return errno = EBADF, -1;
+    // SEEK_CUR and SEEK_END are resolved once, when the call starts.
+    int error = PrepareOperation(file, nonblocking, &snapshot, &prepared);
+    if (error) return errno = error, -1;
+  }
+  WaitingRequest request{};
+  int error = CurrentThreadIdentity(&request.thread);
+  if (!error && !BCRYPT_SUCCESS(BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&request.token_low),
+                                              2 * sizeof(uint64_t), BCRYPT_USE_SYSTEM_PREFERRED_RNG))) error = EIO;
+  if (!error && !(request.token_low || request.token_high)) error = EIO;
+  if (error) return errno = error, -1;
+  PSECURITY_DESCRIPTOR security = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)", SDDL_REVISION_1, &security, nullptr)) {
+    return errno = WinError(), -1;
+  }
+  SECURITY_ATTRIBUTES attributes{sizeof(attributes), security, FALSE};
+  wchar_t name[128];
+  WaitEventName(request, name);
+  WaitEvent event;
+  event.value = CreateEventW(&attributes, TRUE, FALSE, name);
+  const DWORD create_error = GetLastError();
+  LocalFree(security);
+  if (!event.value) return errno = gesher::ErrnoFromWin32(create_error), -1;
+  if (create_error == ERROR_ALREADY_EXISTS) return errno = EEXIST, -1;
+
+  bool registered = false, done = false;
+  for (;;) {
+    if (interrupt && InterlockedExchange(interrupt, 0) != 0) { error = EINTR; break; }
+    {
+      DescriptorGuard guard;
+      error = DrainPrivateReservations();
+      HANDLE file = error ? INVALID_HANDLE_VALUE : gesher::HandleFromFd(descriptor);
+      if (!error && file == INVALID_HANDLE_VALUE) error = EBADF;
+      File current{};
+      // The descriptor was closed and reused for another file while waiting.
+      if (!error && (FileIdentity(file, &current) || !(current == prepared.file))) error = EBADF;
+      if (!error) error = Initialize();
+      if (!error) error = CloseCommitted();
+      RegistryState* state = nullptr;
+      if (!error) error = local->registry.Begin(&state);
+      if (error) break;
+      Pruned pruned{};
+      PruneDeadOwners(state, &pruned);
+      bool changed = pruned.references || pruned.process_locks || pruned.description_locks || pruned.waits;
+      changed |= Collect(state, prepared.file);
+      Owner owner{Ownership::kProcess, local->process.pid, local->process.created};
+      Anchor* allocated = nullptr;
+      if (prepared.ofd) error = Description(state, file, prepared.file, true, &owner, &allocated);
+      if (!error) {
+        request.requested = {prepared.file, owner, prepared.range, static_cast<Kind>(prepared.input.type),
+                             prepared.ofd ? -1 : static_cast<int32_t>(owner.low)};
+        size_t position = FindWait(*state, request);
+        if (registered && position == state->wait_count) {
+          // Pruned as unknown or lost: queue again at the end.
+          if (state->wait_count == kWaitCapacity) error = ENOLCK;
+          else { state->waits[state->wait_count++] = request; changed = true; }
+          position = state->wait_count - 1;
+        }
+        if (!error) {
+          const bool blocked = FindConflict(state->locks, request.requested) != nullptr ||
+                               EarlierWaiterFirst(*state, request.requested, position);
+          if (!blocked) {
+            bool mutated = false;
+            error = ApplyOperation(state, owner, prepared, &mutated);
+            changed |= mutated;
+            if (!error) { done = true; changed |= RemoveWait(state, request); }
+          } else if (!prepared.ofd && Deadlock(*state, request.requested)) {
+            error = EDEADLK;
+            changed |= RemoveWait(state, request);
+          } else if (!registered) {
+            if (state->wait_count == kWaitCapacity) error = ENOLCK;
+            else { state->waits[state->wait_count++] = request; registered = changed = true; }
+          }
+        }
+      }
+      if (error) changed |= RemoveWait(state, request);
+      int commit = 0;
+      if (changed || allocated) commit = local->registry.Commit();
+      if (commit) {
+        CancelPending();
+        if (!error) error = commit;
+        done = false;
+        if (allocated) { allocated->close_after_commit = true; ClosePrivate(allocated); }
+      } else {
+        // The lock is published; a failed private-anchor close is reported.
+        int cleanup = CloseCommitted();
+        if (cleanup && done) error = cleanup;
+      }
+      // Reset under the registry mutex: no later commit's signal is lost
+      // between this reset and the wait below.
+      if (!error && !done) ResetEvent(event.value);
+      local->registry.Unlock();
+      if (error || done) { if (error) registered = false; break; }
+    }
+    // A short slice while a signal can interrupt the wait; liveness rechecks
+    // (an owner that exited without unlocking) at least every 100 ms.
+    WaitForSingleObject(event.value, interrupt ? 10 : 100);
+  }
+  if (registered && !done) {
+    // Leave the queue (EINTR, or an error after publication).
+    DescriptorGuard guard;
+    RegistryState* state = nullptr;
+    if (local && !local->registry.Begin(&state)) {
+      if (RemoveWait(state, request)) local->registry.Commit();
+      local->registry.Unlock();
+    }
+  }
+  if (error) return errno = error, -1;
+  errno = saved_errno;
+  return 0;
+}
+
 }  // namespace gesher::record_locks
+
+extern "C" int gesher_fcntl_lock_wait(int fd, int command, void* lock, volatile long* interrupt) {
+  return gesher::record_locks::DescriptorFcntlWait(fd, command, lock, interrupt);
+}
 
 #ifdef GESHER_FORK_LOCK
 // fork (gesher/fork.h): every descriptor operation's guard.

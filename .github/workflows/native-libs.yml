@@ -115,6 +115,8 @@ jobs:
           "$cc29" -shared -fPIC -O2 -fno-stack-protector -Wall -Wextra -Werror -Wl,-soname,libunix_credentials_test.so -o dist-native/unix_credentials_test.so tests/native/unix_credentials_test.c
           # SCM_RIGHTS through binderd's descriptor broker (ADR 0088 phase 2).
           "$cc29" -shared -fPIC -O2 -fno-stack-protector -Wall -Wextra -Werror -Wl,-soname,libunix_rights_test.so -o dist-native/unix_rights_test.so tests/native/unix_rights_test.c
+          # Blocking record locks (N36); the Linux reference runs the same contract.
+          "$cc29" -shared -fPIC -O2 -fno-stack-protector -Wall -Wextra -Werror -Wl,-soname,librecord_lock_wait_test.so -o dist-native/record_lock_wait_test.so tests/native/record_lock_wait_test.c
           # AHardwareBuffer, the EGL native buffer/fence extensions and
           # ASurfaceControl (ADR 0089), for tests/native/surface_control_host_test.cc.
           # r27c's surface_control.h declares ASurfaceTransaction_setGeometry's and

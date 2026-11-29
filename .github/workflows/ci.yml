@@ -604,6 +604,7 @@ jobs:
           python3 tools/test_bionic_signal_masks.py --sanitize
           python3 tools/test_socket_control_contract.py --sanitize
           python3 tools/test_socket_timeout_contracts.py --sanitize --linux-reference
+          python3 tools/test_record_lock_wait_reference.py --sanitize
           python3 tools/test_bionic_directory_contracts.py --sanitize
           python3 tools/test_search_delete_contracts.py --sanitize --negative-controls
           python3 tools/test_search_delete_report.py

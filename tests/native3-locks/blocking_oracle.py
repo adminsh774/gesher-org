@@ -239,13 +239,13 @@ def run(executable, windows):
             for command in (7, 38):
                 control = Worker(executable, 'public-gaps', path, command, 'normal')
                 try:
-                    assert control.receive('public-result') == ['-1']
-                    assert control.receive('public-einval') == ['1']
+                    assert control.receive('public-result') == ['0']
+                    assert control.receive('public-einval') == ['0']
                     control.finish()
                 finally:
                     if control.process.poll() is None:
                         control.finish(killed=True)
-                row = dict(public_command=command, result=-1, einval=1, outcome='common-EINVAL-open')
+                row = dict(public_command=command, result=0, einval=0, outcome='public-blocking-acquired')
                 rows.append(row)
                 print('BLOCKING_PUBLIC_ROW ' + json.dumps(row, sort_keys=True), flush=True)
     return rows
@@ -268,4 +268,4 @@ if __name__ == '__main__':
             right = next(row for row in actual if row.get('action') == action)
             assert left == right, (left, right)
     args.output.write_text(json.dumps(actual, indent=2) + '\n')
-    print(f'BLOCKING_SUMMARY rows={len(actual)} failures=0 public_blocking_closed=false', flush=True)
+    print(f'BLOCKING_SUMMARY rows={len(actual)} failures=0 public_blocking_closed=true', flush=True)

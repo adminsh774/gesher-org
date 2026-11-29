@@ -107,12 +107,14 @@ static void test_lockf_contracts(void) {
       check("shared OFD witness unlock succeeds", lockf_witness_set(witness, F_UNLCK, 30, 8) == 0);
     }
 
-    check("lockf seeks before unsupported blocking operation", lseek(fd, 40, SEEK_SET) == 40);
-    errno = 0;
-    check("lockf F_LOCK truthfully reports absent blocking support",
-          operation(fd, F_LOCK, 8) == -1 && errno == ENOSYS);
-    check("unsupported blocking lock publishes no ownership",
-          lockf_witness_query(witness, 40, 8, &observed) == 0 && observed.l_type == F_UNLCK);
+    check("lockf seeks before a blocking acquisition", lseek(fd, 40, SEEK_SET) == 40);
+    check("lockf F_LOCK acquires a free range", operation(fd, F_LOCK, 8) == 0);
+    check("lockf F_LOCK publishes the process lock",
+          lockf_witness_query(witness, 40, 8, &observed) == 0 && observed.l_type == F_WRLCK &&
+              observed.l_start == 40 && observed.l_len == 8 && observed.l_pid == getpid());
+    check("lockf releases the F_LOCK range",
+          lseek(fd, 40, SEEK_SET) == 40 && operation(fd, F_ULOCK, 8) == 0 &&
+              lockf_witness_query(witness, 40, 8, &observed) == 0 && observed.l_type == F_UNLCK);
 
     const off_t large_offset = (off_t)UINT64_C(8589934592);
     check("lockf64 retains offsets above 32 bits and zero-to-EOF length",
@@ -131,7 +133,7 @@ static void test_lockf_contracts(void) {
     errno = 0;
     check("lockf rejects an invalid operation", operation(fd, 99, 1) == -1 && errno == EINVAL);
     errno = 0;
-    check("lockf validates descriptor even for unsupported blocking mode",
+    check("lockf validates descriptor for the blocking mode",
           operation(-1, F_LOCK, 1) == -1 && errno == EBADF);
     errno = 0;
     check("lockf rejects an invalid descriptor", operation(-1, F_TLOCK, 1) == -1 && errno == EBADF);

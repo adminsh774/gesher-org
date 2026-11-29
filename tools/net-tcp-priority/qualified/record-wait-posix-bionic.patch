@@ -1,0 +1,9 @@
+diff --git a/compat/bionic/posix_bionic.cc b/compat/bionic/posix_bionic.cc
+index 550eb5826..9396ff7ef 100644
+--- a/compat/bionic/posix_bionic.cc
++++ b/compat/bionic/posix_bionic.cc
+@@ -667,2 +667,2 @@ int BIONIC_SYSV Fcntl(int fd, int cmd, uint64_t arg) {
+-    case 7: case 38:  // Mandatory waiter/targeted-signal integration remains unfinished.
+-      return errno = ENOSYS, -1;
++    case 7: case 38:  // F_SETLKW / F_OFD_SETLKW: wait, interruptible by signals.
++      return BlockingRecordLock(fd, cmd, reinterpret_cast<void*>(static_cast<uintptr_t>(arg)));

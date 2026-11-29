@@ -219,6 +219,10 @@ void DeliverPendingSignals();
 void DetachSignalInterrupt();
 constexpr int kNoHandler = 0, kHandlersRestart = 1, kHandlersWithoutRestart = 2;
 int DeliverAfterInterrupt();
+// fcntl F_SETLKW/F_OFD_SETLKW (extra_sys_bionic.cc, roadmap N36): waits for
+// the lock; a signal directed at the thread runs its handler and the wait
+// restarts if every handler that ran has SA_RESTART, else fails with EINTR.
+int BlockingRecordLock(int fd, int command, void* lock);
 bool InterruptibleAddressWait(volatile void* address, const void* compare, size_t size,
                               unsigned long ms);
 

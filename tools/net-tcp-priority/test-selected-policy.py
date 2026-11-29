@@ -725,6 +725,36 @@ PIPE_POLL_ERROR_REPLACEMENTS = (
 NETLINK_PATCH='tools/net-tcp-priority/qualified/netlink-source.patch'
 NETLINK_RECEIPT='tools/net-tcp-priority/qualified/netlink-source.json'
 NETLINK_RECEIPT_SHA256='585c1908cd44fb873cf65f24f70c8b78f68ae15e170aae3134e7e4ae5b152ed1'
+# Blocking record locks (roadmap N36) route F_SETLKW/F_OFD_SETLKW in system.cc's
+# fcntl and the bionic fcntl adapter. Each file's exact delta is reversed when,
+# and only when, the file is byte-identical to its qualified endpoint; any other
+# bytes reach the earlier transitions unchanged and fail there. Source identity
+# only: tests/native/record_lock_wait_test.c runs the behaviour.
+RECORD_WAIT_RECEIPT='tools/net-tcp-priority/qualified/record-wait-source.json'
+RECORD_WAIT_RECEIPT_SHA256='92b2cb4f198af96fcd1c4a3a79f811a0e977e2c133047a3fe87295072d01327a'
+
+def preceding_record_wait_source(path,current):
+ raw=(ROOT/RECORD_WAIT_RECEIPT).read_bytes()
+ assert hashlib.sha256(raw).hexdigest()==RECORD_WAIT_RECEIPT_SHA256,RECORD_WAIT_RECEIPT
+ receipt=json.loads(raw)
+ assert sorted(receipt)==['baseline','files'] and sorted(receipt['files'])==['compat/bionic/posix_bionic.cc','compat/posix/src/system.cc'],RECORD_WAIT_RECEIPT
+ entry=receipt.get('files',{}).get(path)
+ if entry is None or hashlib.sha256(current).hexdigest()!=entry['after_sha256']:return current
+ patch=(ROOT/'tools/net-tcp-priority/qualified'/entry['patch']).read_bytes()
+ assert hashlib.sha256(patch).hexdigest()==entry['patch_sha256'],entry['patch']
+ assert [line.decode().split(' b/',1)[1] for line in patch.splitlines() if line.startswith(b'diff --git ')]==[path],entry['patch']
+ with tempfile.TemporaryDirectory(prefix='gesher-record-wait-qualification-') as temporary:
+  work=Path(temporary)
+  (work/path).parent.mkdir(parents=True,exist_ok=True)
+  (work/path).write_bytes(current)
+  subprocess.run(['git','apply','--reverse','--unidiff-zero','--check','-'],input=patch,cwd=work,check=True,capture_output=True)
+  subprocess.run(['git','apply','--reverse','--unidiff-zero','-'],input=patch,cwd=work,check=True,capture_output=True)
+  before=(work/path).read_bytes()
+  assert hashlib.sha256(before).hexdigest()==entry['before_sha256'],path
+  assert before==subprocess.check_output(['git','-C',str(ROOT),'show',receipt['baseline']+':'+path]),path
+  subprocess.run(['git','apply','--unidiff-zero','-'],input=patch,cwd=work,check=True,capture_output=True)
+  assert (work/path).read_bytes()==current,path
+ return before
 
 def preceding_netlink_sources():
  raw=(ROOT/NETLINK_RECEIPT).read_bytes()
@@ -735,7 +765,7 @@ def preceding_netlink_sources():
  paths=sorted(receipt['after_sha256'])
  assert paths==sorted(receipt['before_sha256'])
  assert [line.decode().split(' b/',1)[1] for line in patch.splitlines() if line.startswith(b'diff --git ')]==paths
- current={path:(ROOT/path).read_bytes() for path in paths}
+ current={path:preceding_record_wait_source(path,(ROOT/path).read_bytes()) for path in paths}
  with tempfile.TemporaryDirectory(prefix='gesher-netlink-qualification-') as temporary:
   work=Path(temporary)
   for path,source in current.items():
@@ -845,6 +875,7 @@ SCANDIR_BASE = '5894cea6c2bc35d1ae316f8bb401181689a85424'
 SCANDIR_SOURCE = 'compat/bionic/posix_bionic.cc'
 SCANDIR_TRANSITION_SHA256 = '30447f7968242481142d2b4ac7cabff7231560210c1be8a5fd67393cef1b8758'
 def preceding_scandir_source(current):
+ current=preceding_record_wait_source(SCANDIR_SOURCE,current)
  folder=ROOT/'tools/net-tcp-priority/qualified'
  raw=(folder/'scandir-source.json').read_bytes()
  assert hashlib.sha256(raw).hexdigest()==SCANDIR_TRANSITION_SHA256,'scandir source transition changed'

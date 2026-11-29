@@ -664,8 +664,8 @@ int BIONIC_SYSV Fcntl(int fd, int cmd, uint64_t arg) {
     case 6:   // F_SETLK
     case 37:  // F_OFD_SETLK
       return fcntl(fd, cmd, reinterpret_cast<struct flock*>(static_cast<uintptr_t>(arg)));
-    case 7: case 38:  // Mandatory waiter/targeted-signal integration remains unfinished.
-      return errno = ENOSYS, -1;
+    case 7: case 38:  // F_SETLKW / F_OFD_SETLKW: wait, interruptible by signals.
+      return BlockingRecordLock(fd, cmd, reinterpret_cast<void*>(static_cast<uintptr_t>(arg)));
     default:
       return fcntl(fd, cmd, static_cast<int>(arg));
   }

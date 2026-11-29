@@ -167,6 +167,39 @@ Check 'native libs: SCM_RIGHTS through the descriptor broker from a .so' {
 } @('a read of the ten bytes gets no descriptor', 'the moved end reads the byte before it without a descriptor',
     'unix_rights: all passed', 'unix_rights: all passed (without a broker)', 'elf_load_test all passed')
 
+# Blocking record locks (N36, tests/native/record_lock_wait_contract.inc, which
+# the Linux reference also runs): F_SETLKW/F_OFD_SETLKW wake on unlock, close
+# and owner exit, keep OFD locks across dup, serve waiters in arrival order,
+# fail with EINTR for a signal without SA_RESTART; then two loader processes
+# for a process lock released by its holder's exit, and an EDEADLK cycle.
+Check 'native libs: blocking record locks (F_SETLKW, F_OFD_SETLKW) from a .so, in and across processes' {
+  & "$Dir/elf_load_test.exe" (NoDrive "$Dir/record_lock_wait_test.so")
+  foreach ($pair in @(@('holder', 'waiter'), @('cycle-a', 'cycle-b'))) {
+    # A directory beside the loader's working directory: both loaders and the
+    # guest code name it by the same relative path (as the other .so fixtures do).
+    $shared = 'recordwait-' + [guid]::NewGuid().ToString('N')
+    New-Item -ItemType Directory -Path $shared | Out-Null
+    try {
+      $jobs = foreach ($role in $pair) {
+        $env:GESHER_LOCK_ROLE = $role
+        $env:GESHER_LOCK_DIR = $shared
+        $log = Join-Path $shared "$role.log"
+        Start-Process -FilePath "$Dir/elf_load_test.exe" -ArgumentList (NoDrive "$Dir/record_lock_wait_test.so") `
+          -WorkingDirectory (Get-Location).Path -RedirectStandardOutput $log -PassThru -NoNewWindow
+      }
+      Remove-Item Env:GESHER_LOCK_ROLE, Env:GESHER_LOCK_DIR -ErrorAction SilentlyContinue
+      foreach ($job in $jobs) {
+        if (-not $job.WaitForExit(60000)) { Stop-Process -Id $job.Id -Force -ErrorAction SilentlyContinue }
+      }
+      foreach ($role in $pair) { Get-Content (Join-Path $shared "$role.log") -Raw }
+    } finally {
+      Remove-Item Env:GESHER_LOCK_ROLE, Env:GESHER_LOCK_DIR -ErrorAction SilentlyContinue
+      Remove-Item -Recurse -Force $shared -ErrorAction SilentlyContinue
+    }
+  }
+} @('record_lock_wait: all passed', 'record_lock_wait: role holder passed', 'record_lock_wait: role waiter passed',
+    'record_lock_wait: role cycle-a passed', 'record_lock_wait: role cycle-b passed')
+
 # What getenv returned and what environ pointed at keep their bytes after the
 # variable is putenv()ed, setenv()ed or unsetenv()ed again, as bionic's
 # (mozglue's own getenv reads environ, and it caches one).

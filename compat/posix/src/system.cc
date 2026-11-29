@@ -423,6 +423,15 @@ int fcntl(int fd, int cmd, ...) {
     va_end(pointers);
     return gesher::record_locks::DescriptorFcntl(fd, cmd, argument);
   }
+  // Blocking record locks (N36). Signals cannot interrupt this entry; the
+  // bionic shim's fcntl passes its thread's interrupt flag (EINTR).
+  if (cmd == F_SETLKW || cmd == F_OFD_SETLKW) {
+    va_list pointers;
+    va_start(pointers, cmd);
+    struct flock* argument = va_arg(pointers, struct flock*);
+    va_end(pointers);
+    return gesher::record_locks::DescriptorFcntlWait(fd, cmd, argument, nullptr);
+  }
   int arg = 0;
   // Getter commands have no third argument; other supported commands take an int.
   if (cmd == F_SETFD || cmd == F_SETFL || cmd == F_DUPFD ||

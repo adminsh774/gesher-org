@@ -20,6 +20,19 @@ class DescriptorGuard {
 // user-input snapshot. Does not implement F_SETLKW or install any C symbols.
 int DescriptorFcntl(int descriptor, int command, void* user_flock);
 
+// F_SETLKW (7) and F_OFD_SETLKW (38), roadmap N36: the same operation as
+// F_SETLK/F_OFD_SETLK, waiting while another owner holds a conflicting lock.
+// A waiter is published in the registry (RegistryState::waits) with a named
+// event every commit signals, so an unlock, close or owner exit in any process
+// wakes it; dead owners are pruned at least every 100 ms. Waiters are served
+// in arrival order: a request does not take a range an earlier waiter could
+// take now. A process-owned request that would close a cycle of process
+// owners waiting on each other fails with EDEADLK (Linux checks classic locks
+// only). `interrupt`, when not null, is the caller's signal-interrupt flag
+// (futex_interrupt.h's `requested`): once set it is consumed and the call
+// fails with EINTR, publishing no lock. POSIX result/errno.
+int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile long* interrupt);
+
 // Hold across the ACTUAL CRT close/reopen/dup2 replacement, not merely an
 // attempted close. Finish inspects the captured FILE_OBJECT versus the fd's
 // actual post-operation object even if the CRT returned an error.

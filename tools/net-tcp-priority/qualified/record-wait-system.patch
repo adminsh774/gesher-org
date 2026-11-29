@@ -1,0 +1,14 @@
+diff --git a/compat/posix/src/system.cc b/compat/posix/src/system.cc
+index 98cee968a..647dd17f7 100644
+--- a/compat/posix/src/system.cc
++++ b/compat/posix/src/system.cc
+@@ -425,0 +426,9 @@ int fcntl(int fd, int cmd, ...) {
++  // Blocking record locks (N36). Signals cannot interrupt this entry; the
++  // bionic shim's fcntl passes its thread's interrupt flag (EINTR).
++  if (cmd == F_SETLKW || cmd == F_OFD_SETLKW) {
++    va_list pointers;
++    va_start(pointers, cmd);
++    struct flock* argument = va_arg(pointers, struct flock*);
++    va_end(pointers);
++    return gesher::record_locks::DescriptorFcntlWait(fd, cmd, argument, nullptr);
++  }
