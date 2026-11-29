@@ -179,7 +179,9 @@ returns these definitions. IFUNC resolvers get bionic's arm64 arguments.
   calls and System V does not.
 - Not done: guest code that generates code at run time (a guest JIT: its
   pages are not registered guest code); guest signal handlers see the host's
-  `ucontext`; `HWCAP_ATOMICS` code (LSE) is not translated by this dynarmic.
+  `ucontext`; `HWCAP_ATOMICS` code (LSE) is not translated by this dynarmic
+  (the translator emulates each LSE instruction in `InterpreterFallback`
+  instead, one at a time, without offering `HWCAP_ATOMICS`; docs/arm64.md).
 - Berberis remains the better long-term native bridge if its arm64 guest is
   completed upstream; the `gesher_arm64_init` interface would let it replace
   dynarmic behind the same DLL.

@@ -14,7 +14,9 @@ namespace gesher_arm64 {
 // The guest's AT_HWCAP: HWCAP_FP | ASIMD | AES | PMULL | SHA1 | SHA2 | CRC32,
 // what dynarmic's A64 frontend implements, and HWCAP_CPUID: the translator
 // emulates EL0 reads of the ID registers as Linux does (translator.cc). Not
-// HWCAP_ATOMICS (LSE is not implemented).
+// HWCAP_ATOMICS: dynarmic does not translate LSE; the translator emulates
+// each LSE instruction a guest runs anyway, one at a time (translator.cc),
+// so code that checks keeps the translated LL/SC paths.
 constexpr uint64_t kGuestHwcap = 0x8FB;
 
 // The host table the loader gave gesher_arm64_init.
@@ -124,6 +126,7 @@ void GESHER_SYSV ForkChild();
 // Linux signal numbers, for the crash report.
 constexpr int kSigIll = 4;
 constexpr int kSigTrap = 5;
+constexpr int kSigBus = 7;
 constexpr int kSigSegv = 11;
 constexpr int kSigSys = 31;
 
