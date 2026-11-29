@@ -323,7 +323,27 @@ public final class CameraAdmissionHost {
         clean();
     }
 
+    private static void updateSharedSurfacesOfDifferentSizes() throws Exception {
+        CameraDeviceUser camera = camera(new Target(), false);
+        Surface first = new Surface(16, 16);
+        Surface larger = new Surface(32, 24);
+        int stream = camera.createStream(new OutputConfiguration(first, larger));
+        try {
+            // A shared non-BLOB output keeps its configured size and format; removing
+            // its first surface leaves a differently sized one, which is allowed.
+            camera.updateOutputConfiguration(stream, new OutputConfiguration(larger));
+            camera.updateOutputConfiguration(stream, new OutputConfiguration(larger, first));
+            camera.updateOutputConfiguration(stream, new OutputConfiguration(first));
+            check(camera.submitRequest(indexedRequest(stream, 0), false).getLastFrameNumber() == 0,
+                    "a shared output updated to differently sized surfaces still admits requests");
+        } finally {
+            camera.disconnect();
+        }
+        clean();
+    }
+
     public static void main(String[] args)throws Exception{
+        updateSharedSurfacesOfDifferentSizes();
         retainPendingSurfaces();
         validateSurfaceIndices();
         flushDuringImageDelivery();

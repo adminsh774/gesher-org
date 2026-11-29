@@ -627,6 +627,8 @@ void Release(Buffer* b) {
 }
 
 const AHardwareBuffer_Desc& Desc(const Buffer* b) { return b->desc; }
+uint64_t BufferId(const Buffer* b) { return b->id; }
+size_t AllocationSize(const Buffer* b) { return BufferBytes(b->desc, b->format); }
 
 EGLImageKHR AcquireAppImage(Buffer* b, EGLDisplay display, EGLint* egl_error) {
   if (!b->format->gpu || (b->desc.usage & kGpuUsage) == 0) {
@@ -1120,6 +1122,15 @@ void Register() {
 [[maybe_unused]] const bool g_registered = (Register(), true);
 
 }  // namespace
+
+bool IsBufferSupported(const AHardwareBuffer_Desc& desc) {
+  return IsSupported(&desc) != 0;
+}
+
+Buffer* AllocateBuffer(const AHardwareBuffer_Desc& desc) {
+  AHardwareBuffer* app = nullptr;
+  return Allocate(&desc, &app) == 0 ? reinterpret_cast<Buffer*>(app) : nullptr;
+}
 
 constexpr uint64_t kReleaseFenceTimeoutNs = 2000ull * 1000 * 1000;
 
