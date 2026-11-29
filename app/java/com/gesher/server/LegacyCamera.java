@@ -405,7 +405,12 @@ public final class LegacyCamera {
         // The camera-or-image question (asked once) waits for the user: not under the
         // session's lock, which preview frames and the app's other calls take. A cancel
         // fails this start, as an unavailable camera does, and the app's next start asks again.
-        if (CameraImageSource.decide(s.device.id, s.sourceChoice).kind
+        Size previewSize;
+        synchronized (s) {
+            previewSize = size(s, "preview-size");
+        }
+        if (CameraImageSource.decide(s.device.id, s.sourceChoice,
+                previewSize.getWidth(), previewSize.getHeight()).kind
                 == CameraImageSource.Selection.CANCELLED) {
             s.sourceChoice.resetCancelled();
             throw new RuntimeException("startPreview failed");

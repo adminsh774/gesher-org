@@ -54,6 +54,16 @@ public final class CameraSourceService extends Binder {
          * not in Android/data, obb or sandbox (other apps' private storage).
          */
         File resolve(String windowsPath) throws IOException;
+
+        /**
+         * Shows the selected image so the user can adjust zoom and pan before it is sent to
+         * the app. Returns {@code null} when the user cancels, or
+         * {@link CameraImageSource.Framing#DEFAULT} when no preview dialog is available.
+         */
+        default CameraImageSource.Framing frame(String title, File file, int frameWidth,
+                int frameHeight, int ownerPid, BooleanSupplier active) {
+            return CameraImageSource.Framing.DEFAULT;
+        }
     }
 
     static final Ui WINDOWS = new Ui() {
@@ -85,6 +95,15 @@ public final class CameraSourceService extends Binder {
             }
             return file;
         }
+
+        @Override public CameraImageSource.Framing frame(String title, File file, int frameWidth,
+                int frameHeight, int ownerPid, BooleanSupplier active) {
+            float[] result = WindowsHost.frameCameraImage(title, Zygote.windowsPath(file.getPath()),
+                    frameWidth, frameHeight, ownerPid, active);
+            if (result == null) return CameraImageSource.Framing.DEFAULT;
+            if (result.length < 3) return null;
+            return CameraImageSource.Framing.of(result[0], result[1], result[2]);
+        }
     };
 
     /** At most one question at a time: each holds a binder thread until the user answers. */
@@ -105,10 +124,16 @@ public final class CameraSourceService extends Binder {
     static final class Answer {
         final int kind;  // CameraImageSource.Selection.CAMERA, IMAGE or CANCELLED
         final File image;
+        final CameraImageSource.Framing framing;
 
         Answer(int kind, File image) {
+            this(kind, image, CameraImageSource.Framing.DEFAULT);
+        }
+
+        Answer(int kind, File image, CameraImageSource.Framing framing) {
             this.kind = kind;
             this.image = image;
+            this.framing = framing != null ? framing : CameraImageSource.Framing.DEFAULT;
         }
     }
 
@@ -146,6 +171,11 @@ public final class CameraSourceService extends Binder {
 
     /** The user's answer for {@code pid}'s open of a camera ({@code physical}: a PC camera). */
     Answer answer(int pid, int uid, String cameraId, boolean physical) throws IOException {
+        return answer(pid, uid, cameraId, physical, 0, 0);
+    }
+
+    Answer answer(int pid, int uid, String cameraId, boolean physical, int frameWidth,
+            int frameHeight) throws IOException {
         if (!mEnabled.getAsBoolean()) {
             return new Answer(physical ? CameraImageSource.Selection.CAMERA
                     : CameraImageSource.Selection.CANCELLED, null);
@@ -161,14 +191,14 @@ public final class CameraSourceService extends Binder {
             return new Answer(CameraImageSource.Selection.CANCELLED, null);
         }
         try {
-            return ask(requester, pid, cameraId, physical);
+            return ask(requester, pid, cameraId, physical, frameWidth, frameHeight);
         } finally {
             mQuestion.release();
         }
     }
 
-    private Answer ask(String requester, int pid, String cameraId, boolean physical)
-            throws IOException {
+    private Answer ask(String requester, int pid, String cameraId, boolean physical,
+            int frameWidth, int frameHeight) throws IOException {
         BooleanSupplier active = () -> mCallers.attached(pid);
         if (physical) {
             if (!mUi.available()) return new Answer(CameraImageSource.Selection.CAMERA, null);
@@ -201,9 +231,14 @@ public final class CameraSourceService extends Binder {
                     + CameraImageSource.MAX_IMAGE_BYTES + " bytes");
             return new Answer(CameraImageSource.Selection.CANCELLED, null);
         }
+        CameraImageSource.Framing framing = mUi.frame(text("camera_frame_title"), file,
+                frameWidth, frameHeight, pid, active);
+        if (framing == null || !active.getAsBoolean()) {
+            return new Answer(CameraImageSource.Selection.CANCELLED, null);
+        }
         SystemServer.log("camera source: " + requester + ", camera " + cameraId
                 + ": a selected image (" + file.length() + " bytes)");
-        return new Answer(CameraImageSource.Selection.IMAGE, file);
+        return new Answer(CameraImageSource.Selection.IMAGE, file, framing);
     }
 
     /** The file starts as a JPEG, PNG, GIF, BMP or WebP image does. */
@@ -238,15 +273,22 @@ public final class CameraSourceService extends Binder {
         }
         String cameraId = data.readString();
         boolean physical = data.readBoolean();
+        int frameWidth = data.readInt();
+        int frameHeight = data.readInt();
         int pid = Binder.getCallingPid();
         int uid = Binder.getCallingUid();
         try {
-            Answer answer = answer(pid, uid, cameraId, physical);
+            Answer answer = answer(pid, uid, cameraId, physical, frameWidth, frameHeight);
             ParcelFileDescriptor image = answer.image == null ? null
                     : ParcelFileDescriptor.open(answer.image, ParcelFileDescriptor.MODE_READ_ONLY);
             reply.writeNoException();
             reply.writeInt(answer.kind);
-            if (image != null) image.writeToParcel(reply, Parcelable.PARCELABLE_WRITE_RETURN_VALUE);
+            if (image != null) {
+                image.writeToParcel(reply, Parcelable.PARCELABLE_WRITE_RETURN_VALUE);
+                reply.writeFloat(answer.framing.scale);
+                reply.writeFloat(answer.framing.offsetX);
+                reply.writeFloat(answer.framing.offsetY);
+            }
         } catch (SecurityException e) {
             reply.writeException(e);
         } catch (IOException e) {
@@ -299,6 +341,11 @@ public final class CameraSourceService extends Binder {
         }
 
         @Override public CameraImageSource.Selection choose(String cameraId, boolean physical) {
+            return choose(cameraId, physical, 0, 0);
+        }
+
+        @Override public CameraImageSource.Selection choose(String cameraId, boolean physical,
+                int frameWidth, int frameHeight) {
             IBinder service = service();
             if (service == null) {
                 return physical ? CameraImageSource.Selection.USE_CAMERA
@@ -310,6 +357,8 @@ public final class CameraSourceService extends Binder {
                 data.writeInterfaceToken(DESCRIPTOR);
                 data.writeString(cameraId);
                 data.writeBoolean(physical);
+                data.writeInt(frameWidth);
+                data.writeInt(frameHeight);
                 service.transact(CHOOSE, data, reply, 0);
                 reply.readException();
                 int kind = reply.readInt();
@@ -318,11 +367,16 @@ public final class CameraSourceService extends Binder {
                 }
                 if (kind != CameraImageSource.Selection.IMAGE) return CameraImageSource.Selection.NONE;
                 ParcelFileDescriptor image = ParcelFileDescriptor.CREATOR.createFromParcel(reply);
-                long size = image.getStatSize();
-                // The stream owns the descriptor and closes it once.
+                // The stream owns the descriptor and closes it even if reading framing fails.
                 try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(image)) {
+                    float scale = reply.readFloat();
+                    float offsetX = reply.readFloat();
+                    float offsetY = reply.readFloat();
+                    long size = image.getStatSize();
                     return new CameraImageSource.Selection(CameraImageSource.Selection.IMAGE,
-                            read(in, size));
+                            read(in, size),
+                            CameraImageSource.Framing.of(scale, offsetX, offsetY)
+                                    .withReference(frameWidth, frameHeight));
                 }
             } catch (SecurityException e) {
                 // Not an app the server knows, or no CAMERA grant: no question was asked, and
