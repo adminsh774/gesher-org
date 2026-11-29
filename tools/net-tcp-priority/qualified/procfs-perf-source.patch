@@ -1,0 +1,121 @@
+diff --git a/compat/posix/src/procfs.cc b/compat/posix/src/procfs.cc
+index b937724e0..87373fba5 100644
+--- a/compat/posix/src/procfs.cc
++++ b/compat/posix/src/procfs.cc
+@@ -133,2 +133,46 @@ std::vector<int> OpenFds() {
+-std::vector<DWORD> ThreadIds() {
+-  std::vector<DWORD> tids;
++// Enumerates live threads of this process. When `tids` is non-null, appends
++// each Windows thread ID; otherwise counts them without allocating.
++// Uses NtGetNextThread so reading /proc/self/status or /proc/self/stat does
++// not snapshot every thread on the system via TH32CS_SNAPTHREAD.
++size_t EnumerateOwnThreads(std::vector<DWORD>* tids) {
++  if (tids != nullptr) tids->clear();
++  using NtGetNextThreadFn = LONG(NTAPI*)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
++  static const auto nt_next_thread = reinterpret_cast<NtGetNextThreadFn>(
++      reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtGetNextThread")));
++  if (nt_next_thread != nullptr) {
++    constexpr LONG kStatusNoMoreEntries = static_cast<LONG>(0x8000001A);
++    size_t count = 0;
++    HANDLE cur = nullptr;
++    HANDLE next = nullptr;
++    LONG status = 0;
++    // NtGetNextThread skips a thread it cannot open with the requested access,
++    // so ask for what the thread's DACL allows: a live thread whose DACL denies
++    // the queries below is still listed by Toolhelp, and then Toolhelp counts.
++    bool complete = true;
++    while (complete && (status = nt_next_thread(GetCurrentProcess(), cur, MAXIMUM_ALLOWED, 0, 0,
++                                                &next)) == 0) {
++      if (cur != nullptr) CloseHandle(cur);
++      cur = next;
++      // An exited thread with an open handle still appears in NtGetNextThread;
++      // filter it out to match TH32CS_SNAPTHREAD and IsOwnThread().
++      const DWORD wait = WaitForSingleObject(cur, 0);
++      if (wait == WAIT_TIMEOUT) {
++        const DWORD id = GetThreadId(cur);
++        if (id == 0) {
++          complete = false;
++        } else {
++          if (tids != nullptr) tids->push_back(id);
++          ++count;
++        }
++      } else if (wait != WAIT_OBJECT_0) {
++        complete = false;
++      }
++    }
++    if (cur != nullptr) CloseHandle(cur);
++    if (complete && status == kStatusNoMoreEntries) {
++      if (tids != nullptr) std::sort(tids->begin(), tids->end());
++      return count;
++    }
++    if (tids != nullptr) tids->clear();
++  }
++
+@@ -136 +180 @@ std::vector<DWORD> ThreadIds() {
+-  if (snapshot == INVALID_HANDLE_VALUE) return tids;
++  if (snapshot == INVALID_HANDLE_VALUE) return 0;
+@@ -141 +185,2 @@ std::vector<DWORD> ThreadIds() {
+-  for (BOOL ok = Thread32First(snapshot, &entry); ok; ok = Thread32Next(snapshot, &entry)) {
++  size_t count = 0;
++  for (BOOL has = Thread32First(snapshot, &entry); has; has = Thread32Next(snapshot, &entry)) {
+@@ -143 +188,2 @@ std::vector<DWORD> ThreadIds() {
+-      tids.push_back(static_cast<DWORD>(LinuxTidFromWinTid(entry.th32ThreadID)));
++      if (tids != nullptr) tids->push_back(entry.th32ThreadID);
++      ++count;
+@@ -146,0 +193,12 @@ std::vector<DWORD> ThreadIds() {
++  if (tids != nullptr) std::sort(tids->begin(), tids->end());
++  return count;
++}
++
++size_t ThreadCount() { return EnumerateOwnThreads(nullptr); }
++
++// Linux TIDs of this process's live threads, ascending (the main thread's is
++// the process ID, gesher/tid.h).
++std::vector<DWORD> ThreadIds() {
++  std::vector<DWORD> tids;
++  EnumerateOwnThreads(&tids);
++  for (DWORD& tid : tids) tid = static_cast<DWORD>(LinuxTidFromWinTid(tid));
+@@ -245,0 +304,34 @@ Memory ProcessMemory() {
++#if defined(_WIN64)
++  // ProcessVmCounters (3) returns VirtualSize alongside RSS and PrivateUsage
++  // in one syscall, avoiding a full VirtualQuery walk of the address space.
++  struct VmCountersEx {
++    SIZE_T PeakVirtualSize;
++    SIZE_T VirtualSize;
++    ULONG PageFaultCount;
++    SIZE_T PeakWorkingSetSize;
++    SIZE_T WorkingSetSize;
++    SIZE_T QuotaPeakPagedPoolUsage;
++    SIZE_T QuotaPagedPoolUsage;
++    SIZE_T QuotaPeakNonPagedPoolUsage;
++    SIZE_T QuotaNonPagedPoolUsage;
++    SIZE_T PagefileUsage;
++    SIZE_T PeakPagefileUsage;
++    SIZE_T PrivateUsage;
++  };
++  static_assert(sizeof(VmCountersEx) == 96);
++  using NtQueryInfoProcessFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
++  static const auto nt_query_process = reinterpret_cast<NtQueryInfoProcessFn>(
++      reinterpret_cast<void*>(
++          GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess")));
++  if (nt_query_process != nullptr) {
++    VmCountersEx vm{};
++    if (nt_query_process(GetCurrentProcess(), 3 /* ProcessVmCounters */, &vm, sizeof(vm),
++                         nullptr) == 0) {
++      m.vsize = vm.VirtualSize;
++      m.rss = vm.WorkingSetSize;
++      m.peak_rss = vm.PeakWorkingSetSize;
++      m.private_bytes = vm.PrivateUsage;
++      return m;
++    }
++  }
++#endif
+@@ -302 +394 @@ std::string Status(DWORD tid) {
+-  std::vector<DWORD> tids = ThreadIds();
++  const size_t thread_count = ThreadCount();
+@@ -328 +420 @@ std::string Status(DWORD tid) {
+-  s += Format("Threads:\t%llu\n", static_cast<unsigned long long>(tids.size()));
++  s += Format("Threads:\t%llu\n", static_cast<unsigned long long>(thread_count));
+@@ -370 +462 @@ std::string Stat(DWORD tid) {
+-                static_cast<unsigned long long>(ThreadIds().size()), StartTicks(created), m.vsize, m.rss / 4096, processor);
++                static_cast<unsigned long long>(ThreadCount()), StartTicks(created), m.vsize, m.rss / 4096, processor);

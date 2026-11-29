@@ -1,0 +1,10 @@
+{
+  "baseline": "9fc7c64222ddeb780f71cd983b4350f49e373845",
+  "before_sha256": {
+    "compat/posix/src/procfs.cc": "bbfa78bb52ca5ca7ca9fe35e914fc4f518d846371665921047d34abecb7e6b5c"
+  },
+  "after_sha256": {
+    "compat/posix/src/procfs.cc": "997a945a6ed7a5efd5ab5d7d993ea55ffaa3b8b883d7fec8a1f548db69780319"
+  },
+  "patch_sha256": "601cf66f99b821d7b1c443d52389477a96cda40e560e0c997c635a2323a807b9"
+}

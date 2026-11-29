@@ -130,20 +130,78 @@ std::vector<int> OpenFds() {
   return fds;
 }
 
-std::vector<DWORD> ThreadIds() {
-  std::vector<DWORD> tids;
+// Enumerates live threads of this process. When `tids` is non-null, appends
+// each Windows thread ID; otherwise counts them without allocating.
+// Uses NtGetNextThread so reading /proc/self/status or /proc/self/stat does
+// not snapshot every thread on the system via TH32CS_SNAPTHREAD.
+size_t EnumerateOwnThreads(std::vector<DWORD>* tids) {
+  if (tids != nullptr) tids->clear();
+  using NtGetNextThreadFn = LONG(NTAPI*)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
+  static const auto nt_next_thread = reinterpret_cast<NtGetNextThreadFn>(
+      reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtGetNextThread")));
+  if (nt_next_thread != nullptr) {
+    constexpr LONG kStatusNoMoreEntries = static_cast<LONG>(0x8000001A);
+    size_t count = 0;
+    HANDLE cur = nullptr;
+    HANDLE next = nullptr;
+    LONG status = 0;
+    // NtGetNextThread skips a thread it cannot open with the requested access,
+    // so ask for what the thread's DACL allows: a live thread whose DACL denies
+    // the queries below is still listed by Toolhelp, and then Toolhelp counts.
+    bool complete = true;
+    while (complete && (status = nt_next_thread(GetCurrentProcess(), cur, MAXIMUM_ALLOWED, 0, 0,
+                                                &next)) == 0) {
+      if (cur != nullptr) CloseHandle(cur);
+      cur = next;
+      // An exited thread with an open handle still appears in NtGetNextThread;
+      // filter it out to match TH32CS_SNAPTHREAD and IsOwnThread().
+      const DWORD wait = WaitForSingleObject(cur, 0);
+      if (wait == WAIT_TIMEOUT) {
+        const DWORD id = GetThreadId(cur);
+        if (id == 0) {
+          complete = false;
+        } else {
+          if (tids != nullptr) tids->push_back(id);
+          ++count;
+        }
+      } else if (wait != WAIT_OBJECT_0) {
+        complete = false;
+      }
+    }
+    if (cur != nullptr) CloseHandle(cur);
+    if (complete && status == kStatusNoMoreEntries) {
+      if (tids != nullptr) std::sort(tids->begin(), tids->end());
+      return count;
+    }
+    if (tids != nullptr) tids->clear();
+  }
+
   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-  if (snapshot == INVALID_HANDLE_VALUE) return tids;
+  if (snapshot == INVALID_HANDLE_VALUE) return 0;
   THREADENTRY32 entry;
   memset(&entry, 0, sizeof(entry));
   entry.dwSize = sizeof(entry);
   DWORD pid = GetCurrentProcessId();
-  for (BOOL ok = Thread32First(snapshot, &entry); ok; ok = Thread32Next(snapshot, &entry)) {
+  size_t count = 0;
+  for (BOOL has = Thread32First(snapshot, &entry); has; has = Thread32Next(snapshot, &entry)) {
     if (entry.th32OwnerProcessID == pid) {
-      tids.push_back(static_cast<DWORD>(LinuxTidFromWinTid(entry.th32ThreadID)));
+      if (tids != nullptr) tids->push_back(entry.th32ThreadID);
+      ++count;
     }
   }
   CloseHandle(snapshot);
+  if (tids != nullptr) std::sort(tids->begin(), tids->end());
+  return count;
+}
+
+size_t ThreadCount() { return EnumerateOwnThreads(nullptr); }
+
+// Linux TIDs of this process's live threads, ascending (the main thread's is
+// the process ID, gesher/tid.h).
+std::vector<DWORD> ThreadIds() {
+  std::vector<DWORD> tids;
+  EnumerateOwnThreads(&tids);
+  for (DWORD& tid : tids) tid = static_cast<DWORD>(LinuxTidFromWinTid(tid));
   std::sort(tids.begin(), tids.end());
   return tids;
 }
@@ -243,6 +301,40 @@ struct Memory {
 
 Memory ProcessMemory() {
   Memory m;
+#if defined(_WIN64)
+  // ProcessVmCounters (3) returns VirtualSize alongside RSS and PrivateUsage
+  // in one syscall, avoiding a full VirtualQuery walk of the address space.
+  struct VmCountersEx {
+    SIZE_T PeakVirtualSize;
+    SIZE_T VirtualSize;
+    ULONG PageFaultCount;
+    SIZE_T PeakWorkingSetSize;
+    SIZE_T WorkingSetSize;
+    SIZE_T QuotaPeakPagedPoolUsage;
+    SIZE_T QuotaPagedPoolUsage;
+    SIZE_T QuotaPeakNonPagedPoolUsage;
+    SIZE_T QuotaNonPagedPoolUsage;
+    SIZE_T PagefileUsage;
+    SIZE_T PeakPagefileUsage;
+    SIZE_T PrivateUsage;
+  };
+  static_assert(sizeof(VmCountersEx) == 96);
+  using NtQueryInfoProcessFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+  static const auto nt_query_process = reinterpret_cast<NtQueryInfoProcessFn>(
+      reinterpret_cast<void*>(
+          GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess")));
+  if (nt_query_process != nullptr) {
+    VmCountersEx vm{};
+    if (nt_query_process(GetCurrentProcess(), 3 /* ProcessVmCounters */, &vm, sizeof(vm),
+                         nullptr) == 0) {
+      m.vsize = vm.VirtualSize;
+      m.rss = vm.WorkingSetSize;
+      m.peak_rss = vm.PeakWorkingSetSize;
+      m.private_bytes = vm.PrivateUsage;
+      return m;
+    }
+  }
+#endif
   PROCESS_MEMORY_COUNTERS_EX counters = {};
   counters.cb = sizeof(counters);
   if (GetProcessMemoryInfo(GetCurrentProcess(),
@@ -299,7 +391,7 @@ std::string Status(DWORD tid) {
   bool process = tid == 0;
   DWORD pid = GetCurrentProcessId();
   Memory m = ProcessMemory();
-  std::vector<DWORD> tids = ThreadIds();
+  const size_t thread_count = ThreadCount();
   uid_t uid = getuid();
   gid_t gid = getgid();
   DWORD cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
@@ -325,7 +417,7 @@ std::string Status(DWORD tid) {
   s += Format("VmData:\t%8llu kB\nVmStk:\t%8llu kB\nVmExe:\t%8d kB\nVmLib:\t%8d kB\n",
               m.private_bytes / 1024, static_cast<unsigned long long>(high - low) / 1024, 0, 0);
   s += Format("VmPTE:\t%8d kB\nVmSwap:\t%8d kB\n", 0, 0);
-  s += Format("Threads:\t%llu\n", static_cast<unsigned long long>(tids.size()));
+  s += Format("Threads:\t%llu\n", static_cast<unsigned long long>(thread_count));
   s += "SigQ:\t0/63438\n";
   s += "SigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n";
   s += "SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\n";
@@ -367,7 +459,7 @@ std::string Stat(DWORD tid) {
                 process ? 'R' : ThreadState(tid), static_cast<int>(getppid()),
                 static_cast<unsigned long>(pid), static_cast<unsigned long>(pid),
                 static_cast<unsigned long>(counters.PageFaultCount), Ticks(user), Ticks(kernel),
-                static_cast<unsigned long long>(ThreadIds().size()), StartTicks(created), m.vsize, m.rss / 4096, processor);
+                static_cast<unsigned long long>(ThreadCount()), StartTicks(created), m.vsize, m.rss / 4096, processor);
 }
 
 }  // namespace

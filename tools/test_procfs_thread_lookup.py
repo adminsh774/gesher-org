@@ -33,7 +33,7 @@ def main() -> None:
         source = subprocess.check_output(["git", "show", f"{args.source_ref}:compat/posix/src/procfs.cc"], cwd=ROOT, text=True)
     else:
         source = (ROOT / "compat/posix/src/procfs.cc").read_text(encoding="utf-8")
-    begin = "std::vector<DWORD> ThreadIds() {"
+    begin = "// Enumerates live threads of this process."
     end = "// The executable's name without its extension"
     if source.count(begin) != 1 or source.count(end) != 1:
         raise ValueError("procfs thread lookup source boundary changed")
