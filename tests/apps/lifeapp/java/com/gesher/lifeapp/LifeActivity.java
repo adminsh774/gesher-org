@@ -20,7 +20,7 @@ import android.widget.TextView;
 /**
  * The lifecycle test app's launcher Activity (tests/windows/tracks/48-lifecycle.ps1): a red
  * View (clicks on it are reported) and buttons that start a translucent Activity, a
- * dialog-themed Activity and an opaque one, show a PopupWindow that is not focusable and
+ * dialog-themed Activity, an opaque one, the dialog-themed and the opaque one together, show a PopupWindow that is not focusable and
  * watches touches outside it (FLAG_WATCH_OUTSIDE_TOUCH: ACTION_OUTSIDE dismisses it), and
  * an AlertDialog. Reports where they are (centers, in the display's coordinates: the app
  * window's client area) each time that changes.
@@ -54,6 +54,12 @@ public class LifeActivity extends Reporting {
                 v -> startActivity(new Intent(this, DialogThemeActivity.class)));
         final Button opaque = button(root, "Opaque activity",
                 v -> startActivity(new Intent(this, OpaqueActivity.class)));
+        // Two Activities started one after the other, both waiting for this one's pause
+        // (as a splash screen that a launcher start and the app's own home screen follow).
+        final Button two = button(root, "Two activities", v -> {
+            startActivity(new Intent(this, DialogThemeActivity.class));
+            startActivity(new Intent(this, OpaqueActivity.class));
+        });
         final Button popup = button(root, "Popup", v -> showPopup(v));
         final Button dialog = button(root, "Dialog", v -> showDialog());
         setContentView(root);
@@ -64,7 +70,7 @@ public class LifeActivity extends Reporting {
             String where = "red " + at[0] + "," + at[1] + "," + (at[0] + red.getWidth()) + ","
                     + (at[1] + red.getHeight()) + ", translucent at " + center(translucent)
                     + ", dialog activity at " + center(dialogActivity) + ", opaque at "
-                    + center(opaque) + ", popup at " + center(popup) + ", dialog at "
+                    + center(opaque) + ", two at " + center(two) + ", popup at " + center(popup) + ", dialog at "
                     + center(dialog) + ", size " + root.getWidth() + "x" + root.getHeight();
             if (!where.equals(mLaidOut)) {
                 mLaidOut = where;

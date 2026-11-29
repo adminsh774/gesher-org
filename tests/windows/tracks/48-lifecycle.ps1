@@ -16,7 +16,8 @@
 #    window shown and drawn; an opaque one stops it (onSaveInstanceState) and
 #    hides its window until it finishes (onRestart, onStart, onResume); an
 #    opaque one started from the translucent one stops both and hides both
-#    windows, and LifeActivity's shows again once it finishes.
+#    windows, and LifeActivity's shows again once it finishes; of two started
+#    one after the other, only the one in front is resumed.
 # Twice: gesher-app --single-process --hidden-window, and on the Gesher device.
 . "$PSScriptRoot/../graphics/WindowChecks.ps1"
 
@@ -320,6 +321,38 @@ function LifeAppScenario([IntPtr] $app, [scriptblock] $ReadLog, [switch] $Device
           [void][GesherWin32]::PostMessageW($translucent, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)  # WM_CLOSE
         }
         if (-not (WaitAfter $ReadLog $mark 'LifeActivity onResume')) { $out += 'LifeActivity was not resumed after TranslucentActivity finished' }
+      }
+    }
+
+    # 8. Two Activities started one after the other wait for the same pause: only the
+    #    one in front is resumed; the one under it is created paused and, covered,
+    #    stopped (AliExpress' splash and home screens left three windows, #687).
+    Start-Sleep 2
+    $text = "$(& $ReadLog)"
+    $mark = LogMark $ReadLog
+    $at = LifePoint $text 'two at (\d+),(\d+)'
+    [GesherWin32]::Click($app, $at[0], $at[1])
+    if (-not (WaitAfter $ReadLog $mark 'OpaqueActivity onResume')) { $out += 'the two Activities'' button did not start OpaqueActivity' } else {
+      if (-not (WaitAfter $ReadLog $mark 'DialogThemeActivity onStop' 30)) { $out += 'DialogThemeActivity under OpaqueActivity was not stopped' }
+      if ((LogAfter $ReadLog $mark).Contains('DialogThemeActivity onResume')) { $out += 'DialogThemeActivity was resumed under the Activity started after it' }
+      # Created paused, never resumed: it adds no window (Android adds it on resume).
+      $dialogWindow = LifeWindow $ReadLog $mark 'Gesher dialog-themed activity' 5
+      if ($dialogWindow -ne [IntPtr]::Zero -and -not (LifeWaitGone $dialogWindow 30)) { $out += 'DialogThemeActivity''s window stayed shown under OpaqueActivity' }
+      if (-not (LifeWaitGone $app 30)) { $out += 'LifeActivity''s window stayed shown under OpaqueActivity' }
+      $opaque = LifeWindow $ReadLog $mark 'Gesher opaque activity'
+      if ($opaque -eq [IntPtr]::Zero) { $out += 'no window for OpaqueActivity over DialogThemeActivity' } else {
+        Start-Sleep 2
+        $mark = LogMark $ReadLog
+        [void][GesherWin32]::PostMessageW($opaque, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)  # WM_CLOSE
+        if (-not (WaitAfter $ReadLog $mark 'DialogThemeActivity onResume')) { $out += 'DialogThemeActivity was not resumed after OpaqueActivity finished' } else {
+          $dialogWindow = LifeWindow $ReadLog $mark 'Gesher dialog-themed activity' 30
+          if ($dialogWindow -eq [IntPtr]::Zero) { $out += 'no window for DialogThemeActivity once it was resumed' } else {
+            Start-Sleep 2
+            $mark = LogMark $ReadLog
+            [void][GesherWin32]::PostMessageW($dialogWindow, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)  # WM_CLOSE
+            if (-not (WaitAfter $ReadLog $mark 'LifeActivity onResume')) { $out += 'LifeActivity was not resumed after DialogThemeActivity finished' }
+          }
+        }
       }
     }
   }
