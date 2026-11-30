@@ -298,6 +298,8 @@ public final class WindowSession extends IWindowSession.Stub {
         int taskId = -1;
         /** The app hid it, but it stays shown under an Activity's translucent popup. */
         boolean appHidden;
+        /** Windows activated or focused it although it is not focusable (logged once). */
+        volatile boolean unfocusableActivationTraced;
         /** The focus last given to ViewRootImpl by the session (hidden windows). */
         Boolean sessionFocus;
         /** The size ViewRootImpl last asked for (relayout), for laying it out again. */
@@ -893,9 +895,11 @@ public final class WindowSession extends IWindowSession.Stub {
                 w.handler.post(() -> applyResize(key));
                 break;
             case WindowInput.EVENT_ACTIVATED:
+                traceUnfocusableActivation(w, "activated");
                 w.handler.post(() -> onActivated(w));
                 break;
             case WindowInput.EVENT_FOCUS:
+                if (a != 0) traceUnfocusableActivation(w, "focused");
                 w.handler.post(() -> {
                     if (a != 0 && (!present(key, w) || !alertVisible(w))) return;
                     if (w.focused != (a != 0)) {
@@ -1897,6 +1901,19 @@ public final class WindowSession extends IWindowSession.Stub {
                 + at.toShortString());
     }
 
+    /**
+     * A window that is not focusable (FLAG_NOT_FOCUSABLE) must never take the Windows
+     * activation or focus: a click on it would take the window focus from the one being
+     * typed in (an AutoCompleteTextView's drop-down dismisses before its item is chosen).
+     * Logged once per window, as a trace of what took the focus.
+     */
+    private void traceUnfocusableActivation(AppWindow w, String how) {
+        if (w.focusable() || w.unfocusableActivationTraced) return;
+        w.unfocusableActivationTraced = true;
+        log("window \"" + w.title() + "\" (type " + w.attrs.type + ") " + how
+                + " by Windows although it is not focusable");
+    }
+
     /** Whether an Activity's window floats over {@code w} as its popup (translucent theme). */
     private boolean hasActivityPopup(AppWindow w) {
         synchronized (mWindows) {
@@ -2191,6 +2208,23 @@ public final class WindowSession extends IWindowSession.Stub {
         w.shown = false;
         w.appHidden = false;
         updateGroup(root(w));
+        hideStoppedBelow(w);
+    }
+
+    /**
+     * {@code popup} left the screen (hidden or removed): the window below it, kept shown
+     * only for an Activity's translucent popup while its own Activity is stopped, goes
+     * when no such popup is left over it. An opaque Activity started from a translucent
+     * one stops both, and the stopped window must not stay on the desktop under it.
+     */
+    private void hideStoppedBelow(AppWindow popup) {
+        AppWindow below = popup.parent;
+        if (below != null && !below.removed && below.appHidden
+                && below.nativeWindow != null && !hasActivityPopup(below)
+                && !root(below).minimized) {
+            log("window \"" + below.title() + "\" hidden: no Activity's popup is left over it");
+            hideWindow(below);  // its Activity stayed stopped
+        }
     }
 
     /** Android's layer of a window type (WindowManagerPolicy.getWindowLayerFromTypeLw). */
@@ -2820,11 +2854,7 @@ public final class WindowSession extends IWindowSession.Stub {
         log("window \"" + w.title() + "\" removed"
                 + (hwnd != 0 ? ", hwnd 0x" + Long.toHexString(hwnd) : ""));
         if (w.popup && wasShown && !root(w).removed) updateGroup(root(w));
-        AppWindow below = w.parent;
-        if (below != null && !below.removed && below.appHidden && below.nativeWindow != null
-                && !hasActivityPopup(below) && !root(below).minimized) {
-            hideWindow(below);  // its Activity stayed stopped
-        }
+        hideStoppedBelow(w);
     }
 
     @Override
@@ -2881,6 +2911,7 @@ public final class WindowSession extends IWindowSession.Stub {
             if (outSurface != null) {
                 outSurface.copyFrom(w.surfaceControl, "WindowSession.relayout");
             }
+            if (oldFlags != w.attrs.flags) updateNoActivate(w);
             if (w.drawn && !w.shown) {
                 showWindow(w);
             } else if (w.shown && w.popup && oldFlags != w.attrs.flags) {
@@ -2946,7 +2977,18 @@ public final class WindowSession extends IWindowSession.Stub {
         } else {
             ensureNativeWindow(w, frame.width(), frame.height());
         }
+        if (oldFlags != w.attrs.flags) updateNoActivate(w);
         if (w.shown && w.popup && oldFlags != w.attrs.flags) updateGroup(root(w));
+    }
+
+    /**
+     * A popup's activation follows its current flags: a window made focusable after it
+     * was created takes the activation on a click, and one made not focusable
+     * (PopupWindow.setFocusable(false) and update()) no longer takes it.
+     */
+    private static void updateNoActivate(AppWindow w) {
+        NativeWindow nw = w.popup ? w.nativeWindow : null;
+        if (nw != null) nw.setNoActivate(!w.focusable(), !w.touchable());
     }
 
     @Override

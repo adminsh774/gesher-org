@@ -1648,6 +1648,52 @@ void InstallSignalHook(bool authoritative) {
   gesher_signal_hook = &GesherBaseHook;
 }
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+namespace {
+// A wait shorter than a millisecond, on this thread's high-resolution waitable
+// timer (Windows 10 1803 and later): it sleeps, where a zero-millisecond
+// condition-variable wait returns at once. Without such a timer, the thread
+// gives up the rest of its time slice instead.
+//
+// The timer belongs to the process that created it. A forked child
+// (RtlCloneUserProcess) copies this thread-local value but not the handle,
+// which is not inheritable: the same number may later name another object of
+// the child's (another thread's timer), so the child creates its own and
+// leaves the copied number alone. The wait is bounded too: the timer is due in
+// under a millisecond.
+void SleepBelowMillisecond(std::chrono::steady_clock::duration left) {
+  struct Timer {
+    HANDLE handle = nullptr;
+    DWORD process = 0;
+    bool closed = false;  // after this thread's destructor (a later thread-exit callback)
+    ~Timer() {
+      if (handle != nullptr && process == GetCurrentProcessId()) CloseHandle(handle);
+      handle = nullptr;
+      closed = true;
+    }
+  };
+  thread_local Timer timer;
+  const DWORD self = GetCurrentProcessId();
+  if (!timer.closed && (timer.handle == nullptr || timer.process != self)) {
+    timer.handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                          TIMER_ALL_ACCESS);
+    timer.process = self;
+  }
+  const int64_t hundreds =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(left).count() / 100;
+  LARGE_INTEGER due;
+  due.QuadPart = -std::max<int64_t>(hundreds, 1);  // relative, in 100 ns units
+  if (timer.handle != nullptr && SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
+    WaitForSingleObject(timer.handle, 2);
+  } else {
+    SwitchToThread();
+  }
+}
+}  // namespace
+
 namespace {
 bool SleepWithObservation(uint32_t ms, uint32_t* left_ms,
                           void (*observe)(void*), void* context, int* error,
@@ -1734,8 +1780,24 @@ bool SleepWithObservation(uint32_t ms, uint32_t* left_ms,
         // between this clock check and wait cannot be lost; an earlier resume
         // is already reflected by the deadline predicate above.
         S().sent.wait_for(lock, std::chrono::milliseconds(millis));
-      } else if (S().sent.wait_until(lock, deadline) == std::cv_status::timeout) {
-        break;
+      } else {
+        const auto left = deadline - std::chrono::steady_clock::now();
+        if (left <= std::chrono::steady_clock::duration::zero()) break;
+        if (left < std::chrono::milliseconds(1)) {
+          // The condition variable waits whole milliseconds, rounded down:
+          // the last one before the deadline would be a busy loop of zero
+          // waits (a usleep loop then takes a whole CPU). It is slept on a
+          // high-resolution timer, without the lock. Past the deadline it
+          // ends as a timed-out wait does (a signal sent meanwhile is then
+          // delivered after a completed sleep); before it, the loop checks
+          // the signals and the deadline again.
+          lock.unlock();
+          SleepBelowMillisecond(left);
+          lock.lock();
+          if (std::chrono::steady_clock::now() >= deadline) break;
+          continue;
+        }
+        if (S().sent.wait_until(lock, deadline) == std::cv_status::timeout) break;
       }
     }
     self->waiting_for = 0;

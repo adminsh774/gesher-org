@@ -7,6 +7,7 @@
 #include <chrono>
 #include <climits>
 #include <condition_variable>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -358,6 +359,14 @@ static int DeliverAll(ThreadState* value) {
     }
   }
   return 0;
+}
+// signal_bionic.cc's sub-millisecond sleep (a Windows waitable timer), outside
+// the extracted boundary. It sleeps the real time left and is otherwise the
+// controlled timed wait: counted, with its injections and its fake time.
+[[maybe_unused]] static void SleepBelowMillisecond(std::chrono::steady_clock::duration left) {
+  std::this_thread::sleep_for(left);
+  std::unique_lock<std::mutex> unlocked;
+  (void)S().sent.wait_until(unlocked, left);
 }
 @SIGNAL_WAIT_IMPLEMENTATION@
 struct Observation {

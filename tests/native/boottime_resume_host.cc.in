@@ -136,6 +136,10 @@ static void Pop(FixturePending& pending, int sig, BionicSiginfo* info) {
 [[maybe_unused]] static void PopProcessPending(int sig, BionicSiginfo* info) {
   Pop(S().process_pending, sig, info);
 }
+// signal_bionic.cc's sub-millisecond sleep (a Windows waitable timer), outside
+// the extracted boundary. Host time only moves when a test moves it, so no
+// wait here has less than a millisecond left.
+[[maybe_unused]] static void SleepBelowMillisecond(HostClock::duration) {}
 
 @SIGNAL_SLEEP@
 @SLEEP_HELPERS@

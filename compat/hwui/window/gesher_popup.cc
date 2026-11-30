@@ -420,6 +420,14 @@ bool Window::HandlePopupMessage(unsigned msg, uintptr_t wparam, intptr_t lparam,
       ApplyExStyle();
       *result = 0;
       return true;
+    case WM_MOUSEACTIVATE:
+      // A window that is not focusable (FLAG_NOT_FOCUSABLE: an AutoCompleteTextView's
+      // drop-down list) takes the click without becoming the active window. Activated,
+      // it would take the focus from the window being typed in, whose drop-down then
+      // dismisses (onWindowFocusChanged(false)) before the click reaches its item.
+      if (!no_activate_) return false;
+      *result = MA_NOACTIVATE;
+      return true;
     case kMsgActivate: {
       HWND hwnd = static_cast<HWND>(hwnd_);
       SetForegroundWindow(hwnd);
