@@ -414,13 +414,11 @@ public final class WindowsNsdResolver {
                         link.srv = new Srv(r.name, r.target, r.port, now, ttlMillis, wall);
                         srvAnswer = true;
                         if (link.unanswered > 0) {
-                            // Confirmed: the next question is due at the earlier of the
-                            // refresh interval and 80% of the records' lifetimes (an answer
-                            // to an ephemeral port may carry a TTL of only 10 s).
+                            // Confirmed. The block after this packet's records moves the
+                            // question earlier to 80% of the records' lifetimes once the
+                            // packet's TXT and address records are in as well.
                             link.unanswered = 0;
-                            link.nextQuery = link.lastSrvQuery + REFRESH_MILLIS;
-                            if (link.txt != null) link.nextQuery = Math.min(link.nextQuery, nextRefresh(link));
-                            link.nextQuery = Math.max(link.nextQuery, now + 1000);
+                            link.nextQuery = Math.max(link.lastSrvQuery + REFRESH_MILLIS, now + 1000);
                         }
                     }
                 } else if (r.type == MdnsMessage.TYPE_TXT && MdnsMessage.sameName(r.name, instance)) {

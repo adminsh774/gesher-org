@@ -429,6 +429,21 @@ public final class NsdResolveTransportTest {
                 "A late peer with TTL 10 stays found: " + lateEvents.log);
         lw.stop();
         await(() -> lateEvents.count("stopped") == 1, "late stop");
+        // A TTL-10 peer is refreshed once per 80% of its lifetime (8 s), not twice: each
+        // answer schedules one question, after all its records are in.
+        Transport rate = new Transport();
+        rate.answer = complete(10, txt(BINARY));
+        Events rateEvents = new Events();
+        WindowsNsdResolver.Worker rw = worker(rate, false, rateEvents, () -> new int[] {7});
+        await(() -> rateEvents.count("updated") == 1, "rate subscription");
+        Thread.sleep(1500);
+        int sentBefore = rate.sent.size();
+        Thread.sleep(17_000);
+        int questions = (rate.sent.size() - sentBefore) / 2;  // each question goes out on both sockets
+        check(questions >= 2 && questions <= 3, "Refresh questions in 17 s for TTL 10: " + questions);
+        check(rateEvents.count("lost") == 0, "No loss while refreshing a TTL-10 peer");
+        rw.stop();
+        await(() -> rateEvents.count("stopped") == 1, "rate stop");
         // An SRV without addresses after a long silence: A/AAAA are asked for about a
         // second later, not after the back-off interval.
         Transport bare = new Transport();

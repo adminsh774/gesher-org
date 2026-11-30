@@ -650,7 +650,11 @@ jint mdns_poll(JNIEnv* env, jclass, jlongArray handles, jint timeout) {
     polls.push_back(poll);
     positions.push_back(i);
   }
-  if (polls.empty()) return -1;
+  if (polls.empty()) {
+    // No socket to wait on: wait out the timeout so the caller cannot spin.
+    if (timeout > 0) Sleep(static_cast<DWORD>(timeout));
+    return -1;
+  }
   // Only a datagram counts. A pending socket error (POLLERR/POLLHUP) is consumed
   // here and the wait continues for the rest of the timeout, so an error can
   // never make the worker spin.
@@ -683,7 +687,12 @@ jint mdns_poll(JNIEnv* env, jclass, jlongArray handles, jint timeout) {
         positions.erase(positions.begin() + static_cast<std::ptrdiff_t>(i));
       }
     }
-    if (!errors || remaining == 0 || polls.empty()) return -1;
+    if (polls.empty()) {
+      // Every socket was dropped: wait out the rest instead of returning at once.
+      if (remaining > 0) Sleep(static_cast<DWORD>(remaining));
+      return -1;
+    }
+    if (!errors || remaining == 0) return -1;
   }
 }
 
