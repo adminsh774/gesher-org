@@ -1,0 +1,69 @@
+/*
+ * Copyright (C) 2026 The Gesher Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+
+/**
+ * The generated IPrintManager stub, as StandIn finds and uses it (tools/test_print_stub_contracts.py).
+ * Classes are loaded without initialization: android-all's Binder is native.
+ */
+public final class PrintStubContracts {
+    private static int sFailures;
+
+    public static void main(String[] args) throws Exception {
+        ClassLoader loader = PrintStubContracts.class.getClassLoader();
+        Class<?> iface = Class.forName("android.print.IPrintManager", false, loader);
+        Class<?> aidlStub = Class.forName("android.print.IPrintManager$Stub", false, loader);
+        String lookup = standInLookupName(loader, iface);
+        Class<?> stub = loadOrNull(lookup, loader);
+        check("StandIn finds a generated class at " + lookup, stub != null);
+        if (stub == null) System.exit(1);
+        check("it extends IPrintManager.Stub (the AIDL onTransact serves other processes)",
+                stub.getSuperclass() == aidlStub);
+        check("it is a concrete class", !Modifier.isAbstract(stub.getModifiers()));
+        check("StandIn can construct it from the proxy (public constructor taking IPrintManager)",
+                Modifier.isPublic(stub.getConstructor(iface).getModifiers()));
+        int methods = 0;
+        for (Method method : iface.getMethods()) {
+            if (method.getDeclaringClass() != iface) continue;
+            methods++;
+            Method implemented = stub.getMethod(method.getName(), method.getParameterTypes());
+            check("it delegates " + method.getName(), implemented.getDeclaringClass() == stub
+                    && !Modifier.isAbstract(implemented.getModifiers()));
+        }
+        check("it overrides onTransact for Gesher's extension transactions",
+                stub.getDeclaredMethod("onTransact", int.class,
+                        Class.forName("android.os.Parcel", false, loader),
+                        Class.forName("android.os.Parcel", false, loader), int.class)
+                        .getDeclaringClass() == stub);
+        System.out.println(methods + " IPrintManager methods delegated");
+        if (sFailures > 0) {
+            System.out.println("FAIL: " + sFailures + " contracts");
+            System.exit(1);
+        }
+        System.out.println("PASS: the generated IPrintManager stub");
+    }
+
+    /** STUB_PACKAGE + simple name + "Stub", the class StandIn.stub() loads. */
+    private static String standInLookupName(ClassLoader loader, Class<?> iface) throws Exception {
+        Class<?> standIn = Class.forName("com.gesher.server.StandIn", false, loader);
+        var field = standIn.getDeclaredField("STUB_PACKAGE");
+        field.setAccessible(true);
+        return field.get(null) + iface.getSimpleName() + "Stub";
+    }
+
+    private static Class<?> loadOrNull(String name, ClassLoader loader) {
+        try {
+            return Class.forName(name, false, loader);
+        } catch (ClassNotFoundException e) {
+            return null;
+        }
+    }
+
+    private static void check(String name, boolean passed) {
+        System.out.println((passed ? "PASS  " : "FAIL  ") + name);
+        if (!passed) sFailures++;
+    }
+}

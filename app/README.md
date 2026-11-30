@@ -158,6 +158,10 @@ writes at build time by reflection over framework.jar's interface (a Stub is
 abstract, so it cannot be a proxy itself). Its AIDL-generated `onTransact`
 serves other processes; in the same process `IFoo.Stub.asInterface` returns
 the stub itself, with no Parcel round trip.
+An interface missing from the StubGen list in `app/build.sh` gets a plain
+`Binder` that serves only its own process; `tools/check_standin_stubs.py`
+(CI preflight) fails for such an interface unless it is listed there as
+same-process only, with the reason.
 
 | Name | Interface | Answers |
 |---|---|---|

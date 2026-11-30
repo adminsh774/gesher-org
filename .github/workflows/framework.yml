@@ -516,6 +516,10 @@ jobs:
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/devsvc/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod
+          # The print track's app (docs/print.md): PrintManager from an app process.
+          BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/printapp/build.sh out/app \
+            --framework-res out/framework-res/framework-res.apk \
+            --framework-classes out/framework/classes --core-classes out/coremod
           # Offline microG cross-UID account, provider, notification and permission probes.
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" bash tests/apps/microgprobe/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
@@ -1022,6 +1026,7 @@ jobs:
           cp out/app/rtlapp.apk dist-framework/
           cp out/app/imeapp.apk dist-framework/
           cp out/app/lifeapp.apk dist-framework/
+          cp out/app/printapp.apk dist-framework/
           cp out/app/localeapp.apk dist-framework/
           cp out/app/locale2app.apk out/app/locale2other.apk dist-framework/
           cp out/app/surfaceapp.apk dist-framework/

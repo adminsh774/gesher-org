@@ -43,6 +43,15 @@ class PreflightPlanTests(unittest.TestCase):
             elif "uses" in step or step.get("name") in plan.SETUP_STEPS:
                 self.assertNotIn("if", step)
 
+    def test_registration_guards_run_with_the_metadata_checks(self):
+        step = next(step for step in self.steps
+                    if step.get("name") == "Service stub and JNI registration guards")
+        self.assertEqual(plan.STEP_GROUPS[step["name"]], "metadata")
+        self.assertIn("python3 tools/check_standin_stubs.py", step["run"])
+        self.assertIn("-p test_check_standin_stubs.py", step["run"])
+        self.assertIn("python3 tools/check_jni_registrations.py", step["run"])
+        self.assertIn("-p test_check_jni_registrations.py", step["run"])
+
     def test_direct_script_mapping_and_unknown_fallback(self):
         self.assertEqual(plan.direct_script_groups(
             {"tools/test_notification_images.py"}), {"media"})

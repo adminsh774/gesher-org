@@ -566,6 +566,14 @@ jobs:
           python3 tools/net-tcp-priority/test_fork_diagnostic.py
           python3 tools/surface/test-verified-artifact.py
 
+      - name: Service stub and JNI registration guards
+        if: matrix.group == 'metadata'
+        run: |
+          python3 tools/check_standin_stubs.py
+          python3 -m unittest discover -s tools/tests -p test_check_standin_stubs.py
+          python3 tools/check_jni_registrations.py
+          python3 -m unittest discover -s tools/tests -p test_check_jni_registrations.py
+
       - name: Compatibility inventory parser tests
         if: matrix.group == 'metadata'
         run: |
@@ -939,6 +947,10 @@ jobs:
       - name: CountryDetector contracts (AOSP android-16 Country, CountryDetector and ICountryDetector)
         if: matrix.group == 'java'
         run: python3 tools/test_country_detector_contracts.py --java-home "$JAVA_HOME"
+
+      - name: Print service Binder stub contracts (docs/print.md)
+        if: matrix.group == 'java'
+        run: python3 tools/test_print_stub_contracts.py --java-home "$JAVA_HOME"
 
       - name: Portable code relocation, shell ownership and native profile selection
         if: matrix.group == 'java'

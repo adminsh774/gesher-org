@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The print track's test app (tests/windows/tracks/91-print.ps1, docs/print.md):
+     MainActivity asks PrintManager for the app's print jobs, prints one page with its own
+     PrintDocumentAdapter and reports each answer on a line of its own. On the Gesher
+     device these calls cross from the app's process to the system server's print
+     service. No action bar: no text to lay out while app processes have no system fonts. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.gesher.printapp"
+    android:versionCode="1"
+    android:versionName="1.0">
+    <application
+        android:label="@string/app_name"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

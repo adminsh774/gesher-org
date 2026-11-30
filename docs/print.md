@@ -59,6 +59,15 @@ to PDF" is a real printer: Windows asks where to save its file.
   page ranges outside the document.
 - `tests/print/print_probe.cc`: list printers, show capabilities, open the
   dialog and print a test page on a real machine (`tests/print/HUMAN_TEST.md`).
+- `tools/test_print_stub_contracts.py`: `print` is a `StandIn`, served to other
+  processes only by the stub StubGen generates when `android.print.IPrintManager`
+  is in `app/build.sh`'s list. The test generates that stub from android-16's
+  classes with the unchanged StubGen, compiles it with `StandIn` and checks that
+  it is the class `StandIn` loads and delegates every method.
+- `tests/windows/tracks/91-print.ps1` (services shard): `tests/apps/printapp` on a
+  Gesher device, in a process of its own: `getPrintJobs`, `print` with its own
+  adapter (a CREATED job that `getPrintJobs` then lists) and the service's calls
+  back into the adapter, before the app finishes and the job is canceled.
 
 ## Manual test
 

@@ -94,6 +94,7 @@
       "58-devices.ps1",
       "61-bluetooth.ps1",
       "83-libcore-io.ps1",
+      "91-print.ps1",
       "geocoder-operation-fixture.ps1",
       "geocoder-operation.ps1"
     ],

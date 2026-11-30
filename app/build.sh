@@ -122,6 +122,7 @@ java -XX:+UnlockDiagnosticVMOptions -XX:-BytecodeVerificationRemote -cp "$gencp"
   android.view.ISensitiveContentProtectionManager \
   android.permission.IPermissionManager \
   android.content.pm.verify.domain.IDomainVerificationManager \
+  android.print.IPrintManager \
   android.webkit.IWebViewUpdateService
 # The framework's app-compat changes (@ChangeId fields), for bindApplication's
 # disabledCompatChanges (com.gesher.server.CompatChanges, docs/e2e.md). The annotations

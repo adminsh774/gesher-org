@@ -19,6 +19,7 @@ FRAMEWORK.update('deviceadmin-' + name + '.apk' for name in ('valid', 'unsupport
 FRAMEWORK.add('gesher-stt.apk')
 FRAMEWORK.add('gesher-tts.apk')
 FRAMEWORK.update('gesher-widgets.apk widgetapp.apk widgethost.apk'.split())
+FRAMEWORK.add('printapp.apk')
 
 def assemble(source, dest, ledger, owner, prefix='', exclude=()):
     source, dest, ledger = Path(source).resolve(), Path(dest).resolve(), Path(ledger).resolve()
