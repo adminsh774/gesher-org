@@ -836,6 +836,10 @@
       "en": "Usage access",
       "he": "גישה לנתוני שימוש"
     },
+    "cp_access_battery": {
+      "en": "Unrestricted background use (no battery optimization)",
+      "he": "פעולה ברקע ללא הגבלה (ללא אופטימיזציה של הסוללה)"
+    },
     "cp_access_media": {
       "en": "Media management",
       "he": "ניהול מדיה"

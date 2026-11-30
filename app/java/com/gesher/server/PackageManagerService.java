@@ -184,6 +184,19 @@ public final class PackageManagerService extends IPackageManager.Default {
         if (mExactAlarmAccessRequests == null) mExactAlarmAccessRequests = new ExactAlarmAccessRequests(this);
         return mExactAlarmAccessRequests;
     }
+    private volatile PowerAllowlist mPowerAllowlist;
+    /** The user's battery optimization exemptions: durable, unless package state is transient. */
+    PowerAllowlist powerAllowlist() {
+        PowerAllowlist allowlist = mPowerAllowlist;
+        if (allowlist != null) return allowlist;
+        synchronized (this) {
+            if (mPowerAllowlist == null) {
+                mPowerAllowlist = new PowerAllowlist(this, mTransientEnabled ? null
+                        : java.nio.file.Path.of(Device.dataDir(), "system", "power-allowlist"));
+            }
+            return mPowerAllowlist;
+        }
+    }
 
     /** One policy/operation ledger shared by the Binder and all server consumers. */
     public AppOpsService appOps() {

@@ -511,7 +511,10 @@ or MODE_IGNORED for usage access) through `AppOpsService`: persisted with the
 package's signing identity, app-op watchers notified, and read by the app's own check
 (`Settings.canDrawOverlays`, `Settings.System.canWrite`,
 `PackageManager.canRequestPackageInstalls` and usage stats). Every switch starts off (each op's default; the appop
-permissions themselves are never granted). The Control Center reads and writes them with
+permissions themselves are never granted). Battery optimization
+(`settings:ignore_battery_optimizations`, for an app requesting
+REQUEST_IGNORE_BATTERY_OPTIMIZATIONS) is a Settings choice that is not an app-op (ADR 0098).
+The Control Center reads and writes them with
 `gesher-app special-access PACKAGE [OP allow|deny]`, a `gesher` service transaction that
 only the host shell may call (an attached app is refused). The device checks the package,
 the op and eligibility, and the dialog reads and changes switches in the background.
@@ -584,6 +587,21 @@ its attached children. Changing the alert-window mode updates the existing surfa
 and their input routes. Offscreen Windows tests run this path with real HWNDs. Windows
 desktop stacking still uses Gesher's existing popup ownership. Windows documents use
 the system document picker when the application requests document selection.
+
+**Battery optimization (ADR 0098).** `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` opens the
+app's details, whose switch puts the installation on the user power allowlist
+(`PowerAllowlist`). `DeviceIdleController` reports it: `isPowerSaveWhitelistApp` (what
+`PowerManager.isIgnoringBatteryOptimizations` asks), the user and full lists (filtered by
+package visibility, as AOSP) and the app id arrays; registered receivers hear
+`ACTION_POWER_SAVE_WHITELIST_CHANGED`. `ExactAlarmAccess.exempt` exempts the member's app id
+from the exact-alarm permission, as AOSP's `isAppOnWhitelist`. A PC has no Doze or App
+Standby, so nothing else changes for the app. Apps still cannot write the allowlist
+(DEVICE_POWER). Android 16's request dialog sets no result: the request answers
+RESULT_CANCELED and the app reads its state back. The choice is bound to the installation
+(`PackageChoiceStore`, `data/system/power-allowlist`): an update keeps it, an uninstall drops
+it, an unreadable file grants nothing. Tests: tests/dex-services
+`BatteryOptimizationAccessTest` (track 94), `tools/test_package_choice_store.py`,
+tests/windows/shell `ControlPanelSpecialAccessChecks.ps1`.
 
 `storagestats` (StorageStatsService) measures apps' code, data and cache directories and
 the shared view's media on the host files. Component enabled states, memory info, the SIM
