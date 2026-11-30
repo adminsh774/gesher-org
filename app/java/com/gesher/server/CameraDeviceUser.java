@@ -322,12 +322,14 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
     }
 
     /**
-     * Resolve only outputs the capture loop can deliver, without opening the source. A
-     * YUV_420_888 or JPEG output whose consumer is not flexible (SurfaceUtils'
-     * isFlexibleConsumer: no CPU-read, GPU-sampled or composer use, or a video encoder's)
-     * must have one of {@code device}'s sizes: cameraserver rounds only a flexible
-     * consumer's size, and the camera refuses any other. A flexible consumer of another
-     * size gets the device's frames scaled to its own size.
+     * Resolve only outputs the capture loop can deliver, without opening the source. An
+     * output whose consumer is not flexible (SurfaceUtils' isFlexibleConsumer: no CPU-read,
+     * GPU-sampled or composer use, or a video encoder's), in any format, must have one of
+     * {@code device}'s sizes: cameraserver rounds only a flexible consumer's size, and an
+     * EXTERNAL camera refuses any other. A flexible consumer of another size gets the
+     * device's frames scaled to its own size (cameraserver would round it to the nearest
+     * offered size). Gesher's window and codec input surfaces report a preview usage
+     * (GPU-sampled and CPU-read: compat/devices/camera_frames.cc), so they are flexible.
      */
     private static Stream configuredStream(OutputConfiguration config,
             WindowsCamera.Device device) {
@@ -364,9 +366,7 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
     /** {@link #configuredStream}'s size rule for one surface. */
     private static boolean admitsSize(Surface surface, int format, Size size,
             WindowsCamera.Device device) {
-        boolean publicFormat = format == CameraService.HAL_YCBCR_420_888
-                || format == CameraService.HAL_BLOB;
-        if (!publicFormat || SurfaceUtils.isFlexibleConsumer(surface)) return true;
+        if (SurfaceUtils.isFlexibleConsumer(surface)) return true;
         return device != null && device.offers(size);
     }
 
@@ -828,9 +828,15 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
         while ((f = next(timing)) != null) {
             try {
                 if (f.callbacks.terminal()) continue;
+                Size wanted = frameSize(f);
+                if (mCapture != null && !wanted.equals(mCaptureFor)) {
+                    // Another mode for this request (a still at a larger size, or back to
+                    // the preview's): the device is reopened at it.
+                    closeCapture();
+                }
                 if (mCapture == null) {
                     try {
-                        open(configuredSize());
+                        open(wanted);
                     } catch (WindowsCamera.OpenException e) {
                         CameraService.log(e.getMessage());
                         fail(f, ICameraDeviceCallbacks.ERROR_CAMERA_DEVICE);
@@ -890,7 +896,8 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
                     if (timing != null) timing.advance(CaptureTiming.METADATA);
                     int af = autoFocusFrame(f.request.settings, nv12);
                     CameraMetadataNative result = result(f.request.settings, timestamp,
-                            af & AF_STATE_MASK, (af & AF_LENS_MOVING) != 0);
+                            af & AF_STATE_MASK, (af & AF_LENS_MOVING) != 0,
+                            mCapture.frameDurationNs);
                     if (timing != null) timing.advance(CaptureTiming.RESULT);
                     f.callbacks.onResultReceived(CameraMetadataInfo.metadata(result), extras,
                             new PhysicalCaptureResultInfo[0]);
@@ -925,21 +932,52 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
         return frame;
     }
 
-    /** The largest configured stream size (640x480 with none). */
+    /**
+     * The size endConfigure opens the device at: the largest configured stream that is
+     * not JPEG (preview, video, analysis: what repeating requests target), else the largest
+     * stream, else 640x480. A request then runs at the size it needs ({@link #frameSize}).
+     */
     private Size configuredSize() {
-        int w = 640, h = 480;
-        long area = 0;
+        Size largest = null, largestProcessed = null;
         synchronized (mLock) {
             for (Stream s : mStreams.values()) {
-                long a = (long) s.size.getWidth() * s.size.getHeight();
-                if (a > area) {
-                    area = a;
-                    w = s.size.getWidth();
-                    h = s.size.getHeight();
+                if (larger(s.size, largest)) largest = s.size;
+                if (s.format != CameraService.HAL_BLOB && larger(s.size, largestProcessed)) {
+                    largestProcessed = s.size;
                 }
             }
         }
-        return new Size(w, h);
+        if (largestProcessed != null) return largestProcessed;
+        return largest != null ? largest : new Size(640, 480);
+    }
+
+    private static boolean larger(Size a, Size b) {
+        return b == null
+                || (long) a.getWidth() * a.getHeight() > (long) b.getWidth() * b.getHeight();
+    }
+
+    /**
+     * The size frame {@code f} is captured at: the largest stream its request targets, so a
+     * request runs at the minimum frame duration of its own streams, as on Android (a
+     * repeating preview is not slowed to a larger still's rate; the still gets the larger
+     * mode). A request without targets keeps the open size.
+     */
+    private Size frameSize(Frame f) {
+        Size wanted = null;
+        for (Target target : f.request.targets) {
+            if (larger(target.size, wanted)) wanted = target.size;
+        }
+        if (wanted != null) return wanted;
+        return mCaptureFor != null ? mCaptureFor : configuredSize();
+    }
+
+    /** Closes the open device (the capture thread's). */
+    private void closeCapture() {
+        WindowsCamera.Capture old = mCapture;
+        mCapture = null;
+        mCaptureFor = null;
+        stopAutoFocus();
+        if (old != null) old.close();
     }
 
     /**
@@ -951,11 +989,7 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
         Size size = configuredSize();
         if (mCapture != null) {
             if (size.equals(mCaptureFor)) return;
-            WindowsCamera.Capture old = mCapture;
-            mCapture = null;
-            mCaptureFor = null;
-            stopAutoFocus();
-            old.close();
+            closeCapture();
         }
         try {
             open(size);
@@ -1088,10 +1122,22 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
     /** The result of a frame: the request's settings and what the camera did. */
     static CameraMetadataNative result(CameraMetadataNative settings, long timestamp,
             int afState, boolean lensMoving) {
+        return result(settings, timestamp, afState, lensMoving, 0);
+    }
+
+    /**
+     * The result of a frame captured at {@code frameDurationNs} (the rate the device was
+     * configured at; 0 when Windows states none: the nominal 30 a second). The exposure is
+     * reported as that frame duration, its upper bound: Windows does not report a webcam's
+     * exposure time.
+     */
+    static CameraMetadataNative result(CameraMetadataNative settings, long timestamp,
+            int afState, boolean lensMoving, long frameDurationNs) {
+        long frame = frameDurationNs > 0 ? frameDurationNs : CameraService.FRAME_DURATION_NS;
         CameraMetadataNative m = new CameraMetadataNative(settings);
         m.set(CaptureResult.SENSOR_TIMESTAMP, timestamp);
-        m.set(CaptureResult.SENSOR_EXPOSURE_TIME, CameraService.FRAME_DURATION_NS);
-        m.set(CaptureResult.SENSOR_FRAME_DURATION, CameraService.FRAME_DURATION_NS);
+        m.set(CaptureResult.SENSOR_EXPOSURE_TIME, frame);
+        m.set(CaptureResult.SENSOR_FRAME_DURATION, frame);
         m.set(CaptureResult.REQUEST_PIPELINE_DEPTH, (byte) 1);
         m.set(CaptureResult.CONTROL_AE_STATE, CameraMetadata.CONTROL_AE_STATE_CONVERGED);
         m.set(CaptureResult.CONTROL_AF_STATE, afState);

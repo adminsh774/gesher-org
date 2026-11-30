@@ -11,6 +11,7 @@ import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraMetadata;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.ICameraDeviceCallbacks;
 import android.hardware.camera2.ICameraDeviceUser;
 import android.hardware.camera2.impl.CameraMetadataNative;
@@ -162,6 +163,14 @@ public final class CameraSessionCapabilityContractTest {
                 .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
         check(Arrays.asList(slowRanges).equals(List.of(Range.create(10, 10))),
                 "a 10 fps camera claims no 15 or 30 fps range: " + Arrays.toString(slowRanges));
+        Range<Integer>[] r75 = characteristicsOf(device("r75\t7.5 fps\t640x480@133333334\t"))
+                .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+        check(Arrays.asList(r75).equals(List.of(Range.create(7, 7))),
+                "7.5 fps is rounded down, never up to 8: " + Arrays.toString(r75));
+        Range<Integer>[] ntsc = characteristicsOf(device("ntsc\t29.97 fps\t1280x720@33366667\t"))
+                .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+        check(Arrays.asList(ntsc).equals(List.of(Range.create(15, 30), Range.create(30, 30))),
+                "29.97 fps counts as 30: " + Arrays.toString(ntsc));
         CameraMetadataNative slowRequest = (CameraMetadataNative) invoke(defaultRequest, null,
                 slow, ICameraDeviceUser.TEMPLATE_RECORD);
         check(Range.create(10, 10).equals(
@@ -210,14 +219,19 @@ public final class CameraSessionCapabilityContractTest {
 
     /** A YUV reader whose consumer is not flexible (a video encoder's usage). */
     private static ImageReader encoderReader(Size size) {
+        return encoderReader(size, ImageFormat.YUV_420_888);
+    }
+
+    /** A reader of {@code format} whose consumer is not flexible. */
+    private static ImageReader encoderReader(Size size, int format) {
         try {
             return new ImageReader.Builder(size.getWidth(), size.getHeight())
-                    .setImageFormat(ImageFormat.YUV_420_888).setMaxImages(2)
+                    .setImageFormat(format).setMaxImages(2)
                     .setUsage(HardwareBuffer.USAGE_VIDEO_ENCODE).build();
         } catch (IllegalArgumentException e) {
             // A GPU render target is not a flexible consumer either.
             return new ImageReader.Builder(size.getWidth(), size.getHeight())
-                    .setImageFormat(ImageFormat.YUV_420_888).setMaxImages(2)
+                    .setImageFormat(format).setMaxImages(2)
                     .setUsage(HardwareBuffer.USAGE_GPU_COLOR_OUTPUT).build();
         }
     }
@@ -314,6 +328,15 @@ public final class CameraSessionCapabilityContractTest {
                         "an encoder consumer at 800x600 (not offered) fails the query");
                 rejects(() -> camera.createStream(odd), "an encoder consumer at 800x600");
             }
+            // The same rule for a PRIVATE consumer that is not flexible (an encoder's).
+            try (ImageReader offered = encoderReader(new Size(640, 480), ImageFormat.PRIVATE);
+                    ImageReader other = encoderReader(new Size(800, 600), ImageFormat.PRIVATE)) {
+                check(admits(camera, List.of(offered)), "a PRIVATE encoder consumer at 640x480");
+                OutputConfiguration odd = new OutputConfiguration(other.getSurface());
+                check(!camera.isSessionConfigurationSupported(session(List.of(odd))),
+                        "a PRIVATE encoder consumer at 800x600 (not offered) fails the query");
+                rejects(() -> camera.createStream(odd), "a PRIVATE encoder consumer at 800x600");
+            }
             // A flexible consumer of another size is admitted: its frames are scaled to it.
             try (ImageReader flexible = reader(new Size(800, 600), ImageFormat.YUV_420_888)) {
                 check(admits(camera, List.of(flexible)),
@@ -349,6 +372,26 @@ public final class CameraSessionCapabilityContractTest {
         }
     }
 
+    /** Results carry the frame duration of the mode the device was opened at. */
+    private static void results() throws Exception {
+        Class<?> cameraClass = Class.forName("com.gesher.server.CameraDeviceUser");
+        Method result = method(cameraClass, "result", CameraMetadataNative.class, long.class,
+                int.class, boolean.class, long.class);
+        CameraMetadataNative settings = new CameraMetadataNative();
+        CameraMetadataNative r = (CameraMetadataNative) invoke(result, null, settings, 5L, 0,
+                false, 200_000_000L);
+        check(r.get(CaptureResult.SENSOR_FRAME_DURATION) == 200_000_000L,
+                "a 5 fps mode's results report its 200 ms frame duration");
+        check(r.get(CaptureResult.SENSOR_EXPOSURE_TIME) <= 200_000_000L,
+                "the exposure is within the frame duration");
+        r = (CameraMetadataNative) invoke(result, null, settings, 5L, 0, false, 16_666_667L);
+        check(r.get(CaptureResult.SENSOR_FRAME_DURATION) == 16_666_667L,
+                "a 60 fps mode's results report 16.7 ms");
+        r = (CameraMetadataNative) invoke(result, null, settings, 5L, 0, false, 0L);
+        check(r.get(CaptureResult.SENSOR_FRAME_DURATION) == 33_333_333L,
+                "a mode without a stated rate reports the nominal 30 fps");
+    }
+
     public static void main(String[] args) throws Exception {
         System.loadLibrary("android_runtime");
         Class<?> windowsCamera = Class.forName("com.gesher.server.WindowsCamera");
@@ -368,6 +411,7 @@ public final class CameraSessionCapabilityContractTest {
         advertised();
         mandatoryCombinations();
         eachAdvertisedOutput();
+        results();
         System.out.println("CameraSessionCapabilityContractTest: device rates, advertised sizes,"
                 + " frame durations and FPS ranges, " + combinationsAdmitted
                 + " mandatory combinations admitted, unadvertised outputs refused passed; checks="

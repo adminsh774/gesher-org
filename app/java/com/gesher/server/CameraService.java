@@ -407,21 +407,28 @@ public final class CameraService extends ICameraService.Default {
     }
 
     /**
-     * The fastest frame rate (frames a second, rounded) the device offers at any size: the
-     * shortest of its minimum frame durations.
+     * The fastest whole frame rate (frames a second) the device offers at any size: the
+     * shortest of its minimum frame durations, rounded down so a rate is never raised
+     * (7.5 gives 7), but within {@link #FPS_TOLERANCE} of the next whole rate counted as it
+     * (the NTSC 29.97 and 59.94 are 30 and 60, as Android's cameras report them).
      */
     static int maxFps(WindowsCamera.Device d) {
         long shortest = Long.MAX_VALUE;
         for (Size s : d.sizes) shortest = Math.min(shortest, d.minFrameDurationNs(s));
-        return (int) Math.max(1, Math.round(1e9 / shortest));
+        return (int) Math.max(1, Math.floor(1e9 / shortest + FPS_TOLERANCE));
     }
+
+    /** How far below a whole rate (frames a second) still counts as it. */
+    static final double FPS_TOLERANCE = 0.05;
 
     /**
      * CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES from the device's real rates: the fixed range
      * at its fastest rate and, when that is above {@link #MIN_VARIABLE_FPS}, the variable
      * range from {@link #MIN_VARIABLE_FPS} up to it. Neither asks for more than the device
-     * delivers; a session whose largest stream is slower runs at that stream's minimum
-     * frame duration, as Android bounds a request's frame duration by its streams'.
+     * delivers. A request runs at the rate of the largest stream it targets (the capture
+     * opens that size, CameraDeviceUser), so a request whose streams are slower runs at
+     * their minimum frame duration, as Android bounds a request's frame duration by the
+     * streams it targets.
      */
     @SuppressWarnings("unchecked")
     static Range<Integer>[] aeTargetFpsRanges(WindowsCamera.Device d) {

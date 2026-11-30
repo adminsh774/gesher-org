@@ -41,6 +41,9 @@ constexpr GUID kMtFrameSize = {0x1652c33d, 0xd6b2, 0x4012,
 // MF_MT_FRAME_RATE: the type's frame rate, numerator << 32 | denominator.
 constexpr GUID kMtFrameRate = {0xc459a2e8, 0x3d2c, 0x4e44,
                                {0xb1, 0x32, 0xfe, 0xe5, 0x15, 0x6c, 0x7b, 0xb0}};
+// MF_MT_INTERLACE_MODE (MFVideoInterlaceMode).
+constexpr GUID kMtInterlaceMode = {0xe2724bb8, 0xe676, 0x4806,
+                                   {0xb4, 0xb2, 0xa8, 0xd6, 0xef, 0xb4, 0x4c, 0xcd}};
 constexpr GUID kMediaTypeVideo = {0x73646976, 0x0000, 0x0010,
                                   {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 constexpr GUID kVideoFormatNv12 = {0x3231564e, 0x0000, 0x0010,
@@ -232,13 +235,59 @@ struct Mode {
   int width = 0, height = 0;
   UINT32 rate_num = 0, rate_den = 0;
   DWORD type_index = 0;
+  bool compressed = false;  // MJPG (decoded by Windows), else an uncompressed format
 };
 
-// Whether a / b is faster than c / d (frames a second).
+// Whether a / b is faster than c / d (frames a second); 0 / 0 (no rate) is slowest.
 bool FasterRate(UINT32 a, UINT32 b, UINT32 c, UINT32 d) {
   if (a == 0 || b == 0) return false;
   if (c == 0 || d == 0) return true;
   return static_cast<UINT64>(a) * d > static_cast<UINT64>(c) * b;
+}
+
+// The frame formats a mode is made from: uncompressed YUV/RGB, and MJPG (which webcams
+// offer for their faster large modes). Other compressed formats (H.264, HEVC...) and
+// interlaced types are not offered: their frames would be a decoder's or deinterlacer's.
+// Returns false for a type not used; *compressed: MJPG.
+bool UsableType(IMFMediaType* type, bool* compressed) {
+  GUID subtype{};
+  if (FAILED(type->GetGUID(kMtSubtype, &subtype))) return false;
+  // FOURCC subtypes and the D3DFORMAT RGB ones share MFVideoFormat_Base's tail.
+  if (memcmp(&subtype.Data2, &kVideoFormatNv12.Data2,
+             sizeof(subtype) - sizeof(subtype.Data1)) != 0) {
+    return false;
+  }
+  auto fourcc = [](char a, char b, char c, char d) {
+    return static_cast<DWORD>(static_cast<unsigned char>(a)) |
+           static_cast<DWORD>(static_cast<unsigned char>(b)) << 8 |
+           static_cast<DWORD>(static_cast<unsigned char>(c)) << 16 |
+           static_cast<DWORD>(static_cast<unsigned char>(d)) << 24;
+  };
+  const DWORD code = subtype.Data1;
+  *compressed = code == fourcc('M', 'J', 'P', 'G');
+  const DWORD uncompressed[] = {
+      fourcc('N', 'V', '1', '2'), fourcc('Y', 'U', 'Y', '2'), fourcc('U', 'Y', 'V', 'Y'),
+      fourcc('Y', 'V', 'Y', 'U'), fourcc('I', '4', '2', '0'), fourcc('I', 'Y', 'U', 'V'),
+      fourcc('Y', 'V', '1', '2'), fourcc('N', 'V', '2', '1'),
+      20 /* RGB24 */, 21 /* ARGB32 */, 22 /* RGB32 */};
+  bool known = *compressed;
+  for (DWORD u : uncompressed) known = known || code == u;
+  if (!known) return false;
+  UINT32 interlace = 0;
+  // MFVideoInterlace_FieldInterleaved* and FieldSingle* (3-6): fields, not frames.
+  if (SUCCEEDED(type->GetUINT32(kMtInterlaceMode, &interlace)) && interlace >= 3 &&
+      interlace <= 6) {
+    return false;
+  }
+  return true;
+}
+
+// Whether `m` is preferred over `o` for the same size: faster, or as fast and
+// uncompressed where `o` is MJPG.
+bool Preferred(const Mode& m, const Mode& o) {
+  if (FasterRate(m.rate_num, m.rate_den, o.rate_num, o.rate_den)) return true;
+  if (FasterRate(o.rate_num, o.rate_den, m.rate_num, m.rate_den)) return false;
+  return o.compressed && !m.compressed;
 }
 
 // The device's native modes, largest first.
@@ -253,19 +302,20 @@ std::vector<Mode> NativeModes(IMFSourceReader* reader) {
       m.width = static_cast<int>(packed >> 32);
       m.height = static_cast<int>(packed & 0xFFFFFFFF);
       m.type_index = i;
+      bool usable = UsableType(type, &m.compressed);
       UINT64 rate = 0;
       if (SUCCEEDED(type->GetUINT64(kMtFrameRate, &rate))) {
         m.rate_num = static_cast<UINT32>(rate >> 32);
         m.rate_den = static_cast<UINT32>(rate & 0xFFFFFFFF);
         if (m.rate_num == 0 || m.rate_den == 0) m.rate_num = m.rate_den = 0;
       }
-      if (m.width > 0 && m.height > 0 && m.width % 2 == 0 && m.height % 2 == 0) {
+      if (usable && m.width > 0 && m.height > 0 && m.width % 2 == 0 && m.height % 2 == 0) {
         auto same = std::find_if(modes.begin(), modes.end(), [&](const Mode& o) {
           return o.width == m.width && o.height == m.height;
         });
         if (same == modes.end()) {
           modes.push_back(m);
-        } else if (FasterRate(m.rate_num, m.rate_den, same->rate_num, same->rate_den)) {
+        } else if (Preferred(m, *same)) {
           *same = m;
         }
       }
@@ -338,8 +388,6 @@ void TestPictureNv12(uint8_t* nv12, int width, int height, int frame) {
 // (MFEnumDeviceSources finds no device to activate on the CI runners) and the
 // Frame Server / driver below a real camera's source.
 
-constexpr GUID kMtInterlaceMode = {0xe2724bb8, 0xe676, 0x4806,
-                                   {0xb4, 0xb2, 0xa8, 0xd6, 0xef, 0xb4, 0x4c, 0xcd}};
 constexpr GUID kMtDefaultStride = {0x644b4e48, 0x1e02, 0x4516,
                                    {0xb0, 0xeb, 0xc0, 0x1c, 0xa9, 0xd4, 0x9a, 0xc6}};
 constexpr GUID kMtAllSamplesIndependent = {0xc9173739, 0x5e56, 0x461c,
@@ -880,31 +928,72 @@ class MfCapture : public Capture {
     }
     // Select that native type on the source first, so the reader converts from it
     // rather than from another type of the same size at a slower rate.
+    bool selected = false;
     IMFMediaType* native = nullptr;
     if (SUCCEEDED(reader_->GetNativeMediaType(kFirstVideoStream, best.type_index, &native))) {
-      reader_->SetCurrentMediaType(kFirstVideoStream, nullptr, native);
+      selected = SUCCEEDED(reader_->SetCurrentMediaType(kFirstVideoStream, nullptr, native));
       SafeRelease(native);
     }
-    HRESULT hr = SetOutput(best, true);
-    // A reader that cannot take the rate in the output type still delivers the
-    // selected native type's frames.
-    if (FAILED(hr) && best.rate_num != 0) hr = SetOutput(best, false);
+    // With the native type selected, NV12 out at its size and rate; otherwise (or if
+    // the reader refuses the rate) at its size, from whatever type the reader chooses.
+    HRESULT hr = selected ? SetOutput(best, true) : E_FAIL;
+    if (FAILED(hr)) hr = SetOutput(best, false);
     if (FAILED(hr)) return hr;
     width = best.width;
     height = best.height;
-    frame_duration_ns = 0;
-    IMFMediaType* current = nullptr;
-    if (SUCCEEDED(reader_->GetCurrentMediaType(kFirstVideoStream, &current))) {
-      UINT64 rate = 0;
-      if (SUCCEEDED(current->GetUINT64(kMtFrameRate, &rate))) {
-        Mode configured;
-        configured.rate_num = static_cast<UINT32>(rate >> 32);
-        configured.rate_den = static_cast<UINT32>(rate & 0xFFFFFFFF);
-        frame_duration_ns = FrameDurationNs(configured);
-      }
-      SafeRelease(current);
-    }
+    // The rate frames really come at: the source's current native type's (the output
+    // type's only where the source does not say).
+    frame_duration_ns = SourceFrameDurationNs();
+    if (frame_duration_ns == 0) frame_duration_ns = TypeFrameDurationNs(nullptr);
     return S_OK;
+  }
+
+  // The frame duration of `type`'s rate (the reader's current output type when null).
+  int64_t TypeFrameDurationNs(IMFMediaType* type) {
+    IMFMediaType* current = type;
+    if (current == nullptr &&
+        FAILED(reader_->GetCurrentMediaType(kFirstVideoStream, &current))) {
+      return 0;
+    }
+    int64_t duration = 0;
+    UINT64 rate = 0;
+    if (SUCCEEDED(current->GetUINT64(kMtFrameRate, &rate))) {
+      Mode m;
+      m.rate_num = static_cast<UINT32>(rate >> 32);
+      m.rate_den = static_cast<UINT32>(rate & 0xFFFFFFFF);
+      duration = FrameDurationNs(m);
+    }
+    if (type == nullptr) SafeRelease(current);
+    return duration;
+  }
+
+  // The frame duration of the media source's current native type, 0 when unknown.
+  int64_t SourceFrameDurationNs() {
+    if (source_ == nullptr) return 0;
+    int64_t duration = 0;
+    IMFPresentationDescriptor* pd = nullptr;
+    if (FAILED(source_->CreatePresentationDescriptor(&pd))) return 0;
+    DWORD count = 0;
+    pd->GetStreamDescriptorCount(&count);
+    for (DWORD i = 0; i < count && duration == 0; ++i) {
+      BOOL on = FALSE;
+      IMFStreamDescriptor* sd = nullptr;
+      if (FAILED(pd->GetStreamDescriptorByIndex(i, &on, &sd))) continue;
+      IMFMediaTypeHandler* handler = nullptr;
+      if (SUCCEEDED(sd->GetMediaTypeHandler(&handler))) {
+        GUID major{};
+        IMFMediaType* type = nullptr;
+        if (SUCCEEDED(handler->GetMajorType(&major)) && major == kMediaTypeVideo &&
+            SUCCEEDED(handler->GetCurrentMediaType(&type))) {
+          duration = TypeFrameDurationNs(type);
+          SafeRelease(type);
+        }
+        SafeRelease(handler);
+      }
+      SafeRelease(sd);
+    }
+    SafeRelease(pd);
+    return duration;
   }
 
   // NV12 output of `mode`'s size (and its rate, if `with_rate` and stated).

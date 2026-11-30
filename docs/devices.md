@@ -214,19 +214,31 @@ Tests: `tools/test_captioning_contracts.py`, `tests/captioning/caption_windows_t
   size selects that native type, so a webcam that offers 1080p only at 5 fps
   says so (and CameraX's RECORD size becomes the largest size that really runs
   at 30 fps). The AE target FPS ranges are the fixed range at the device's
-  fastest rate and, above 15 fps, the variable range from 15 up to it; the
-  templates default to the first. A session whose largest stream is slower runs
-  at that stream's rate, as Android bounds frame durations by the streams'.
+  fastest rate and, above 15 fps, the variable range from 15 up to it (rounded
+  down, 29.97 and 59.94 counting as 30 and 60); the templates default to the
+  first. Each request runs at the mode of the largest stream it targets, as
+  Android bounds a request's frame duration by the streams it targets:
+  `endConfigure` opens the largest non-JPEG stream's mode, a still capture
+  targeting a larger JPEG reopens the device at the JPEG's size for that frame,
+  and the next preview frame reopens the preview's mode (a webcam's reopen takes
+  from tens of milliseconds to seconds, and its exposure starts over). Results
+  report the opened mode's frame duration as SENSOR_FRAME_DURATION, and
+  SENSOR_EXPOSURE_TIME as that bound (Windows reports no exposure time). Only
+  uncompressed and MJPG progressive types are used (no H.264 or interlaced
+  ones); for equal rates an uncompressed type is preferred.
   REQUEST_MAX_NUM_OUTPUT_STREAMS is 3 processed and 1 JPEG output, which covers
   every mandatory stream combination of an EXTERNAL camera; the support query
-  and `endConfigure` refuse more (onConfigureFailed). A YUV_420_888 or JPEG
-  output whose consumer is not flexible (SurfaceUtils' `isFlexibleConsumer`,
-  e.g. a video encoder's) must have one of the device's sizes; a flexible
-  consumer (CPU-read ImageReader, GPU-sampled or window surface) of another size
-  is admitted, as cameraserver admits it, and gets the frames scaled to its own
-  size. No physical camera ids (not a logical multi-camera), so physical-camera
-  routing is refused. Results' SENSOR_FRAME_DURATION and EXPOSURE_TIME are
-  still the nominal 33 ms (measured timing is C02).
+  and `endConfigure` refuse more (onConfigureFailed). An output in any format
+  whose consumer is not flexible (SurfaceUtils' `isFlexibleConsumer`, e.g. an
+  ImageReader with a video encoder's usage) must have one of the device's sizes,
+  as an EXTERNAL camera refuses others. Gesher's window and codec input surfaces
+  report a preview usage (GPU-sampled and CPU-read), so they are flexible. A
+  flexible consumer (CPU-read ImageReader, GPU-sampled or window surface) of
+  another size is admitted, as cameraserver admits it, and gets the frames
+  scaled to its own size (cameraserver would instead round its buffers to the
+  nearest offered size). No physical camera ids (not a logical multi-camera), so
+  physical-camera routing is refused. Measured per-frame timing and exposure
+  are C02.
 - Autofocus: a camera has it when its driver's focus control
   (`IAMCameraControl`, which Media Foundation's capture source answers to
   `QueryInterface`; UVC's Focus (Absolute) and Focus, Auto controls) reports
