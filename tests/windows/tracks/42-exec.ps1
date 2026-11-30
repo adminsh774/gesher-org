@@ -27,14 +27,27 @@ foreach ($limitsAbi in 'x86_64', 'arm64-v8a') {
 
 # Alternate signal stacks for NDK programs: x86_64 handlers on a switched host
 # stack, ARM64 handlers with the translator's guest stack pointer there
-# (tests/exec/altstack_contract.c, built by exec.yml). Faults are not
-# delivered to an ELF program's handlers, so its overflow case is not run.
+# (tests/exec/altstack_contract.c, built by exec.yml). Faults reach an x86_64
+# program's handlers (N19), so its overflow and refault cases run too; faults
+# in translated ARM64 code are not delivered to the program's handlers.
 foreach ($abi in 'x86_64', 'arm64-v8a') {
   $altstack = NoDrive "$Dir/altstack-$abi"
-  foreach ($case in 'contract', 'deliver', 'nested', 'longjmp', 'autodisarm', 'load') {
+  $altstackCases = @('contract', 'deliver', 'nested', 'longjmp', 'autodisarm', 'load')
+  if ($abi -eq 'x86_64') { $altstackCases += 'overflow', 'refault' }
+  foreach ($case in $altstackCases) {
     Check "altstack $($case): NDK $abi" { & "$Dir/gesher-exec.exe" --elf $altstack 'altstack' $case }.GetNewClosure() @(
       "altstack contract: $case", 'altstack contract: 0 failures')
   }
+}
+
+# Faults and machine context for an NDK x86_64 program (roadmap #56 N19,
+# tests/exec/fault_contract.c; the same fixture passes on Linux, exec.yml):
+# a real fault's signal, si_code, si_addr, the faulting registers in the
+# ucontext, and the handler's pc, registers, stack and MXCSR applied on return.
+$faultProgram = NoDrive "$Dir/fault-x86_64"
+foreach ($case in 'maperr', 'accerr', 'null', 'ill', 'fpe', 'trap', 'fpregs', 'resethand', 'longjmp') {
+  Check "fault $($case): NDK x86_64" { & "$Dir/gesher-exec.exe" --elf $faultProgram 'fault' $case }.GetNewClosure() @(
+    "fault contract: $case", 'fault contract: 0 failures')
 }
 
 if (-not (Test-Path "$Dir/libexectest.so")) {

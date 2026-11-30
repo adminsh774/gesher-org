@@ -116,6 +116,15 @@ foreach ($case in 'contract', 'deliver', 'nested', 'longjmp', 'autodisarm', 'loa
     "altstack contract: $case", 'altstack contract: 0 failures')
 }
 
+# Windows exceptions as Linux signals with the faulting machine context
+# (roadmap #56 N19, tests/exec/fault_contract.c; the same fixture passes on
+# Linux, exec.yml): signal, si_code, si_addr, registers, trap number and
+# error code, and the handler's pc, registers, stack and MXCSR on return.
+foreach ($case in 'maperr', 'accerr', 'null', 'ill', 'fpe', 'trap', 'fpregs', 'resethand', 'longjmp') {
+  Check "fault $($case): gesher_posix" { & "$Dir/fault_contract_test.exe" $case }.GetNewClosure() @(
+    "fault contract: $case", 'fault contract: 0 failures')
+}
+
 # --- gesher-base ------------------------------------------------------------------
 # Paths (other drives, long and non-ASCII names, rename, links, fopen), /proc,
 # /etc/timezone, inotify and the process model (probes/posix/posix_probe.cc).

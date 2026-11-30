@@ -24,17 +24,31 @@
 //    (decommitted and committed again, mman.cc) is retried once they are
 //    back, as Linux would have read zeros there.
 //
-// 2. Signals. EXCEPTION_ACCESS_VIOLATION becomes SIGSEGV (EXCEPTION_ILLEGAL_
-//    INSTRUCTION SIGILL, integer divide by zero and overflow SIGFPE) for the
-//    handler installed with sigaction (libsigchain's, in ART processes), with
-//    a Linux siginfo_t and a ucontext_t made from the CONTEXT. Whatever the
-//    handler changes in the ucontext goes back into the CONTEXT, and
-//    execution continues there, as after sigreturn. The default action of
-//    these signals is a gesher-base handler that only records that nobody
-//    took the fault: the exception then goes on to Windows' own handling
-//    (SEH, the crash reporter), so a first-chance fault in native code that
-//    has a __try is not turned into a crash. (libsigchain forwards faults it
-//    does not handle to the action it found when it claimed the signal.)
+// 2. Signals. Each exception becomes the signal the same machine event raises
+//    on Linux (Classify): an access violation SIGSEGV (SEGV_MAPERR for an
+//    address with no committed page, SEGV_ACCERR for a protected one, si_addr
+//    the faulting data address); an illegal instruction SIGILL (x86-64
+//    ILL_ILLOPN, arm64 ILL_ILLOPC; a BRK on arm64 SIGTRAP); a privileged
+//    instruction on x86-64 SIGSEGV with SI_KERNEL (#GP); integer divide by
+//    zero and overflow SIGFPE FPE_INTDIV; floating-point exceptions SIGFPE
+//    with the code MXCSR names; int3 and BRK SIGTRAP (x86-64: SI_KERNEL, the
+//    pc after the int3); single step SIGTRAP TRAP_TRACE; misalignment SIGBUS
+//    BUS_ADRALN; an unreadable page of a mapped file SIGBUS BUS_ADRERR. On
+//    x86-64 the ucontext also carries the trap number and the page-fault
+//    error code (REG_TRAPNO, REG_ERR, REG_CR2), as crash reporters and
+//    runtimes read them. The signal goes to the handler installed with
+//    sigaction (libsigchain's, in ART processes), with a Linux siginfo_t and
+//    a ucontext_t made from the CONTEXT. Whatever the handler changes in the
+//    ucontext goes back into the CONTEXT, and execution continues there, as
+//    after sigreturn. The default action of SIGSEGV, SIGBUS, SIGILL and SIGFPE
+//    is a gesher-base handler that only records that nobody took the fault.
+//    (libsigchain forwards faults it does not handle to the action it found
+//    when it claimed the signal.) A fault no handler here took is offered to
+//    the loaded (bionic) code's own handler (gesher/fault_hook.h), as
+//    libsigchain on Android passes it to the application's; if that takes
+//    none either, the exception goes on to Windows' own handling (SEH, the
+//    crash reporter), so a first-chance fault in native code that has a
+//    __try is not turned into a crash.
 //
 // 3. Stack overflow (docs/decisions/0036). Windows' own stack growth (a
 //    guard page that moves down as it is touched) cannot be stopped above
@@ -67,6 +81,7 @@
 //    A delivered native overflow puts a guard page back (RearmStackGuard),
 //    so the thread's next overflow is delivered too.
 
+#include <gesher/fault_hook.h>
 #include <gesher/signal_stack.h>
 #include <signal.h>
 #include <stdio.h>
@@ -294,7 +309,8 @@ bool GrowStack(uintptr_t addr) {
 }
 
 #if defined(__x86_64__)
-void ToUcontext(const CONTEXT* c, const siginfo_t& si, ucontext_t* uc) {
+void ToUcontext(const CONTEXT* c, const siginfo_t& si, uint64_t err, uint64_t trapno,
+                ucontext_t* uc) {
   greg_t* g = uc->uc_mcontext.gregs;
   g[REG_R8] = c->R8;
   g[REG_R9] = c->R9;
@@ -316,11 +332,11 @@ void ToUcontext(const CONTEXT* c, const siginfo_t& si, ucontext_t* uc) {
   g[REG_EFL] = c->EFlags;
   g[REG_CSGSFS] = static_cast<greg_t>(c->SegCs) | (static_cast<greg_t>(c->SegGs) << 16) |
                   (static_cast<greg_t>(c->SegFs) << 32);
-  g[REG_ERR] = 0;
-  if (si.si_signo == SIGSEGV) {
-    g[REG_TRAPNO] = 14;
-    g[REG_CR2] = reinterpret_cast<greg_t>(si.si_addr);
-  }
+  // What the kernel's trap frame records: the exception vector and its error
+  // code, and for a page fault (SIGSEGV, or SIGBUS from a mapped file) CR2.
+  g[REG_ERR] = static_cast<greg_t>(err);
+  g[REG_TRAPNO] = static_cast<greg_t>(trapno);
+  if (trapno == 14) g[REG_CR2] = reinterpret_cast<greg_t>(si.si_addr);
   // CONTEXT.FltSave is an FXSAVE image, as _libc_fpstate is.
   static_assert(sizeof(uc->__fpregs_mem) == sizeof(c->FltSave), "FXSAVE layout");
   memcpy(&uc->__fpregs_mem, &c->FltSave, sizeof(uc->__fpregs_mem));
@@ -353,7 +369,7 @@ void FromUcontext(const ucontext_t* uc, CONTEXT* c) {
   }
 }
 #elif defined(__aarch64__)
-void ToUcontext(const CONTEXT* c, const siginfo_t& si, ucontext_t* uc) {
+void ToUcontext(const CONTEXT* c, const siginfo_t& si, uint64_t, uint64_t, ucontext_t* uc) {
   for (int i = 0; i < 29; ++i) uc->uc_mcontext.regs[i] = c->X[i];
   uc->uc_mcontext.regs[29] = c->Fp;
   uc->uc_mcontext.regs[30] = c->Lr;
@@ -361,7 +377,7 @@ void ToUcontext(const CONTEXT* c, const siginfo_t& si, ucontext_t* uc) {
   uc->uc_mcontext.pc = c->Pc;
   uc->uc_mcontext.pstate = c->Cpsr;
   // ART's ARM64 stack overflow handler compares this address with its probe.
-  if (si.si_signo == SIGSEGV) {
+  if (si.si_signo == SIGSEGV || si.si_signo == SIGBUS) {
     uc->uc_mcontext.fault_address = reinterpret_cast<uintptr_t>(si.si_addr);
   }
   uc->uc_mcontext.fpregs = &uc->__fpregs_mem;
@@ -403,6 +419,8 @@ struct Delivery {
   int signo;
   int code;
   void* addr;
+  uint64_t err;
+  uint64_t trapno;
   LONG result;
 };
 
@@ -417,7 +435,7 @@ __attribute__((noinline)) void Deliver(Delivery* d) {
   si.si_addr = d->addr;
   ucontext_t uc;
   memset(&uc, 0, sizeof(uc));
-  ToUcontext(d->info->ContextRecord, si, &uc);
+  ToUcontext(d->info->ContextRecord, si, d->err, d->trapno, &uc);
   gesher::signals::SavedAltStack saved_stack;
   saved_stack.Save(&gesher::signals::ThreadAltStack(), &uc.uc_stack);
   pthread_sigmask(SIG_SETMASK, nullptr, &uc.uc_sigmask);
@@ -483,37 +501,135 @@ void RearmStackGuard(uintptr_t sp) {
   }
 }
 
-// Kept small: for a native stack overflow it runs on the few pages Windows
-// leaves, before switching to the alternate stack.
-LONG CALLBACK Dispatch(EXCEPTION_POINTERS* info) {
-  // A handler left the alternate stack by a jump: the thread's own stack
-  // limits first, which GrowStack reads.
-  gesher_signal_stack_fixup();
-  const EXCEPTION_RECORD* rec = info->ExceptionRecord;
-  int signo;
+// A Windows exception as the Linux signal the same machine event raises, with
+// the si_code, si_addr and (x86-64) trap number and error code the kernel
+// reports for it (arch/x86/kernel/traps.c, arch/x86/mm/fault.c,
+// arch/arm64/kernel/traps.c, arch/arm64/mm/fault.c).
+struct Fault {
+  int signo = 0;
   int code = 0;
+  void* addr = nullptr;
+  uint64_t err = 0;
+  uint64_t trapno = 0;
   bool native_overflow = false;
-  void* addr = rec->ExceptionAddress;
+  // x86-64 int3: Windows reports the breakpoint's own address as the pc,
+  // Linux the instruction after it.
+  int pc_advance = 0;
+};
+
+uintptr_t Pc(const CONTEXT* c) {
+#if defined(__x86_64__)
+  return c->Rip;
+#elif defined(__aarch64__)
+  return c->Pc;
+#else
+  return 0;
+#endif
+}
+
+void AdvancePc(CONTEXT* c, int by) {
+#if defined(__x86_64__)
+  c->Rip += by;
+#elif defined(__aarch64__)
+  c->Pc += by;
+#else
+  (void)c;
+  (void)by;
+#endif
+}
+
+bool ReadCode(uintptr_t at, void* out, size_t size) {
+  SIZE_T read = 0;
+  return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(at), out, size,
+                           &read) &&
+         read == size;
+}
+
+bool Committed(uintptr_t addr) {
+  MEMORY_BASIC_INFORMATION mbi;
+  return VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) != 0 &&
+         mbi.State == MEM_COMMIT;
+}
+
+// x86's page-fault error code: protection violation (the page is present),
+// write, user mode, instruction fetch. EXCEPTION_RECORD's access is 0 read,
+// 1 write, 8 execute.
+uint64_t PageFaultError(ULONG_PTR access, bool present) {
+  return (present ? 1u : 0u) | (access == 1 ? 2u : 0u) | 4u | (access == 8 ? 16u : 0u);
+}
+
+#ifndef TRAP_HWBKPT
+#define TRAP_HWBKPT 4
+#endif
+#ifndef STATUS_FLOAT_MULTIPLE_FAULTS
+#define STATUS_FLOAT_MULTIPLE_FAULTS ((DWORD)0xC00002B4L)
+#endif
+#ifndef STATUS_FLOAT_MULTIPLE_TRAPS
+#define STATUS_FLOAT_MULTIPLE_TRAPS ((DWORD)0xC00002B5L)
+#endif
+#ifndef STATUS_ASSERTION_FAILURE
+#define STATUS_ASSERTION_FAILURE ((DWORD)0xC0000420L)
+#endif
+
+// A floating-point exception's si_code. Windows names one exception, or
+// several at once for SSE (MULTIPLE_*): those are read from MXCSR as Linux
+// reads them (fpu__exception_code: the unmasked exceptions raised, invalid
+// operation first).
+int FloatCode(DWORD exception, const CONTEXT* c) {
+  switch (exception) {
+    case EXCEPTION_FLT_INVALID_OPERATION:
+    case EXCEPTION_FLT_STACK_CHECK:
+      return FPE_FLTINV;
+    case EXCEPTION_FLT_DIVIDE_BY_ZERO: return FPE_FLTDIV;
+    case EXCEPTION_FLT_OVERFLOW: return FPE_FLTOVF;
+    case EXCEPTION_FLT_UNDERFLOW:
+    case EXCEPTION_FLT_DENORMAL_OPERAND:
+      return FPE_FLTUND;
+    case EXCEPTION_FLT_INEXACT_RESULT: return FPE_FLTRES;
+    default: break;
+  }
+#if defined(__x86_64__)
+  const DWORD mxcsr = c->MxCsr;
+  const DWORD raised = mxcsr & ~(mxcsr >> 7) & 0x3f;
+  if ((raised & 0x01) != 0) return FPE_FLTINV;
+  if ((raised & 0x04) != 0) return FPE_FLTDIV;
+  if ((raised & 0x08) != 0) return FPE_FLTOVF;
+  if ((raised & 0x12) != 0) return FPE_FLTUND;
+  if ((raised & 0x20) != 0) return FPE_FLTRES;
+#else
+  (void)c;
+#endif
+  return FPE_FLTINV;
+}
+
+#if defined(__aarch64__)
+// BRK #imm16 (C6.2.38): what Linux raises SIGTRAP for, whatever Windows makes
+// of an immediate it does not reserve.
+bool IsBrk(uintptr_t pc) {
+  uint32_t insn = 0;
+  return ReadCode(pc, &insn, sizeof(insn)) && (insn & 0xffe0001fu) == 0xd4200000u;
+}
+#endif
+
+// Which signal, if any, an exception is. Stack growth and the madvise race are
+// handled before (no signal), so an access violation here is a real fault.
+bool Classify(EXCEPTION_POINTERS* info, Fault* f) {
+  const EXCEPTION_RECORD* rec = info->ExceptionRecord;
+  const CONTEXT* c = info->ContextRecord;
+  const uintptr_t pc = Pc(c);
+  f->addr = rec->ExceptionAddress;
   switch (rec->ExceptionCode) {
-    case EXCEPTION_ACCESS_VIOLATION:
-      if (rec->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
-      if (GrowStack(rec->ExceptionInformation[1])) {
-        Trace(rec, info->ContextRecord, "stack grown");
-        return EXCEPTION_CONTINUE_EXECUTION;
-      }
-      if (gesher::RetryAfterMadvise(rec->ExceptionInformation[1], rec->ExceptionInformation[0])) {
-        Trace(rec, info->ContextRecord, "retried after madvise");
-        return EXCEPTION_CONTINUE_EXECUTION;
-      }
-      signo = SIGSEGV;
-      addr = reinterpret_cast<void*>(rec->ExceptionInformation[1]);
-      {
-        MEMORY_BASIC_INFORMATION mbi;
-        code = VirtualQuery(addr, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT
-                   ? SEGV_ACCERR
-                   : SEGV_MAPERR;
-      }
-      break;
+    case EXCEPTION_ACCESS_VIOLATION: {
+      if (rec->NumberParameters < 2) return false;
+      const uintptr_t at = rec->ExceptionInformation[1];
+      const bool present = Committed(at);
+      f->signo = SIGSEGV;
+      f->addr = reinterpret_cast<void*>(at);
+      f->code = present ? SEGV_ACCERR : SEGV_MAPERR;
+      f->trapno = 14;
+      f->err = PageFaultError(rec->ExceptionInformation[0], present);
+      return true;
+    }
     case EXCEPTION_STACK_OVERFLOW:
       // The last guard page at the bottom of the stack was touched (3. above):
       // an access violation at that address for ART's handler. For a probe
@@ -521,59 +637,230 @@ LONG CALLBACK Dispatch(EXCEPTION_POINTERS* info) {
       // code that overflows (a push, a call) only for an SA_ONSTACK handler
       // with an alternate stack (below), as the few pages left are all the
       // stack there is otherwise: Windows' own handling and the crash report.
-      if (rec->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
-      native_overflow = InterruptedSp(info->ContextRecord) < rec->ExceptionInformation[1] ||
-                        InterruptedSp(info->ContextRecord) - rec->ExceptionInformation[1] <= kPage;
-      signo = SIGSEGV;
-      code = SEGV_ACCERR;
-      addr = reinterpret_cast<void*>(rec->ExceptionInformation[1]);
-      break;
+      if (rec->NumberParameters < 2) return false;
+      f->native_overflow = InterruptedSp(c) < rec->ExceptionInformation[1] ||
+                           InterruptedSp(c) - rec->ExceptionInformation[1] <= kPage;
+      f->signo = SIGSEGV;
+      f->code = SEGV_ACCERR;
+      f->addr = reinterpret_cast<void*>(rec->ExceptionInformation[1]);
+      f->trapno = 14;
+      f->err = PageFaultError(rec->ExceptionInformation[0], true);
+      return true;
     case EXCEPTION_ILLEGAL_INSTRUCTION:
+#if defined(__aarch64__)
+      if (IsBrk(pc)) {
+        f->signo = SIGTRAP;
+        f->code = TRAP_BRKPT;
+        f->addr = reinterpret_cast<void*>(pc);
+        return true;
+      }
+      f->signo = SIGILL;
+      f->code = ILL_ILLOPC;  // do_el0_undef
+#else
+      f->signo = SIGILL;
+      f->code = ILL_ILLOPN;  // #UD: exc_invalid_op
+      f->trapno = 6;
+#endif
+      return true;
     case EXCEPTION_PRIV_INSTRUCTION:
-      signo = SIGILL;
-      break;
+#if defined(__x86_64__)
+      // A privileged instruction is #GP on x86: SIGSEGV, SI_KERNEL, no address.
+      f->signo = SIGSEGV;
+      f->code = SI_KERNEL;
+      f->addr = nullptr;
+      f->trapno = 13;
+#else
+      f->signo = SIGILL;
+      f->code = ILL_ILLOPC;
+#endif
+      return true;
     case EXCEPTION_INT_DIVIDE_BY_ZERO:
     case EXCEPTION_INT_OVERFLOW:
-      signo = SIGFPE;
-      break;
+      // x86 raises #DE for both a zero divisor and a quotient that does not
+      // fit (INT_MIN / -1); Linux reports both as FPE_INTDIV.
+      f->signo = SIGFPE;
+      f->code = FPE_INTDIV;
+      f->trapno = 0;
+      return true;
+    case EXCEPTION_FLT_DENORMAL_OPERAND:
+    case EXCEPTION_FLT_DIVIDE_BY_ZERO:
+    case EXCEPTION_FLT_INEXACT_RESULT:
+    case EXCEPTION_FLT_INVALID_OPERATION:
+    case EXCEPTION_FLT_OVERFLOW:
+    case EXCEPTION_FLT_STACK_CHECK:
+    case EXCEPTION_FLT_UNDERFLOW:
+    case STATUS_FLOAT_MULTIPLE_FAULTS:
+    case STATUS_FLOAT_MULTIPLE_TRAPS:
+      f->signo = SIGFPE;
+      f->code = FloatCode(rec->ExceptionCode, c);
+      f->trapno = 19;  // #XM: unmasked SSE exceptions
+      return true;
+    case EXCEPTION_BREAKPOINT:
+    case STATUS_ASSERTION_FAILURE:
+#if defined(__x86_64__)
+      if (rec->ExceptionCode != EXCEPTION_BREAKPOINT) return false;
+      // int3: SIGTRAP with SI_KERNEL and no address, the pc after it.
+      {
+        uint8_t op = 0;
+        if (reinterpret_cast<uintptr_t>(rec->ExceptionAddress) == pc && ReadCode(pc, &op, 1) &&
+            op == 0xcc) {
+          f->pc_advance = 1;
+        }
+      }
+      f->signo = SIGTRAP;
+      f->code = SI_KERNEL;
+      f->addr = nullptr;
+      f->trapno = 3;
+#else
+      // BRK: SIGTRAP at the instruction, which the pc still points at.
+      f->signo = SIGTRAP;
+      f->code = TRAP_BRKPT;
+      f->addr = reinterpret_cast<void*>(pc);
+#endif
+      return true;
+    case EXCEPTION_SINGLE_STEP:
+      f->signo = SIGTRAP;
+      f->code = TRAP_TRACE;
+      f->addr = reinterpret_cast<void*>(pc);
+#if defined(__x86_64__)
+      // DR6: a debug-register breakpoint (B0..B3) without single-step (BS).
+      if ((c->ContextFlags & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS &&
+          (c->Dr6 & 0xf) != 0 && (c->Dr6 & 0x4000) == 0) {
+        f->code = TRAP_HWBKPT;
+      }
+      f->trapno = 1;
+#endif
+      return true;
+    case EXCEPTION_DATATYPE_MISALIGNMENT:
+      f->signo = SIGBUS;
+      f->code = BUS_ADRALN;
+      if (rec->NumberParameters >= 2) {
+        f->addr = reinterpret_cast<void*>(rec->ExceptionInformation[1]);
+      }
+      f->trapno = 17;  // #AC
+      return true;
+    case EXCEPTION_IN_PAGE_ERROR:
+      // The page of a mapped file could not be read: SIGBUS, BUS_ADRERR.
+      if (rec->NumberParameters < 2) return false;
+      f->signo = SIGBUS;
+      f->code = BUS_ADRERR;
+      f->addr = reinterpret_cast<void*>(rec->ExceptionInformation[1]);
+      f->trapno = 14;
+      f->err = PageFaultError(rec->ExceptionInformation[0], false);
+      return true;
     default:
-      return EXCEPTION_CONTINUE_SEARCH;
+      return false;
   }
+}
 
+enum class Outcome {
+  kTaken,     // a handler took it; the context holds where to continue
+  kDeclined,  // no handler in gesher-base's table took it
+  kRefused,   // not to be delivered at all (a fault in a nested handler)
+};
+
+// The handler in gesher-base's own sigaction table (libsigchain's, in ART
+// processes).
+Outcome ToHostHandler(EXCEPTION_POINTERS* info, const Fault& f) {
+  const EXCEPTION_RECORD* rec = info->ExceptionRecord;
   Delivery d;
   d.info = info;
-  d.signo = signo;
-  d.code = code;
-  d.addr = addr;
+  d.signo = f.signo;
+  d.code = f.code;
+  d.addr = f.addr;
+  d.err = f.err;
+  d.trapno = f.trapno;
   d.result = EXCEPTION_CONTINUE_SEARCH;
   struct sigaction& act = d.act;
-  if (gesher_sigaction_raw(signo, nullptr, &act) != 0) return EXCEPTION_CONTINUE_SEARCH;
+  if (gesher_sigaction_raw(f.signo, nullptr, &act) != 0) return Outcome::kDeclined;
   if ((act.sa_flags & SA_SIGINFO) == 0 &&
       (act.sa_handler == SIG_DFL || act.sa_handler == SIG_IGN)) {
-    return EXCEPTION_CONTINUE_SEARCH;
+    return Outcome::kDeclined;
   }
   if ((act.sa_flags & SA_SIGINFO) != 0 && act.sa_sigaction == Unhandled) {
     Trace(rec, info->ContextRecord, "no handler");
-    return EXCEPTION_CONTINUE_SEARCH;
+    return Outcome::kDeclined;
   }
   // A fault in a handler that is handling a fault on this thread: once more
   // (libsigchain passes such a fault to the next handler), then give up.
   // Handlers left by a jump do not count.
-  if (Depth(InterruptedSp(info->ContextRecord)) >= kMaxDepth) return EXCEPTION_CONTINUE_SEARCH;
+  if (Depth(InterruptedSp(info->ContextRecord)) >= kMaxDepth) return Outcome::kRefused;
   // Where the handler runs (4. above): the alternate stack for SA_ONSTACK,
   // unless the faulting code was already on it.
   gesher::signals::AltStack& alt = gesher::signals::ThreadAltStack();
   const uintptr_t top = alt.DeliveryTop((act.sa_flags & SA_ONSTACK) != 0,
                                         alt.On(InterruptedSp(info->ContextRecord)));
-  if (native_overflow && top == 0) return EXCEPTION_CONTINUE_SEARCH;
-  if (native_overflow) RearmStackGuard(InterruptedSp(info->ContextRecord));
+  if (f.native_overflow && top == 0) return Outcome::kDeclined;
+  if ((static_cast<unsigned>(act.sa_flags) & SA_RESETHAND) != 0) {
+    // Delivered once: the disposition is the default again, as Linux resets
+    // it when it sets up the handler's frame.
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    gesher_sigaction_raw(f.signo, &dfl, nullptr);
+  }
+  if (f.native_overflow) RearmStackGuard(InterruptedSp(info->ContextRecord));
   if (top != 0) {
     gesher_call_on_stack(reinterpret_cast<void*>(alt.sp), reinterpret_cast<void*>(top),
                          [](void* raw) { Deliver(static_cast<Delivery*>(raw)); }, &d);
   } else {
     Deliver(&d);
   }
-  return d.result;
+  return d.result == EXCEPTION_CONTINUE_EXECUTION ? Outcome::kTaken : Outcome::kDeclined;
+}
+
+void RearmForHook(const gesher_fault* fault) { RearmStackGuard(fault->sp); }
+
+// The loaded code's own handler (gesher/fault_hook.h), once gesher-base's
+// table has none for the fault or libsigchain declined it.
+bool ToLoadedCode(EXCEPTION_POINTERS* info, const Fault& f) {
+  int (*hook)(gesher_fault*) = gesher_fault_hook;
+  if (hook == nullptr) return false;
+  gesher_fault fault;
+  fault.signo = f.signo;
+  fault.code = f.code;
+  fault.addr = f.addr;
+  fault.context = info->ContextRecord;
+  fault.sp = InterruptedSp(info->ContextRecord);
+  fault.err = f.err;
+  fault.trapno = f.trapno;
+  fault.native_overflow = f.native_overflow ? 1 : 0;
+  fault.before_handler = f.native_overflow ? RearmForHook : nullptr;
+  const bool taken = hook(&fault) != 0;
+  Trace(info->ExceptionRecord, info->ContextRecord,
+        taken ? "taken by the loaded code's handler" : "no loaded code's handler");
+  return taken;
+}
+
+// Kept small: for a native stack overflow it runs on the few pages Windows
+// leaves, before switching to the alternate stack.
+LONG CALLBACK Dispatch(EXCEPTION_POINTERS* info) {
+  // A handler left the alternate stack by a jump: the thread's own stack
+  // limits first, which GrowStack reads.
+  gesher_signal_stack_fixup();
+  const EXCEPTION_RECORD* rec = info->ExceptionRecord;
+  if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2) {
+    if (GrowStack(rec->ExceptionInformation[1])) {
+      Trace(rec, info->ContextRecord, "stack grown");
+      return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (gesher::RetryAfterMadvise(rec->ExceptionInformation[1], rec->ExceptionInformation[0])) {
+      Trace(rec, info->ContextRecord, "retried after madvise");
+      return EXCEPTION_CONTINUE_EXECUTION;
+    }
+  }
+  Fault f;
+  if (!Classify(info, &f)) return EXCEPTION_CONTINUE_SEARCH;
+  // The handlers see the pc Linux reports; Windows gets its own back if none
+  // takes the fault.
+  if (f.pc_advance != 0) AdvancePc(info->ContextRecord, f.pc_advance);
+  const Outcome outcome = ToHostHandler(info, f);
+  if (outcome == Outcome::kTaken ||
+      (outcome == Outcome::kDeclined && ToLoadedCode(info, f))) {
+    return EXCEPTION_CONTINUE_EXECUTION;
+  }
+  if (f.pc_advance != 0) AdvancePc(info->ContextRecord, -f.pc_advance);
+  return EXCEPTION_CONTINUE_SEARCH;
 }
 
 }  // namespace
@@ -592,6 +879,8 @@ size_t StackBottomReserve() {
 }
 
 }  // namespace gesher
+
+extern "C" int (*gesher_fault_hook)(gesher_fault* fault) = nullptr;
 
 extern "C" void gesher_install_fault_signals(void) {
   static bool installed = false;
