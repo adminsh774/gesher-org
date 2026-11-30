@@ -281,6 +281,8 @@ Check 'arm64: guest fork, vfork and raw clone make real children; wait4 reports 
   A64Run "$a64/gesher-exec.exe" @('--elf', "$a64/arm64-fork-exec", 'arm64-fork-exec', (NoDrive "$a64/arm64-fork-exec")) 300
 } @('arm64_fork_exec all passed', 'NETLINK_ROUTE replies and file status are shared across guest fork',
       'fork + execve: the program''s death by SIGTERM is the child''s',
+    'fork + raw execve system call: the program runs with the pipe as its output',
+    'fork + raw execve of a missing program: -ENOENT',
     'fork + posix_spawn in the child: it starts the program and waits for it')
 # Forks while other threads hold each system call path's locks (and threads
 # start and leave, holding ntdll's loader lock), signals sent at once, a fork

@@ -527,6 +527,9 @@ const SyscallMap kSyscalls[] = {
     {172, "getpid", 'i'},     {173, "getppid", 'i'},     {174, "getuid", 'i'},
     {175, "geteuid", 'i'},    {176, "getgid", 'i'},      {177, "getegid", 'i'},
     {179, "sysinfo", 'i'},    {198, "socket", 'i'},      {203, "connect", 'i'},
+    // execve: a raw SVC in a forked child (Appdome's loader runs a program with
+    // its output on a pipe, #683). Returns only on failure.
+    {221, "execve", 'i'},
     {215, "munmap", 'i'},     {222, "mmap", 'l'},        {223, "posix_fadvise64", 'e'},
     {226, "mprotect", 'i'},
     {228, "mlock", 'i'},      {229, "munlock", 'i'},     {230, "mlockall", 'i'},
