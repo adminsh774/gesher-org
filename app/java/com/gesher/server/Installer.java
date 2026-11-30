@@ -93,6 +93,7 @@ final class Installer {
     // not a security boundary: the registry and the code are files of the Windows user's
     // profile, which any process of that user, including the apps Gesher runs, can rewrite.
     private static final String CODE_DIGEST = "# code-digest\t";
+    static IOException sTestCodeManifestFailure;
     private final Map<String, String[]> mCodeDigests;
     private boolean mRemovalActive;
 
@@ -120,6 +121,9 @@ final class Installer {
 
     /** "base.apk=SHA-256;split_x.apk=SHA-256" over the APKs a package runs from. */
     private static String codeManifest(String codePath) throws IOException {
+        // Set only by tests (reflection) to stand for a file that cannot be read right now,
+        // such as one an antivirus scanner holds open.
+        if (sTestCodeManifestFailure != null) throw sTestCodeManifestFailure;
         StringBuilder manifest = new StringBuilder();
         for (String path : apksOf(codePath)) {
             if (manifest.length() > 0) manifest.append(';');
@@ -668,8 +672,22 @@ final class Installer {
         if (recorded != null) {
             ApkPackage parsed = ApkPackage.parseCodeDirectory(recorded.codePath);
             ContactsProviderSupport.checkPackageAdmission(parsed);
-            return unchanged(apk, recorded.packageName, parsed, recorded, null, restrictedAllowlist,
-                    authorize);
+            // Only path, size and time matched: verify the installed code against its recorded
+            // digest first. Corrupted code does not fail every launch; it falls through to the
+            // byte comparison below, which reinstalls it (or refuses) on what it compares.
+            boolean intact = true;
+            try {
+                if (repairCodeReadOnly(recorded, mCodeDigests)) writeRegistry();
+            } catch (SecurityException corrupted) {
+                intact = false;
+                SystemServer.log("install " + apk + ": " + corrupted.getMessage());
+            } catch (IOException cannotVerify) {
+                SystemServer.log("install " + apk + ": cannot verify the installed code now: " + cannotVerify);
+            }
+            if (intact) {
+                return unchanged(apk, recorded.packageName, parsed, recorded, null, restrictedAllowlist,
+                        authorize);
+            }
         }
         File tempDir = null;
         File pendingCode = null;
@@ -759,8 +777,15 @@ final class Installer {
                     && (sessionMetadata == null || sessionMetadata.matches(new File(old.codePath)))
                     && mPm.get(pkg) != null) {
                 if (confirmation == null) recordSource(original, pkg, old.codePath);
+                // A lone base keeps the installed splits without reading them: their bytes
+                // were not compared, so the existing digest must keep covering them.
+                String[] installedSplits = new File(old.codePath).list(
+                        (dir, name) -> name.startsWith("split_") && name.endsWith(".apk"));
+                boolean splitsUncompared = (incomingSplits == null || incomingSplits.length == 0)
+                        && installedSplits != null && installedSplits.length > 0;
                 return unchanged(apk, pkg, ApkPackage.parseCodeDirectory(old.codePath), old,
-                        installSource, restrictedAllowlist, authorize, explicitInstall);
+                        installSource, restrictedAllowlist, authorize, explicitInstall,
+                        !splitsUncompared);
             }
             int n = 1;
             if (old != null) {
@@ -958,22 +983,41 @@ final class Installer {
     private String[] unchanged(String apk, String pkg, ApkPackage parsed, Entry old,
             PackageInstallSource installSource, java.util.Collection<String> restrictedAllowlist,
             Runnable authorize) throws Exception {
+        // Only the recorded path, size and time were compared, not the bytes.
         return unchanged(apk, pkg, parsed, old, installSource, restrictedAllowlist, authorize,
-                installSource != null);
+                installSource != null, false);
+    }
+
+    /** The caller compared the incoming bytes with the installed ones. */
+    private String[] unchanged(String apk, String pkg, ApkPackage parsed, Entry old,
+            PackageInstallSource installSource, java.util.Collection<String> restrictedAllowlist,
+            Runnable authorize, boolean explicitInstall) throws Exception {
+        return unchanged(apk, pkg, parsed, old, installSource, restrictedAllowlist, authorize,
+                explicitInstall, true);
     }
 
     private String[] unchanged(String apk, String pkg, ApkPackage parsed, Entry old,
             PackageInstallSource installSource, java.util.Collection<String> restrictedAllowlist,
-            Runnable authorize, boolean explicitInstall) throws Exception {
+            Runnable authorize, boolean explicitInstall, boolean bytesCompared) throws Exception {
         String[] result = commitAuthorized(authorize, () -> {
             Entry entry = old.withInstallSource(installSource);
             SystemServer.log("install " + apk + ": " + pkg + " is installed, unchanged ("
                     + old.codePath + ")");
-            // The incoming bytes equal the installed ones, which makes them the baseline:
-            // restore a lost read-only attribute and record a current digest.
-            String[] savedDigest = mCodeDigests.remove(pkg);
-            if (repairCodeReadOnly(old, mCodeDigests)) writeRegistry();
-            else if (savedDigest != null) mCodeDigests.put(pkg, savedDigest);
+            // Restore a lost read-only attribute. Bytes that were compared with the installed
+            // ones make the installed code the baseline, so a fresh digest is recorded. A launch
+            // that matched only the recorded path, size and time keeps and verifies the
+            // existing digest instead of re-baselining on whatever is installed.
+            String[] savedDigest = bytesCompared ? mCodeDigests.remove(pkg) : null;
+            boolean digestRecorded = false;
+            try {
+                digestRecorded = repairCodeReadOnly(old, mCodeDigests);
+            } catch (IOException cannotVerify) {
+                // Unreadable right now: the code is checked again at the next boot.
+                SystemServer.log("install " + pkg + ": cannot verify the installed code now: " + cannotVerify);
+            } finally {
+                if (!digestRecorded && savedDigest != null) mCodeDigests.put(pkg, savedDigest);
+            }
+            if (digestRecorded) writeRegistry();
             // A byte-identical APK can depend on changed XML, jar bytes or loader policy.
             boolean libraryChange = !parsed.sharedLibraries.matchesArtifacts(Dexopt.oatDir(old.codePath));
             boolean recompile = libraryChange || !new File(Dexopt.oatDir(old.codePath), "base.odex").isFile();
