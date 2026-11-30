@@ -497,7 +497,44 @@ runtime, WebViews stay empty and gesher-app logs why; apps do not crash.
 
 The user data folder is the app's `app_webview` directory (as Android's
 WebView), under the package's data directory, so each app has its own
-cookies, cache and storage. Chromium's occlusion tracking is off
+cookies, cache and storage. A process that calls
+`WebView.setDataDirectorySuffix(suffix)` gets `app_webview_<suffix>`, and the
+suffix follows Android's rule: only a `/` is rejected (SmartThings passes its
+process name, `com.samsung.android.oneconnect:Core`). The directory keeps that
+name whenever Windows can hold it apart from other names: gesher-base stores
+`:` and the other reserved characters as private-use characters (ADR 0083), so
+the app lists the name it chose, and WebView2 gets the encoded Windows path. A
+suffix Windows cannot hold that way gets an escaped name: a `\`, a NUL, a
+trailing dot or space, a private-use character that gesher-base reads back as a
+reserved one (U+F000 plus a reserved character), an unpaired surrogate, a
+leading `%`, or a name over 128 UTF-16 units. That limit keeps WebView2's own
+files (`EBWebView\Default\...`, several levels deep) clear of Windows' path
+limits; NTFS itself allows 255 per name. The escaped name is `app_webview_%` and
+the suffix with each character other than `a-z`, `0-9`, `-`, `_` and a
+non-final `.` as `%XXXX`; when that part is over 64 characters the name is
+`app_webview_%#<SHA-256 of the suffix>` (78 characters). Distinct suffixes never
+share a directory, including with the existing directories described below.
+
+The name can depend on what the data directory already holds, not only on the
+suffix:
+
+- NTFS folds case, so a suffix that differs from an existing profile's name
+  only in case gets its escaped name. Whichever spelling created its profile
+  first keeps Android's name.
+- Gesher once accepted fewer suffixes, and some it accepted are now escaped.
+  A suffix of 117-243 units that it kept under Android's name keeps that
+  profile when it exists under exactly that name: Gesher now creates no name
+  longer than 128 units, so no other suffix can own such a directory. The
+  others are not reused, because their old names are names Gesher now gives
+  other suffixes: a leading `%` (the escaped names), U+F000 plus a reserved
+  character (the reserved character's own spelling), and an unpaired surrogate.
+  An app that used one of those suffixes starts its WebView profile afresh; the
+  old directory stays in its data directory.
+
+The mapping is `WebViewDataDirectory.java`, tested by
+`tests/webview-data-directory` and `tests/windows/run-webview-lifecycle.ps1`.
+
+Chromium's occlusion tracking is off
 (`--disable-features=CalculateNativeWinOcclusion`), so a WebView keeps
 drawing in a window that is covered or off the desktop;
 `$GESHER_WEBVIEW_ARGS` adds browser arguments.

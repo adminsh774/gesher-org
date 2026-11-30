@@ -201,6 +201,13 @@ void* dlopen(const char* filename, int flags) {
   if (filename == nullptr) return GetModuleHandleW(nullptr);
   if (BuiltinLibrary* library = FindBuiltin(filename)) return library;
   if (IsElfFile(filename)) return OpenElf(filename, flags);
+  // "base.apk!/lib/x86_64/libfoo.so": a library stored in a zip, which the
+  // ELF loader opens as bionic's linker does (docs/native-libs.md). It also
+  // gives bionic's dlerror() text when the path names no usable entry.
+  if (strstr(filename, "!/") != nullptr && elf_ops.load() != nullptr &&
+      access(filename, F_OK) != 0) {
+    return OpenElf(filename, flags);
+  }
   std::wstring path = gesher::Widen(filename);
   DWORD load_flags = LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
   const bool has_drive = path.size() >= 2 && path[1] == L':' &&

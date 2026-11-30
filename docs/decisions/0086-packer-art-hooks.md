@@ -179,6 +179,15 @@ now real between Gesher processes. Nothing above depends on the old stub:
 `/proc/self/status` now names the parent as `TracerPid` after it, as a device
 does. The guest `fork`/`vfork` `EAGAIN` above is unchanged by 0093.
 
+**Amended 2026-11-29 ([0098](0098-art-symbol-layer.md)):** the x86-64
+stand-in is now the ART symbol layer's libart.so, present in every process
+that loads x86-64 code (not only for these shells), at a reserved base, with
+more exports. Its `LoadClass` is unchanged (the same bytes, still exported
+through `DT_GNU_HASH`, `DT_HASH` and `.symtab`); ART calls it, and the
+caller-ABI JNIEnv table is installed, only for the shells named above, as
+before. `/proc/self/maps` now shows it as `r-xp`, as a device does. The arm64
+stand-ins are unchanged.
+
 ## Consequences
 
 - An Ijiami-packed app can get its method bodies as on an Android 16 device.
@@ -191,9 +200,10 @@ does. The guest `fork`/`vfork` `EAGAIN` above is unchanged by 0093.
   on disk.
 - **For a packed app:** a 4 KiB file once, and one indirect call per class
   loaded by an app class loader.
-- `/proc/self/maps` shows the stand-in as `r-xs` (gesher-base reports a view
-  that is not copy-on-write as shared); a device shows `r-xp`. The shell's
-  resolver skips the permissions; its anti-tamper scan only needs `r`.
+- `/proc/self/maps` shows the stand-in as `r-xp`, as a device does (before
+  ADR 0098, `r-xs`: gesher-base reported a view that is not copy-on-write as
+  shared). The shell's resolver skips the permissions; its anti-tamper scan
+  only needs `r`.
 - **Tests:** `tests/native/art_shim_test.cc` and `art_hook_test.so`
   (tracks/40-native-libs.ps1) do what the shell does:
   - find the maps line;

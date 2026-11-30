@@ -167,6 +167,12 @@ bool DescribeTemporaryFile(HANDLE file, unsigned* type, std::string* linux_path,
 // /proc/<pid>/map_files shows (mman.cc).
 bool MappedFileWritable(const void* address);
 
+// Whether the file view mmap made at `address` is MAP_PRIVATE (1) or
+// MAP_SHARED (0); -1 when no view of mmap's is there (mman.cc). A private
+// view that is not writable is mapped read-only, so its protection alone does
+// not tell; /proc/<pid>/maps shows it as "p", as Linux does.
+int MappedViewPrivate(const void* address);
+
 // Symbolic links on disk (links.cc): whether a handle opened with
 // FILE_FLAG_OPEN_REPARSE_POINT is a symbolic link or junction, and its target
 // as a Linux path (relative targets stay relative).

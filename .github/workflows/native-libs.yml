@@ -210,6 +210,13 @@ jobs:
           # ADR 0086: what a packer's shell does to the stand-in libart.so
           # (art_shim_test.exe loads it).
           "$cc" -shared -fPIC -O2 -fno-stack-protector -Wall -Wextra -Werror             -Wl,-soname,libart_hook_test.so             -o dist-native/art_hook_test.so tests/native/art_hook_test.c
+          # Issue #695: the library apk_zip_dlopen_test.exe stores in APKs and
+          # opens by "base.apk!/<entry>" paths, as bionic's linker does.
+          "$cc" -shared -fPIC -O2 -fno-stack-protector -Wall -Wextra -Werror             -Wl,-soname,libapkzip.so -o dist-native/apk_zip_lib.so tests/native/apk_zip_lib.c
+          # ADR 0098: what an ART-hooking framework (LSPlant with Dobby) does to
+          # the ART symbol layer's libart.so, in C++ with the NDK's libc++
+          # (art_symbol_layer_test.exe loads it).
+          "${cc}++" -shared -fPIC -O2 -fno-stack-protector -Wall -Wextra -Werror -static-libstdc++             -Wl,-soname,libart_lsplant_test.so             -o dist-native/art_lsplant_test.so tests/native/art_lsplant_test.cc
 
       - name: Cache d8
         id: r8

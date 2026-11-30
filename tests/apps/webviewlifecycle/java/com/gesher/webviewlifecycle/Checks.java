@@ -35,6 +35,52 @@ final class Checks {
         field.setAccessible(true);
         return field.getBoolean(null);
     }
+    static java.io.File dataDirectory() throws Exception {
+        Field field=Class.forName("com.gesher.app.webview.GesherWebView").getDeclaredField("sDataDirectory");
+        field.setAccessible(true);
+        return (java.io.File)field.get(null);
+    }
+    static String userDataFolder() throws Exception {
+        Field field=Class.forName("com.gesher.app.webview.GesherWebView").getDeclaredField("sUserDataFolder");
+        field.setAccessible(true);
+        return (String)field.get(null);
+    }
+    /** Each UTF-16 unit as four hex digits: logs need not keep private-use characters. */
+    static String hex(String value) {
+        StringBuilder sb=new StringBuilder();
+        for(char c:value.toCharArray()) sb.append(String.format(java.util.Locale.ROOT,"%04x",(int)c));
+        return sb.toString();
+    }
+    /** Creates the process's WebView2 environment and profile: a cookie written and read back. */
+    static void cookieRoundTrip(String url) throws Exception {
+        CookieManager cookies=CookieManager.getInstance();
+        // One bounded wait (30 s) for a cold WebView2 start: the write's callback arrives on a
+        // thread of our own, as this activity's main thread is blocked here.
+        long start=System.nanoTime();
+        long deadline=start+java.util.concurrent.TimeUnit.SECONDS.toNanos(30);
+        android.os.HandlerThread thread=new android.os.HandlerThread("viewlife-cookie");
+        thread.start();
+        try {
+            java.util.concurrent.CountDownLatch done=new java.util.concurrent.CountDownLatch(1);
+            boolean[] stored=new boolean[1];
+            new android.os.Handler(thread.getLooper()).post(()->cookies.setCookie(url,"profile=written",ok->{
+                stored[0]=Boolean.TRUE.equals(ok);
+                done.countDown();
+            }));
+            require(done.await(deadline-System.nanoTime(),java.util.concurrent.TimeUnit.NANOSECONDS) && stored[0]);
+        } finally {
+            thread.quitSafely();
+        }
+        // The profile may show the new cookie to a read only a moment later.
+        String value=null;
+        int reads=0;
+        do {
+            if (reads++>0) Thread.sleep(200);
+            value=cookies.getCookie(url);
+        } while((value==null || !value.contains("profile=written")) && System.nanoTime()<deadline);
+        System.out.println("viewlife: cookie reads="+reads+" ms="+(System.nanoTime()-start)/1000000);
+        require(value!=null && value.contains("profile=written"));
+    }
     static void disabled(Operation action) throws Exception {
         try { action.run(); throw new AssertionError("Disabled WebView API succeeded"); }
         catch (IllegalStateException expected) {

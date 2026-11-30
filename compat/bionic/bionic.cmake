@@ -10,6 +10,7 @@ target_compile_options(gesher_bionic_unicode PRIVATE -Wall -Wextra -Werror)
 
 add_library(gesher_bionic STATIC
   ${CMAKE_CURRENT_LIST_DIR}/art_shim.cc
+  ${CMAKE_CURRENT_LIST_DIR}/art_symbol_layer.cc
   ${CMAKE_CURRENT_LIST_DIR}/cxx_bionic.cc
   ${CMAKE_CURRENT_LIST_DIR}/dns_wire.cc
   ${CMAKE_CURRENT_LIST_DIR}/extra_bionic.cc
@@ -26,12 +27,16 @@ add_library(gesher_bionic STATIC
   ${CMAKE_CURRENT_LIST_DIR}/stdio_bionic.cc
   ${CMAKE_CURRENT_LIST_DIR}/syscall_bionic.cc
   ${CMAKE_CURRENT_LIST_DIR}/time_bionic.cc
+  ${CMAKE_CURRENT_LIST_DIR}/zip_library.cc
   ${CMAKE_CURRENT_LIST_DIR}/zlib_bionic.cc)
 target_include_directories(gesher_bionic PUBLIC ${CMAKE_CURRENT_LIST_DIR}/include)
 target_include_directories(gesher_bionic PRIVATE ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(gesher_bionic PUBLIC gesher_elf gesher_exec_spawn log synchronization bcrypt ws2_32)
 # libz.so for app libraries: zlib_bionic.cc over external/zlib (third_party.cmake).
 target_link_libraries(gesher_bionic PRIVATE z gesher_bionic_unicode gesher_bionic_binary128)
+# Libraries stored in an APK ("base.apk!/lib/x86_64/libfoo.so", zip_library.cc):
+# found in the zip with libziparchive (cmake/aosp/system.cmake), as bionic does.
+target_link_libraries(gesher_bionic PRIVATE ziparchive)
 target_compile_options(gesher_bionic PRIVATE -Wall -Wextra -Werror)
 # regcomp/regexec over std::regex, which reports a bad pattern by throwing.
 set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/syscall_bionic.cc PROPERTIES

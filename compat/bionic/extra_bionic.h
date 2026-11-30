@@ -8,6 +8,11 @@
 #include <string>
 #include <vector>
 
+namespace gesher::elf {
+struct Library;
+struct LoadOptions;
+}  // namespace gesher::elf
+
 namespace gesher::bionic {
 
 // Registered before every other part of the shim (shim.cc's Table()), so a
@@ -34,6 +39,39 @@ const char* PlatformLibraryName(const void* handle);
 // namespace's search path does on Android. Most recent first.
 void NoteLibraryDirectory(const std::string& dir);
 std::vector<std::string> LibraryDirectories();
+
+// --- libraries stored in an APK (zip_library.cc) --------------------------------
+// A path with "!/" may name a library inside a zip ("base.apk!/lib/x86_64/
+// libfoo.so"), as bionic's linker reads such paths (open_library_in_zipfile).
+bool IsZipLibraryPath(const char* path);
+// Loads such a library: the zip is the file before the first "!/", the entry
+// what follows it; the normalized path must be shorter than 512 bytes and the
+// entry stored (not compressed) at a 4096-aligned offset. The library is then
+// mapped from the zip, from the same descriptor its entry was read through
+// (gesher::elf::LoadFileRange), named by the zip's realpath + "!/" + the
+// entry, with `options` (its DT_NEEDED are looked up along
+// options.search_paths: the app's library directories, never the zip).
+enum class ZipLibraryMode {
+  kLoad,       // dlopen
+  kNoLoad,     // RTLD_NOLOAD: only a library already loaded
+  kForceLoad,  // ANDROID_DLEXT_FORCE_LOAD: a second copy is asked for
+  kForceNoLoad,  // both: as bionic, a loaded library is not looked for either
+};
+enum class ZipLibraryResult {
+  kNotHandled,    // no "!/", or no usable entry and `path` is itself a regular
+                  // file: nothing done, the caller loads it as any other
+  kLoaded,        // *library is the object
+  kFailed,        // *error is set, without the "dlopen failed: " prefix: for a
+                  // path that names no usable entry, bionic's `library "<path>"
+                  // not found`; with kNoLoad and nothing loaded (kForceNoLoad:
+                  // always), bionic's
+                  // `library "<path>" wasn't loaded and RTLD_NOLOAD prevented it`
+  kAlreadyLoaded, // kForceLoad and the library is loaded (*library): this
+                  // loader cannot load a second copy
+};
+ZipLibraryResult LoadZipLibrary(const char* path, const gesher::elf::LoadOptions& options,
+                                ZipLibraryMode mode, gesher::elf::Library** library,
+                                std::string* error);
 
 // --- system properties --------------------------------------------------------
 // Where __system_property_* read and write. dalvikvm's runtime has the

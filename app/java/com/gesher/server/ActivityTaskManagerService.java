@@ -262,6 +262,8 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         private boolean resultDelivered;
         private Runnable releaseCover;
         private boolean completed;
+        /** An install request: the result follows the install, not the confirmation. */
+        private boolean deferred;
 
         InstallConfirmationVisit(IBinder sourceToken, ProcessRecord expectedProcess,
                 String resultWho, int requestCode) {
@@ -280,15 +282,25 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         }
 
         void detachResult() {
-            deliver(false);
+            deliver(android.app.Activity.RESULT_CANCELED, null);
         }
 
-        private void deliver(boolean confirmed) {
+        /** PackageInstallerService.startInstallIntent: only deliverInstallResult answers. */
+        void deferResult() {
+            deferred = true;
+        }
+
+        private void deliver(int resultCode, Intent data) {
             if (resultDelivered || source == null || requestCode < 0) return;
             resultDelivered = true;
-            deliverResult(source, resultWho, requestCode,
-                    confirmed ? android.app.Activity.RESULT_OK : android.app.Activity.RESULT_CANCELED,
-                    null, process);
+            deliverResult(source, resultWho, requestCode, resultCode, data, process);
+        }
+
+        /** An install request's result, once its install really ended (or never started). */
+        void deliverInstallResult(int resultCode, Intent data) {
+            synchronized (mLaunchLock) {
+                deliver(resultCode, data);
+            }
         }
 
         void cover(Intent intent) {
@@ -300,12 +312,42 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 if (completed) return;
                 completed = true;
                 try {
-                    deliver(confirmed);
+                    if (!deferred) {
+                        deliver(confirmed ? android.app.Activity.RESULT_OK
+                                : android.app.Activity.RESULT_CANCELED, null);
+                    }
                 } finally {
                     if (releaseCover != null) releaseCover.run();
                 }
             }
         }
+    }
+
+    /** Runs an installer continuation as serialized launch work (InstallRequest.confirm). */
+    int underLaunchLock(java.util.function.IntSupplier action) {
+        synchronized (mLaunchLock) {
+            return action.getAsInt();
+        }
+    }
+
+    /** An install request's content (ActivityManagerService.openInstallContent). */
+    android.content.res.AssetFileDescriptor openInstallContent(android.net.Uri uri, ApkPackage caller,
+            boolean asCaller, java.util.function.Consumer<Runnable> cancel) throws java.io.IOException {
+        ActivityManagerService am = mAm;
+        if (am == null) throw new java.io.FileNotFoundException("No content provider access");
+        return am.openInstallContent(uri, caller, asCaller, cancel);
+    }
+
+    /** A live, attached process of exactly {@code code} whose identity a read can use, or -1. */
+    synchronized int installReadPid(ApkPackage code) {
+        for (int i = mProcesses.size() - 1; i >= 0; i--) {
+            ProcessRecord app = mProcesses.get(i);
+            if (app.packageCode == code && app.ready && !app.exiting && !app.dead && !app.pidSuperseded
+                    && authenticatedPackageCodeForPid(app.pid, app.uid) == code) {
+                return app.pid;
+            }
+        }
+        return -1;
     }
 
     /** Opens the unknown-source choice for an already committed installer continuation. */
@@ -3171,6 +3213,12 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
             // package's paths by pretending those are its own initial launch.
             throw new SecurityException("Initial launch does not match the attached process package");
         }
+        if (info != null && PackageInstallerService.INSTALL_START.getPackageName().equals(info.packageName)
+                && PackageInstallerService.INSTALL_START.getClassName().equals(info.name)) {
+            return startInstallRequest(caller, intent, resolvedType, callingPackage, verifiedCaller,
+                    internalCreator, originalCallerCode, delegated, originalProcess, originalPid,
+                    originalUid, resultToToken, resultWho, requestCode);
+        }
         if (info == null) {
             boolean bluetoothRequest = BluetoothRequests.handles(intent, resolvedType);
             boolean dialRequest = DialRequests.handles(intent) && canDelegateExternalUrl(intent, resolvedType);
@@ -3181,27 +3229,8 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 // A verified PendingIntent creator already carries its own authority.
                 if (!internalCreator && originalPid == android.os.Process.myPid()
                         && originalUid >= android.os.Process.FIRST_APPLICATION_UID) {
-                    synchronized (this) {
-                        ApkPackage owner = originalProcess == null ? null : originalProcess.packageCode;
-                        if (originalProcess == null || originalProcess.inProcessActivityState == null
-                                || !originalProcess.ready || processByPid(originalPid) != originalProcess
-                                || originalProcess.uid != originalUid || owner == null
-                                || owner.uid() != originalUid || mPm.get(owner.packageName) != owner
-                                || mPm.isRemovalPending(owner.packageName)
-                                || !owner.matchesEnabledApplication(0)
-                                || originalProcess.enabledProcessLifetime != null
-                                    && !originalProcess.enabledProcessLifetime.getAsBoolean()
-                                || caller == null || originalProcess.thread == null
-                                || !originalProcess.thread.asBinder().equals(caller.asBinder())) {
-                            throw new SecurityException("Native consent request requires its live standalone admission");
-                        }
-                        ApkPackage claimed = mPm.get(callingPackage);
-                        if (!owner.packageName.equals(callingPackage)
-                                && (claimed == null || claimed.uid() != owner.uid())) {
-                            throw new SecurityException("Native consent caller cannot act for another package");
-                        }
-                        verifiedCaller = owner.packageName;
-                    }
+                    verifiedCaller = inProcessCaller(caller, callingPackage, originalProcess,
+                            originalPid, originalUid).packageName;
                 }
                 return bluetoothRequest
                         ? requestBluetoothState(intent, verifiedCaller, originalProcess,
@@ -3913,6 +3942,72 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 + " source-authenticated=" + authenticated + " source-live=" + live
                 + " explicit-target=" + WindowManagerService.windowMode(target)
                 + " inherited=" + inherited);
+    }
+
+    /**
+     * The live standalone admission of an APK that shares this process and calls through
+     * a local Binder call: that app, never the Android system caller.
+     */
+    private ApkPackage inProcessCaller(IApplicationThread caller, String callingPackage,
+            ProcessRecord originalProcess, int originalPid, int originalUid) {
+        synchronized (this) {
+            ApkPackage owner = originalProcess == null ? null : originalProcess.packageCode;
+            if (originalProcess == null || originalProcess.inProcessActivityState == null
+                    || !originalProcess.ready || processByPid(originalPid) != originalProcess
+                    || originalProcess.uid != originalUid || owner == null
+                    || owner.uid() != originalUid || mPm.get(owner.packageName) != owner
+                    || mPm.isRemovalPending(owner.packageName)
+                    || !owner.matchesEnabledApplication(0)
+                    || originalProcess.enabledProcessLifetime != null
+                        && !originalProcess.enabledProcessLifetime.getAsBoolean()
+                    || caller == null || originalProcess.thread == null
+                    || !originalProcess.thread.asBinder().equals(caller.asBinder())) {
+                throw new SecurityException("Native consent request requires its live standalone admission");
+            }
+            ApkPackage claimed = mPm.get(callingPackage);
+            if (!owner.packageName.equals(callingPackage)
+                    && (claimed == null || claimed.uid() != owner.uid())) {
+                throw new SecurityException("Native consent caller cannot act for another package");
+            }
+            return owner;
+        }
+    }
+
+    /**
+     * Android's package installer for an install request (PackageInstallerService.INSTALL_START).
+     * The install belongs to the verified caller: a PendingIntent's validated creator, or the
+     * attached package of the calling process. A claimed callingPackage never selects it.
+     */
+    private int startInstallRequest(IApplicationThread caller, Intent intent, String resolvedType,
+            String callingPackage, String verifiedCaller, boolean internalCreator, ApkPackage creatorCode,
+            java.util.function.BooleanSupplier delegated, ProcessRecord originalProcess, int originalPid,
+            int originalUid, IBinder resultToToken, String resultWho, int requestCode) {
+        ApkPackage installer;
+        ProcessRecord source;
+        if (internalCreator) {
+            if (delegated == null || !delegated.getAsBoolean() || creatorCode == null) {
+                return ActivityManager.START_CANCELED;
+            }
+            installer = creatorCode;
+            source = mVerifiedIntentSenderSource.get();
+        } else {
+            if (verifiedCaller != null) {
+                installer = authenticatedPackageCodeForPid(originalPid, originalUid);
+                if (installer == null || !verifiedCaller.equals(installer.packageName)) {
+                    throw new SecurityException("Install request caller is not its attached package");
+                }
+            } else if (originalPid == android.os.Process.myPid()
+                    && originalUid >= android.os.Process.FIRST_APPLICATION_UID) {
+                installer = inProcessCaller(caller, callingPackage, originalProcess, originalPid, originalUid);
+            } else {
+                // The host itself has no application identity to install as.
+                SystemServer.log("startActivity: install request without an application caller");
+                return ActivityManager.START_CANCELED;
+            }
+            source = originalProcess;
+        }
+        var visit = new InstallConfirmationVisit(resultToToken, source, resultWho, requestCode);
+        return mPm.packageInstallerService().startInstallIntent(intent, resolvedType, installer, visit);
     }
 
     /** How many activities an App Links start could go to after approval (docs/app-links.md). */

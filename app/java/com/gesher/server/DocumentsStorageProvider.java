@@ -102,6 +102,13 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
     synchronized void attachTo(Context base) {
         if (getContext() != null) return;
         attachInfo(new ContextWrapper(java.util.Objects.requireNonNull(base)) {
+            // ContentProvider.checkPermission heads its attribution chain with this context's
+            // source. This server process's own uid is not the system's (Process.myUid is an
+            // app uid here), so name the provider's real identity, as CallLogProvider does:
+            // otherwise every path-permission check of an app caller is refused.
+            @Override public android.content.AttributionSource getAttributionSource() {
+                return ContentProviders.systemDataSource();
+            }
             @Override public int checkUriPermission(Uri uri, int pid, int uid, int modes) {
                 return mGrants.check(uri, pid, uid, modes, 0);
             }

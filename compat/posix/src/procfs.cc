@@ -646,7 +646,19 @@ void Perms(const MEMORY_BASIC_INFORMATION& info, char perms[5]) {
     perms[1] = w ? 'w' : '-';
     perms[2] = x ? 'x' : '-';
   }
-  if (info.Type == MEM_MAPPED && (info.Protect & 0xff) != PAGE_WRITECOPY) perms[3] = 's';
+  // A file view is shared ("s") unless it is private: copy-on-write from the
+  // start (its section or its first protection), or a MAP_PRIVATE view of
+  // mmap's mapped read-only (as a library's code is), which mmap's registry
+  // knows. Linux shows every MAP_PRIVATE file mapping as "p" (an ART symbol
+  // resolver requires "r-xp" for libart.so's code, ADR 0098).
+  if (info.Type == MEM_MAPPED) {
+    const DWORD now = info.Protect & 0xff;
+    const DWORD first = info.AllocationProtect & 0xff;
+    const bool private_view = now == PAGE_WRITECOPY || now == PAGE_EXECUTE_WRITECOPY ||
+                              first == PAGE_WRITECOPY || first == PAGE_EXECUTE_WRITECOPY ||
+                              MappedViewPrivate(info.BaseAddress) == 1;
+    if (!private_view) perms[3] = 's';
+  }
 }
 
 // Every run of the address space. `inodes`: each file's device and inode

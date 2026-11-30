@@ -145,6 +145,13 @@ jobs:
           javac -d out-darkening-policy app/java/com/gesher/app/webview/WebViewDarkening.java tests/webview-darkening/WebViewDarkeningTest.java
           java -cp out-darkening-policy com.gesher.app.webview.WebViewDarkeningTest
 
+      - name: Verify WebView data directory names for every Android suffix
+        if: inputs.apk
+        run: |
+          mkdir -p out-data-directory-policy
+          javac -encoding UTF-8 -d out-data-directory-policy app/java/com/gesher/app/webview/WebViewDataDirectory.java tests/webview-data-directory/WebViewDataDirectoryTest.java
+          java -cp out-data-directory-policy com.gesher.app.webview.WebViewDataDirectoryTest
+
       - name: Strict current framework-classes artifact
         if: inputs.apk
         env:

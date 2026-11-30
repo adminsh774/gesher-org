@@ -24,6 +24,13 @@ cannot advance or erase it. Older registries derive the initial shared snapshot 
 their verified active member records; signer history already discarded by an older
 runtime cannot be reconstructed from those records.
 
+An install request (`ACTION_INSTALL_PACKAGE` or `ACTION_VIEW` of an APK content URI)
+is staged into a session owned by the requesting app: its authenticated attached package,
+or a PendingIntent's verified creator, never a claimed calling package. That app is
+recorded as both initiator and installer of record, as for a session it commits itself.
+The server reads the URI only as that app could: a server-hosted provider with the app's
+own identity, an app's provider only when it is the requester's own or granted to it.
+
 Session APIs also authenticate the process's attached package code. A live process
 with a pending exit keeps its own session authority until death, but cannot create
 or open sessions using a later installation's identity or signing snapshot.

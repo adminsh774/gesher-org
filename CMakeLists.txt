@@ -278,6 +278,12 @@ target_link_libraries(pthread_attributes_target_test PRIVATE gesher_bionic geshe
 add_executable(art_shim_test tests/native/art_shim_test.cc)
 target_compile_options(art_shim_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(art_shim_test PRIVATE gesher_bionic gesher_elf)
+# ADR 0098: the x86-64 ART symbol layer as an ART-hooking framework (LSPlant
+# with Dobby) finds, calls and hooks it (tests/native/art_lsplant_test.so,
+# built with the NDK by native-libs.yml); ART's side faked in the test.
+add_executable(art_symbol_layer_test tests/native/art_symbol_layer_test.cc)
+target_compile_options(art_symbol_layer_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(art_symbol_layer_test PRIVATE gesher_bionic gesher_elf)
 # ADR 0086: the arm64 stand-ins loaded by LoadArtShimArm64 and run by the arm64
 # translator (gesher_arm64.dll), their imports bound to recording host fakes.
 add_executable(art_shim_arm64_test tests/native/art_shim_arm64_test.cc)
@@ -341,6 +347,15 @@ target_link_libraries(clock_domains_windows_test PRIVATE gesher_posix)
 add_executable(dlopen_errors_test tests/native/dlopen_errors_test.cc)
 target_compile_options(dlopen_errors_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(dlopen_errors_test PRIVATE gesher_posix)
+
+# Libraries stored in an APK, opened by "base.apk!/<entry>" paths as bionic's
+# linker opens them (compat/bionic/zip_library.cc), through gesher-base's and
+# the bionic shim's dlopen (tests/native/apk_zip_lib.so, built with the NDK by
+# native-libs.yml).
+add_executable(apk_zip_dlopen_test tests/native/apk_zip_dlopen_test.cc)
+target_include_directories(apk_zip_dlopen_test PRIVATE compat/bionic)
+target_compile_options(apk_zip_dlopen_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(apk_zip_dlopen_test PRIVATE gesher_bionic gesher_elf ziparchive psapi)
 
 # The window-thread watch's clock (compat/input/thread_watch.cc): awake time.
 add_executable(thread_watch_clock_test tests/native/thread_watch_clock_test.cc

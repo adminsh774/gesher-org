@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string] $RuntimeDir,
     [Parameter(Mandatory)][string] $OutputRoot,
     [string] $Apk,
-    [ValidateSet('disable-before-use','disable-after-use','concurrent-use-disable','suffix-isolation','invalid-suffix')]
+    [ValidateSet('disable-before-use','disable-after-use','concurrent-use-disable','suffix-isolation','suffix-names')]
     [string] $OnlyCase,
     [switch] $ExpectBaselineFailure,
     [switch] $RequireBootImages
@@ -34,7 +34,7 @@ $script:profile=$null
 $script:logs=$null
 $script:caseDir=$null
 $expectedBoot='gesher: boot image loaded: 5 spaces (boot.art boot-core-libart.art boot-core-icu4j.art boot-framework.art boot-gesher-app.art)'
-function Vm([string]$label,[string[]]$arguments){
+function Vm([string]$label,[string[]]$arguments,[int]$timeoutMs=45000){
     $start=New-Object Diagnostics.ProcessStartInfo
     $start.FileName=Join-Path $RuntimeDir 'dalvikvm.exe'
     $start.WorkingDirectory=$RuntimeDir
@@ -60,7 +60,7 @@ function Vm([string]$label,[string[]]$arguments){
     try{
         $null=$process.Start()
         $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
-        if(-not $process.WaitForExit(45000)){$process.Kill();throw "Synthetic WebView lifecycle VM timed out: $label"}
+        if(-not $process.WaitForExit($timeoutMs)){$process.Kill();throw "Synthetic WebView lifecycle VM timed out: $label"}
         $text=$stdout.GetAwaiter().GetResult()+$stderr.GetAwaiter().GetResult()
         [IO.File]::WriteAllText((Join-Path $script:caseDir "$label.log"),$text,[Text.Encoding]::UTF8)
         if($process.ExitCode -ne 0){throw "Synthetic WebView lifecycle VM failed: $label"}
@@ -68,13 +68,13 @@ function Vm([string]$label,[string[]]$arguments){
         return $text
     }finally{$process.Dispose()}
 }
-function Launcher([string]$label,[string[]]$arguments){Vm $label (@('com.gesher.app.Launcher')+$arguments)}
+function Launcher([string]$label,[string[]]$arguments,[int]$timeoutMs=45000){Vm $label (@('com.gesher.app.Launcher')+$arguments) $timeoutMs}
 $cases=@(
     @{Name='disable-before-use';Classes=@('DisabledActivity');Markers=@('disable-before-use')},
     @{Name='disable-after-use';Classes=@('UsedActivity');Markers=@('disable-after-use')},
     @{Name='concurrent-use-disable';Classes=@('RaceActivity');Markers=@('concurrent-use-disable')},
     @{Name='suffix-isolation';Classes=@('SuffixAActivity','SuffixBActivity','DefaultActivity','AliasActivity');Markers=@('suffix-fixtureA','suffix-fixtureB','suffix-default','suffix-case-alias')},
-    @{Name='invalid-suffix';Classes=@('InvalidSuffixActivity');Markers=@('invalid-suffix')}
+    @{Name='suffix-names';Classes=@('SuffixNamesActivity','EscapedSuffixActivity');Markers=@('suffix-names','suffix-escaped')}
 )
 if($OnlyCase){$cases=@($cases|Where-Object{$_.Name -eq $OnlyCase})}
 if($ExpectBaselineFailure){$cases=@($cases|Where-Object{$_.Name -eq 'disable-before-use'})}
@@ -106,7 +106,9 @@ foreach($case in $cases){
         }
         if(-not $script:device){throw 'No synthetic device namespace'}
         foreach($class in $case.Classes){
-            $null=Launcher $class @('launch','com.gesher.webviewlifecycle','--activity',(".$class"),'--headless','--keep-task')
+            # These activities start WebView2 itself (up to 30 s for a cold runtime).
+            $timeout=if($class -in 'SuffixNamesActivity','EscapedSuffixActivity'){90000}else{45000}
+            $null=Launcher $class @('launch','com.gesher.webviewlifecycle','--activity',(".$class"),'--headless','--keep-task') $timeout
         }
         $all=(@(Get-ChildItem -LiteralPath $script:logs -File|Where-Object{$_.Extension -eq '.log'}|ForEach-Object{ReadLog $_.FullName}))-join "`n"
         if($RequireBootImages){
@@ -132,10 +134,34 @@ foreach($case in $cases){
             if($case.Name -eq 'suffix-isolation'){
                 $dirs=@(Get-ChildItem -LiteralPath (Join-Path $script:profile 'data') -Directory -Recurse -Filter 'app_webview*')
                 $expected=@{app_webview_fixtureA='fixtureA';app_webview_fixtureB='fixtureB';app_webview='default'}
-                if($dirs.Count -ne 3 -or @($dirs|ForEach-Object{$_.Parent.FullName}|Select-Object -Unique).Count -ne 1){throw 'Suffix profiles are not three siblings in the same real app data directory'}
+                # NTFS folds case: FIXTUREa gets its escaped profile instead of fixtureA's.
+                if(-not $all.Contains('viewlife: case-alias filesystem-case-sensitive=true')){$expected['app_webview_%%0046%0049%0058%0054%0055%0052%0045a']='FIXTUREa'}
+                if($dirs.Count -ne $expected.Count -or @($dirs|ForEach-Object{$_.Parent.FullName}|Select-Object -Unique).Count -ne 1){throw "Suffix profiles are not $($expected.Count) siblings in the same real app data directory"}
                 foreach($dir in $dirs){
                     if(-not $expected.ContainsKey($dir.Name) -or [IO.File]::ReadAllText((Join-Path $dir.FullName 'lifecycle-owner.txt'),[Text.Encoding]::UTF8) -ne $expected[$dir.Name]){throw 'Suffix marker isolation failed'}
                 }
+            }
+            if($case.Name -eq 'suffix-names'){
+                # The process name's ':' is stored as U+F03A (ADR 0083): a directory, not a data stream.
+                $process='com.gesher.webviewlifecycle:names'
+                $name='app_webview_'+$process.Replace(':',[string][char]0xF03A)
+                $escaped='app_webview_%trailing%005Cdot%002E'
+                $appData=Join-Path $script:profile 'data/data/com.gesher.webviewlifecycle'
+                $dirs=@(Get-ChildItem -LiteralPath $appData -Directory -Filter 'app_webview*')
+                $named=@($dirs|Where-Object{$_.Name -ceq $name})
+                if($dirs.Count -ne 2 -or $named.Count -ne 1 -or @($dirs|Where-Object{$_.Name -ceq $escaped}).Count -ne 1){throw "Unexpected suffix profiles: $(@($dirs|ForEach-Object Name) -join ', ')"}
+                if([IO.File]::ReadAllText((Join-Path $named[0].FullName 'lifecycle-owner.txt'),[Text.Encoding]::UTF8) -ne $process){throw 'Process-name suffix directory is not the encoded Android name'}
+                if([IO.File]::ReadAllText((Join-Path $appData "$escaped/lifecycle-owner.txt"),[Text.Encoding]::UTF8) -ne 'trailing\dot.'){throw 'Escaped suffix directory has another owner'}
+                # WebView2 got that folder: its profile is inside, and no file holds a ':names' stream.
+                $hex=@($all -split "`r?`n"|ForEach-Object{if($_ -match 'viewlife: user-data-hex ([0-9a-f]+)'){$Matches[1]}})
+                if($hex.Count -ne 1 -or $hex[0].Length % 4){throw 'No WebView2 user data folder reported'}
+                $userData=-join(0..($hex[0].Length/4-1)|ForEach-Object{[char][Convert]::ToInt32($hex[0].Substring($_*4,4),16)})
+                if(-not [string]::Equals([IO.Path]::GetFullPath($userData),$named[0].FullName,[StringComparison]::OrdinalIgnoreCase)){throw "WebView2 user data folder is not the encoded directory: $userData"}
+                foreach($folder in $named[0].FullName,(Join-Path $appData $escaped)){
+                    if(-not(Test-Path -LiteralPath (Join-Path $folder 'EBWebView') -PathType Container)){throw "No WebView2 profile in $folder"}
+                }
+                if(Test-Path -LiteralPath (Join-Path $appData 'app_webview_com.gesher.webviewlifecycle')){throw 'A data stream host file was created'}
+                if(Test-Path -LiteralPath (Join-Path $appData 'app_webview_trailing')){throw 'The escaped suffix was split at its backslash'}
             }
         }
         $results+=[pscustomobject]@{name=$case.Name;passed=$true;expectedBaselineFailure=[bool]$ExpectBaselineFailure;directory=$script:caseDir}

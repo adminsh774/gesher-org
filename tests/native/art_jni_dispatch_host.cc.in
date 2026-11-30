@@ -114,9 +114,17 @@ uint16_t ArtHookingPackerMachine(const char* path) {
   return 0;
 }
 bool IsArtHookingPacker(const char* path) { return ArtHookingPackerMachine(path) != 0; }
-void* LoadArtShim(const std::string&, std::string* path, std::string*) {
-  *path = "fixture/libart.so";
-  return reinterpret_cast<void*>(&HookEntry);
+// The x86-64 stand-in is the ART symbol layer's (ADR 0098, art_symbol_layer.cc);
+// the fixture keeps only the fields the installer reads.
+struct ArtLayer {
+  uintptr_t base = 0;
+  std::string path;
+  void* load_class = nullptr;
+};
+using ArtLayerRealEnv = void* (*)(void* env);
+const ArtLayer* EnsureArtSymbolLayer(const std::string&, ArtLayerRealEnv real_env, std::string*) {
+  static const ArtLayer layer{0x10000, "fixture/libart.so", reinterpret_cast<void*>(&HookEntry)};
+  return real_env != nullptr ? &layer : nullptr;
 }
 }  // namespace gesher::bionic
 // The arm64 stand-in's loader (production, outside the extracted installer)

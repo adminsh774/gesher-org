@@ -5,11 +5,15 @@ import android.app.Activity;
 import android.os.Bundle;
 import java.io.File;
 import java.io.FileInputStream;
-import java.lang.reflect.InvocationTargetException;
+import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 
-/** Different suffix text must not silently reuse a case-insensitive physical profile. */
+/**
+ * Different suffix text gets its own profile, as on Android, although NTFS would open the
+ * existing case variant under Android's name: the suffix is escaped instead.
+ */
 public final class AliasActivity extends Activity {
+    static final String ESCAPED="app_webview_%%0046%0049%0058%0054%0055%0052%0045a";
     private static String marker(File file) throws Exception {
         byte[] bytes=new byte[(int)file.length()];
         try(FileInputStream input=new FileInputStream(file)) { Checks.require(input.read(bytes)==bytes.length); }
@@ -27,16 +31,16 @@ public final class AliasActivity extends Activity {
             }
             Checks.require("fixtureA".equals(marker(owner)));
             Checks.initialized();
-            for(int attempt=0;attempt<2;attempt++) {
-                Checks.require(!Checks.configured());
-                try { Checks.configure(this); throw new AssertionError("Aliased suffix configured shared data"); }
-                catch(InvocationTargetException expected) {
-                    Throwable cause=expected.getCause();
-                    Checks.require(cause instanceof IllegalArgumentException && cause.getMessage().contains("aliases"));
-                }
-                Checks.require(!Checks.configured() && "fixtureA".equals(marker(owner)));
+            Checks.configure(this);
+            File folder=Checks.dataDirectory();
+            Checks.require(Checks.configured() && folder!=null && folder.isDirectory());
+            Checks.require(folder.getName().equals(ESCAPED) && folder.getParentFile().equals(getDataDir()));
+            Checks.require(!folder.getCanonicalFile().equals(alias.getCanonicalFile()));
+            try(FileOutputStream output=new FileOutputStream(new File(folder,"lifecycle-owner.txt"))) {
+                output.write("FIXTUREa".getBytes(StandardCharsets.UTF_8));
             }
-            System.out.println("viewlife: case-alias rejected retries=2 configured=false owner-intact=true");
+            Checks.require("fixtureA".equals(marker(owner)));
+            System.out.println("viewlife: case-alias separate="+ESCAPED+" owner-intact=true");
         });
     }
 }

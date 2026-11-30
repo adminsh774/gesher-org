@@ -1673,6 +1673,14 @@ bool MappedFileWritable(const void* address) {
   return it != s.regions.end() && it->second.kind == Kind::kView && it->second.file_writable;
 }
 
+int MappedViewPrivate(const void* address) {
+  State& s = state();
+  std::lock_guard<std::mutex> guard(s.lock);
+  auto it = FindRegion(s, reinterpret_cast<uintptr_t>(address));
+  if (it == s.regions.end() || it->second.kind != Kind::kView) return -1;
+  return it->second.shared ? 0 : 1;
+}
+
 }  // namespace gesher
 
 namespace {

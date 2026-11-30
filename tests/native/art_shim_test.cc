@@ -51,6 +51,10 @@ std::string Hex(const void* p) {
   return buf;
 }
 
+// What the stand-in's other functions (the ART symbol layer's) jump to here:
+// this test calls only LoadClass, which has no GOT slot.
+void SYSV NoHostFunction() {}
+
 // The device's art::DexFile up to begin_, and a dex::ClassDef.
 struct FakeDexFile {
   void* vtable;
@@ -425,7 +429,13 @@ int main(int argc, char** argv) {
 
   // This image's own directory, left by an older process a while ago and
   // reused: loading marks it used, or a newer Gesher would prune it.
-  const std::string image = gesher::bionic::ArtShimImage();
+  // The x86-64 stand-in is the ART symbol layer's (ADR 0098): its image depends
+  // on its load address, the first candidate when that is free.
+  gesher::bionic::ArtLayerTargets targets;
+  for (void*& f : targets.functions) f = reinterpret_cast<void*>(&NoHostFunction);
+  targets.bridge = reinterpret_cast<uint64_t>(&NoHostFunction);
+  const uint64_t first_base = gesher::bionic::ArtLayerBaseCandidates(targets.bridge).at(0);
+  const std::string image = gesher::bionic::ArtLayerImage(first_base, targets.bridge, nullptr);
   uint64_t fnv = 14695981039346656037ull;
   for (unsigned char c : image) fnv = (fnv ^ c) * 1099511628211ull;
   char reused_name[32];
@@ -440,10 +450,13 @@ int main(int argc, char** argv) {
     Check("an old directory of this image is set up", !ec, ec.message());
   }
 
-  std::string path, error;
-  void* entry = gesher::bionic::LoadArtShim(argv[2], &path, &error);
-  Check("the stand-in libart.so loads", entry != nullptr, path + error);
-  if (entry == nullptr) return 1;
+  std::string error;
+  const gesher::bionic::ArtLayer* layer = gesher::bionic::LoadArtLayer(argv[2], targets, &error);
+  Check("the stand-in libart.so loads", layer != nullptr, error);
+  if (layer == nullptr) return 1;
+  Check("at its first candidate base", layer->base == first_base, std::to_string(layer->base));
+  void* entry = layer->load_class;
+  const std::string path = layer->path;
   const std::string loaded_dir = fs::path(path).parent_path().filename().string();
   Check("its directory is named x86_64-<64-bit hash>",
         loaded_dir.size() == 23 && loaded_dir.compare(0, 7, "x86_64-") == 0, loaded_dir);
@@ -463,9 +476,9 @@ int main(int argc, char** argv) {
   const size_t slash = path.find_last_of('/');
   Check("its file is named libart.so",
         slash != std::string::npos && path.substr(slash) == "/libart.so", path);
-  std::string again_path, again_error;
-  Check("a second load returns the same entry",
-        gesher::bionic::LoadArtShim(argv[2], &again_path, &again_error) == entry);
+  std::string again_error;
+  Check("a second load returns the same layer",
+        gesher::bionic::LoadArtLayer(argv[2], targets, &again_error) == layer);
 
   std::string hook_error;
   gesher::elf::Library* hook = gesher::elf::Load(argv[1], &hook_error);

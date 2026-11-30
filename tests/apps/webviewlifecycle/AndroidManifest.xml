@@ -7,6 +7,7 @@
     <activity android:name=".SuffixBActivity" android:exported="true" android:process=":suffixB" />
     <activity android:name=".AliasActivity" android:exported="true" android:process=":suffixAlias" />
     <activity android:name=".DefaultActivity" android:exported="true" android:process=":default" />
-    <activity android:name=".InvalidSuffixActivity" android:exported="true" android:process=":invalid" />
+    <activity android:name=".SuffixNamesActivity" android:exported="true" android:process=":names" />
+    <activity android:name=".EscapedSuffixActivity" android:exported="true" android:process=":escaped" />
   </application>
 </manifest>

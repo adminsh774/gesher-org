@@ -672,6 +672,9 @@ public final class PackageManagerService extends IPackageManager.Default {
         if (userId == 0 && PackageInstallerService.CONFIRM_ACTIVITY.equals(className)) {
             return mInstallerService.confirmationInfo();
         }
+        if (userId == 0 && mInstallerService != null && PackageInstallerService.INSTALL_START.equals(className)) {
+            return mInstallerService.installStartInfo();
+        }
         ApkPackage p = get(className.getPackageName());
         if (p == null && userId == 0 && ExactAlarmAccessRequests.PACKAGE.equals(className.getPackageName())) {
             ActivityInfo nativeActivity = exactAlarmAccessRequests().activityInfo(className, flags);
@@ -745,6 +748,14 @@ public final class PackageManagerService extends IPackageManager.Default {
         for (ApkPackage p : intentPackages(intent, ApkPackage.ComponentKind.ACTIVITY)) {
             if (isRemovalPending(p.packageName)) continue;
             result.addAll(p.queryIntentActivities(intent, resolvedType, flags));
+        }
+        // Android's package installer for ACTION_INSTALL_PACKAGE / ACTION_VIEW of an APK
+        // content URI (PackageInstallerService.startInstallIntent). As AOSP's InstallStart
+        // (priority 1, third-party filter priorities clamped to 0) it comes first; an
+        // installed app's own APK handler is still listed after it.
+        if (userId == 0 && mInstallerService != null) {
+            ResolveInfo installer = mInstallerService.resolveInstallStart(intent, resolvedType);
+            if (installer != null) result.add(0, installer);
         }
         // The Windows default browser (BrowserPackageSupport), after the installed apps'
         // activities: an app's own http(s) filter still resolves first.

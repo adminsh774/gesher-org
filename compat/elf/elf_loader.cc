@@ -159,6 +159,9 @@ struct Library {
   bool is_closed = false;
   bool is_closing = false;  // finalizers claimed, still visible until they finish
   bool is_aarch64 = false;   // EM_AARCH64: translated guest code (ADR 0047)
+  // Loaded from a range of a file (LoadFileRange: a library stored in an
+  // APK, "base.apk!/lib.so"): known by its whole path, never by a file base name.
+  bool from_file_range = false;
 
   // Dynamic section data (pointers into the mapping).
   const Elf64_Sym* symtab = nullptr;
@@ -684,11 +687,14 @@ std::string AbsolutePath(const char* path) {
 // An object's file, open for mapping its segments, and a read-only view of
 // all of it (program and section headers, the %fs rewrite's metadata). The
 // view is the file's page cache: nothing of it is copied or charged to commit,
-// and it is unmapped once the object is loaded.
+// and it is unmapped once the object is loaded. For an object stored in a
+// range of a larger file (LoadFileRange), `data` and `size` are that range,
+// which starts at `offset` in the file.
 struct FileImage {
   int fd = -1;
   const uint8_t* data = nullptr;
   size_t size = 0;
+  uint64_t offset = 0;
   void* view = nullptr;
   std::vector<uint8_t> copy;  // when the file cannot be viewed
 
@@ -701,8 +707,12 @@ struct FileImage {
   }
 };
 
-bool OpenImage(const char* path, FileImage* image, std::string* error) {
-  image->fd = open(path, O_RDONLY);
+// `length` 0: the whole file. Otherwise the object is the `length` bytes at
+// `offset`, which must lie within the file. `fd` >= 0: the file is that
+// descriptor (a duplicate of it is used), already open; `path` names it.
+bool OpenImage(const char* path, FileImage* image, std::string* error, uint64_t offset = 0,
+               uint64_t length = 0, int fd = -1) {
+  image->fd = fd >= 0 ? dup(fd) : open(path, O_RDONLY);
   if (image->fd < 0) {
     Fail(error, std::string("cannot open ") + path);
     return false;
@@ -712,16 +722,29 @@ bool OpenImage(const char* path, FileImage* image, std::string* error) {
     Fail(error, std::string("cannot stat ") + path);
     return false;
   }
-  image->size = static_cast<size_t>(st.st_size);
+  const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+  if (length == 0) {
+    offset = 0;
+    length = file_size;
+  } else if (offset > file_size || length > file_size - offset) {
+    Fail(error, std::string("the object's range lies outside ") + path);
+    return false;
+  }
+  image->offset = offset;
+  image->size = static_cast<size_t>(length);
+  // A view starts on an allocation-granularity (64 KiB) boundary.
+  const uint64_t view_offset = offset & ~uint64_t{0xffff};
   HANDLE file = reinterpret_cast<HANDLE>(_get_osfhandle(image->fd));
   if (file != INVALID_HANDLE_VALUE) {
     if (HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr)) {
-      image->view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+      image->view = MapViewOfFile(mapping, FILE_MAP_READ, static_cast<DWORD>(view_offset >> 32),
+                                  static_cast<DWORD>(view_offset),
+                                  static_cast<SIZE_T>(offset - view_offset + length));
       CloseHandle(mapping);  // the view keeps the section
     }
   }
   if (image->view != nullptr) {
-    image->data = static_cast<const uint8_t*>(image->view);
+    image->data = static_cast<const uint8_t*>(image->view) + (offset - view_offset);
     return true;
   }
   // Not viewable (not a disk file?): read it.
@@ -729,7 +752,7 @@ bool OpenImage(const char* path, FileImage* image, std::string* error) {
   size_t off = 0;
   while (off < image->size) {
     ssize_t n = pread(image->fd, image->copy.data() + off, image->size - off,
-                      static_cast<off_t>(off));
+                      static_cast<off_t>(offset + off));
     if (n <= 0) {
       Fail(error, std::string("short read on ") + path);
       return false;
@@ -894,7 +917,8 @@ void ForgetReservedObject(Library* lib) {
 // span that does not fit, or reaches pages gesher-base does not track, fails
 // the load before anything is mapped; with the hint, one that does not fit
 // is loaded anywhere.
-bool MapSegments(Library* lib, const uint8_t* data, size_t size, int fd,
+// `fd_offset`: where `data` starts in the file `fd` (LoadFileRange), page aligned.
+bool MapSegments(Library* lib, const uint8_t* data, size_t size, int fd, uint64_t fd_offset,
                  const LoadOptions& options, std::string* error) {
   const auto* ehdr = reinterpret_cast<const Elf64_Ehdr*>(data);
   if (ehdr->e_phoff > size || ehdr->e_phnum * sizeof(Elf64_Phdr) > size - ehdr->e_phoff) {
@@ -1082,7 +1106,7 @@ bool MapSegments(Library* lib, const uint8_t* data, size_t size, int fd,
       if (lib->mapped_by_caller) lib->caller_ranges.emplace_back(seg_page, len);
       if (ph.p_vaddr % kPageSize == ph.p_offset % kPageSize) {
         mapped = mmap(seg_page, len, prot, MAP_PRIVATE | MAP_FIXED, fd,
-                      static_cast<off_t>(PageDown(ph.p_offset))) == seg_page;
+                      static_cast<off_t>(fd_offset + PageDown(ph.p_offset))) == seg_page;
       }
       if (mapped) {
         viewed += len;
@@ -1887,9 +1911,10 @@ class LoadTransaction {
   }
 
   // `path`: the root's file (null for an object loaded from memory).
+  // `fd_offset`: where `data` starts in `fd` (LoadFileRange; else 0).
   Library* Load(const char* name, const char* path, const uint8_t* data, size_t size, int fd,
-                const LoadOptions& options, std::string* error) {
-    Library* root = Stage(name, path, data, size, fd, options, error, nullptr);
+                uint64_t fd_offset, const LoadOptions& options, std::string* error) {
+    Library* root = Stage(name, path, data, size, fd, fd_offset, options, error, nullptr);
     if (root == nullptr) return nullptr;
     for (const auto& node : nodes_) {
       if (!Prepare(*node, error)) return nullptr;
@@ -1960,7 +1985,7 @@ class LoadTransaction {
   }
 
   Library* Stage(const char* name, const char* path, const uint8_t* data, size_t size, int fd,
-                 const LoadOptions& options, std::string* error,
+                 uint64_t fd_offset, const LoadOptions& options, std::string* error,
                  std::unique_ptr<FileImage> image) {
     if (IsPending(name)) {
       Fail(error, std::string(name) + ": recursive load while relocation is unfinished");
@@ -1989,13 +2014,15 @@ class LoadTransaction {
     lib->name = name;
     lib->path = path != nullptr ? AbsolutePath(path) : std::string(name);
     lib->is_aarch64 = aarch64;
+    // A file without a path of its own: a range of one (LoadFileRange).
+    lib->from_file_range = path == nullptr && fd >= 0;
     lib->stub_unresolved = options.stub_unresolved_functions;
     lib->load_scope = &scope_;
     node->data = data;
     node->size = size;
     node->options = options;
     node->image = std::move(image);
-    if (!MapSegments(lib, data, size, fd, options, error)) return nullptr;
+    if (!MapSegments(lib, data, size, fd, fd_offset, options, error)) return nullptr;
     ParseDynamic(lib, data);
     TraceMapping(*lib);
     nodes_.push_back(std::move(node));
@@ -2029,7 +2056,7 @@ class LoadTransaction {
         child_options.reserved_size = 0;
         child_options.reserved_hint = false;
         dep = Stage(soname.c_str(), found.c_str(), source->data, source->size, source->fd,
-                    child_options, error, std::move(child_image));
+                    source->offset, child_options, error, std::move(child_image));
         if (dep == nullptr) return nullptr;
       }
       lib->dependencies.push_back(dep);
@@ -2113,9 +2140,9 @@ class LoadTransaction {
 };
 
 Library* LoadCommon(const char* name, const char* path, const uint8_t* data, size_t size, int fd,
-                    std::string* error, const LoadOptions& options) {
+                    uint64_t fd_offset, std::string* error, const LoadOptions& options) {
   LoadTransaction transaction;
-  return transaction.Load(name, path, data, size, fd, options, error);
+  return transaction.Load(name, path, data, size, fd, fd_offset, options, error);
 }
 
 }  // namespace
@@ -2279,7 +2306,11 @@ Library* Load(const char* path, std::string* error, const LoadOptions& options) 
   std::string name = base ? base + 1 : path;
   {
     std::lock_guard<LoaderMutex> lock(g_mutex);
-    if (Library* existing = FindLocked(name)) return existing;
+    // An object stored in an APK (LoadFileRange) is another file: a load of
+    // a path never returns it for its base name or soname.
+    for (Library* lib : Loaded()) {
+      if (!lib->from_file_range && (lib->soname == name || lib->name == name)) return lib;
+    }
   }
   FileImage image;
   if (!OpenImage(path, &image, error)) return nullptr;
@@ -2289,7 +2320,7 @@ Library* Load(const char* path, std::string* error, const LoadOptions& options) 
                     "linker, not a library to load");
     return nullptr;
   }
-  return LoadCommon(name.c_str(), path, image.data, image.size, image.fd, error, options);
+  return LoadCommon(name.c_str(), path, image.data, image.size, image.fd, 0, error, options);
 }
 
 Library* LoadFromMemory(const char* name, const void* data, size_t size, std::string* error,
@@ -2299,7 +2330,45 @@ Library* LoadFromMemory(const char* name, const void* data, size_t size, std::st
     std::lock_guard<LoaderMutex> lock(g_mutex);
     if (Library* existing = FindLocked(name)) return existing;
   }
-  return LoadCommon(name, nullptr, static_cast<const uint8_t*>(data), size, -1, error, options);
+  return LoadCommon(name, nullptr, static_cast<const uint8_t*>(data), size, -1, 0, error, options);
+}
+
+Library* FindFileRange(const char* path) {
+  std::lock_guard<LoaderMutex> lock(g_mutex);
+  // Known by the realpath-based path string (bionic matches the file's
+  // device, inode and offset instead).
+  for (Library* lib : Loaded()) {
+    if (lib->from_file_range && lib->name == path) return lib;
+  }
+  return nullptr;
+}
+
+Library* LoadFileRange(const char* path, int fd, uint64_t offset, uint64_t size,
+                       std::string* error, const LoadOptions& options, bool* was_loaded) {
+  std::lock_guard<LoaderMutex> operation(g_mutex);
+  // Already loaded from this path: the same object (checked and loaded under
+  // one hold of the loader's lock).
+  if (was_loaded != nullptr) *was_loaded = false;
+  if (Library* existing = FindFileRange(path)) {
+    if (was_loaded != nullptr) *was_loaded = true;
+    return existing;
+  }
+  if (offset % kPageSize != 0 || size == 0) {
+    Fail(error, std::string(path) + ": not a page-aligned range of its file");
+    return nullptr;
+  }
+  FileImage image;
+  if (!OpenImage(path, &image, error, offset, size, fd)) return nullptr;
+  if (IsGesherLinkerImage(image.data, image.size)) {
+    Fail(error, std::string(path) +
+                    " is Gesher's ELF loader (/system/bin/linker64): the process's own dynamic "
+                    "linker, not a library to load");
+    return nullptr;
+  }
+  // Named by the whole path, which is also what it reports (dladdr,
+  // dl_iterate_phdr) and, without a DT_SONAME, its soname: no bare name
+  // finds it, as bionic finds no library without DT_SONAME by a bare name.
+  return LoadCommon(path, nullptr, image.data, image.size, image.fd, image.offset, error, options);
 }
 
 void* Lookup(Library* library, const char* name) {

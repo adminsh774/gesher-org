@@ -2096,8 +2096,33 @@ LazyObject* NewCodeObjectLocked(uintptr_t lo, uintptr_t hi) {
 
 }  // namespace
 
+namespace {
+
+std::atomic<CodeWriteWatch> g_code_write_watch{nullptr};
+std::atomic<uintptr_t> g_code_write_lo{0}, g_code_write_hi{0};
+
+// The watched range's watch, if [start, start + len) overlaps it.
+void NotifyCodeWrite(uintptr_t start, size_t len) {
+  const CodeWriteWatch watch = g_code_write_watch.load(std::memory_order_acquire);
+  if (watch == nullptr || len == 0) return;
+  const uintptr_t lo = g_code_write_lo.load(std::memory_order_relaxed);
+  const uintptr_t hi = g_code_write_hi.load(std::memory_order_relaxed);
+  const uintptr_t end = len > UINTPTR_MAX - start ? UINTPTR_MAX : start + len;
+  if (start < hi && end > lo) watch();
+}
+
+}  // namespace
+
+void WatchCodeWrites(uintptr_t lo, uintptr_t hi, CodeWriteWatch watch) {
+  g_code_write_watch.store(nullptr, std::memory_order_release);
+  g_code_write_lo.store(lo, std::memory_order_relaxed);
+  g_code_write_hi.store(hi, std::memory_order_relaxed);
+  g_code_write_watch.store(watch, std::memory_order_release);
+}
+
 int ProtectLoadedMemory(void* addr, size_t len, int prot, bool raw_syscall) {
   const auto start = reinterpret_cast<uintptr_t>(addr);
+  if ((prot & PROT_WRITE) != 0) NotifyCodeWrite(start, len);
   if (len == 0 || (start & (kPage - 1)) != 0) return mprotect(addr, len, prot);
   if (len > UINTPTR_MAX - start || start + len > UINTPTR_MAX - (kPage - 1)) {
     errno = EINVAL;
@@ -2179,6 +2204,7 @@ void* MapLoadedMemoryImpl(void* addr, size_t len, int prot, int flags, int fd, i
 void* MapLoadedMemory(void* addr, size_t len, int prot, int flags, int fd, int64_t offset,
                       bool raw_syscall) {
   const bool replace = (flags & MAP_FIXED) != 0 && (flags & MAP_FIXED_NOREPLACE) == 0;
+  if (replace) NotifyCodeWrite(reinterpret_cast<uintptr_t>(addr), len);
   bool forgotten = false;
   if (replace && (flags & MAP_ANONYMOUS) != 0 && !BasicInvalidMapping(addr, len, flags, fd, offset) &&
       gesher_mmap_fixed_replaces(addr, (len + kPage - 1) & ~(kPage - 1)) != 0) {

@@ -87,6 +87,28 @@ Library* Load(const char* path, std::string* error, const LoadOptions& options =
 Library* LoadFromMemory(const char* name, const void* data, size_t size, std::string* error,
                         const LoadOptions& options = {});
 
+// Loads the ELF object stored as the `size` bytes at `offset` of the open file
+// `fd` (borrowed: the loader uses a duplicate of it, so the file mapped is the
+// one the caller examined): a library stored uncompressed in an APK, which
+// bionic's linker opens from a "base.apk!/lib/x86_64/libfoo.so" path
+// (docs/native-libs.md).
+// `offset` must be page aligned (4096); segments are mapped from the file
+// there, as from a file of their own, and must lie within the range. The
+// object is named by `path` (bionic: the APK's realpath + "!/" + the entry),
+// which dladdr and dl_iterate_phdr report and which is its soname unless it
+// has a DT_SONAME. A second load of the same `path` returns the same object
+// (matched by that string, not by the file's device and inode as bionic
+// does); a library of the same base name loaded from elsewhere is a
+// different one, in both directions (Load() never returns an object loaded
+// by this). `was_loaded`, when given, tells whether the object returned was
+// already loaded (decided under the same lock as the load).
+Library* LoadFileRange(const char* path, int fd, uint64_t offset, uint64_t size,
+                       std::string* error, const LoadOptions& options = {},
+                       bool* was_loaded = nullptr);
+// The object LoadFileRange loaded as `path`, or nullptr (RTLD_NOLOAD,
+// ANDROID_DLEXT_FORCE_LOAD).
+Library* FindFileRange(const char* path);
+
 // The address of exported symbol `name` in `library` (and its dependencies),
 // or nullptr. STT_GNU_IFUNC symbols are resolved to their target.
 void* Lookup(Library* library, const char* name);
@@ -209,6 +231,13 @@ void SetRawSyscallHandler(RawSyscallHandler handler);
 // object waits for its first execution too (UPX 5 maps its decompressor from
 // a memfd). libc's mmap/mprotect (a JIT's) leave such memory as asked.
 int ProtectLoadedMemory(void* addr, size_t len, int prot, bool raw_syscall = false);
+// Calls `watch` when loaded code is about to make memory in [lo, hi) writable:
+// ProtectLoadedMemory with PROT_WRITE, or MapLoadedMemory with MAP_FIXED over
+// it (an inline hook patching code there), before the change. One range at a
+// time (the ART symbol layer's code, ADR 0098); a null `watch` removes it.
+// `watch` runs on the caller's thread, without the loader's locks held.
+using CodeWriteWatch = void (*)();
+void WatchCodeWrites(uintptr_t lo, uintptr_t hi, CodeWriteWatch watch);
 void* MapLoadedMemory(void* addr, size_t len, int prot, int flags, int fd, int64_t offset,
                       bool raw_syscall = false);
 int UnmapLoadedMemory(void* addr, size_t len);

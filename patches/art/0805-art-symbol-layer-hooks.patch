@@ -1,0 +1,149 @@
+diff --git a/runtime/class_linker.cc b/runtime/class_linker.cc
+--- a/runtime/class_linker.cc
++++ b/runtime/class_linker.cc
+@@ -466,8 +466,27 @@ ClassLinker::VisiblyInitializedCallback* ClassLinker::MarkClassInitialized(
+   }
+ }
+ 
++#if defined(GESHER)
++// gesher: the x86-64 ART symbol layer's hooks (compat/art/art_symbol_layer.cc,
++// ADR 0098), described in mirror/class.cc: 0 Class::SetStatus,
++// 1 RegisterNative, 2 UnregisterNative, 3 FixupStaticTrampolines,
++// 4 JitCodeCache::DoCollection, 5 ProfileSaver::ProcessProfilingInfo.
++extern "C" std::atomic<void*> gesher_art_layer_hooks[6];
++std::atomic<void*> gesher_art_layer_hooks[6] = {};
++#endif
++
+ const void* ClassLinker::RegisterNative(
+     Thread* self, ArtMethod* method, const void* native_method) {
++#if defined(GESHER)
++  if (void* hook = gesher_art_layer_hooks[1].load(std::memory_order_acquire);
++      UNLIKELY(hook != nullptr)) {
++    const void* result = nullptr;
++    if (reinterpret_cast<bool (*)(ClassLinker*, Thread*, ArtMethod*, const void*, const void**)>(
++            hook)(this, self, method, native_method, &result)) {
++      return result;
++    }
++  }
++#endif
+   CHECK(method->IsNative()) << method->PrettyMethod();
+   CHECK(native_method != nullptr) << method->PrettyMethod();
+   void* new_native_method = nullptr;
+@@ -496,6 +515,13 @@ const void* ClassLinker::RegisterNative(
+ }
+ 
+ void ClassLinker::UnregisterNative(Thread* self, ArtMethod* method) {
++#if defined(GESHER)
++  if (void* hook = gesher_art_layer_hooks[2].load(std::memory_order_acquire);
++      UNLIKELY(hook != nullptr) &&
++      reinterpret_cast<bool (*)(ClassLinker*, Thread*, ArtMethod*)>(hook)(this, self, method)) {
++    return;
++  }
++#endif
+   CHECK(method->IsNative()) << method->PrettyMethod();
+   // Restore stub to lookup native pointer via dlsym.
+   if (method->IsCriticalNative()) {
+@@ -3954,6 +3980,18 @@ uint32_t ClassLinker::SizeOfClassWithoutEmbeddedTables(const DexFile& dex_file,
+ }
+ 
+ void ClassLinker::FixupStaticTrampolines(Thread* self, ObjPtr<mirror::Class> klass) {
++#if defined(GESHER)
++  if (void* hook = gesher_art_layer_hooks[3].load(std::memory_order_acquire);
++      UNLIKELY(hook != nullptr)) {
++    // The ObjPtr by value: its one word.
++    uint64_t object;
++    static_assert(sizeof(klass) == sizeof(object));
++    memcpy(&object, &klass, sizeof(object));
++    if (reinterpret_cast<bool (*)(ClassLinker*, Thread*, uint64_t)>(hook)(this, self, object)) {
++      return;
++    }
++  }
++#endif
+   ScopedAssertNoThreadSuspension sants(__FUNCTION__);
+   DCHECK(klass->IsVisiblyInitialized()) << klass->PrettyDescriptor();
+   size_t num_direct_methods = klass->NumDirectMethods();
+diff --git a/runtime/jit/jit_code_cache.cc b/runtime/jit/jit_code_cache.cc
+--- a/runtime/jit/jit_code_cache.cc
++++ b/runtime/jit/jit_code_cache.cc
+@@ -1336,7 +1336,20 @@ void JitCodeCache::MaybeUpdateInlineCache(ArtMethod* method,
+   info->AddInvokeInfo(dex_pc, cls.Ptr());
+ }
+ 
++#if defined(GESHER)
++// gesher: the x86-64 ART symbol layer's hooks (compat/art/art_symbol_layer.cc,
++// ADR 0098), as in mirror/class.cc: 4 DoCollection.
++extern "C" std::atomic<void*> gesher_art_layer_hooks[];
++#endif
++
+ void JitCodeCache::DoCollection(Thread* self) {
++#if defined(GESHER)
++  if (void* hook = gesher_art_layer_hooks[4].load(std::memory_order_acquire);
++      UNLIKELY(hook != nullptr) &&
++      reinterpret_cast<bool (*)(JitCodeCache*, Thread*)>(hook)(this, self)) {
++    return;
++  }
++#endif
+   ScopedTrace trace(__FUNCTION__);
+ 
+   {
+diff --git a/runtime/jit/profile_saver.cc b/runtime/jit/profile_saver.cc
+--- a/runtime/jit/profile_saver.cc
++++ b/runtime/jit/profile_saver.cc
+@@ -799,7 +799,23 @@ void ProfileSaver::FetchAndCacheResolvedClassesAndMethods(bool startup) {
+                  << " sampled methods in " << PrettyDuration(NanoTime() - start_time);
+ }
+ 
++#if defined(GESHER)
++// gesher: the x86-64 ART symbol layer's hooks (compat/art/art_symbol_layer.cc,
++// ADR 0098), as in mirror/class.cc: 5 ProcessProfilingInfo.
++extern "C" std::atomic<void*> gesher_art_layer_hooks[];
++#endif
++
+ bool ProfileSaver::ProcessProfilingInfo(bool force_save, /*out*/uint16_t* number_of_new_methods) {
++#if defined(GESHER)
++  if (void* hook = gesher_art_layer_hooks[5].load(std::memory_order_acquire);
++      UNLIKELY(hook != nullptr)) {
++    bool result = false;
++    if (reinterpret_cast<bool (*)(ProfileSaver*, bool, uint16_t*, bool*)>(hook)(
++            this, force_save, number_of_new_methods, &result)) {
++      return result;
++    }
++  }
++#endif
+   ScopedTrace trace(__PRETTY_FUNCTION__);
+ 
+   // Resolve any new registered locations.
+diff --git a/runtime/mirror/class.cc b/runtime/mirror/class.cc
+--- a/runtime/mirror/class.cc
++++ b/runtime/mirror/class.cc
+@@ -209,7 +209,30 @@ void Class::SetStatusLocked(ClassStatus new_status) {
+   SetStatusInternal(new_status);
+ }
+ 
++#if defined(GESHER)
++// gesher: the x86-64 ART symbol layer's hooks (compat/art/art_symbol_layer.cc,
++// ADR 0098). Null until loaded code (an ART-hooking framework) patches the
++// stand-in libart.so; then a dispatcher that calls the stand-in's function of
++// this name with the device's System V arguments and returns true, or returns
++// false when ART's own body below is to run (that function is not hooked, or
++// its hook is calling the original).
++extern "C" std::atomic<void*> gesher_art_layer_hooks[];
++#endif
++
+ void Class::SetStatus(Handle<Class> h_this, ClassStatus new_status, Thread* self) {
++#if defined(GESHER)
++  if (void* hook = gesher_art_layer_hooks[0].load(std::memory_order_acquire);
++      UNLIKELY(hook != nullptr)) {
++    // The Handle by value: its one word.
++    uint64_t handle;
++    static_assert(sizeof(h_this) == sizeof(handle));
++    memcpy(&handle, &h_this, sizeof(handle));
++    if (reinterpret_cast<bool (*)(uint64_t, uint8_t, Thread*)>(hook)(
++            handle, static_cast<uint8_t>(new_status), self)) {
++      return;
++    }
++  }
++#endif
+   ClassStatus old_status = h_this->GetStatus();
+   ClassLinker* class_linker = Runtime::Current()->GetClassLinker();
+   bool class_linker_initialized = class_linker != nullptr && class_linker->IsInitialized();

@@ -583,11 +583,12 @@ measurements rather than claims about every later artifact.
 
 WebView provider creation is lazy so applications can disable WebView during
 Application initialization. The provider lock still arbitrates actual first use
-against disablement; suffix directories remain isolated and Windows aliases
-fail closed. The exact-launch CLI follows the retained process generation of
-the resolved activity, including named processes, instead of taking a sibling's
-result. The wire format distinguishes an unavailable result from a real
-MIN_VALUE exit; the existing native `-1` unknown-exit ambiguity remains.
+against disablement; suffix directories remain isolated, and a suffix that
+Windows would alias (case, a trailing dot) gets its own escaped directory. The
+exact-launch CLI follows the retained process generation of the resolved
+activity, including named processes, instead of taking a sibling's result.
+The wire format distinguishes an unavailable result from a real MIN_VALUE exit;
+the existing native `-1` unknown-exit ambiguity remains.
 
 A matching framework, application jar, native helpers and complete boot-image
 chain are required. The focused WebView and process tests loaded all five image

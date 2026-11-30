@@ -1,5 +1,7 @@
-// gesher: the stand-in libart.so for packers that hook ART by symbol
-// (gesher/art_shim.h, docs/decisions/0086-packer-art-hooks.md).
+// gesher: the stand-in libart.so: the x86-64 ART symbol layer for code that
+// hooks ART by symbol (frameworks and packers), and the arm64 stand-ins for
+// packers (gesher/art_shim.h, docs/decisions/0086-packer-art-hooks.md,
+// docs/decisions/0098-art-symbol-layer.md).
 
 #include <gesher/art_shim.h>
 
@@ -8,9 +10,12 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -19,6 +24,7 @@
 #include <iterator>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifndef R_AARCH64_GLOB_DAT
@@ -246,111 +252,326 @@ void PruneArtShimDirectories(const std::string& dir, const std::string& keep,
   }
 }
 
-std::string ArtShimImage() {
-  // Layout, in one read-execute PT_LOAD from file offset 0 at address 0, so
-  // that each file offset is also the address relative to the load base:
-  // headers, .text, .dynsym, .dynstr, .hash, .gnu.hash, .dynamic, .symtab,
-  // .strtab, .shstrtab, then the section headers.
-  constexpr int kPhnum = 3;
+// --- the x86-64 ART symbol layer (ADR 0098) ----------------------------------
+
+const ArtLayerSymbol kArtLayerSymbols[] = {
+    // Hooked by frameworks; ART calls them through the stand-in once patched.
+    {"_ZN3art6mirror5Class9SetStatusENS_6HandleIS1_EENS_11ClassStatusEPNS_6ThreadE",
+     ArtLayerKind::kHook, kArtLayerSetStatus, false},
+    {"_ZN3art11ClassLinker14RegisterNativeEPNS_6ThreadEPNS_9ArtMethodEPKv", ArtLayerKind::kHook,
+     kArtLayerRegisterNative, false},
+    {"_ZN3art11ClassLinker16UnregisterNativeEPNS_6ThreadEPNS_9ArtMethodE", ArtLayerKind::kHook,
+     kArtLayerUnregisterNative, false},
+    {"_ZN3art11ClassLinker22FixupStaticTrampolinesEPNS_6ThreadENS_6ObjPtrINS_6mirror5ClassEEE",
+     ArtLayerKind::kHook, kArtLayerFixupStaticTrampolines, false},
+    {"_ZN3art3jit12JitCodeCache12DoCollectionEPNS_6ThreadE", ArtLayerKind::kHook,
+     kArtLayerDoCollection, false},
+    {"_ZN3art12ProfileSaver20ProcessProfilingInfoEbPt", ArtLayerKind::kHook,
+     kArtLayerProcessProfilingInfo, false},
+    // Called by frameworks.
+    {"_ZN3artL15GetMethodShortyEP7_JNIEnvP10_jmethodID", ArtLayerKind::kCall,
+     kArtLayerGetMethodShorty, true},
+    {"_ZN3art6Thread14CurrentFromGdbEv", ArtLayerKind::kCall, kArtLayerCurrentFromGdb, false},
+    {"_ZN3art6mirror5Class13GetDescriptorEPNSt3__112basic_stringIcNS2_11char_traitsIcEENS2_"
+     "9allocatorIcEEEE",
+     ArtLayerKind::kCall, kArtLayerGetDescriptor, false},
+    {"_ZN3art6mirror5Class11GetClassDefEv", ArtLayerKind::kCall, kArtLayerGetClassDef, false},
+    {"_ZN3art7Runtime20SetRuntimeDebugStateENS0_17RuntimeDebugStateE", ArtLayerKind::kCall,
+     kArtLayerSetRuntimeDebugState, false},
+    {"_ZN3art16ScopedSuspendAllC2EPKcb", ArtLayerKind::kCall, kArtLayerSuspendAllBegin, false},
+    {"_ZN3art16ScopedSuspendAllC1EPKcb", ArtLayerKind::kCall, kArtLayerSuspendAllBegin, false},
+    {"_ZN3art16ScopedSuspendAllD2Ev", ArtLayerKind::kCall, kArtLayerSuspendAllEnd, false},
+    {"_ZN3art16ScopedSuspendAllD1Ev", ArtLayerKind::kCall, kArtLayerSuspendAllEnd, false},
+    {"_ZN3art2gc23ScopedGCCriticalSectionC2EPNS_6ThreadENS0_7GcCauseENS0_13CollectorTypeE",
+     ArtLayerKind::kCall, kArtLayerGcCriticalSectionBegin, false},
+    {"_ZN3art2gc23ScopedGCCriticalSectionC1EPNS_6ThreadENS0_7GcCauseENS0_13CollectorTypeE",
+     ArtLayerKind::kCall, kArtLayerGcCriticalSectionBegin, false},
+    {"_ZN3art2gc23ScopedGCCriticalSectionD2Ev", ArtLayerKind::kCall,
+     kArtLayerGcCriticalSectionEnd, false},
+    {"_ZN3art2gc23ScopedGCCriticalSectionD1Ev", ArtLayerKind::kCall,
+     kArtLayerGcCriticalSectionEnd, false},
+    {"_ZN3art3jit12JitCodeCache18MoveObsoleteMethodEPNS_9ArtMethodES3_", ArtLayerKind::kCall,
+     kArtLayerMoveObsoleteMethod, false},
+    {"_ZN3artL18DexFile_setTrustedEP7_JNIEnvP7_jclassP8_jobject", ArtLayerKind::kCall,
+     kArtLayerDexFileSetTrusted, true},
+    {"_ZN3art9ArtMethod12PrettyMethodEPS0_b", ArtLayerKind::kCall, kArtLayerPrettyMethod, false},
+    // The packers' (ADR 0086), and data.
+    {kArtLoadClassSymbol, ArtLayerKind::kLoadClass, -1, false},
+    {"_ZN3art7Runtime9instance_E", ArtLayerKind::kInstance, -1, false},
+    {"art_quick_to_interpreter_bridge", ArtLayerKind::kAddress, -1, true},
+};
+const size_t kArtLayerSymbolCount = std::size(kArtLayerSymbols);
+
+std::string ArtLayerImportName(int function) {
+  char name[32];
+  std::snprintf(name, sizeof(name), "__gesher_art_layer_%02d", function);
+  return name;
+}
+
+namespace {
+
+// A function's code: a frame-pointer prologue undone at once and one-byte
+// NOPs, 16 bytes of whole, position-independent instructions (a boundary at
+// 1, 4 and every byte from 5) that an inline hook can displace, whether it
+// writes a 5-byte relative jump, Dobby's 6-byte `jmp [rip+disp32]`, or a 12-
+// or 14-byte absolute one; then a jump through the function's GOT slot
+// (displacement patched in), and padding to 32 bytes. No multi-byte NOP
+// (0F 1F /0): Dobby's x86 decoder takes 0F 19-0F 1F for two bytes without a
+// ModRM, so it would relocate a part of one and its backup would run garbage.
+constexpr uint8_t kLayerFunctionCode[32] = {
+    0x55,                                // push rbp
+    0x48, 0x89, 0xe5,                    // mov rbp, rsp
+    0x5d,                                // pop rbp
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90,  // nop x11
+    0x90, 0x90, 0x90, 0x90, 0x90,
+    0xff, 0x25, 0x00, 0x00, 0x00, 0x00,  // jmp qword [rip+disp32]
+    0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+};
+constexpr size_t kLayerJumpDisplacement = 18;
+constexpr size_t kLayerJumpEnd = 22;
+static_assert(kArtLayerPrologue == 16);
+
+// Functions start after the ELF and program headers, all in the image's first
+// page: an inline hook's near data then goes 2 GiB below that page, which is
+// 64-KiB aligned when the image is (ArtLayerBaseCandidates), and Windows can
+// reserve it there.
+constexpr size_t kLayerTextStart = 0x180;
+
+// Section indices, in the order a section-header parser that takes the first
+// SHT_PROGBITS after .dynsym and .dynstr as its bias (LSPosed's ElfImg) needs:
+// .dynsym and .dynstr before .text.
+enum LayerSection : uint16_t {
+  kSecNull, kSecDynsym, kSecDynstr, kSecHash, kSecGnuHash, kSecRela, kSecText, kSecDynamic,
+  kSecGot, kSecData, kSecSymtab, kSecStrtab, kSecShstrtab, kSecCount
+};
+
+}  // namespace
+
+std::string ArtLayerImage(uint64_t base, uint64_t bridge, ArtLayerLayout* layout) {
+  ArtLayerLayout l;
+  constexpr int kPhnum = 5;
   std::vector<uint8_t> out(sizeof(Elf64_Ehdr) + kPhnum * sizeof(Elf64_Phdr), 0);
+  static_assert(sizeof(Elf64_Ehdr) + kPhnum * sizeof(Elf64_Phdr) <= kLayerTextStart);
+  out.resize(kLayerTextStart, 0);
 
-  const size_t text = Append(&out, kLoadClassCode, sizeof(kLoadClassCode), 64);
+  // .text: the functions in their order (hooks first), then LoadClass.
+  for (int f = 0; f < kArtLayerFunctionCount; ++f) {
+    l.function[f] = Append(&out, kLayerFunctionCode, sizeof(kLayerFunctionCode), 32);
+  }
+  l.load_class = Append(&out, kLoadClassCode, sizeof(kLoadClassCode), 32);
+  const size_t text = l.function[0];
+  const size_t text_size = out.size() - text;
 
-  // String table: "", soname, symbol.
+  // Strings: "", soname, the imports, then every symbol's name.
   std::string strtab(1, '\0');
-  const auto soname_name = static_cast<uint32_t>(strtab.size());
-  strtab += kSoname;
-  strtab += '\0';
-  const auto symbol_name = static_cast<uint32_t>(strtab.size());
-  strtab += kArtLoadClassSymbol;
-  strtab += '\0';
+  auto add_string = [&strtab](const std::string& s) {
+    const auto offset = static_cast<uint32_t>(strtab.size());
+    strtab += s;
+    strtab += '\0';
+    return offset;
+  };
+  const uint32_t soname_name = add_string(kSoname);
+  const bool has_bridge = bridge != 0;
 
-  Elf64_Sym syms[2] = {};
-  syms[1].st_name = symbol_name;
-  syms[1].st_info = ELF64_ST_INFO(STB_GLOBAL, STT_FUNC);
-  syms[1].st_other = STV_DEFAULT;
-  syms[1].st_shndx = 1;  // .text
-  syms[1].st_value = text;
-  syms[1].st_size = sizeof(kLoadClassCode);
-  const size_t dynsym = Append(&out, syms, sizeof(syms), 8);
+  // .dynsym: null, an undefined import per function (its GOT slot's), then the
+  // global symbols, which DT_GNU_HASH covers from index `first_export`.
+  std::vector<Elf64_Sym> dynsyms(1);
+  for (int f = 0; f < kArtLayerFunctionCount; ++f) {
+    Elf64_Sym s = {};
+    s.st_name = add_string(ArtLayerImportName(f));
+    s.st_info = ELF64_ST_INFO(STB_GLOBAL, STT_FUNC);
+    s.st_shndx = SHN_UNDEF;
+    dynsyms.push_back(s);
+  }
+  const size_t first_export = dynsyms.size();
+  // .symtab: null, the local symbols (sh_info is the first global), then the
+  // globals as in .dynsym.
+  std::vector<Elf64_Sym> locals;
+  std::vector<size_t> instance_dyn, instance_sym;  // patched once .data is placed
+  auto symbol = [&](const ArtLayerSymbol& d, uint32_t name) {
+    Elf64_Sym s = {};
+    s.st_name = name;
+    const uint8_t bind = d.local ? STB_LOCAL : STB_GLOBAL;
+    switch (d.kind) {
+      case ArtLayerKind::kHook:
+      case ArtLayerKind::kCall:
+        s.st_info = ELF64_ST_INFO(bind, STT_FUNC);
+        s.st_shndx = kSecText;
+        s.st_value = l.function[d.function];
+        s.st_size = sizeof(kLayerFunctionCode);
+        break;
+      case ArtLayerKind::kLoadClass:
+        s.st_info = ELF64_ST_INFO(bind, STT_FUNC);
+        s.st_shndx = kSecText;
+        s.st_value = l.load_class;
+        s.st_size = sizeof(kLoadClassCode);
+        break;
+      case ArtLayerKind::kInstance:
+        s.st_info = ELF64_ST_INFO(bind, STT_OBJECT);
+        s.st_shndx = kSecData;
+        s.st_size = 8;
+        break;
+      case ArtLayerKind::kAddress:
+        // ART's own code: a value that base + st_value turns into its address.
+        s.st_info = ELF64_ST_INFO(bind, STT_FUNC);
+        s.st_shndx = kSecText;
+        s.st_value = bridge - base;
+        s.st_size = sizeof(kLayerFunctionCode);
+        break;
+    }
+    return s;
+  };
+  for (size_t i = 0; i < kArtLayerSymbolCount; ++i) {
+    const ArtLayerSymbol& d = kArtLayerSymbols[i];
+    if (d.kind == ArtLayerKind::kAddress && !has_bridge) continue;
+    const Elf64_Sym s = symbol(d, add_string(d.name));
+    if (d.local) {
+      locals.push_back(s);
+    } else {
+      if (d.kind == ArtLayerKind::kInstance) instance_dyn.push_back(dynsyms.size());
+      dynsyms.push_back(s);
+    }
+  }
+  std::vector<Elf64_Sym> syms(1);
+  syms.insert(syms.end(), locals.begin(), locals.end());
+  const auto first_global = static_cast<uint32_t>(syms.size());
+  for (size_t i = 1; i < dynsyms.size(); ++i) {
+    if (std::find(instance_dyn.begin(), instance_dyn.end(), i) != instance_dyn.end()) {
+      instance_sym.push_back(syms.size());
+    }
+    syms.push_back(dynsyms[i]);
+  }
+  const size_t ndyn = dynsyms.size();
+  const size_t nsyms = syms.size();
+  const size_t dynsym = Append(&out, dynsyms.data(), ndyn * sizeof(Elf64_Sym), 8);
   const size_t dynstr = Append(&out, strtab.data(), strtab.size(), 1);
 
-  // DT_HASH: one bucket (every hash modulo 1), holding the symbol; no chain.
-  const uint32_t hash[] = {1, 2, 1, 0, 0};  // nbucket, nchain, bucket[0], chain[0..1]
-  const size_t sysv_hash = Append(&out, hash, sizeof(hash), 8);
+  // DT_HASH: one bucket whose chain runs from the last symbol down to index 1.
+  std::vector<uint32_t> hash = {1, static_cast<uint32_t>(ndyn), static_cast<uint32_t>(ndyn - 1)};
+  for (size_t i = 0; i < ndyn; ++i) hash.push_back(i == 0 ? 0 : static_cast<uint32_t>(i - 1));
+  const size_t sysv_hash = Append(&out, hash.data(), hash.size() * 4, 8);
 
-  // DT_GNU_HASH: one bucket, symbols from index 1, a one-word bloom filter.
-  const uint32_t h = GnuHash(kArtLoadClassSymbol);
+  // DT_GNU_HASH: one bucket from the first export, a one-word bloom filter.
   constexpr uint32_t kBloomShift = 6;
-  struct {
-    uint32_t nbuckets = 1, symoffset = 1, bloom_size = 1, bloom_shift = kBloomShift;
-    uint64_t bloom;
-    uint32_t bucket = 1;
-    uint32_t chain;
-  } gnu;
-  gnu.bloom = (uint64_t{1} << (h % 64)) | (uint64_t{1} << ((h >> kBloomShift) % 64));
-  gnu.chain = h | 1;  // the last (only) symbol of its chain
-  const size_t gnu_hash = Append(&out, &gnu, sizeof(gnu), 8);
+  std::vector<uint8_t> gnu;
+  {
+    const uint32_t header[] = {1, static_cast<uint32_t>(first_export), 1, kBloomShift};
+    uint64_t bloom = 0;
+    std::vector<uint32_t> chain;
+    for (size_t i = first_export; i < ndyn; ++i) {
+      const uint32_t h = GnuHash(strtab.c_str() + dynsyms[i].st_name);
+      bloom |= (uint64_t{1} << (h % 64)) | (uint64_t{1} << ((h >> kBloomShift) % 64));
+      chain.push_back((h & ~1u) | (i + 1 == ndyn ? 1u : 0u));
+    }
+    const auto bucket = static_cast<uint32_t>(first_export);
+    Append(&gnu, header, sizeof(header), 1);
+    Append(&gnu, &bloom, sizeof(bloom), 1);
+    Append(&gnu, &bucket, sizeof(bucket), 1);
+    Append(&gnu, chain.data(), chain.size() * 4, 1);
+  }
+  const size_t gnu_hash = Append(&out, gnu.data(), gnu.size(), 8);
 
-  const Elf64_Dyn dyn[] = {
-      {DT_HASH, {sysv_hash}},     {DT_GNU_HASH, {gnu_hash}},
-      {DT_STRTAB, {dynstr}},      {DT_SYMTAB, {dynsym}},
-      {DT_STRSZ, {strtab.size()}}, {DT_SYMENT, {sizeof(Elf64_Sym)}},
-      {DT_SONAME, {soname_name}}, {DT_NULL, {0}},
-  };
-  const size_t dynamic = Append(&out, dyn, sizeof(dyn), 8);
-
-  // .symtab/.strtab: the same symbol, for parsers that read the file's
-  // section headers instead of the dynamic segment.
-  const size_t symtab = Append(&out, syms, sizeof(syms), 8);
+  // .rela.dyn: R_X86_64_GLOB_DAT for each function's GOT slot (filled below).
+  const size_t nrela = kArtLayerFunctionCount;
+  const size_t rela = Append(&out, std::vector<uint8_t>(nrela * sizeof(Elf64_Rela)).data(),
+                             nrela * sizeof(Elf64_Rela), 8);
+  constexpr size_t kDynCount = 12;
+  const size_t dynamic = Append(&out, std::vector<uint8_t>(kDynCount * sizeof(Elf64_Dyn)).data(),
+                                kDynCount * sizeof(Elf64_Dyn), 8);
+  const size_t symtab = Append(&out, std::vector<uint8_t>(nsyms * sizeof(Elf64_Sym)).data(),
+                               nsyms * sizeof(Elf64_Sym), 8);
   const size_t symstr = Append(&out, strtab.data(), strtab.size(), 1);
-
   const char shstr[] =
-      "\0.text\0.dynsym\0.dynstr\0.hash\0.gnu.hash\0.dynamic\0.symtab\0.strtab\0.shstrtab";
+      "\0.dynsym\0.dynstr\0.hash\0.gnu.hash\0.rela.dyn\0.text\0.dynamic\0.got\0.data\0.symtab\0"
+      ".strtab\0.shstrtab";
   const size_t shstrtab = Append(&out, shstr, sizeof(shstr), 1);
+  const size_t shoff = Append(&out, std::vector<uint8_t>(kSecCount * sizeof(Elf64_Shdr)).data(),
+                              kSecCount * sizeof(Elf64_Shdr), 8);
+  // Whole pages for the read-execute segment (gesher-base names only whole
+  // pages of a file in /proc/self/maps), then the GOT's page (made read-only
+  // once bound, as RELRO is on a device) and the .data page.
+  out.resize((out.size() + kPage - 1) / kPage * kPage, 0);
+  l.text_end = out.size();
+  l.got = out.size();
+  const size_t data = l.got + kPage;
+  l.instance = data;
+  out.resize(data + kPage, 0);
+  l.size = out.size();
+
+  for (size_t i : instance_dyn) dynsyms[i].st_value = l.instance;
+  for (size_t i : instance_sym) syms[i].st_value = l.instance;
+  std::memcpy(out.data() + dynsym, dynsyms.data(), ndyn * sizeof(Elf64_Sym));
+  std::memcpy(out.data() + symtab, syms.data(), nsyms * sizeof(Elf64_Sym));
+
+  for (int f = 0; f < kArtLayerFunctionCount; ++f) {
+    const size_t at = l.function[f];
+    const size_t slot = l.got + 8 * f;
+    Put(&out, at + kLayerJumpDisplacement,
+        static_cast<int32_t>(static_cast<int64_t>(slot) - static_cast<int64_t>(at + kLayerJumpEnd)));
+    Elf64_Rela r = {};
+    r.r_offset = slot;
+    r.r_info = ELF64_R_INFO(1 + f, R_X86_64_GLOB_DAT);
+    Put(&out, rela + f * sizeof(Elf64_Rela), r);
+  }
+  const Elf64_Dyn dyn[kDynCount] = {
+      {DT_HASH, {sysv_hash}},
+      {DT_GNU_HASH, {gnu_hash}},
+      {DT_STRTAB, {dynstr}},
+      {DT_SYMTAB, {dynsym}},
+      {DT_STRSZ, {strtab.size()}},
+      {DT_SYMENT, {sizeof(Elf64_Sym)}},
+      {DT_RELA, {rela}},
+      {DT_RELASZ, {nrela * sizeof(Elf64_Rela)}},
+      {DT_RELAENT, {sizeof(Elf64_Rela)}},
+      {DT_SONAME, {soname_name}},
+      {DT_FLAGS, {DF_BIND_NOW}},
+      {DT_NULL, {0}},
+  };
+  std::memcpy(out.data() + dynamic, dyn, sizeof(dyn));
+
   auto name_of = [&](const char* section) {
     for (size_t i = 0; i < sizeof(shstr); ++i) {
       if (std::strcmp(shstr + i, section) == 0) return static_cast<uint32_t>(i);
     }
     return 0u;
   };
-
-  Elf64_Shdr sh[10] = {};
   auto section = [&](int i, const char* name, uint32_t type, uint64_t flags, size_t offset,
                      size_t size, uint32_t link, uint32_t info, uint64_t align, uint64_t entsize) {
-    sh[i].sh_name = name_of(name);
-    sh[i].sh_type = type;
-    sh[i].sh_flags = flags;
-    sh[i].sh_addr = (flags & SHF_ALLOC) != 0 ? offset : 0;
-    sh[i].sh_offset = offset;
-    sh[i].sh_size = size;
-    sh[i].sh_link = link;
-    sh[i].sh_info = info;
-    sh[i].sh_addralign = align;
-    sh[i].sh_entsize = entsize;
+    Elf64_Shdr sh = {};
+    sh.sh_name = name_of(name);
+    sh.sh_type = type;
+    sh.sh_flags = flags;
+    sh.sh_addr = (flags & SHF_ALLOC) != 0 ? offset : 0;
+    sh.sh_offset = offset;
+    sh.sh_size = size;
+    sh.sh_link = link;
+    sh.sh_info = info;
+    sh.sh_addralign = align;
+    sh.sh_entsize = entsize;
+    Put(&out, shoff + i * sizeof(Elf64_Shdr), sh);
   };
-  section(1, ".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text, sizeof(kLoadClassCode), 0, 0,
-          64, 0);
-  section(2, ".dynsym", SHT_DYNSYM, SHF_ALLOC, dynsym, sizeof(syms), 3, 1, 8, sizeof(Elf64_Sym));
-  section(3, ".dynstr", SHT_STRTAB, SHF_ALLOC, dynstr, strtab.size(), 0, 0, 1, 0);
-  section(4, ".hash", SHT_HASH, SHF_ALLOC, sysv_hash, sizeof(hash), 2, 0, 8, 4);
-  section(5, ".gnu.hash", SHT_GNU_HASH, SHF_ALLOC, gnu_hash, sizeof(gnu), 2, 0, 8, 0);
-  section(6, ".dynamic", SHT_DYNAMIC, SHF_ALLOC, dynamic, sizeof(dyn), 3, 0, 8,
+  section(kSecDynsym, ".dynsym", SHT_DYNSYM, SHF_ALLOC, dynsym, ndyn * sizeof(Elf64_Sym),
+          kSecDynstr, 1, 8, sizeof(Elf64_Sym));
+  section(kSecDynstr, ".dynstr", SHT_STRTAB, SHF_ALLOC, dynstr, strtab.size(), 0, 0, 1, 0);
+  section(kSecHash, ".hash", SHT_HASH, SHF_ALLOC, sysv_hash, hash.size() * 4, kSecDynsym, 0, 8, 4);
+  section(kSecGnuHash, ".gnu.hash", SHT_GNU_HASH, SHF_ALLOC, gnu_hash, gnu.size(), kSecDynsym, 0,
+          8, 0);
+  section(kSecRela, ".rela.dyn", SHT_RELA, SHF_ALLOC, rela, nrela * sizeof(Elf64_Rela), kSecDynsym,
+          0, 8, sizeof(Elf64_Rela));
+  section(kSecText, ".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text, text_size, 0, 0, 32,
+          0);
+  section(kSecDynamic, ".dynamic", SHT_DYNAMIC, SHF_ALLOC, dynamic, sizeof(dyn), kSecDynstr, 0, 8,
           sizeof(Elf64_Dyn));
-  section(7, ".symtab", SHT_SYMTAB, 0, symtab, sizeof(syms), 8, 1, 8, sizeof(Elf64_Sym));
-  section(8, ".strtab", SHT_STRTAB, 0, symstr, strtab.size(), 0, 0, 1, 0);
-  section(9, ".shstrtab", SHT_STRTAB, 0, shstrtab, sizeof(shstr), 0, 0, 1, 0);
-  const size_t shoff = Append(&out, sh, sizeof(sh), 8);
-  // Whole pages: gesher-base maps whole pages of a file as a view and copies a
-  // final partial page into anonymous memory, which /proc/self/maps cannot name
-  // (the packer looks for the line naming libart.so).
-  out.resize((out.size() + kPage - 1) / kPage * kPage, 0);
+  section(kSecGot, ".got", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, l.got,
+          kArtLayerFunctionCount * 8, 0, 0, 8, 8);
+  section(kSecData, ".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, data, 8, 0, 0, 8, 0);
+  section(kSecSymtab, ".symtab", SHT_SYMTAB, 0, symtab, nsyms * sizeof(Elf64_Sym), kSecStrtab,
+          first_global, 8, sizeof(Elf64_Sym));
+  section(kSecStrtab, ".strtab", SHT_STRTAB, 0, symstr, strtab.size(), 0, 0, 1, 0);
+  section(kSecShstrtab, ".shstrtab", SHT_STRTAB, 0, shstrtab, sizeof(shstr), 0, 0, 1, 0);
 
   Elf64_Ehdr eh = {};
-  eh.e_ident[EI_MAG0] = ELFMAG0;
-  eh.e_ident[EI_MAG1] = ELFMAG1;
-  eh.e_ident[EI_MAG2] = ELFMAG2;
-  eh.e_ident[EI_MAG3] = ELFMAG3;
+  std::memcpy(eh.e_ident, ELFMAG, SELFMAG);
   eh.e_ident[EI_CLASS] = ELFCLASS64;
   eh.e_ident[EI_DATA] = ELFDATA2LSB;
   eh.e_ident[EI_VERSION] = EV_CURRENT;
@@ -364,60 +585,188 @@ std::string ArtShimImage() {
   eh.e_phentsize = sizeof(Elf64_Phdr);
   eh.e_phnum = kPhnum;
   eh.e_shentsize = sizeof(Elf64_Shdr);
-  eh.e_shnum = 10;
-  eh.e_shstrndx = 9;
+  eh.e_shnum = kSecCount;
+  eh.e_shstrndx = kSecShstrtab;
   Put(&out, 0, eh);
 
   Elf64_Phdr ph[kPhnum] = {};
   ph[0].p_type = PT_LOAD;
   ph[0].p_flags = PF_R | PF_X;
-  ph[0].p_offset = 0;
-  ph[0].p_vaddr = ph[0].p_paddr = 0;
-  ph[0].p_filesz = ph[0].p_memsz = out.size();
+  ph[0].p_filesz = ph[0].p_memsz = l.text_end;
   ph[0].p_align = kPage;
-  ph[1].p_type = PT_DYNAMIC;
-  ph[1].p_flags = PF_R;
-  ph[1].p_offset = ph[1].p_vaddr = ph[1].p_paddr = dynamic;
-  ph[1].p_filesz = ph[1].p_memsz = sizeof(dyn);
-  ph[1].p_align = 8;
-  ph[2].p_type = PT_GNU_STACK;
-  ph[2].p_flags = PF_R | PF_W;
-  for (int i = 0; i < kPhnum; ++i) {
-    Put(&out, sizeof(Elf64_Ehdr) + i * sizeof(Elf64_Phdr), ph[i]);
-  }
+  ph[1].p_type = PT_LOAD;
+  ph[1].p_flags = PF_R | PF_W;
+  ph[1].p_offset = ph[1].p_vaddr = ph[1].p_paddr = l.got;
+  ph[1].p_filesz = ph[1].p_memsz = 2 * kPage;
+  ph[1].p_align = kPage;
+  ph[2].p_type = PT_DYNAMIC;
+  ph[2].p_flags = PF_R;
+  ph[2].p_offset = ph[2].p_vaddr = ph[2].p_paddr = dynamic;
+  ph[2].p_filesz = ph[2].p_memsz = sizeof(dyn);
+  ph[2].p_align = 8;
+  ph[3].p_type = PT_GNU_RELRO;
+  ph[3].p_flags = PF_R;
+  ph[3].p_offset = ph[3].p_vaddr = ph[3].p_paddr = l.got;
+  ph[3].p_filesz = ph[3].p_memsz = kPage;
+  ph[3].p_align = 1;
+  ph[4].p_type = PT_GNU_STACK;
+  ph[4].p_flags = PF_R | PF_W;
+  for (int i = 0; i < kPhnum; ++i) Put(&out, sizeof(Elf64_Ehdr) + i * sizeof(Elf64_Phdr), ph[i]);
+  if (layout != nullptr) *layout = l;
   return std::string(out.begin(), out.end());
 }
 
-// The stand-ins are loaded once, under these (in the fork set, ADR 0092).
+std::vector<uint64_t> ArtLayerBaseCandidates(uint64_t bridge) {
+  constexpr uint64_t kGranule = 0x10000;
+  constexpr uint64_t kGiB = uint64_t{1} << 30;
+  constexpr uint64_t kDistance = 64 * kGiB;    // from the bridge (dalvikvm.exe)
+  constexpr uint64_t kLowest = 16 * kGiB;      // above ART's low-4-GiB heap
+  constexpr uint64_t kHighest = 0x7ff000000000ull;
+  const uint64_t anchor = bridge != 0 ? bridge / kGranule * kGranule : 0x7ff600000000ull;
+  std::vector<uint64_t> out;
+  for (int i = 0; i < 16; ++i) {
+    const uint64_t step = kDistance + static_cast<uint64_t>(i) * 4 * kGiB;
+    if (anchor > step && anchor - step >= kLowest) out.push_back(anchor - step);
+    if (anchor + step < kHighest) out.push_back(anchor + step);
+  }
+  return out;
+}
+
+// The layer and the arm64 stand-ins are loaded once, under these (in the fork
+// set, ADR 0092).
 std::mutex g_art_shim_mutex;
 std::mutex g_art_shim_arm64_mutex;
 
-void* LoadArtShim(const std::string& dir, std::string* path, std::string* error) {
-  static void* entry = nullptr;
-  static std::string loaded_path;
-  std::lock_guard<std::mutex> lock(g_art_shim_mutex);
-  if (entry != nullptr) {
-    *path = loaded_path;
-    return entry;
+namespace {
+
+ArtLayer g_layer;
+std::atomic<const ArtLayer*> g_loaded_layer{nullptr};
+// Why the loaded object failed its checks (then for good), under g_art_shim_mutex.
+std::string g_layer_failure;
+// The targets LoadArtLayer is binding on this thread, while it loads.
+thread_local const ArtLayerTargets* t_layer_targets = nullptr;
+
+void* ResolveArtLayerImport(const char* name) {
+  const ArtLayerTargets* targets = t_layer_targets;
+  constexpr std::string_view kPrefix = "__gesher_art_layer_";
+  if (targets == nullptr || std::strncmp(name, kPrefix.data(), kPrefix.size()) != 0) return nullptr;
+  const char* digits = name + kPrefix.size();
+  if (digits[0] < '0' || digits[0] > '9' || digits[1] < '0' || digits[1] > '9' || digits[2] != 0) {
+    return nullptr;
   }
-  const std::string image = ArtShimImage();
+  const int f = (digits[0] - '0') * 10 + (digits[1] - '0');
+  return f < kArtLayerFunctionCount ? targets->functions[f] : nullptr;
+}
+
+}  // namespace
+
+const ArtLayer* LoadedArtLayer() { return g_loaded_layer.load(std::memory_order_acquire); }
+
+const ArtLayer* LoadArtLayer(const std::string& dir, const ArtLayerTargets& targets,
+                             std::string* error, void (*watch)()) {
+  std::lock_guard<std::mutex> lock(g_art_shim_mutex);
+  if (const ArtLayer* loaded = g_loaded_layer.load(std::memory_order_acquire)) return loaded;
+  if (!g_layer_failure.empty()) {
+    *error = g_layer_failure;
+    return nullptr;
+  }
+  for (int f = 0; f < kArtLayerFunctionCount; ++f) {
+    if (targets.functions[f] == nullptr) {
+      *error = "no host function for " + ArtLayerImportName(f);
+      return nullptr;
+    }
+  }
+  ArtLayerLayout layout;
+  ArtLayerImage(0, targets.bridge, &layout);
+  // Its load address first: the image depends on it (the bridge's st_value).
+  void* reservation = nullptr;
+  for (uint64_t at : ArtLayerBaseCandidates(targets.bridge)) {
+    void* p = mmap(reinterpret_cast<void*>(at), layout.size, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p == reinterpret_cast<void*>(at)) {
+      reservation = p;
+      break;
+    }
+    if (p != MAP_FAILED) munmap(p, layout.size);
+  }
+  if (reservation == nullptr) {
+    *error = "no free load address for libart.so";
+    return nullptr;
+  }
+  const auto base = reinterpret_cast<uint64_t>(reservation);
+  const std::string image = ArtLayerImage(base, targets.bridge, &layout);
   const std::string name = ImageDirectory(kArtShimKindX86_64, image);
   const std::string sub = dir + "/" + name;
   MakeDirectories(sub);
   MarkDirectoryUsed(sub);
-  *path = sub + "/" + kSoname;
-  if (!WriteOnce(*path, image, error)) return nullptr;
-  elf::Library* lib = elf::Load(path->c_str(), error);
-  if (lib == nullptr) return nullptr;
-  void* fn = elf::Lookup(lib, kArtLoadClassSymbol);
-  if (fn == nullptr) {
-    *error = *path + " has no " + kArtLoadClassSymbol;
+  const std::string path = sub + "/" + kSoname;
+  if (!WriteOnce(path, image, error)) {
+    munmap(reservation, layout.size);
     return nullptr;
   }
-  entry = fn;
-  loaded_path = *path;
+  elf::LoadOptions options;
+  options.use_reserved = true;
+  options.reserved_addr = reservation;
+  options.reserved_size = layout.size;
+  options.stub_unresolved_functions = false;
+  struct Binding {
+    explicit Binding(const ArtLayerTargets* targets) { t_layer_targets = targets; }
+    ~Binding() { t_layer_targets = nullptr; }
+  } binding(&targets);
+  // A failed load leaves the reservation PROT_NONE (elf::LoadOptions); give it back.
+  elf::Library* lib = elf::Load(path.c_str(), error, options);
+  if (lib == nullptr) {
+    munmap(reservation, layout.size);
+    return nullptr;
+  }
+  // From here the object is loaded and cannot be unloaded (the ELF loader
+  // never unmaps): a check that fails now fails for the rest of the process,
+  // rather than a retry mapping a second libart.so.
+  auto fail = [&](const std::string& message) -> const ArtLayer* {
+    g_layer_failure = message;
+    *error = message;
+    return nullptr;
+  };
+  // The file lives in a directory every app shares: what was mapped must be
+  // the image this process built (another process could have replaced the
+  // file between WriteOnce's comparison and the mapping).
+  if (std::memcmp(reinterpret_cast<const void*>(base), image.data(), layout.text_end) != 0) {
+    return fail(path + " changed after it was written: not this process's image");
+  }
+  ArtLayer& layer = g_layer;
+  layer.base = base;
+  layer.path = path;
+  for (int f = 0; f < kArtLayerFunctionCount; ++f) {
+    layer.functions[f] = reinterpret_cast<void*>(base + layout.function[f]);
+    // The first bytes as the image has them (not as read back from memory).
+    std::memcpy(layer.pristine[f], image.data() + layout.function[f], kArtLayerPrologue);
+  }
+  layer.load_class = reinterpret_cast<void*>(base + layout.load_class);
+  layer.instance = reinterpret_cast<void*>(base + layout.instance);
+  layer.text_begin = base;
+  layer.text_end = base + layout.text_end;
+  // The exports must be where the image says (the ELF loader looks them up as
+  // any other object's).
+  if (elf::Lookup(lib, kArtLoadClassSymbol) != layer.load_class ||
+      elf::Lookup(lib, kArtLayerSymbols[0].name) != layer.functions[0]) {
+    return fail(path + " did not load at its reserved address");
+  }
+  for (int f = 0; f < kArtLayerFunctionCount; ++f) {
+    void* bound = nullptr;
+    std::memcpy(&bound, reinterpret_cast<const void*>(base + layout.got + 8 * f), sizeof(bound));
+    if (bound != targets.functions[f]) return fail(path + "'s GOT is not bound to the layer");
+  }
+  std::memcpy(layer.instance, &targets.runtime, sizeof(targets.runtime));
+  // The GOT is bound: read-only from now on, as RELRO makes it on a device.
+  if (mprotect(reinterpret_cast<void*>(base + layout.got), kPage, PROT_READ) != 0) {
+    return fail("cannot make libart.so's GOT read-only: " + std::string(std::strerror(errno)));
+  }
+  // Writes to its code are watched before anyone can find the layer here, so
+  // no inline hook can precede the watch (ART's hooks arm on it).
+  if (watch != nullptr) elf::WatchCodeWrites(layer.text_begin, layer.text_end, watch);
+  g_loaded_layer.store(&layer, std::memory_order_release);
   PruneArtShimDirectories(dir, name, kArtShimPruneAge);
-  return entry;
+  return &layer;
 }
 
 // --- the arm64 stand-in -------------------------------------------------------
@@ -811,8 +1160,10 @@ thread_local const ArtShimArm64Imports* t_loading_imports = nullptr;
 }  // namespace
 
 void* ResolveArtShimImport(const char* name) {
+  if (name == nullptr) return nullptr;
+  if (void* layer = ResolveArtLayerImport(name)) return layer;
   const ArtShimArm64Imports* imports = t_loading_imports;
-  if (imports == nullptr || name == nullptr) return nullptr;
+  if (imports == nullptr) return nullptr;
   if (std::strcmp(name, kArtShimDisableVerifierImport) == 0) return imports->disable_verifier;
   if (std::strcmp(name, kArtShimIsVerificationEnabledImport) == 0) {
     return imports->is_verification_enabled;

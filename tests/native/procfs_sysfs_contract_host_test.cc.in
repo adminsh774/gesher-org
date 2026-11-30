@@ -226,6 +226,8 @@ static inline int TracerPid() { return 0; }
 
 // mman.cc is not part of this fixture: no view records its file's open mode.
 static inline bool MappedFileWritable(const void*) { return false; }
+// Nor does it record which views are private.
+static inline int MappedViewPrivate(const void*) { return -1; }
 
 // system_linker.cc is not part of this fixture: no file, nothing mapped.
 namespace system_linker {
