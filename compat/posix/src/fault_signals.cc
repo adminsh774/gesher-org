@@ -86,7 +86,65 @@ namespace {
 constexpr uintptr_t kPage = 4096;
 
 thread_local bool t_unhandled = false;
+
+// The deliveries running on this thread, outermost first: where each one's
+// frame is (a cookie in Deliver, below which its handler runs) and the bottom
+// of the stack that frame is on. A handler that leaves by siglongjmp, as
+// handlers of synchronous faults often do, never returns to Deliver to pop
+// its entry, so each fault first drops the entries whose frames it is not
+// running inside (Depth): a fault inside a handler has its stack pointer
+// below that handler's frame, on the same stack, with the frame still
+// intact. A count kept by Deliver alone would remember every delivery left
+// by a jump: after two, no fault on the thread would be delivered again.
+struct ActiveDelivery {
+  uintptr_t frame;
+  uintptr_t low;
+};
+constexpr int kMaxDepth = 2;
+constexpr uintptr_t kFrameCookie = static_cast<uintptr_t>(0x9e3779b97f4a7c15ull);
+thread_local ActiveDelivery t_active[kMaxDepth];
 thread_local int t_depth = 0;
+
+bool Running(const ActiveDelivery& delivery, uintptr_t sp) {
+  if (sp < delivery.low || sp >= delivery.frame) return false;
+  // Read without trusting the frame to be mapped still: a jump may have left
+  // an alternate stack that was freed since.
+  uintptr_t cookie = 0;
+  SIZE_T read = 0;
+  return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(delivery.frame),
+                           &cookie, sizeof(cookie), &read) &&
+         read == sizeof(cookie) && cookie == (delivery.frame ^ kFrameCookie);
+}
+
+// How many deliveries the code interrupted at `sp` runs inside.
+int Depth(uintptr_t sp) {
+  while (t_depth > 0 && !Running(t_active[t_depth - 1], sp)) --t_depth;
+  return t_depth;
+}
+
+// The bottom of the stack the frame at `at` (of the delivery at `depth`) is
+// on: the alternate stack the delivery started with (SS_AUTODISARM may have
+// disarmed it since; checked first, as it may be an array on the thread's own
+// stack), the stack of the delivery it is nested in (it ran there, below that
+// frame, unswitched: with SS_AUTODISARM the alternate stack is disarmed by
+// then), the thread's own, or else the allocation the frame is in. Never
+// unknown: a delivery counted while its stack is in use by anything below
+// its frame would keep counting after a jump left it.
+uintptr_t StackLow(uintptr_t at, const gesher::signals::AltStack& alt, int depth) {
+  if (alt.size != 0 && at > alt.sp && at - alt.sp <= alt.size) return alt.sp;
+  if (depth > 0) {
+    const ActiveDelivery& outer = t_active[depth - 1];
+    if (at >= outer.low && at < outer.frame) return outer.low;
+  }
+  uintptr_t low = 0, high = 0;
+  gesher::signals::OwnStackRange(&low, &high);
+  if (at >= low && at < high) return low;
+  MEMORY_BASIC_INFORMATION mbi;
+  if (VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi)) != 0) {
+    return reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+  }
+  return at & ~(kPage - 1);
+}
 
 // GESHER_TRACE_SIGNALS=1: the first 200 exceptions this handler sees, and what
 // became of them, on stderr.
@@ -367,7 +425,13 @@ __attribute__((noinline)) void Deliver(Delivery* d) {
   pthread_sigmask(SIG_SETMASK, &mask, nullptr);
   const bool saved_unhandled = t_unhandled;
   t_unhandled = false;
-  ++t_depth;
+  // Dispatch dropped the deliveries this fault is not inside (Depth).
+  volatile uintptr_t cookie = 0;
+  const uintptr_t frame = reinterpret_cast<uintptr_t>(&cookie);
+  cookie = frame ^ kFrameCookie;
+  const int depth = t_depth;
+  t_active[depth] = {frame, StackLow(frame, saved_stack.stack, depth)};
+  t_depth = depth + 1;
   // ART's fatal handler can exit without returning to our ordinary trace or
   // Windows' crash reporter. Capture this observed shutdown fault first; it
   // remains env-gated, separately bounded, and does not change disposition.
@@ -380,7 +444,8 @@ __attribute__((noinline)) void Deliver(Delivery* d) {
   } else {
     act.sa_handler(signo);
   }
-  --t_depth;
+  t_depth = depth;
+  cookie = 0;
   const bool unhandled = t_unhandled;
   t_unhandled = saved_unhandled;
   pthread_sigmask(SIG_SETMASK, &uc.uc_sigmask, nullptr);
@@ -492,7 +557,8 @@ LONG CALLBACK Dispatch(EXCEPTION_POINTERS* info) {
   }
   // A fault in a handler that is handling a fault on this thread: once more
   // (libsigchain passes such a fault to the next handler), then give up.
-  if (t_depth >= 2) return EXCEPTION_CONTINUE_SEARCH;
+  // Handlers left by a jump do not count.
+  if (Depth(InterruptedSp(info->ContextRecord)) >= kMaxDepth) return EXCEPTION_CONTINUE_SEARCH;
   // Where the handler runs (4. above): the alternate stack for SA_ONSTACK,
   // unless the faulting code was already on it.
   gesher::signals::AltStack& alt = gesher::signals::ThreadAltStack();
