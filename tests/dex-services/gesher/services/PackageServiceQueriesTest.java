@@ -218,8 +218,6 @@ public final class PackageServiceQueriesTest {
         int unnamed = 0;
         for (FeatureInfo feature : list) {
             if (feature.name != null) {
-                require(!PackageManager.FEATURE_APP_WIDGETS.equals(feature.name),
-                        "Available features claim widget hosting without a host");
                 require(service.hasSystemFeature(feature.name, feature.version),
                         "Listed feature " + feature.name + " is not reported by hasSystemFeature");
                 continue;
@@ -298,9 +296,15 @@ public final class PackageServiceQueriesTest {
                 + Integer.toHexString(PackageManagerService.glEsVersion()) + ", webview "
                 + webView + ", hardware " + Arrays.toString(hardware));
 
+        // App Widgets: AppWidgetService and Gesher Widgets (docs/app-widgets.md).
+        boolean widgetsListed = false;
+        for (FeatureInfo feature : list) {
+            widgetsListed |= PackageManager.FEATURE_APP_WIDGETS.equals(feature.name);
+        }
+        require(widgetsListed && service.hasSystemFeature(PackageManager.FEATURE_APP_WIDGETS, 0),
+                "App Widgets are implemented but not declared");
         // Never claimed: no backend implements them (docs/system-features.md).
         for (String absent : new String[] {
-                PackageManager.FEATURE_APP_WIDGETS,
                 PackageManager.FEATURE_OPENGLES_EXTENSION_PACK,
                 PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL,
                 PackageManager.FEATURE_VULKAN_HARDWARE_VERSION,

@@ -68,6 +68,7 @@ public final class Services {
         final ActivityManagerService am;
         final ClipboardService clipboard;
         AccountManagerService accounts;
+        AppWidgetService widgets;
         final Map<String, IBinder> services;
 
         Created(PackageManagerService pm, ActivityTaskManagerService atm,
@@ -194,9 +195,29 @@ public final class Services {
         services.put(Context.STATUS_BAR_SERVICE, StandIn.of(
                 com.android.internal.statusbar.IStatusBarService.class,
                 new StatusBarService(pm, atm)).asBinder());
+        // appwidget: App Widgets (docs/app-widgets.md, ADR 0098); hosts and widgets persist
+        // on the device, not in a single-process run.
+        AppWidgetService widgets = new AppWidgetService(pm,
+                AppWidgetService.serverEnvironment(am, atm, pm), persistentAccounts
+                        ? new java.io.File(android.os.Environment.getDataDirectory(), "system/appwidgets.xml")
+                        : null);
+        created.widgets = widgets;
+        pm.onPackageEvent(event -> {
+            android.net.Uri data = event.getData();
+            String name = data == null ? null : data.getSchemeSpecificPart();
+            if (name == null) return;
+            String action = event.getAction();
+            if (android.content.Intent.ACTION_PACKAGE_ADDED.equals(action)
+                    || android.content.Intent.ACTION_PACKAGE_CHANGED.equals(action)) {
+                widgets.packageChanged(name);
+            } else if (android.content.Intent.ACTION_PACKAGE_FULLY_REMOVED.equals(action)) {
+                widgets.packageRemoved(name);
+            }
+        });
+        atm.onActivityEnded(widgets::activityEnded);
+        am.setBoundWidgetPackages(widgets::hasBoundWidgets);
         services.put(Context.APPWIDGET_SERVICE, StandIn.of(
-                com.android.internal.appwidget.IAppWidgetService.class,
-                new DeviceServices.AppWidgetService()).asBinder());
+                com.android.internal.appwidget.IAppWidgetService.class, widgets).asBinder());
         // webviewupdate: the built-in WebView provider's package (WebView2, docs/webview.md).
         services.put(WebViewUpdateService.NAME, StandIn.of(android.webkit.IWebViewUpdateService.class,
                 new WebViewUpdateService(pm)).asBinder());

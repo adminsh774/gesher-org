@@ -556,6 +556,12 @@ jobs:
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod \
             --app-classes out/app/gesher-app-classes.jar
+          # Gesher Widgets (docs/app-widgets.md): the device's App Widget host, and the widget fixtures.
+          for a in app/gesher-widgets tests/apps/widgetapp tests/apps/widgethost; do
+            BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/$a" tests/apps/lifecycle/build.sh out/app \
+              --framework-res out/framework-res/framework-res.apk \
+              --framework-classes out/framework/classes --core-classes out/coremod
+          done
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/popupapp/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod
@@ -1012,6 +1018,7 @@ jobs:
           cp out/app/gesher-camera.apk dist-framework/
           cp out/app/gesher-tts.apk dist-framework/
           cp out/app/gesher-stt.apk dist-framework/
+          cp out/app/gesher-widgets.apk out/app/widgetapp.apk out/app/widgethost.apk dist-framework/
           cp out/app/rtlapp.apk dist-framework/
           cp out/app/imeapp.apk dist-framework/
           cp out/app/lifeapp.apk dist-framework/

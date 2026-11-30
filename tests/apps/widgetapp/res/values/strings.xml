@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Widget fixture</string>
+    <string name="counter_label">Counter</string>
+    <string name="configured_label">Configured</string>
+    <string name="simple_label">Simple</string>
+    <string name="counter_description">Counts clicks and shows its size</string>
+    <string name="initial">initial layout</string>
+</resources>

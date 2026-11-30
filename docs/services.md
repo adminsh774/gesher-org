@@ -692,7 +692,8 @@ telemetry.
   (`SharedLibrarySnapshotTest`, track 94).
 - **Real apps** ([e2e.md](e2e.md), ADR 0034; ci run 40077182991): stand-ins
   for `power`, `thermalservice`, `alarm`, `clipboard`, `appops`, `appwidget`
-  and `search` (`DeviceServices.java`), a primary shared storage volume in
+  and `search` (`DeviceServices.java`; `appwidget` is now the real
+  `AppWidgetService`, [app-widgets.md](app-widgets.md)), a primary shared storage volume in
   `mount`, system features, `startActivities`, PendingIntents
   (`PendingIntents.java`) and bindApplication's `disabledCompatChanges` by
   target SDK (`CompatChanges.java`, generated from the framework's

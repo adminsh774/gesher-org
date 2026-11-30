@@ -880,6 +880,70 @@ if ($ok -and $serverPid -gt 0 -and $pidLifecycle -eq $serverPid -and (ServerPid 
   $failed++
 }
 
+# App Widgets (docs/app-widgets.md): widgethost.apk hosts widgetapp.apk's widgets on the
+# device. The test operator records the bind consent the user would give in Gesher
+# Widgets; everything else is the apps, the system server and Binder: providers parsed
+# from the APK, the provider's process started by its broadcasts, its RemoteViews applied
+# in the host's process, the size reported back, a click PendingIntent, collection items
+# with fill-in intents, a partial update, a data change, the configuration activity and
+# DELETED/DISABLED on removal.
+if ((Test-Path "$Dir/widgetapp.apk") -and (Test-Path "$Dir/widgethost.apk")) {
+  $widgetLog = Join-Path $deviceLogs 'com.gesher.widgetapp.log'
+  $widgetBefore = if (Test-Path $widgetLog) { (Get-Item $widgetLog).Length } else { 0 }
+  $widgetInstall = (RunTimed "$Dir/dalvikvm.exe" ($launcher + 'install', (NoDrive "$Dir/widgetapp.apk")) 180) +
+    (RunTimed "$Dir/dalvikvm.exe" ($launcher + 'install', (NoDrive "$Dir/widgethost.apk")) 180)
+  $savedUid = $env:GESHER_UID; $savedBinderUid = $env:GESHER_BINDER_UID
+  try {
+    $env:GESHER_UID = '1000'; $env:GESHER_BINDER_UID = '1000'
+    $widgetGrant = RunTimed "$Dir/dalvikvm.exe" ($dvmApp + '-cp', (NoDrive "$Dir/services-tests.dex"),
+      'gesher.services.WidgetBindGrantSetup', 'com.gesher.widgethost') 90
+  } finally {
+    $env:GESHER_UID = $savedUid; $env:GESHER_BINDER_UID = $savedBinderUid
+  }
+  $widgetOut = RunTimed "$Dir/dalvikvm.exe" ($launcher + 'launch', 'com.gesher.widgethost', '--keep-task') 400
+  $widgetCode = $LASTEXITCODE
+  $widgetProvider = ''
+  for ($i = 0; $i -lt 30; $i++) {
+    $widgetProvider = if (Test-Path $widgetLog) { (Get-Content $widgetLog -Raw).Substring($widgetBefore) } else { '' }
+    if ($widgetProvider.Contains('widgetapp: disabled')) { break }
+    Start-Sleep 1
+  }
+  $widgetAll = $widgetInstall + "`n" + $widgetGrant + "`n" + $widgetOut
+  $ok = CheckOrdered 'services: App Widgets on the device: discovery, bind, RemoteViews, size, click, collection, partial update, data change, configuration, removal' $widgetAll @(
+    'WidgetBindGrantSetup live bind grant package com.gesher.widgethost uid ',
+    'widgethost: providers [.ConfiguredProvider, .CounterProvider, .SimpleProvider]',
+    'widgethost: counter info Counter min ', 'widgethost: bound ', 'widgethost: applied [count 0 size ',
+    'widgethost: size reported ', 'widgethost: clicked [count 1 size ', 'widgethost: items [alpha0, beta0, gamma0]',
+    'widgethost: partially updated [item 0]', 'widgethost: data changed [alpha1, beta1, gamma1] text [item 0]',
+    'widgethost: bound configured ', 'widgethost: configured ', 'widgethost: removed, host has 0 widgets',
+    'widgethost: all steps ran', 'gesher-app: done') $widgetCode
+  if (-not $ok) { Write-Host $widgetAll; Write-Host $widgetProvider }
+  $configuredUpdates = ([regex]::Matches($widgetProvider, 'widgetapp: configured update ')).Count
+  Check 'services: App Widgets provider side: ENABLED, UPDATE, OPTIONS_CHANGED, clicks, items, configuration completion, DELETED, DISABLED' {
+    $global:LASTEXITCODE = 0
+    $widgetProvider
+  } @('widgetapp: enabled', 'widgetapp: update [', 'widgetapp: options ', 'widgetapp: click ', 'widgetapp: item ',
+      'widgetapp: configure ', 'widgetapp: deleted [', 'widgetapp: disabled')
+  if ($configuredUpdates -ge 2) {
+    Write-Host 'PASS  services: App Widgets: the configuration activity ending sends the configured widget its UPDATE'
+  } else {
+    Write-Host "FAIL  services: App Widgets: configured widget updates $configuredUpdates (expected bind and configuration completion)"
+    Write-Host $widgetProvider
+    $failed++
+  }
+  Check 'services: App Widgets: Gesher Widgets installed by the device and pin requests supported' {
+    $global:LASTEXITCODE = 0
+    $widgetOut + (Get-Content (Join-Path $deviceLogs 'system_server.log') -Raw -ErrorAction SilentlyContinue)
+  } @('widgethost: pin supported true', 'widget host: com.gesher.widgets ')
+  # The package inventory checks below count the fixtures installed before this block.
+  $widgetUninstall = (RunTimed "$Dir/dalvikvm.exe" ($launcher + 'uninstall', 'com.gesher.widgethost') 300) +
+    (RunTimed "$Dir/dalvikvm.exe" ($launcher + 'uninstall', 'com.gesher.widgetapp') 300)
+  Check 'services: App Widgets fixtures uninstalled' {
+    $global:LASTEXITCODE = 0
+    $widgetUninstall
+  } @('gesher-app: uninstalled com.gesher.widgethost', 'gesher-app: uninstalled com.gesher.widgetapp')
+}
+
 # Cross-package (tests/apps/peer): components' CrossActivity starts
 # com.gesher.peer.SHOW, an implicit intent another package handles, for a
 # result: the system server starts peer's process for the activity; then its

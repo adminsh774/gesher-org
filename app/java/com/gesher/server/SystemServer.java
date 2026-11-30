@@ -494,6 +494,10 @@ public final class SystemServer {
             cameraSync.join();
             ttsSync.join();
             sttSync.join();
+            // The widget host, Gesher Widgets (docs/app-widgets.md); then the providers that
+            // have widgets get ENABLED and UPDATE, as at a phone's boot.
+            WidgetHostApp.sync(mInstaller, mServices.pm, mServices.widgets);
+            if (mServices.widgets != null) mServices.widgets.systemReady();
             trackLauncherRecords(mServices.pm);
             // The launcher waits for this file: the services are registered.
             File ready = Device.readyFile();

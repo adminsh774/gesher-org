@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ווידג\'טים של גשר</string>
+    <string name="add_widget">הוספת ווידג\'ט</string>
+    <string name="empty">אין עדיין ווידג\'טים. בחרו \"הוספת ווידג\'ט\" כדי להציב ווידג\'ט מהאפליקציות שלכם.</string>
+    <string name="choose_widget">בחירת ווידג\'ט</string>
+    <string name="no_providers">אף אחת מהאפליקציות שלכם אינה מציעה ווידג\'טים.</string>
+    <string name="widget_entry">%1$s (%2$s)</string>
+    <string name="widget_options">אפשרויות הווידג\'ט</string>
+    <string name="menu_taller">גבוה יותר</string>
+    <string name="menu_shorter">נמוך יותר</string>
+    <string name="menu_reconfigure">הגדרות הווידג\'ט</string>
+    <string name="menu_remove">הסרה</string>
+    <string name="widget_failed">לא ניתן היה להוסיף את הווידג\'ט.</string>
+    <string name="bind_title">ליצור ווידג\'ט ולאפשר גישה?</string>
+    <string name="bind_message">%1$s מבקשת להוסיף את הווידג\'ט \"%2$s\" של %3$s ולגשת לנתונים שלו.</string>
+    <string name="bind_always">לאפשר תמיד ל-%1$s ליצור ווידג\'טים ולגשת לנתונים שלהם</string>
+    <string name="bind_create">יצירה</string>
+    <string name="cancel">ביטול</string>
+    <string name="pin_title">להוסיף לווידג\'טים של גשר?</string>
+    <string name="pin_message">\"%1$s\" של %2$s</string>
+    <string name="pin_add">הוספה</string>
+</resources>

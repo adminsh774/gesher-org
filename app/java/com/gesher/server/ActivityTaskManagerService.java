@@ -1061,6 +1061,29 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
 
     void setUsageStats(DesktopUsageStatsService usageStats) { mUsageStats = usageStats; }
 
+    private final java.util.List<java.util.function.BiConsumer<ComponentName, Intent>> mActivityEnded =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    /**
+     * Server-local: told the component and launch intent of each activity that ends
+     * (destroyed, or its process died). Listeners must not block or take the caller's locks.
+     */
+    void onActivityEnded(java.util.function.BiConsumer<ComponentName, Intent> listener) {
+        mActivityEnded.add(java.util.Objects.requireNonNull(listener));
+    }
+
+    private void activityEnded(ActivityRecord record) {
+        if (mActivityEnded.isEmpty()) return;
+        ComponentName component = new ComponentName(record.info.packageName, record.info.name);
+        for (java.util.function.BiConsumer<ComponentName, Intent> listener : mActivityEnded) {
+            try {
+                listener.accept(component, record.intent);
+            } catch (RuntimeException failure) {
+                SystemServer.log("activity end listener failed: " + failure);
+            }
+        }
+    }
+
     void flushUsageStats() {
         if (mUsageStats != null) mUsageStats.flush();
     }
@@ -1801,7 +1824,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 if (previous == null) mVerifiedIntentSenderSource.remove();
                 else mVerifiedIntentSenderSource.set(previous);
             }
-        });
+        }, flagsMask, flagsValues);
     }
 
     @Override
@@ -4663,6 +4686,12 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         if (app.inProcessActivityState != null) return;
         // Work in it just ended: the idle reaper counts from now.
         app.markActive(SystemClock.uptimeMillis());
+        exitIfUnused(app);
+    }
+
+    /** {@link #maybeExit} without noting new work (a lingering process asked again). */
+    void exitIfUnused(ProcessRecord app) {
+        if (app == null || app.inProcessActivityState != null) return;
         synchronized (this) {
             if (app.exiting || !app.ready || !app.activities.isEmpty()) return;
             for (PendingWork w : mPendingWork) {
@@ -5397,6 +5426,9 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 recordUsage(r, ActivityUsageHistory.State.TERMINATED);
                 if (r.finishing || r.state == State.DESTROYED
                         || r.savedState == null && (r.info.flags & ActivityInfo.FLAG_STATE_NOT_NEEDED) == 0) {
+                    // Only a removed activity has ended; one kept with its saved state
+                    // is recreated in a new process (a configuration still in progress).
+                    activityEnded(r);
                     // A removed activity cannot return its result. A finishing activity
                     // already submitted its result and must keep that outcome.
                     if (!r.finishing && r.state != State.DESTROYED && r.resultTo != null) {
@@ -6907,6 +6939,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         List<ActivityRecord> released = new ArrayList<>();
         synchronized (this) {
             recordUsage(r, ActivityUsageHistory.State.TERMINATED);
+            activityEnded(r);
             r.state = State.DESTROYED;
             accountActivityFinished(r);
             mActivities.remove(r);
