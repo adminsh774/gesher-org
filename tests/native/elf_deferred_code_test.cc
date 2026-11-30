@@ -14,6 +14,11 @@
 //     over its image with MapLoadedMemory (MAP_FIXED, as UPX does), writes
 //     code there and makes it executable; that code is rewritten as it runs,
 //     including a system call stub written at run time and entered by `ret`.
+//  4. An object whose code is encrypted in place (its FDE-covered bytes look
+//     random, issue #510): nothing is rewritten at load; its unpacker makes
+//     the ciphertext and its own page read-write-execute, and the ciphertext
+//     in that page stays unchanged until it is decrypted and made
+//     read-execute; then the decrypted code is rewritten as it runs.
 //
 // Prints "elf_deferred_code_test all passed" and exits 0 on success.
 
@@ -314,6 +319,91 @@ void WriteUnwindTable(uint8_t* image, uint64_t hdr, uint64_t cie, const uint64_t
   }
 }
 
+// Code encrypted in place (issue #510, IBM Trusteer's libtaz): FDEs describe
+// pages 0-3 of the file bytes, which are ciphertext; the unpacker at 0x3800
+// shares page 3 with the end of the ciphertext. Like libtaz's, it makes the
+// ciphertext and its own page read-write-execute, decrypts and makes it all
+// read-execute again; the "decryption" checks that no ciphertext byte was
+// changed (an FDE of the ciphertext starts at 0x3000, in the unpacker's page,
+// where its bytes decode as a %fs access).
+uint8_t* g_encrypted_image;
+std::vector<uint8_t> g_ciphertext;
+bool g_unlocked, g_ciphertext_intact;
+constexpr size_t kCipherEnd = 0x3800;
+
+SYSV void UnlockEncrypted() {
+  g_unlocked = elf::ProtectLoadedMemory(g_encrypted_image, 4 * kPage,
+                                        PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
+}
+
+SYSV void DecryptEncrypted() {
+  uint8_t* image = g_encrypted_image;
+  g_ciphertext_intact = std::memcmp(image, g_ciphertext.data(), kCipherEnd) == 0;
+  std::memset(image, 0xCC, kCipherEnd);  // the plaintext: two stack-guard functions
+  std::memcpy(image + 0x200, kGuardCode.data(), kGuardCode.size());
+  std::memcpy(image + 0x3200, kGuardCode.data(), kGuardCode.size());
+  elf::ProtectLoadedMemory(image, 4 * kPage, PROT_READ | PROT_EXEC);
+}
+
+void TestEncryptedInPlace() {
+  uint8_t* image = MapImage(5);
+  if (image == nullptr) return Check("encrypted: image mapped", false);
+  g_encrypted_image = image;
+  std::memset(image, 0xCC, 5 * kPage);
+  uint64_t s = 0x9E3779B97F4A7C15ull;  // xorshift64*: bytes that look random
+  for (size_t i = 0; i < kCipherEnd; i += 8) {
+    s ^= s >> 12;
+    s ^= s << 25;
+    s ^= s >> 27;
+    const uint64_t k = s * 0x2545F4914F6CDD1Dull;
+    std::memcpy(image + i, &k, 8);
+  }
+  std::memcpy(image + 0x3000, kGuardCode.data(), kGuardCode.size());
+  g_ciphertext.assign(image, image + kCipherEnd);
+  // push %rbx; call UnlockEncrypted; mov %fs:0x28,%rbx; call DecryptEncrypted;
+  // mov %rbx,%rax; pop %rbx; ret
+  std::vector<uint8_t> unpacker = {0x53, 0x48, 0xB8};
+  auto address = [&](void (SYSV* fn)()) {
+    const auto a = reinterpret_cast<uint64_t>(fn);
+    unpacker.insert(unpacker.end(), reinterpret_cast<const uint8_t*>(&a),
+                    reinterpret_cast<const uint8_t*>(&a) + 8);
+  };
+  address(UnlockEncrypted);
+  unpacker.insert(unpacker.end(), {0xFF, 0xD0, 0x64, 0x48, 0x8B, 0x1C, 0x25, 0x28, 0, 0, 0,
+                                   0x48, 0xB8});
+  address(DecryptEncrypted);
+  unpacker.insert(unpacker.end(), {0xFF, 0xD0, 0x48, 0x89, 0xD8, 0x5B, 0xC3});
+  std::memcpy(image + kCipherEnd, unpacker.data(), unpacker.size());
+  // An FDE every 0x200 bytes, the unpacker's included; the tables in page 4.
+  uint64_t fns[29];
+  for (int i = 0; i < 29; ++i) fns[i] = 0x200 * i;
+  WriteUnwindTable(image, 4 * kPage, 4 * kPage + 0x400, fns, 29, 0x200);
+  std::vector<uint8_t> before(image, image + 4 * kPage);
+
+  FakeFile file(5, 5, 4 * kPage);
+  elf::FsRewriteStats stats;
+  std::string error;
+  bool ok = elf::RewriteFsAccesses("deferred-test-encrypted", file.bytes.data(), file.bytes.size(),
+                                   image, image, 5 * kPage, &stats, &error);
+  Check("encrypted: detected (FDE-covered bytes look random)",
+        ok && stats.used_fdes && stats.self_unpacking);
+  Check("encrypted: no byte rewritten at load",
+        std::memcmp(image, before.data(), before.size()) == 0);
+  if (!ok || !stats.self_unpacking || mprotect(image, 5 * kPage, PROT_READ | PROT_EXEC) != 0) {
+    return;
+  }
+  Check("encrypted: DeferUnpackedCode",
+        elf::DeferUnpackedCode("deferred-test-encrypted", file.bytes.data(), image, &error));
+  const int64_t guard = reinterpret_cast<Fn>(image + kCipherEnd)(0);
+  Check("encrypted: the unpacker made its own page read-write-execute", g_unlocked);
+  Check("encrypted: the ciphertext in the unpacker's page is not rewritten",
+        g_ciphertext_intact);
+  Check("encrypted: the unpacker's own %fs:0x28 read reads the TEB", guard == TebSelf());
+  Check("encrypted: decrypted code reads the TEB (rewritten as it runs)",
+        reinterpret_cast<Fn>(image + 0x200)(0) == TebSelf() &&
+            reinterpret_cast<Fn>(image + 0x3200)(0) == TebSelf());
+}
+
 void TestFdeInlineDataNotSwept() {
   uint8_t* image = MapImage(1);
   if (image == nullptr) return Check("fde inline data: image mapped", false);
@@ -534,6 +624,7 @@ int main() {
   TestLoadTimeSyscall();
   TestRunTimeCode();
   TestSelfUnpacking();
+  TestEncryptedInPlace();
   TestSharedCopy();
   TestFdeInlineDataNotSwept();
   TestFdeJumpTables();
