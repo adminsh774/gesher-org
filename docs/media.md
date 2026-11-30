@@ -1191,6 +1191,14 @@ be swapped into mediaapp.apk's classes.dex (javac against small stubs, d8).
 - Natives are System V (`JNICALL`); the NDK callbacks the shim calls are
   System V function pointers, on threads that call `EnterLoadedCode()` first.
 - CI runners have no audio endpoint (`0x80070490`); MF is present.
+- Every Linux job that needs FFmpeg uses `.github/actions/install-ffmpeg`.
+  Main keeps the downloaded .deb set in the Actions cache per runner image
+  (`ffmpeg-debs-v1-<ImageOS>-<ImageVersion>`), and branches restore it, so
+  most runs never touch an apt mirror. On a miss only Ubuntu's own sources
+  are updated, first through the runner's regional mirror and then through
+  Canonical's archive, each attempt with its own bounds: forcing
+  archive.ubuntu.com alone timed out `apt-get update` in about one media job
+  in four (run 46420754203).
 
 ### Edits outside the media domain (all additive)
 - `CMakeLists.txt`: `include(cmake/aosp/media.cmake)`.

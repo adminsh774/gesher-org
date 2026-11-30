@@ -1,0 +1,54 @@
+name: Install FFmpeg
+description: >
+  Installs Ubuntu's ffmpeg for the media fixture generators and contract
+  tests. Packages come from Ubuntu's signed repositories; main keeps the
+  downloaded .deb set in the Actions cache per runner image, so most runs do
+  not touch an apt mirror. On a cache miss only Ubuntu's own sources are updated,
+  first through the runner's regional mirror and then through Canonical's
+  archive, each attempt with its own time budget.
+
+runs:
+  using: composite
+  steps:
+    - name: FFmpeg package cache key
+      id: key
+      shell: bash
+      run: |
+        set -euo pipefail
+        if command -v ffmpeg > /dev/null 2>&1; then
+          echo "present=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "present=false" >> "$GITHUB_OUTPUT"
+        fi
+        # The cached set is the packages this image lacks, so it follows the image.
+        echo "prefix=ffmpeg-debs-v1-${ImageOS:-unknown}-" >> "$GITHUB_OUTPUT"
+        echo "key=ffmpeg-debs-v1-${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore FFmpeg packages
+      id: restore
+      if: steps.key.outputs.present != 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.cache/gesher-ffmpeg-debs
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: ${{ steps.key.outputs.prefix }}
+
+    - name: Install FFmpeg from the cache or signed Ubuntu repositories
+      id: install
+      if: steps.key.outputs.present != 'true'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/install.sh" "$HOME/.cache/gesher-ffmpeg-debs"
+
+    # Main only (tools/ci/test_cache_policy.py): branch copies cannot be shared
+    # and would only spend the repository's cache quota.
+    - name: Save FFmpeg packages
+      if: github.ref == 'refs/heads/main' && steps.key.outputs.present != 'true' && steps.restore.outputs.cache-hit != 'true' && steps.install.outputs.save == 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.cache/gesher-ffmpeg-debs
+        key: ${{ steps.key.outputs.key }}
+
+    - name: FFmpeg version
+      shell: bash
+      run: timeout --kill-after=5s 60s ffmpeg -version

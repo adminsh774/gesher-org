@@ -43,6 +43,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: |
+            .github/actions/install-ffmpeg
             tests/apps
             tests/media/ndk-muxer
       - uses: actions/setup-java@v4
@@ -95,19 +96,12 @@ jobs:
             unzip -q work/build-tools.zip -d work/build-tools.tmp
             mv work/build-tools.tmp/* work/build-tools-36.1
           fi
+      - name: Install FFmpeg from signed Ubuntu repositories
+        timeout-minutes: 25
+        uses: ./.github/actions/install-ffmpeg
       - name: Generate independent encoded fixtures on CI only
         timeout-minutes: 10
         run: |
-          if ! command -v ffmpeg > /dev/null 2>&1; then
-            if [ -f /etc/apt/apt-mirrors.txt ]; then
-              printf '%s\n' 'https://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt
-            fi
-            if [ -f /etc/apt/apt-mirrors-security.txt ]; then
-              printf '%s\n' 'https://security.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors-security.txt
-            fi
-            timeout --kill-after=5s 90s sudo apt-get -o DPkg::Lock::Timeout=30 -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update -q
-            timeout --kill-after=5s 240s sudo apt-get -o DPkg::Lock::Timeout=30 -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends ffmpeg
-          fi
           timeout --kill-after=5s 180s bash tests/apps/videoapp/gen-media.sh
           timeout --kill-after=5s 180s python3 tests/media/ndk-muxer/generate-fixtures.py \
             --out out/media/ndk-muxer/fixtures --video-assets tests/apps/videoapp/assets

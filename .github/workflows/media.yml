@@ -20,6 +20,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: |
+            .github/actions/install-ffmpeg
             tools/ci
             tools/surface
             tests/apps
@@ -74,27 +75,11 @@ jobs:
             work/build-tools.zip work/build-tools.tmp
           mv work/build-tools.tmp/* work/build-tools-36.1
 
+      # Cached per runner image; on a miss, the regional mirror, then
+      # Canonical's archive (.github/actions/install-ffmpeg).
       - name: Install FFmpeg from signed Ubuntu repositories
-        timeout-minutes: 12
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! command -v ffmpeg > /dev/null 2>&1; then
-            # Hosted Ubuntu may need to fetch more than 80 dependencies before
-            # producing any fixtures. Keep the signed Ubuntu source and key
-            # configuration and give package setup its own time budget.
-            if [ -f /etc/apt/apt-mirrors.txt ]; then
-              printf '%s\n' 'https://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt
-            fi
-            if [ -f /etc/apt/apt-mirrors-security.txt ]; then
-              printf '%s\n' 'https://security.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors-security.txt
-            fi
-            apt_options=(-o DPkg::Lock::Timeout=30 -o Acquire::Retries=2
-              -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-            timeout --kill-after=5s 180s sudo apt-get "${apt_options[@]}" update --error-on=any -q
-            timeout --kill-after=5s 480s sudo apt-get "${apt_options[@]}" install -y --no-install-recommends ffmpeg
-          fi
-          command -v ffmpeg
+        timeout-minutes: 25
+        uses: ./.github/actions/install-ffmpeg
 
       # The test media: a tone per format (tests/apps/mediaapp/gen-media.sh).
       - name: Generate the test media
