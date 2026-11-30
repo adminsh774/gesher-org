@@ -451,6 +451,29 @@ int BindInterface(Socket s, uint32_t ifindex) {
 
 namespace {
 void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description);  // AF_UNIX SOCK_SEQPACKET (N44)
+bool SeqpacketLastHolder(Socket s);
+void UnixDatagramBeforeClose(Socket s);
+
+// The last handle of an AF_UNIX pair end closes (N43): descriptors queued for
+// it can never be received, and Linux releases them with the socket
+// (unix_release_sock purges its queue). A stream end retires its queue at the
+// broker before the native close (the broker checks the handle); a datagram
+// end takes its unread datagrams and releases their groups. Another process
+// (or the broker, for an end in flight) holding the end keeps them queued.
+void UnixPairBeforeClose(Socket s, SocketDescription& description) {
+  if (!description.unix_stream_pair.load() && !description.unix_datagram_pair.load()) return;
+  if (!gesher::UnixRightsAvailable() || !SeqpacketLastHolder(s)) return;
+  if (description.unix_stream_pair.load()) {
+    uint16_t local, peer;
+    const int saved = errno;
+    if (StreamPorts(s, description, &local, &peer)) {
+      gesher::RetireStream(local, static_cast<uint64_t>(local) << 16 | peer, s);
+    }
+    errno = saved;
+  } else {
+    UnixDatagramBeforeClose(s);
+  }
+}
 }  // namespace
 
 int Close(Socket s, const std::shared_ptr<SocketDescription>& description, bool retain_failure) {
@@ -460,6 +483,7 @@ int Close(Socket s, const std::shared_ptr<SocketDescription>& description, bool 
   }
   if (!description) return closesocket(static_cast<SOCKET>(s)) == 0 ? 0 : Fail();
   if (description->unix_seqpacket_pair.load()) SeqpacketBeforeCloseImpl(s, *description);
+  else UnixPairBeforeClose(s, *description);
   {
     std::lock_guard<std::mutex> lock(description->error_mutex);
     description->native_closing = true;
@@ -1374,6 +1398,43 @@ ptrdiff_t RecvUnixDatagram(Socket s, Buffer* buffers, size_t count, int flags, A
   }
 }
 
+// The last handle of a datagram pair end closes (UnixPairBeforeClose): its
+// unread datagrams are taken off the queue, and the descriptor groups they
+// carry released. Nothing else reads the end any more, so the native socket
+// is made nonblocking for the drain.
+void UnixDatagramBeforeClose(Socket s) {
+  std::unique_ptr<char, decltype(&std::free)> packet(
+      static_cast<char*>(std::malloc(kReceiveBuffer)), &std::free);
+  if (!packet) return;
+  const int saved = errno;
+  u_long nonblocking = 1;
+  ioctlsocket(static_cast<SOCKET>(s), FIONBIO, &nonblocking);
+  std::vector<RightsToken> discarded;
+  for (int i = 0; i < 4096; ++i) {
+    WSABUF buffer = {static_cast<ULONG>(kReceiveBuffer), packet.get()};
+    DWORD received = 0, flags = 0;
+    if (WSARecv(static_cast<SOCKET>(s), &buffer, 1, &received, &flags, nullptr, nullptr) != 0) {
+      // An ICMP port unreachable from an earlier send is reported once.
+      if (WSAGetLastError() == WSAECONNRESET || WSAGetLastError() == WSAEMSGSIZE) continue;
+      break;
+    }
+    const size_t n = received;
+    UnixDatagramHeader header = {};
+    if (n < kUnixRightsHeader) continue;
+    memcpy(&header, packet.get(), kUnixHeader);
+    if (header.magic != kUnixMagic || header.version != kUnixVersion || header.descriptors == 0 ||
+        header.size != kUnixRightsHeader) {
+      continue;
+    }
+    RightsToken carried;
+    memcpy(carried.value, packet.get() + kUnixHeader, sizeof(carried.value));
+    carried.count = header.descriptors;
+    discarded.push_back(carried);
+  }
+  for (const RightsToken& token : discarded) gesher::ClaimRights(token, nullptr);
+  errno = saved;
+}
+
 // AF_UNIX SOCK_SEQPACKET pairs (N44): a loopback TCP connection carries the
 // records, so they are reliable and ordered, a full peer blocks the sender
 // (or EAGAIN), and a closed peer ends the connection. Each record starts with
@@ -2025,10 +2086,87 @@ void StreamReceived(Socket s, SocketDescription& description, size_t bytes,
   if (StreamPorts(s, description, &local, &peer)) {
     const uint64_t end = gesher::AdvanceStream(local, false, bytes);
     if (gesher::RightsDue(local, end)) {
-      gesher::TakeRights(static_cast<uint64_t>(local) << 16 | peer, end, rights, close_on_exec);
+      gesher::TakeRights(static_cast<uint64_t>(local) << 16 | peer, end, s, rights, close_on_exec);
     }
   }
   errno = saved;
+}
+
+// The first `limit` bytes of `buffers` (into `out`).
+void FirstBytes(const Buffer* buffers, size_t count, size_t limit, std::vector<Buffer>* out) {
+  out->clear();
+  for (size_t i = 0; i < count && limit != 0; ++i) {
+    const size_t part = buffers[i].len < limit ? buffers[i].len : limit;
+    if (part != 0) out->push_back({buffers[i].data, part});
+    limit -= part;
+  }
+}
+
+// A read on an AF_UNIX stream pair (ADR 0088, N43). Linux keeps the bytes of
+// a sendmsg that carried descriptors as one chunk of the stream, and a read
+// ends after such a chunk (unix_stream_read_generic): it never returns bytes
+// sent after it, nor a second chunk's descriptors. Only bytes already queued
+// are read at a time: their groups were deposited before they were written,
+// so the broker's doorbell already shows any that begins among them, and the
+// read is cut at that chunk's end (kRightsBound). MSG_WAITALL goes on reading
+// until a chunk with descriptors ends the read.
+ptrdiff_t RecvUnixStream(Socket s, Buffer* buffers, size_t count, int flags, Address* from,
+                         std::shared_ptr<SocketDescription>& description, bool dont_wait,
+                         int* result_flags, std::vector<int>* stream_rights) {
+  const bool peek = (flags & kMsgPeek) != 0;
+  const bool close_on_exec = (flags & kMsgCmsgCloexec) != 0;
+  size_t total = 0;
+  for (size_t i = 0; i < count; ++i) total += buffers[i].len;
+  uint16_t local = 0, peer = 0;
+  if (total == 0 || !gesher::UnixRightsAvailable() || !StreamPorts(s, *description, &local, &peer)) {
+    const ptrdiff_t n = RecvOwnedRaw(s, buffers, count, flags, from, description, dont_wait, result_flags);
+    if (n > 0 && !peek) StreamReceived(s, *description, static_cast<size_t>(n), stream_rights, close_on_exec);
+    return n;
+  }
+  const uint64_t queue = static_cast<uint64_t>(local) << 16 | peer;
+  const bool wait_all = (flags & kMsgWaitAll) != 0 && !peek;
+  std::vector<Buffer> rest(buffers, buffers + count), part;
+  size_t got = 0;
+  for (;;) {
+    int available = 0;
+    if (Available(s, &available) < 0) available = 0;
+    if (available <= 0) {
+      // Nothing queued: wait for a byte, the end or an error as this read would.
+      char byte;
+      Buffer one = {&byte, 1};
+      const ptrdiff_t n = RecvOwnedRaw(s, &one, 1, (flags | kMsgPeek) & ~kMsgWaitAll, nullptr,
+                                       description, dont_wait, nullptr);
+      if (n <= 0) return got != 0 ? static_cast<ptrdiff_t>(got) : n;
+      if (Available(s, &available) < 0 || available <= 0) available = 1;
+    }
+    size_t limit = total - got < static_cast<size_t>(available) ? total - got : static_cast<size_t>(available);
+    bool chunk = false;
+    const uint64_t received = gesher::StreamPosition(local, false);
+    if (gesher::RightsDue(local, received + limit)) {
+      uint64_t first = 0, end = 0;
+      if (gesher::BoundRights(queue, s, &first, &end) && first < received + limit && end > received) {
+        if (end - received < limit) limit = static_cast<size_t>(end - received);
+        chunk = true;  // these bytes carry descriptors: the read ends with them
+      }
+    }
+    FirstBytes(rest.data(), rest.size(), limit, &part);
+    const ptrdiff_t n = RecvOwnedRaw(s, part.data(), part.size(), flags & ~kMsgWaitAll, from,
+                                     description, dont_wait, result_flags);
+    if (n <= 0) return got != 0 ? static_cast<ptrdiff_t>(got) : n;
+    if (!peek) StreamReceived(s, *description, static_cast<size_t>(n), stream_rights, close_on_exec);
+    got += static_cast<size_t>(n);
+    if (!wait_all || got == total || chunk) break;
+    // Past the bytes read: the rest of the caller's buffers.
+    size_t skip = static_cast<size_t>(n);
+    std::vector<Buffer> next;
+    for (const Buffer& b : rest) {
+      if (skip >= b.len) { skip -= b.len; continue; }
+      next.push_back({static_cast<char*>(b.data) + skip, b.len - skip});
+      skip = 0;
+    }
+    rest.swap(next);
+  }
+  return static_cast<ptrdiff_t>(got);
 }
 
 }  // namespace
@@ -2099,13 +2237,11 @@ static ptrdiff_t RecvOwnedBody(Socket s, Buffer* buffers, size_t count, int flag
   }
   if (rights != nullptr) *rights = {};
   if (credentials != nullptr) *credentials = {};
-  const ptrdiff_t n =
-      RecvOwnedRaw(s, buffers, count, flags, from, description, dont_wait, result_flags);
-  if (n > 0 && (flags & kMsgPeek) == 0 && description->unix_stream_pair.load()) {
-    StreamReceived(s, *description, static_cast<size_t>(n), stream_rights,
-                   (flags & kMsgCmsgCloexec) != 0);
+  if (description->unix_stream_pair.load()) {
+    return RecvUnixStream(s, buffers, count, flags, from, description, dont_wait, result_flags,
+                          stream_rights);
   }
-  return n;
+  return RecvOwnedRaw(s, buffers, count, flags, from, description, dont_wait, result_flags);
 }
 
 // Progress for edge-triggered and exclusive epoll registrations.

@@ -183,7 +183,29 @@ Check 'native libs: SCM_RIGHTS through the descriptor broker from a .so' {
   }
   & "$Dir/elf_load_test.exe" (NoDrive "$Dir/unix_rights_test.so")
 } @('a read of the ten bytes gets no descriptor', 'the moved end reads the byte before it without a descriptor',
+    'one read gets the first message and only its descriptor',
+    'receiver close SOCK_STREAM: the last receiver close releases it (EOF)',
+    'in flight SOCK_DGRAM: the carrier''s close releases the receiver and it',
+    'quota: then sendmsg fails with ETOOMANYREFS',
     'unix_rights: all passed', 'unix_rights: all passed (without a broker)', 'elf_load_test all passed')
+
+# SCM_RIGHTS between real separate processes (#56 N43): a receiving end in a
+# child gets what was queued for it, or, closed there unread, releases it (a
+# pipe whose sole writer waited reaches end of file); the in-flight quota is
+# each sending process's own; a process holding no end of a stream connection
+# can neither take from, bound nor deposit into its queue.
+Check 'native libs: SCM_RIGHTS between processes: receiver close, per-sender quota, authenticated stream queues' {
+  $device = 'rights-processes-' + [guid]::NewGuid().ToString('N')
+  $broker = Start-Process -FilePath "$Dir/binderd.exe" -ArgumentList $device -PassThru -WindowStyle Hidden
+  try {
+    Start-Sleep -Milliseconds 500
+    $env:GESHER_BINDER = $device
+    & "$Dir/unix_rights_process_test.exe"
+  } finally {
+    Remove-Item Env:GESHER_BINDER -ErrorAction SilentlyContinue
+    Stop-Process -Id $broker.Id -Force -ErrorAction SilentlyContinue
+  }
+} @('unix rights processes: ', ' checks, 0 failures')
 
 # AF_UNIX SOCK_SEQPACKET pairs (N44, tests/native/unix_seqpacket_contract.inc,
 # which the Linux reference also runs): reliable ordered records, EAGAIN and

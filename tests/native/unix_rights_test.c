@@ -6,7 +6,10 @@
 // and a reader without control data behave as on Linux. On a SOCK_STREAM
 // pair, descriptors come with the read that returns the first byte sent with
 // them, never with bytes sent before them, also after the receiving end moved
-// to another descriptor.
+// to another descriptor, and a read ends after the bytes sent with them (N43).
+// Descriptors queued for an end are released when its last reference closes,
+// also while the end itself is in flight; a sender over its RLIMIT_NOFILE of
+// descriptors in flight gets ETOOMANYREFS (N43).
 // Built by native-libs.yml as unix_rights_test.so; elf_load_test calls
 // gesher_selftest().
 #define _GNU_SOURCE 1
@@ -16,7 +19,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <poll.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -82,6 +87,26 @@ static ssize_t recv_fds(int fd, char* data, size_t size, int* fds, size_t room, 
 
 static void close_all(const int* fds, size_t count) {
   for (size_t i = 0; i < count; ++i) close(fds[i]);
+}
+
+// One byte with one descriptor, without SIGPIPE (EPIPE only).
+static ssize_t sendmsg_nosignal_fd(int fd, int passed) {
+  char control[CMSG_SPACE(sizeof(int))];
+  memset(control, 0, sizeof(control));
+  char byte = 'x';
+  struct iovec io = {&byte, 1};
+  struct msghdr m;
+  memset(&m, 0, sizeof(m));
+  m.msg_iov = &io;
+  m.msg_iovlen = 1;
+  m.msg_control = control;
+  m.msg_controllen = sizeof(control);
+  struct cmsghdr* c = CMSG_FIRSTHDR(&m);
+  c->cmsg_level = SOL_SOCKET;
+  c->cmsg_type = SCM_RIGHTS;
+  c->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(c), &passed, sizeof(int));
+  return sendmsg(fd, &m, MSG_NOSIGNAL);
 }
 
 static void test_pair(int type, const char* name) {
@@ -279,6 +304,172 @@ static void test_stream_order(void) {
   close(sv[0]);
 }
 
+// SOCK_STREAM boundaries (N43): Linux keeps the bytes of a sendmsg that carried
+// descriptors as one chunk, and a read ends after such a chunk
+// (unix_stream_read_generic): it returns neither bytes sent after it nor a
+// second chunk's descriptors, also with MSG_WAITALL; bytes sent before it
+// without descriptors join it.
+static void test_stream_boundaries(void) {
+  int sv[2], pipefd[2];
+  check("boundaries: SOCK_STREAM pair", socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  check("boundaries: pipe", pipe(pipefd) == 0);
+  char buf[32];
+  int got[8];
+  size_t count = 0;
+  int flags = 0;
+
+  check("a byte with a descriptor, then two bytes without",
+        send_fds(sv[0], "A", 1, &pipefd[1], 1) == 1 && send(sv[0], "BC", 2, 0) == 2);
+  ssize_t n = recv_fds(sv[1], buf, sizeof(buf), got, 4, &count, &flags);
+  check("the read ends after the byte that carried the descriptor",
+        n == 1 && buf[0] == 'A' && count == 1);
+  close_all(got, count);
+  n = recv_fds(sv[1], buf, sizeof(buf), got, 4, &count, &flags);
+  check("the next read gets the bytes after it, without descriptors",
+        n == 2 && memcmp(buf, "BC", 2) == 0 && count == 0);
+  close_all(got, count);
+
+  check("two messages with a descriptor each",
+        send_fds(sv[0], "DE", 2, &pipefd[1], 1) == 2 && send_fds(sv[0], "FG", 2, &pipefd[0], 1) == 2);
+  n = recv_fds(sv[1], buf, sizeof(buf), got, 4, &count, &flags);
+  check("one read gets the first message and only its descriptor",
+        n == 2 && memcmp(buf, "DE", 2) == 0 && count == 1 && (flags & MSG_CTRUNC) == 0);
+  close_all(got, count);
+  n = recv_fds(sv[1], buf, sizeof(buf), got, 4, &count, &flags);
+  check("the next read gets the second message and its descriptor",
+        n == 2 && memcmp(buf, "FG", 2) == 0 && count == 1);
+  close_all(got, count);
+
+  check("two plain bytes, a byte with a descriptor, a plain byte",
+        send(sv[0], "hi", 2, 0) == 2 && send_fds(sv[0], "J", 1, &pipefd[1], 1) == 1 &&
+            send(sv[0], "k", 1, 0) == 1);
+  n = recv_fds_how(sv[1], buf, 8, got, 4, &count, &flags, MSG_WAITALL);
+  check("MSG_WAITALL stops after the chunk with the descriptor",
+        n == 3 && memcmp(buf, "hiJ", 3) == 0 && count == 1);
+  close_all(got, count);
+  n = recv_fds(sv[1], buf, sizeof(buf), got, 4, &count, &flags);
+  check("and the plain byte after it is read next", n == 1 && buf[0] == 'k' && count == 0);
+
+  check("a byte with a descriptor, then a plain byte",
+        send_fds(sv[0], "L", 1, &pipefd[1], 1) == 1 && send(sv[0], "m", 1, 0) == 1);
+  n = recv(sv[1], buf, sizeof(buf), 0);
+  check("recv() without control data also ends after that chunk", n == 1 && buf[0] == 'L');
+  n = recv(sv[1], buf, sizeof(buf), 0);
+  check("and reads the plain byte next", n == 1 && buf[0] == 'm');
+
+  close(pipefd[0]);
+  close(pipefd[1]);
+  close(sv[0]);
+  close(sv[1]);
+}
+
+// The sole writer of a nonblocking pipe in flight: reading the pipe is EAGAIN
+// while something holds the writer, end of file once nothing does. The
+// writer is released before close() returns: no wait.
+static int pipe_read_result(int reader) {
+  char byte;
+  errno = 0;
+  const ssize_t n = read(reader, &byte, 1);
+  if (n == 0) return 0;
+  return n < 0 && errno == EAGAIN ? -1 : -2;
+}
+
+// Receiver close (N43, #639): descriptors queued for a socket nobody can read
+// any more are released when the last reference to the receiving end closes,
+// as Linux purges the queue in unix_release_sock: a pipe whose only writer
+// waits there reaches end of file. An alias (dup) keeps them queued.
+static void test_receiver_close(int type, const char* name) {
+  char what[128];
+  int sv[2], pipefd[2];
+  snprintf(what, sizeof(what), "receiver close %s: socketpair and pipe", name);
+  check(what, socketpair(AF_UNIX, type, 0, sv) == 0 && pipe2(pipefd, O_NONBLOCK | O_CLOEXEC) == 0);
+  const int alias = dup(sv[1]);
+  snprintf(what, sizeof(what), "receiver close %s: queue the pipe's sole writer", name);
+  check(what, alias >= 0 && send_fds(sv[0], "q", 1, &pipefd[1], 1) == 1);
+  close(pipefd[1]);
+  close(sv[1]);
+  snprintf(what, sizeof(what), "receiver close %s: an alias of the receiver keeps it queued", name);
+  check(what, pipe_read_result(pipefd[0]) == -1);
+  close(alias);
+  snprintf(what, sizeof(what), "receiver close %s: the last receiver close releases it (EOF)", name);
+  check(what, pipe_read_result(pipefd[0]) == 0);
+  if (type == SOCK_STREAM) {
+    errno = 0;
+    int other[2];
+    check("receiver close: pipe for a late descriptor", pipe(other) == 0);
+    const ssize_t late = sendmsg_nosignal_fd(sv[0], other[1]);
+    check("receiver close: descriptors for a closed stream receiver are EPIPE",
+          late < 0 && errno == EPIPE);
+    close(other[0]);
+    close(other[1]);
+  }
+  close(sv[0]);
+  close(pipefd[0]);
+}
+
+// The receiving end itself in flight on a carrier: it keeps its queue while in
+// transit, and when the carrier's receiver closes with it unread, it is
+// released in turn, with what waits for it.
+static void test_receiver_in_flight(int type, const char* name) {
+  char what[128];
+  int sv[2], carrier[2], pipefd[2];
+  snprintf(what, sizeof(what), "in flight %s: pairs and pipe", name);
+  check(what, socketpair(AF_UNIX, type, 0, sv) == 0 &&
+                  socketpair(AF_UNIX, SOCK_STREAM, 0, carrier) == 0 &&
+                  pipe2(pipefd, O_NONBLOCK | O_CLOEXEC) == 0);
+  snprintf(what, sizeof(what), "in flight %s: queue the writer, then send the receiver", name);
+  check(what, send_fds(sv[0], "q", 1, &pipefd[1], 1) == 1 &&
+                  send_fds(carrier[0], "r", 1, &sv[1], 1) == 1);
+  close(pipefd[1]);
+  close(sv[1]);
+  snprintf(what, sizeof(what), "in flight %s: the receiver in transit keeps it queued", name);
+  check(what, pipe_read_result(pipefd[0]) == -1);
+  close(carrier[1]);
+  snprintf(what, sizeof(what), "in flight %s: the carrier's close releases the receiver and it", name);
+  check(what, pipe_read_result(pipefd[0]) == 0);
+  close(carrier[0]);
+  close(sv[0]);
+  close(pipefd[0]);
+}
+
+// Per-sender quota (N43): Linux refuses SCM_RIGHTS with ETOOMANYREFS once the
+// sender has more than RLIMIT_NOFILE descriptors in flight (too_many_unix_fds);
+// a received (or discarded) message makes room again.
+static void test_quota(void) {
+  int sv[2], pipefd[2];
+  check("quota: SOCK_DGRAM pair and pipe",
+        socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0 && pipe(pipefd) == 0);
+  struct rlimit saved;
+  check("quota: getrlimit", getrlimit(RLIMIT_NOFILE, &saved) == 0);
+  const rlim_t limit = 48;
+  struct rlimit low = {limit, saved.rlim_max};
+  check("quota: lower RLIMIT_NOFILE", setrlimit(RLIMIT_NOFILE, &low) == 0);
+  size_t sent = 0;
+  int error = 0;
+  for (size_t i = 0; i < limit + 4; ++i) {
+    errno = 0;
+    if (send_fds(sv[0], "q", 1, &pipefd[1], 1) != 1) {
+      error = errno;
+      break;
+    }
+    ++sent;
+  }
+  check("quota: a sender may have RLIMIT_NOFILE descriptors in flight", sent == limit + 1);
+  check("quota: then sendmsg fails with ETOOMANYREFS", error == ETOOMANYREFS);
+  char buf[4];
+  check("quota: a read without control data discards one message",
+        recv(sv[1], buf, sizeof(buf), 0) == 1);
+  check("quota: which makes room for another", send_fds(sv[0], "q", 1, &pipefd[1], 1) == 1);
+  setrlimit(RLIMIT_NOFILE, &saved);
+  size_t drained = 0;
+  while (recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) == 1) ++drained;
+  check("quota: every message arrives once", drained == limit + 1);
+  close(pipefd[0]);
+  close(pipefd[1]);
+  close(sv[0]);
+  close(sv[1]);
+}
+
 // A peek installs fresh descriptors but the next read still owns the message.
 static void test_peek_rights(int type, const char* name) {
   int sv[2], pipefd[2];
@@ -352,6 +543,14 @@ int gesher_selftest(void) {
   test_peek_rights(SOCK_DGRAM, "peek: SOCK_DGRAM socketpair");
   test_peek_rights(SOCK_SEQPACKET, "peek: SOCK_SEQPACKET socketpair");
   test_stream_order();
+  test_stream_boundaries();
+  test_receiver_close(SOCK_STREAM, "SOCK_STREAM");
+  test_receiver_close(SOCK_DGRAM, "SOCK_DGRAM");
+  test_receiver_close(SOCK_SEQPACKET, "SOCK_SEQPACKET");
+  test_receiver_in_flight(SOCK_STREAM, "SOCK_STREAM");
+  test_receiver_in_flight(SOCK_DGRAM, "SOCK_DGRAM");
+  test_receiver_in_flight(SOCK_SEQPACKET, "SOCK_SEQPACKET");
+  test_quota();
   if (failures == 0) printf("unix_rights: all passed\n");
   else printf("unix_rights: %d check(s) failed\n", failures);
   fflush(stdout);

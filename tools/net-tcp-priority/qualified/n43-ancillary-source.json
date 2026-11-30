@@ -1,0 +1,23 @@
+{
+  "baseline": "e8cebbd62c35fddcdc9173bc24e13c33f3f2a151",
+  "before_sha256": {
+    "compat/binder/binderd.cc": "906ccb1b60c2722987b259dd7cfe214b4efdd1a3b655203013a59f54d870175c",
+    "compat/posix/src/binder_wire.h": "3e9485c21d8a09d91b74183eef4ba37a76e1dc70ca8edc809afa5f1023001a89",
+    "compat/posix/src/internal.h": "b9c424d7ac1883da88eef905310908cceeec43be6776cd8025bfc109d7f23288",
+    "compat/posix/src/socket.cc": "aaa1cdc455ad922862fe9211b16971e8216852fd2af2d81029728ac3fb978fa8",
+    "compat/posix/src/socket_internal.h": "f57ba8f05b3ae2f6fb4fcdd6d1358f930ec5df43472561449142bf592a86a13e",
+    "compat/posix/src/unix_rights.cc": "db7d590067ac922863a4dca773653002516444ff3f4b8f4d4e7961451baf6501",
+    "compat/posix/src/winsock.cc": "11a62b1509a2d8ccecd71afac87936fd81144e3ffc693ffbd51bf5b3c6fc7049"
+  },
+  "after_sha256": {
+    "compat/binder/binderd.cc": "63e43271f0f572f04c26dc008ab40725563b798b489f30e8babe0acffc3b49be",
+    "compat/posix/src/binder_wire.h": "e756fe4e0070db7e53bb89de4ff4864231a57963c712a5433e4bf88fbb7f2a83",
+    "compat/posix/src/internal.h": "34481662c6abce82280b08e36c17130b260a37c8a746e2977bf6b0147d32b5bf",
+    "compat/posix/src/socket.cc": "4ff636be666fe6bc80b8ffee3da09ec9907a4abe9fb7192b3826ff06edb09cd3",
+    "compat/posix/src/socket_internal.h": "1efd5b0590af147c3fb158915823a3ce143639d352a1ffae4de644722979dc9d",
+    "compat/posix/src/unix_rights.cc": "6307837430406d53d774de213d4617d9d105b5d50984e07ca1b8f123bece65d6",
+    "compat/posix/src/winsock.cc": "10b67ee444ca822f46c91cbc717197d7a67c49922d4eb1f200ee84a298c5a9e4"
+  },
+  "patch_sha256": "1d70267690f4c9218b2eea335133a1aeb2a30bb36f6adb20bc17a72415a41ba3",
+  "native_runtime_approval": false
+}

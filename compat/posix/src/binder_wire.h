@@ -93,18 +93,27 @@ enum Op : uint32_t {
   // Hands descriptors to the broker, which duplicates their handles into itself.
   // -> {queue (u64): 0, or a stream connection's key; position (u64): with a
   //     queue, where the bytes sent with the group begin in that direction of
-  //     the connection (kStreamPositionsPrefix); count (u32);
+  //     the connection (kStreamPositionsPrefix); length (u64): the bytes sent
+  //     with it (a stream group's chunk, kRightsBound); limit (u64): the
+  //     sender's RLIMIT_NOFILE, its quota of descriptors in flight; socket
+  //     (u64): with a queue, the sender's handle of the connection's sending
+  //     end, which the broker checks against the queue's ports; count (u32);
   //     count x {handle (u64), metadata (u64), shared_handle (u64), kind (u32)}}
   // <- {status, token (2 x u64)}. With a queue, the group also waits in that
-  // connection's queue (kRightsTake), in order.
+  // connection's queue (kRightsTake), in order. -ETOOMANYREFS once more than
+  // `limit` descriptors this sender deposited are in flight (Linux's
+  // too_many_unix_fds, per sending process); -EPIPE once the receiving end
+  // retired the queue (kRightsRetire); -EPERM if `socket` is not that end.
   kRightsDeposit = 8,
   // Moves a deposited group into the caller (closing the broker's handles).
   // -> {token}; <- {status, count, count x {handle, metadata, shared_handle, kind}}
   kRightsClaim = 9,
   // Moves the groups waiting in a stream connection's queue whose position is
   // below `limit` (what the receiver has read) into the caller, in order; the
-  // others keep waiting.
-  // -> {queue, limit (u64)}; <- {status, count, count x {handle, metadata, shared_handle, kind}}
+  // others keep waiting. `socket` is the caller's handle of the receiving end
+  // (checked as kRightsDeposit's).
+  // -> {queue, limit (u64), socket (u64)};
+  // <- {status, count, count x {handle, metadata, shared_handle, kind}}
   kRightsTake = 10,
   // Takes a group back out of its queue (its sendmsg failed) and closes it.
   // -> {token}; <- {status}: -ENOENT if a receiver already took it.
@@ -112,12 +121,24 @@ enum Op : uint32_t {
   // Duplicates a datagram's group for MSG_PEEK. The broker retains its handles.
   // The request and reply have the kRightsClaim layout.
   kRightsPeek = 12,
+  // Where the read that takes the first waiting group of a stream queue must
+  // end: the end of the bytes sent with it, or the next group's first byte if
+  // that comes first (Linux ends a stream read after the chunk that carries
+  // descriptors, unix_stream_read_generic).
+  // -> {queue, socket (u64)}; <- {status, waiting (u32), position (u64), end (u64)}
+  kRightsBound = 13,
+  // The receiving end of a stream connection closes for good (its last
+  // handle, kStreamPositionsPrefix's `retired` already set): its waiting
+  // groups move into the caller, which closes them, and later deposits for
+  // the queue fail with -EPIPE.
+  // -> {queue, socket (u64)}; <- the kRightsTake reply
+  kRightsRetire = 14,
 };
 
 // The descriptor broker's protocol version (kHelloRights), apart from kVersion:
 // binderd and the processes that send or receive descriptors must agree on it;
 // other binder clients need not.
-constexpr uint32_t kRightsVersion = 7;  // includes SOCK_SEQPACKET transfer metadata
+constexpr uint32_t kRightsVersion = 8;  // per-sender quotas, authenticated stream queues, bounds
 
 // The broker's doorbell for stream queues: a shared section named
 // kRightsDoorbellPrefix + device, of kRightsDoorbellSlots uint64 values, one
@@ -128,19 +149,23 @@ constexpr uint32_t kRightsVersion = 7;  // includes SOCK_SEQPACKET transfer meta
 constexpr const wchar_t kRightsDoorbellPrefix[] = L"Local\\gesher-unix-rights-";
 constexpr uint32_t kRightsDoorbellSlots = 65536;
 // Stream positions: a shared section named kStreamPositionsPrefix + device, of
-// kRightsDoorbellSlots {sent, received} uint64 pairs, one per stream pair end,
-// by its local loopback port: the bytes written into the connection from that
-// end, and the bytes read from it there. Every process that holds the end
-// keeps them, so they survive the end's moves between processes (Binder,
-// SCM_RIGHTS, exec); socketpair starts both ends at 0, and the broker keeps the
-// section while it runs. A stream group's position is its sender's `sent`
-// before the bytes sent with it, and the read whose `received` passes that
-// position takes it: Linux delivers descriptors with the first byte sent with
-// them, never before.
-constexpr const wchar_t kStreamPositionsPrefix[] = L"Local\\gesher-unix-streams-";
+// kRightsDoorbellSlots StreamPositions, one per stream pair end, by its local
+// loopback port: the bytes written into the connection from that end, and
+// the bytes read from it there. Every process that holds the end keeps them,
+// so they survive the end's moves between processes (Binder, SCM_RIGHTS,
+// exec); socketpair starts both ends at 0, and the broker keeps the section
+// while it runs. A stream group's position is its sender's `sent` before the
+// bytes sent with it, and the read whose `received` passes that position
+// takes it: Linux delivers descriptors with the first byte sent with them,
+// never before. `retired` is set by the last holder of the end as it closes
+// (kRightsRetire), and cleared with the positions when a new pair reuses the
+// port; the broker refuses deposits for a retired end's queue.
+constexpr const wchar_t kStreamPositionsPrefix[] = L"Local\\gesher-unix-streams-v8-";
 struct StreamPositions {
   uint64_t sent;
   uint64_t received;
+  uint64_t retired;
+  uint64_t reserved;
 };
 // Linux's SCM_MAX_FD, and the broker's limit of descriptors in flight.
 constexpr uint32_t kRightsMaxPerMessage = 253;

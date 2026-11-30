@@ -414,17 +414,29 @@ bool UnixRightsAvailable();
 // Deposits fds' descriptors; `queue` is 0 for a datagram (the token travels in
 // it) or a stream connection's key (local port << 16 | peer port, the
 // receiver's), where they wait at `position`, the sender's StreamPosition
-// before the bytes sent with them.
+// before the `length` bytes sent with them; `socket` is the sender's handle of
+// its end of that connection, which the broker checks. `limit` is the
+// sender's RLIMIT_NOFILE: ETOOMANYREFS once more of its descriptors are in
+// flight, as on Linux. EPIPE when the receiving end has closed.
 bool DepositRights(const std::vector<int>& fds, uint64_t queue, uint64_t position,
-                   ws::RightsToken* token);
+                   uint64_t length, uint64_t limit, uintptr_t socket, ws::RightsToken* token);
 // The deposited descriptors as new fds here (-1 for one that could not be
 // adopted). With `fds` null, the descriptors are discarded. close_on_exec
 // belongs to this receive, not to the sender's descriptor or the shared OFD.
 bool ClaimRights(const ws::RightsToken& token, std::vector<int>* fds, bool close_on_exec = false);
 // A datagram peek installs independent descriptors and leaves its group queued.
 bool PeekRights(const ws::RightsToken& token, std::vector<int>* fds, bool close_on_exec);
-// The groups of a stream connection's queue whose position is below `limit`.
-bool TakeRights(uint64_t queue, uint64_t limit, std::vector<int>* fds, bool close_on_exec = false);
+// The groups of a stream connection's queue whose position is below `limit`;
+// `socket` is the caller's handle of the receiving end.
+bool TakeRights(uint64_t queue, uint64_t limit, uintptr_t socket, std::vector<int>* fds,
+                bool close_on_exec = false);
+// The first group waiting in a stream connection's queue: where its bytes
+// begin and where a read that takes it must end (the end of the bytes sent
+// with it, or the next group's first byte). False with ENOENT if none waits.
+bool BoundRights(uint64_t queue, uintptr_t socket, uint64_t* position, uint64_t* end);
+// The last handle of the stream pair end at loopback `port` closes: what
+// waits in its queue is released, and deposits for it fail with EPIPE.
+void RetireStream(uint16_t port, uint64_t queue, uintptr_t socket);
 // A sender's deposit whose message was not sent: discarded, if still queued.
 void CancelRights(const ws::RightsToken& token);
 // Whether a group waits in the queue of a connection whose receiving end is

@@ -181,6 +181,12 @@ add_executable(seqpacket_queue_host_test tests/native/seqpacket_queue_host_test.
 target_compile_options(seqpacket_queue_host_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(seqpacket_queue_host_test PRIVATE gesher_posix)
 
+# SCM_RIGHTS between real separate processes (N43): receiving ends in another
+# process, per-sender quotas and authenticated stream queues (needs binderd).
+add_executable(unix_rights_process_test tests/native/unix_rights_process_test.cc)
+target_compile_options(unix_rights_process_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(unix_rights_process_test PRIVATE gesher_posix)
+
 add_executable(storage_policy_host_test tests/native/storage_policy_host_test.cc)
 target_compile_options(storage_policy_host_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(storage_policy_host_test PRIVATE gesher_posix sqlite)

@@ -6,6 +6,7 @@
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -732,19 +733,24 @@ ssize_t sendmsg(int fd, const struct msghdr* msg, int flags) {
   // before its bytes are written, at the position where they begin, so the
   // read that returns their first byte takes it (RecvOwned).
   // As on Linux, a stream message without bytes carries no descriptors.
+  // A sender with more than its RLIMIT_NOFILE descriptors in flight gets
+  // ETOOMANYREFS, as on Linux (the broker counts them per sending process).
   ws::RightsToken token;
   if (!rights.empty()) {
     SocketFd state;
     if (!Lookup(fd, &state)) return -1;
     size_t total = 0;
     for (const ws::Buffer& b : buffers) total += b.len;
+    struct rlimit files = {RLIM_INFINITY, RLIM_INFINITY};
+    getrlimit(RLIMIT_NOFILE, &files);
     if (state.description->unix_datagram_pair.load()) {
-      if (!gesher::DepositRights(rights, 0, 0, &token)) return -1;
+      if (!gesher::DepositRights(rights, 0, 0, total, files.rlim_cur, 0, &token)) return -1;
     } else if (total != 0) {
       uint16_t own, peer;
       if (!ws::StreamPorts(state.socket, *state.description, &own, &peer) ||
           !gesher::DepositRights(rights, static_cast<uint64_t>(peer) << 16 | own,
-                                 gesher::StreamPosition(own, true), &token)) {
+                                 gesher::StreamPosition(own, true), total, files.rlim_cur,
+                                 state.socket, &token)) {
         return -1;
       }
     }
@@ -1363,6 +1369,23 @@ bool gesher::TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata) {
   *socket = state.socket;
   *metadata = m;
   return true;
+}
+
+void gesher::DiscardTransferredSocket(uintptr_t socket, uint64_t metadata) {
+  const uint64_t pair_bits = kTransferUnixDatagram | kTransferUnixStream;
+  if ((metadata & pair_bits) == 0 || !ws::Startup()) {
+    ws::Close(socket);
+    return;
+  }
+  // The description its close needs: an AF_UNIX pair end's kind (ws::Close
+  // releases what waits for it when this was its last handle).
+  auto description = std::make_shared<ws::SocketDescription>();
+  const bool seqpacket = (metadata & pair_bits) == pair_bits;
+  description->unix_seqpacket_pair.store(seqpacket);
+  description->unix_datagram_pair.store((metadata & kTransferUnixDatagram) != 0);
+  description->unix_stream_pair.store(!seqpacket && (metadata & kTransferUnixStream) != 0);
+  description->native_nonblocking_datagram = seqpacket;
+  ws::Close(socket, description);
 }
 
 int gesher::AdoptSocket(uintptr_t socket, uint64_t metadata) {

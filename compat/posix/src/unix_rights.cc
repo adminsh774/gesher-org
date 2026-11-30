@@ -10,6 +10,13 @@
 // (Gecko's IPC closes a channel that has descriptors left over at a message
 // boundary). The broker's doorbell tells a read when to look. Received handles
 // become new descriptors of the same open files and sockets.
+//
+// Stream queues are the connection's: a call on one names the caller's handle
+// of its end, and the broker checks that end's loopback ports. Each sending
+// process may keep at most its RLIMIT_NOFILE descriptors in flight
+// (ETOOMANYREFS). When the last handle of a receiving end closes, what waits
+// for it is released (RetireStream, and for datagrams winsock.cc's close):
+// descriptors a closed socket can never receive do not stay open in binderd.
 #include <errno.h>
 #include <fcntl.h>
 #include <io.h>
@@ -145,9 +152,22 @@ bool Call(Request& request, Reply* reply) {
   return errno = EIO, false;
 }
 
+// Sockets a discarding receive took (handle, metadata): closed after the
+// broker connection's lock is released, as their own close may call the
+// broker again (an AF_UNIX end that was in flight releases what waits for it).
+using DiscardedSockets = std::vector<std::pair<uintptr_t, uint64_t>>;
+
+void CloseDiscardedSockets(const DiscardedSockets& sockets) {
+  const int saved = errno;
+  for (const auto& socket : sockets) DiscardTransferredSocket(socket.first, socket.second);
+  errno = saved;
+}
+
 // The delivered handles of a claim or take, as new descriptors (-1 for one the
-// broker could not deliver, or this process could not adopt).
-bool ReadDelivered(Reply& reply, std::vector<int>* fds, bool adopt, bool close_on_exec) {
+// broker could not deliver, or this process could not adopt). Without `adopt`
+// they are closed, sockets into `discarded`.
+bool ReadDelivered(Reply& reply, std::vector<int>* fds, bool adopt, bool close_on_exec,
+                   DiscardedSockets* discarded) {
   int32_t status;
   uint32_t count;
   if (!reply.Get(&status) || !reply.Get(&count)) return errno = EIO, false;
@@ -163,6 +183,11 @@ bool ReadDelivered(Reply& reply, std::vector<int>* fds, bool adopt, bool close_o
       return errno = EIO, false;
     HANDLE h = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle));
     HANDLE shared = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared_handle));
+    if (!adopt && h != nullptr && kind == wire::kSocketFileDescription && shared == nullptr &&
+        (metadata & kTransferredSocket) != 0 && discarded != nullptr) {
+      discarded->emplace_back(reinterpret_cast<uintptr_t>(h), metadata);
+      continue;
+    }
     if (!adopt || h == nullptr) {
       if (h != nullptr) CloseHandle(h);
       if (shared != nullptr) CloseHandle(shared);
@@ -228,6 +253,34 @@ volatile LONG64* PositionOf(uint16_t port, bool sent) {
                                                  : &positions[port].received);
 }
 
+volatile LONG64* RetiredOf(uint16_t port) {
+  volatile wire::StreamPositions* positions = Positions();
+  return positions != nullptr ? reinterpret_cast<volatile LONG64*>(&positions[port].retired) : nullptr;
+}
+
+// A take or retire of a stream queue: its groups below `limit`, into `fds`
+// or discarded.
+bool TakeQueue(uint32_t op, uint64_t queue, uint64_t limit, uintptr_t socket, std::vector<int>* fds,
+               bool close_on_exec) {
+  Request request;
+  request.Put<uint32_t>(op);
+  request.Put<uint64_t>(queue);
+  if (op == wire::kRightsTake) request.Put<uint64_t>(limit);
+  request.Put<uint64_t>(socket);
+  DiscardedSockets discarded;
+  bool ok;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    Reply reply;
+    ok = Call(request, &reply) &&
+         ReadDelivered(reply, fds, fds != nullptr, close_on_exec, &discarded);
+  }
+  const int saved = errno;
+  CloseDiscardedSockets(discarded);
+  errno = saved;
+  return ok;
+}
+
 }  // namespace
 
 bool UnixRightsAvailable() {
@@ -238,6 +291,7 @@ void StartStream(uint16_t port) {
   for (bool sent : {true, false}) {
     if (volatile LONG64* p = PositionOf(port, sent)) InterlockedExchange64(p, 0);
   }
+  if (volatile LONG64* retired = RetiredOf(port)) InterlockedExchange64(retired, 0);
 }
 
 uint64_t StreamPosition(uint16_t port, bool sent) {
@@ -252,12 +306,15 @@ uint64_t AdvanceStream(uint16_t port, bool sent, uint64_t bytes) {
 }
 
 bool DepositRights(const std::vector<int>& fds, uint64_t queue, uint64_t position,
-                   ws::RightsToken* token) {
+                   uint64_t length, uint64_t limit, uintptr_t socket, ws::RightsToken* token) {
   if (fds.empty() || fds.size() > wire::kRightsMaxPerMessage) return errno = EINVAL, false;
   Request request;
   request.Put<uint32_t>(wire::kRightsDeposit);
   request.Put<uint64_t>(queue);
   request.Put<uint64_t>(position);
+  request.Put<uint64_t>(length);
+  request.Put<uint64_t>(limit);
+  request.Put<uint64_t>(socket);
   request.Put<uint32_t>(static_cast<uint32_t>(fds.size()));
   std::vector<DescriptorSnapshotPtr> pins;
   pins.reserve(fds.size());
@@ -312,9 +369,18 @@ static bool ReceiveDatagramRights(const ws::RightsToken& token, uint32_t op, std
   request.Put<uint32_t>(op);
   request.Put<uint64_t>(token.value[0]);
   request.Put<uint64_t>(token.value[1]);
-  std::lock_guard<std::mutex> lock(g_mutex);
-  Reply reply;
-  return Call(request, &reply) && ReadDelivered(reply, fds, fds != nullptr, close_on_exec);
+  DiscardedSockets discarded;
+  bool ok;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    Reply reply;
+    ok = Call(request, &reply) &&
+         ReadDelivered(reply, fds, fds != nullptr, close_on_exec, &discarded);
+  }
+  const int saved = errno;
+  CloseDiscardedSockets(discarded);
+  errno = saved;
+  return ok;
 }
 
 bool ClaimRights(const ws::RightsToken& token, std::vector<int>* fds, bool close_on_exec) {
@@ -325,14 +391,38 @@ bool PeekRights(const ws::RightsToken& token, std::vector<int>* fds, bool close_
   return ReceiveDatagramRights(token, wire::kRightsPeek, fds, close_on_exec);
 }
 
-bool TakeRights(uint64_t queue, uint64_t limit, std::vector<int>* fds, bool close_on_exec) {
+bool TakeRights(uint64_t queue, uint64_t limit, uintptr_t socket, std::vector<int>* fds,
+                bool close_on_exec) {
+  return TakeQueue(wire::kRightsTake, queue, limit, socket, fds, close_on_exec);
+}
+
+bool BoundRights(uint64_t queue, uintptr_t socket, uint64_t* position, uint64_t* end) {
   Request request;
-  request.Put<uint32_t>(wire::kRightsTake);
+  request.Put<uint32_t>(wire::kRightsBound);
   request.Put<uint64_t>(queue);
-  request.Put<uint64_t>(limit);
+  request.Put<uint64_t>(socket);
   std::lock_guard<std::mutex> lock(g_mutex);
   Reply reply;
-  return Call(request, &reply) && ReadDelivered(reply, fds, fds != nullptr, close_on_exec);
+  int32_t status;
+  uint32_t waiting;
+  if (!Call(request, &reply)) return false;
+  if (!reply.Get(&status) || !reply.Get(&waiting) || !reply.Get(position) || !reply.Get(end))
+    return errno = EIO, false;
+  if (status != 0) return errno = -status, false;
+  if (waiting == 0) return errno = ENOENT, false;
+  return true;
+}
+
+void RetireStream(uint16_t port, uint64_t queue, uintptr_t socket) {
+  const int saved = errno;
+  volatile LONG64* retired = RetiredOf(port);
+  if (retired != nullptr) {
+    // First the mark, which the broker reads under its queue lock: a deposit
+    // it accepts after this retire would otherwise wait forever.
+    InterlockedExchange64(retired, 1);
+    TakeQueue(wire::kRightsRetire, queue, UINT64_MAX, socket, nullptr, false);
+  }
+  errno = saved;
 }
 
 void CancelRights(const ws::RightsToken& token) {

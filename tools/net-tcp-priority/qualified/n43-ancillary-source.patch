@@ -1,0 +1,832 @@
+diff --git a/compat/binder/binderd.cc b/compat/binder/binderd.cc
+index 8f151e72d4deb7943435940a2d4666b13513a06d..f2b461336b8c9bc3db2a9de40d28c288a5758b49 100644
+--- a/compat/binder/binderd.cc
++++ b/compat/binder/binderd.cc
+@@ -1675,6 +1675,8 @@ struct RightsGroup {
+   uint64_t token[2] = {};
+   uint64_t queue = 0;  // 0: claimed by token only
+   uint64_t position = 0;  // a queued group's: where its bytes begin
++  uint64_t length = 0;  // a queued group's: how many bytes were sent with it
++  ULONG sender = 0;  // the depositing process, whose quota the group counts against
+   std::vector<RightsEntry> entries;
+ };
+ 
+@@ -1682,7 +1684,98 @@ std::mutex g_rights_lock;
+ std::map<std::pair<uint64_t, uint64_t>, std::shared_ptr<RightsGroup>> g_rights_groups;
+ std::map<uint64_t, std::deque<std::shared_ptr<RightsGroup>>> g_rights_queues;
+ uint32_t g_rights_in_flight = 0;
++// Descriptors in flight by sending process (Linux counts them per user,
++// unix_inflight; the broker knows a sender by its pipe's client process): a
++// sender with more than its RLIMIT_NOFILE in flight gets ETOOMANYREFS.
++std::map<ULONG, uint64_t> g_rights_sender_in_flight;
+ volatile LONG64* g_rights_doorbell = nullptr;  // wire::kRightsDoorbellSlots values
++// The stream positions section (binder_wire.h), read for `retired`.
++volatile wire::StreamPositions* g_stream_positions = nullptr;
++
++// A group's descriptors leave the broker (delivered or closed); g_rights_lock held.
++void ForgetInFlight(RightsGroup* group) {
++  const uint32_t count = static_cast<uint32_t>(group->entries.size());
++  g_rights_in_flight -= count;
++  auto it = g_rights_sender_in_flight.find(group->sender);
++  if (it != g_rights_sender_in_flight.end()) {
++    it->second = it->second > count ? it->second - count : 0;
++    if (it->second == 0) g_rights_sender_in_flight.erase(it);
++  }
++}
++
++// Winsock's own calls, from ws2_32.dll: binderd links gesher-base, whose
++// getsockname and getpeername are Linux's, and is built (and compiled into
++// host tests) without <winsock2.h>. A SOCKET is a handle; an IPv4 address is
++// sockaddr_in's 16 bytes (family, port and address in network order).
++struct BrokerInetAddress {
++  uint16_t family;
++  uint8_t port[2];
++  uint8_t address[4];
++  uint8_t zero[8];
++};
++struct BrokerWinsock {
++  int (WINAPI* startup)(WORD, void*) = nullptr;
++  int (WINAPI* sockname)(uintptr_t, void*, int*) = nullptr;
++  int (WINAPI* peername)(uintptr_t, void*, int*) = nullptr;
++  int (WINAPI* close)(uintptr_t) = nullptr;
++};
++
++const BrokerWinsock& Winsock() {
++  static const BrokerWinsock api = [] {
++    BrokerWinsock w;
++    HMODULE module = LoadLibraryW(L"ws2_32.dll");
++    if (module == nullptr) return w;
++    w.startup = reinterpret_cast<decltype(w.startup)>(
++        reinterpret_cast<void*>(GetProcAddress(module, "WSAStartup")));
++    w.sockname = reinterpret_cast<decltype(w.sockname)>(
++        reinterpret_cast<void*>(GetProcAddress(module, "getsockname")));
++    w.peername = reinterpret_cast<decltype(w.peername)>(
++        reinterpret_cast<void*>(GetProcAddress(module, "getpeername")));
++    w.close = reinterpret_cast<decltype(w.close)>(
++        reinterpret_cast<void*>(GetProcAddress(module, "closesocket")));
++    alignas(8) uint8_t data[1024] = {};  // WSADATA is smaller
++    if (w.startup == nullptr || w.sockname == nullptr || w.peername == nullptr ||
++        w.close == nullptr || w.startup(MAKEWORD(2, 2), data) != 0) {
++      Log("rights: Winsock unavailable; stream queues refuse every caller");
++      w.sockname = nullptr;
++    }
++    return w;
++  }();
++  return api;
++}
++
++// Does the caller's `handle` name an end of the loopback TCP connection
++// between ports `local` (that end's) and `peer`? The broker duplicates it and
++// asks Winsock: a process that holds no end of a connection cannot deposit
++// into or take from its queue.
++bool HoldsStreamEnd(HANDLE client, uint64_t handle, uint16_t local, uint16_t peer) {
++  const BrokerWinsock& api = Winsock();
++  if (api.sockname == nullptr || handle == 0 || handle > UINTPTR_MAX) return false;
++  HANDLE own = nullptr;
++  if (!DuplicateHandle(client, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle)),
++                       GetCurrentProcess(), &own, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
++    return false;
++  }
++  const uintptr_t s = reinterpret_cast<uintptr_t>(own);
++  BrokerInetAddress self = {}, other = {};
++  int self_len = sizeof(self), other_len = sizeof(other);
++  const bool named = api.sockname(s, &self, &self_len) == 0 && api.peername(s, &other, &other_len) == 0;
++  // closesocket, not CloseHandle: Winsock forgets the handle it just learned
++  // (only this handle closes; the endpoint stays its holders').
++  if (api.close(s) != 0) CloseHandle(own);
++  constexpr uint16_t kInet = 2;  // AF_INET
++  const uint8_t loopback[4] = {127, 0, 0, 1};
++  auto port = [](const BrokerInetAddress& a) { return static_cast<uint16_t>(a.port[0] << 8 | a.port[1]); };
++  return named && self_len >= 8 && other_len >= 8 && self.family == kInet && other.family == kInet &&
++         port(self) == local && port(other) == peer &&
++         memcmp(self.address, loopback, 4) == 0 && memcmp(other.address, loopback, 4) == 0;
++}
++
++// Has the receiving end of `queue` (its port is the key's high half) retired?
++bool QueueRetired(uint64_t queue) {
++  if (g_stream_positions == nullptr || queue == 0) return false;
++  return g_stream_positions[(queue >> 16) & 0xffff].retired != 0;
++}
+ 
+ // Publishes the lowest position waiting for the receiving port of `queue`
+ // (binder_wire.h's doorbell); g_rights_lock held. Every queue of that port
+@@ -1705,7 +1798,7 @@ void CloseRightsGroup(RightsGroup* group) {
+     CloseHandle(e.handle);
+     if (e.shared) CloseHandle(e.shared);
+   }
+-  g_rights_in_flight -= static_cast<uint32_t>(group->entries.size());
++  ForgetInFlight(group);
+   group->entries.clear();
+ }
+ 
+@@ -1730,7 +1823,7 @@ void DeliverRights(HANDLE to, RightsGroup* group, WireReply* reply, bool consume
+     reply->Put<uint32_t>(e.kind);
+   }
+   if (consume) {
+-    g_rights_in_flight -= static_cast<uint32_t>(group->entries.size());
++    ForgetInFlight(group);
+     group->entries.clear();
+   }
+ }
+@@ -1756,17 +1849,26 @@ void ServeRights(HANDLE pipe, In in) {
+     if (!req.Get(&op)) break;
+     WireReply reply;
+     if (op == wire::kRightsDeposit) {
+-      uint64_t queue, position;
++      uint64_t queue, position, length, limit, socket;
+       uint32_t count;
+-      if (!req.Get(&queue) || !req.Get(&position) || !req.Get(&count) || count == 0 ||
++      if (!req.Get(&queue) || !req.Get(&position) || !req.Get(&length) || !req.Get(&limit) ||
++          !req.Get(&socket) || !req.Get(&count) || count == 0 ||
+           count > wire::kRightsMaxPerMessage) {
+         break;
+       }
+       auto group = std::make_shared<RightsGroup>();
+       group->queue = queue;
+       group->position = position;
++      group->length = length;
++      group->sender = client_pid;
+       int32_t status = 0;
+-      for (uint32_t i = 0; i < count; ++i) {
++      // A stream queue is its connection's: only a holder of the sending end
++      // (whose port is the key's low half) deposits into it.
++      if (queue != 0 && !HoldsStreamEnd(client, socket, static_cast<uint16_t>(queue),
++                                        static_cast<uint16_t>(queue >> 16))) {
++        status = -EPERM;
++      }
++      for (uint32_t i = 0; i < count && status == 0; ++i) {
+         uint64_t handle, metadata, shared_handle;
+         uint32_t kind;
+         if (!req.Get(&handle) || !req.Get(&metadata) || !req.Get(&shared_handle) || !req.Get(&kind) ||
+@@ -1803,7 +1905,15 @@ void ServeRights(HANDLE pipe, In in) {
+       }
+       {
+         std::lock_guard<std::mutex> lock(g_rights_lock);
++        // Linux refuses a sender that already has more than its RLIMIT_NOFILE
++        // descriptors in flight (too_many_unix_fds), before adding these.
++        if (status == 0) {
++          auto sender = g_rights_sender_in_flight.find(client_pid);
++          if (sender != g_rights_sender_in_flight.end() && sender->second > limit) status = -ETOOMANYREFS;
++        }
++        if (status == 0 && QueueRetired(queue)) status = -EPIPE;
+         g_rights_in_flight += static_cast<uint32_t>(group->entries.size());
++        if (!group->entries.empty()) g_rights_sender_in_flight[client_pid] += group->entries.size();
+         if (status == 0 && g_rights_in_flight > wire::kRightsMaxInFlight) status = -ETOOMANYREFS;
+         if (status != 0) {
+           CloseRightsGroup(group.get());
+@@ -1857,9 +1967,47 @@ void ServeRights(HANDLE pipe, In in) {
+         reply.Put<uint32_t>(static_cast<uint32_t>(group->entries.size()));
+         DeliverRights(client, group.get(), &reply, !peek);
+       }
+-    } else if (op == wire::kRightsTake) {
+-      uint64_t queue, limit;
+-      if (!req.Get(&queue) || queue == 0 || !req.Get(&limit)) break;
++    } else if (op == wire::kRightsBound) {
++      uint64_t queue, socket;
++      if (!req.Get(&queue) || queue == 0 || !req.Get(&socket)) break;
++      const bool holder = HoldsStreamEnd(client, socket, static_cast<uint16_t>(queue >> 16),
++                                         static_cast<uint16_t>(queue));
++      std::lock_guard<std::mutex> lock(g_rights_lock);
++      auto it = g_rights_queues.find(queue);
++      const RightsGroup* first = nullptr;
++      if (holder && it != g_rights_queues.end()) {
++        for (const auto& group : it->second) {
++          if (first == nullptr || group->position < first->position) first = group.get();
++        }
++      }
++      uint64_t end = 0;
++      if (first != nullptr) {
++        // The chunk sent with the first group, cut at the next group's first byte.
++        end = first->position + (first->length != 0 ? first->length : 1);
++        for (const auto& group : it->second) {
++          if (group.get() != first && group->position > first->position && group->position < end) {
++            end = group->position;
++          }
++        }
++      }
++      reply.Put<int32_t>(holder ? 0 : -EPERM);
++      reply.Put<uint32_t>(first != nullptr ? 1 : 0);
++      reply.Put<uint64_t>(first != nullptr ? first->position : 0);
++      reply.Put<uint64_t>(end);
++    } else if (op == wire::kRightsTake || op == wire::kRightsRetire) {
++      uint64_t queue, limit = UINT64_MAX, socket;
++      if (!req.Get(&queue) || queue == 0 || (op == wire::kRightsTake && !req.Get(&limit)) ||
++          !req.Get(&socket)) {
++        break;
++      }
++      // Only a holder of the receiving end (whose port is the key's high half) takes.
++      if (!HoldsStreamEnd(client, socket, static_cast<uint16_t>(queue >> 16),
++                          static_cast<uint16_t>(queue))) {
++        reply.Put<int32_t>(-EPERM);
++        reply.Put<uint32_t>(0);
++        if (!WriteMessage(pipe, reply)) break;
++        continue;
++      }
+       std::lock_guard<std::mutex> lock(g_rights_lock);
+       // The groups whose bytes the receiver has begun to read; the others
+       // stay queued, in order.
+@@ -2086,7 +2234,15 @@ int main(int argc, char** argv) {
+   HANDLE positions_section = CreateFileMappingW(
+       INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+       wire::kRightsDoorbellSlots * sizeof(wire::StreamPositions), positions.c_str());
+-  if (g_rights_doorbell == nullptr || positions_section == nullptr) {
++  if (positions_section != nullptr) {
++    g_stream_positions = static_cast<volatile wire::StreamPositions*>(MapViewOfFile(
++        positions_section, FILE_MAP_READ, 0, 0,
++        wire::kRightsDoorbellSlots * sizeof(wire::StreamPositions)));
++  }
++  // Winsock, to check that a stream queue's caller holds an end of its
++  // connection (HoldsStreamEnd).
++  Winsock();
++  if (g_rights_doorbell == nullptr || g_stream_positions == nullptr) {
+     Log("descriptor broker doorbell or stream positions unavailable: %lu", GetLastError());
+   }
+ 
+diff --git a/compat/posix/src/binder_wire.h b/compat/posix/src/binder_wire.h
+index 7371cf2612465a5ffad14a72a1048e4152b12974..e5cd8937b132cf9139353fec80f4d69dc4606a54 100644
+--- a/compat/posix/src/binder_wire.h
++++ b/compat/posix/src/binder_wire.h
+@@ -93,18 +93,27 @@ enum Op : uint32_t {
+   // Hands descriptors to the broker, which duplicates their handles into itself.
+   // -> {queue (u64): 0, or a stream connection's key; position (u64): with a
+   //     queue, where the bytes sent with the group begin in that direction of
+-  //     the connection (kStreamPositionsPrefix); count (u32);
++  //     the connection (kStreamPositionsPrefix); length (u64): the bytes sent
++  //     with it (a stream group's chunk, kRightsBound); limit (u64): the
++  //     sender's RLIMIT_NOFILE, its quota of descriptors in flight; socket
++  //     (u64): with a queue, the sender's handle of the connection's sending
++  //     end, which the broker checks against the queue's ports; count (u32);
+   //     count x {handle (u64), metadata (u64), shared_handle (u64), kind (u32)}}
+   // <- {status, token (2 x u64)}. With a queue, the group also waits in that
+-  // connection's queue (kRightsTake), in order.
++  // connection's queue (kRightsTake), in order. -ETOOMANYREFS once more than
++  // `limit` descriptors this sender deposited are in flight (Linux's
++  // too_many_unix_fds, per sending process); -EPIPE once the receiving end
++  // retired the queue (kRightsRetire); -EPERM if `socket` is not that end.
+   kRightsDeposit = 8,
+   // Moves a deposited group into the caller (closing the broker's handles).
+   // -> {token}; <- {status, count, count x {handle, metadata, shared_handle, kind}}
+   kRightsClaim = 9,
+   // Moves the groups waiting in a stream connection's queue whose position is
+   // below `limit` (what the receiver has read) into the caller, in order; the
+-  // others keep waiting.
+-  // -> {queue, limit (u64)}; <- {status, count, count x {handle, metadata, shared_handle, kind}}
++  // others keep waiting. `socket` is the caller's handle of the receiving end
++  // (checked as kRightsDeposit's).
++  // -> {queue, limit (u64), socket (u64)};
++  // <- {status, count, count x {handle, metadata, shared_handle, kind}}
+   kRightsTake = 10,
+   // Takes a group back out of its queue (its sendmsg failed) and closes it.
+   // -> {token}; <- {status}: -ENOENT if a receiver already took it.
+@@ -112,12 +121,24 @@ enum Op : uint32_t {
+   // Duplicates a datagram's group for MSG_PEEK. The broker retains its handles.
+   // The request and reply have the kRightsClaim layout.
+   kRightsPeek = 12,
++  // Where the read that takes the first waiting group of a stream queue must
++  // end: the end of the bytes sent with it, or the next group's first byte if
++  // that comes first (Linux ends a stream read after the chunk that carries
++  // descriptors, unix_stream_read_generic).
++  // -> {queue, socket (u64)}; <- {status, waiting (u32), position (u64), end (u64)}
++  kRightsBound = 13,
++  // The receiving end of a stream connection closes for good (its last
++  // handle, kStreamPositionsPrefix's `retired` already set): its waiting
++  // groups move into the caller, which closes them, and later deposits for
++  // the queue fail with -EPIPE.
++  // -> {queue, socket (u64)}; <- the kRightsTake reply
++  kRightsRetire = 14,
+ };
+ 
+ // The descriptor broker's protocol version (kHelloRights), apart from kVersion:
+ // binderd and the processes that send or receive descriptors must agree on it;
+ // other binder clients need not.
+-constexpr uint32_t kRightsVersion = 7;  // includes SOCK_SEQPACKET transfer metadata
++constexpr uint32_t kRightsVersion = 8;  // per-sender quotas, authenticated stream queues, bounds
+ 
+ // The broker's doorbell for stream queues: a shared section named
+ // kRightsDoorbellPrefix + device, of kRightsDoorbellSlots uint64 values, one
+@@ -128,19 +149,23 @@ constexpr uint32_t kRightsVersion = 7;  // includes SOCK_SEQPACKET transfer meta
+ constexpr const wchar_t kRightsDoorbellPrefix[] = L"Local\\gesher-unix-rights-";
+ constexpr uint32_t kRightsDoorbellSlots = 65536;
+ // Stream positions: a shared section named kStreamPositionsPrefix + device, of
+-// kRightsDoorbellSlots {sent, received} uint64 pairs, one per stream pair end,
+-// by its local loopback port: the bytes written into the connection from that
+-// end, and the bytes read from it there. Every process that holds the end
+-// keeps them, so they survive the end's moves between processes (Binder,
+-// SCM_RIGHTS, exec); socketpair starts both ends at 0, and the broker keeps the
+-// section while it runs. A stream group's position is its sender's `sent`
+-// before the bytes sent with it, and the read whose `received` passes that
+-// position takes it: Linux delivers descriptors with the first byte sent with
+-// them, never before.
+-constexpr const wchar_t kStreamPositionsPrefix[] = L"Local\\gesher-unix-streams-";
++// kRightsDoorbellSlots StreamPositions, one per stream pair end, by its local
++// loopback port: the bytes written into the connection from that end, and
++// the bytes read from it there. Every process that holds the end keeps them,
++// so they survive the end's moves between processes (Binder, SCM_RIGHTS,
++// exec); socketpair starts both ends at 0, and the broker keeps the section
++// while it runs. A stream group's position is its sender's `sent` before the
++// bytes sent with it, and the read whose `received` passes that position
++// takes it: Linux delivers descriptors with the first byte sent with them,
++// never before. `retired` is set by the last holder of the end as it closes
++// (kRightsRetire), and cleared with the positions when a new pair reuses the
++// port; the broker refuses deposits for a retired end's queue.
++constexpr const wchar_t kStreamPositionsPrefix[] = L"Local\\gesher-unix-streams-v8-";
+ struct StreamPositions {
+   uint64_t sent;
+   uint64_t received;
++  uint64_t retired;
++  uint64_t reserved;
+ };
+ // Linux's SCM_MAX_FD, and the broker's limit of descriptors in flight.
+ constexpr uint32_t kRightsMaxPerMessage = 253;
+diff --git a/compat/posix/src/internal.h b/compat/posix/src/internal.h
+index 27d398c88a5f746c069dae7ec776ec0e49f29989..0f7c5b753c5ef03ae16140870f3ea7799cf88dc4 100644
+--- a/compat/posix/src/internal.h
++++ b/compat/posix/src/internal.h
+@@ -232,6 +232,11 @@ bool TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata);
+ // A new fd for `socket`, this process's own handle (taken over, closed on
+ // failure), with the description `metadata` describes; -1 with errno.
+ int AdoptSocket(uintptr_t socket, uint64_t metadata);
++// Closes `socket`, this process's own handle of a socket that arrived with
++// `metadata` but is discarded unreceived (SCM_RIGHTS without control data, a
++// closed receiver's queue), as its descriptor's close would: an AF_UNIX pair
++// end whose last handle this was releases what waits for it.
++void DiscardTransferredSocket(uintptr_t socket, uint64_t metadata);
+ // dup/dup2/F_DUPFD: `to` is a memfd exactly when `from` is.
+ void CopyMemfdRegistration(int from, int to);
+ // fcntl F_GET_SEALS / F_ADD_SEALS: -1 with errno (EINVAL for another file).
+diff --git a/compat/posix/src/socket.cc b/compat/posix/src/socket.cc
+index 59b4c2b886f6e7f21dfbab19ddc7061b91ce416c..f29a93b1adfbbabaf90a392bd2738073fb1ffbe1 100644
+--- a/compat/posix/src/socket.cc
++++ b/compat/posix/src/socket.cc
+@@ -6,6 +6,7 @@
+ #include <netinet/tcp.h>
+ #include <pthread.h>
+ #include <string.h>
++#include <sys/resource.h>
+ #include <sys/socket.h>
+ #include <sys/time.h>
+ #include <sys/un.h>
+@@ -732,19 +733,24 @@ ssize_t sendmsg(int fd, const struct msghdr* msg, int flags) {
+   // before its bytes are written, at the position where they begin, so the
+   // read that returns their first byte takes it (RecvOwned).
+   // As on Linux, a stream message without bytes carries no descriptors.
++  // A sender with more than its RLIMIT_NOFILE descriptors in flight gets
++  // ETOOMANYREFS, as on Linux (the broker counts them per sending process).
+   ws::RightsToken token;
+   if (!rights.empty()) {
+     SocketFd state;
+     if (!Lookup(fd, &state)) return -1;
+     size_t total = 0;
+     for (const ws::Buffer& b : buffers) total += b.len;
++    struct rlimit files = {RLIM_INFINITY, RLIM_INFINITY};
++    getrlimit(RLIMIT_NOFILE, &files);
+     if (state.description->unix_datagram_pair.load()) {
+-      if (!gesher::DepositRights(rights, 0, 0, &token)) return -1;
++      if (!gesher::DepositRights(rights, 0, 0, total, files.rlim_cur, 0, &token)) return -1;
+     } else if (total != 0) {
+       uint16_t own, peer;
+       if (!ws::StreamPorts(state.socket, *state.description, &own, &peer) ||
+           !gesher::DepositRights(rights, static_cast<uint64_t>(peer) << 16 | own,
+-                                 gesher::StreamPosition(own, true), &token)) {
++                                 gesher::StreamPosition(own, true), total, files.rlim_cur,
++                                 state.socket, &token)) {
+         return -1;
+       }
+     }
+@@ -1365,6 +1371,23 @@ bool gesher::TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata) {
+   return true;
+ }
+ 
++void gesher::DiscardTransferredSocket(uintptr_t socket, uint64_t metadata) {
++  const uint64_t pair_bits = kTransferUnixDatagram | kTransferUnixStream;
++  if ((metadata & pair_bits) == 0 || !ws::Startup()) {
++    ws::Close(socket);
++    return;
++  }
++  // The description its close needs: an AF_UNIX pair end's kind (ws::Close
++  // releases what waits for it when this was its last handle).
++  auto description = std::make_shared<ws::SocketDescription>();
++  const bool seqpacket = (metadata & pair_bits) == pair_bits;
++  description->unix_seqpacket_pair.store(seqpacket);
++  description->unix_datagram_pair.store((metadata & kTransferUnixDatagram) != 0);
++  description->unix_stream_pair.store(!seqpacket && (metadata & kTransferUnixStream) != 0);
++  description->native_nonblocking_datagram = seqpacket;
++  ws::Close(socket, description);
++}
++
+ int gesher::AdoptSocket(uintptr_t socket, uint64_t metadata) {
+   if (!ws::Startup()) {
+     int saved = errno;
+diff --git a/compat/posix/src/socket_internal.h b/compat/posix/src/socket_internal.h
+index aabb7ff6a71ac87258ee4a4cad00a6418c76dc94..72c5536609b2cf98fd9277559dd1779f407178bb 100644
+--- a/compat/posix/src/socket_internal.h
++++ b/compat/posix/src/socket_internal.h
+@@ -414,17 +414,29 @@ bool UnixRightsAvailable();
+ // Deposits fds' descriptors; `queue` is 0 for a datagram (the token travels in
+ // it) or a stream connection's key (local port << 16 | peer port, the
+ // receiver's), where they wait at `position`, the sender's StreamPosition
+-// before the bytes sent with them.
++// before the `length` bytes sent with them; `socket` is the sender's handle of
++// its end of that connection, which the broker checks. `limit` is the
++// sender's RLIMIT_NOFILE: ETOOMANYREFS once more of its descriptors are in
++// flight, as on Linux. EPIPE when the receiving end has closed.
+ bool DepositRights(const std::vector<int>& fds, uint64_t queue, uint64_t position,
+-                   ws::RightsToken* token);
++                   uint64_t length, uint64_t limit, uintptr_t socket, ws::RightsToken* token);
+ // The deposited descriptors as new fds here (-1 for one that could not be
+ // adopted). With `fds` null, the descriptors are discarded. close_on_exec
+ // belongs to this receive, not to the sender's descriptor or the shared OFD.
+ bool ClaimRights(const ws::RightsToken& token, std::vector<int>* fds, bool close_on_exec = false);
+ // A datagram peek installs independent descriptors and leaves its group queued.
+ bool PeekRights(const ws::RightsToken& token, std::vector<int>* fds, bool close_on_exec);
+-// The groups of a stream connection's queue whose position is below `limit`.
+-bool TakeRights(uint64_t queue, uint64_t limit, std::vector<int>* fds, bool close_on_exec = false);
++// The groups of a stream connection's queue whose position is below `limit`;
++// `socket` is the caller's handle of the receiving end.
++bool TakeRights(uint64_t queue, uint64_t limit, uintptr_t socket, std::vector<int>* fds,
++                bool close_on_exec = false);
++// The first group waiting in a stream connection's queue: where its bytes
++// begin and where a read that takes it must end (the end of the bytes sent
++// with it, or the next group's first byte). False with ENOENT if none waits.
++bool BoundRights(uint64_t queue, uintptr_t socket, uint64_t* position, uint64_t* end);
++// The last handle of the stream pair end at loopback `port` closes: what
++// waits in its queue is released, and deposits for it fail with EPIPE.
++void RetireStream(uint16_t port, uint64_t queue, uintptr_t socket);
+ // A sender's deposit whose message was not sent: discarded, if still queued.
+ void CancelRights(const ws::RightsToken& token);
+ // Whether a group waits in the queue of a connection whose receiving end is
+diff --git a/compat/posix/src/unix_rights.cc b/compat/posix/src/unix_rights.cc
+index 8b4482bc3747befc86f3226621888f26f32e0621..a2550742e6138c3e2e25b8a5fc1bcad7e52ccc10 100644
+--- a/compat/posix/src/unix_rights.cc
++++ b/compat/posix/src/unix_rights.cc
+@@ -10,6 +10,13 @@
+ // (Gecko's IPC closes a channel that has descriptors left over at a message
+ // boundary). The broker's doorbell tells a read when to look. Received handles
+ // become new descriptors of the same open files and sockets.
++//
++// Stream queues are the connection's: a call on one names the caller's handle
++// of its end, and the broker checks that end's loopback ports. Each sending
++// process may keep at most its RLIMIT_NOFILE descriptors in flight
++// (ETOOMANYREFS). When the last handle of a receiving end closes, what waits
++// for it is released (RetireStream, and for datagrams winsock.cc's close):
++// descriptors a closed socket can never receive do not stay open in binderd.
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <io.h>
+@@ -145,9 +152,22 @@ bool Call(Request& request, Reply* reply) {
+   return errno = EIO, false;
+ }
+ 
++// Sockets a discarding receive took (handle, metadata): closed after the
++// broker connection's lock is released, as their own close may call the
++// broker again (an AF_UNIX end that was in flight releases what waits for it).
++using DiscardedSockets = std::vector<std::pair<uintptr_t, uint64_t>>;
++
++void CloseDiscardedSockets(const DiscardedSockets& sockets) {
++  const int saved = errno;
++  for (const auto& socket : sockets) DiscardTransferredSocket(socket.first, socket.second);
++  errno = saved;
++}
++
+ // The delivered handles of a claim or take, as new descriptors (-1 for one the
+-// broker could not deliver, or this process could not adopt).
+-bool ReadDelivered(Reply& reply, std::vector<int>* fds, bool adopt, bool close_on_exec) {
++// broker could not deliver, or this process could not adopt). Without `adopt`
++// they are closed, sockets into `discarded`.
++bool ReadDelivered(Reply& reply, std::vector<int>* fds, bool adopt, bool close_on_exec,
++                   DiscardedSockets* discarded) {
+   int32_t status;
+   uint32_t count;
+   if (!reply.Get(&status) || !reply.Get(&count)) return errno = EIO, false;
+@@ -163,6 +183,11 @@ bool ReadDelivered(Reply& reply, std::vector<int>* fds, bool adopt, bool close_o
+       return errno = EIO, false;
+     HANDLE h = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle));
+     HANDLE shared = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared_handle));
++    if (!adopt && h != nullptr && kind == wire::kSocketFileDescription && shared == nullptr &&
++        (metadata & kTransferredSocket) != 0 && discarded != nullptr) {
++      discarded->emplace_back(reinterpret_cast<uintptr_t>(h), metadata);
++      continue;
++    }
+     if (!adopt || h == nullptr) {
+       if (h != nullptr) CloseHandle(h);
+       if (shared != nullptr) CloseHandle(shared);
+@@ -228,6 +253,34 @@ volatile LONG64* PositionOf(uint16_t port, bool sent) {
+                                                  : &positions[port].received);
+ }
+ 
++volatile LONG64* RetiredOf(uint16_t port) {
++  volatile wire::StreamPositions* positions = Positions();
++  return positions != nullptr ? reinterpret_cast<volatile LONG64*>(&positions[port].retired) : nullptr;
++}
++
++// A take or retire of a stream queue: its groups below `limit`, into `fds`
++// or discarded.
++bool TakeQueue(uint32_t op, uint64_t queue, uint64_t limit, uintptr_t socket, std::vector<int>* fds,
++               bool close_on_exec) {
++  Request request;
++  request.Put<uint32_t>(op);
++  request.Put<uint64_t>(queue);
++  if (op == wire::kRightsTake) request.Put<uint64_t>(limit);
++  request.Put<uint64_t>(socket);
++  DiscardedSockets discarded;
++  bool ok;
++  {
++    std::lock_guard<std::mutex> lock(g_mutex);
++    Reply reply;
++    ok = Call(request, &reply) &&
++         ReadDelivered(reply, fds, fds != nullptr, close_on_exec, &discarded);
++  }
++  const int saved = errno;
++  CloseDiscardedSockets(discarded);
++  errno = saved;
++  return ok;
++}
++
+ }  // namespace
+ 
+ bool UnixRightsAvailable() {
+@@ -238,6 +291,7 @@ void StartStream(uint16_t port) {
+   for (bool sent : {true, false}) {
+     if (volatile LONG64* p = PositionOf(port, sent)) InterlockedExchange64(p, 0);
+   }
++  if (volatile LONG64* retired = RetiredOf(port)) InterlockedExchange64(retired, 0);
+ }
+ 
+ uint64_t StreamPosition(uint16_t port, bool sent) {
+@@ -252,12 +306,15 @@ uint64_t AdvanceStream(uint16_t port, bool sent, uint64_t bytes) {
+ }
+ 
+ bool DepositRights(const std::vector<int>& fds, uint64_t queue, uint64_t position,
+-                   ws::RightsToken* token) {
++                   uint64_t length, uint64_t limit, uintptr_t socket, ws::RightsToken* token) {
+   if (fds.empty() || fds.size() > wire::kRightsMaxPerMessage) return errno = EINVAL, false;
+   Request request;
+   request.Put<uint32_t>(wire::kRightsDeposit);
+   request.Put<uint64_t>(queue);
+   request.Put<uint64_t>(position);
++  request.Put<uint64_t>(length);
++  request.Put<uint64_t>(limit);
++  request.Put<uint64_t>(socket);
+   request.Put<uint32_t>(static_cast<uint32_t>(fds.size()));
+   std::vector<DescriptorSnapshotPtr> pins;
+   pins.reserve(fds.size());
+@@ -312,9 +369,18 @@ static bool ReceiveDatagramRights(const ws::RightsToken& token, uint32_t op, std
+   request.Put<uint32_t>(op);
+   request.Put<uint64_t>(token.value[0]);
+   request.Put<uint64_t>(token.value[1]);
+-  std::lock_guard<std::mutex> lock(g_mutex);
+-  Reply reply;
+-  return Call(request, &reply) && ReadDelivered(reply, fds, fds != nullptr, close_on_exec);
++  DiscardedSockets discarded;
++  bool ok;
++  {
++    std::lock_guard<std::mutex> lock(g_mutex);
++    Reply reply;
++    ok = Call(request, &reply) &&
++         ReadDelivered(reply, fds, fds != nullptr, close_on_exec, &discarded);
++  }
++  const int saved = errno;
++  CloseDiscardedSockets(discarded);
++  errno = saved;
++  return ok;
+ }
+ 
+ bool ClaimRights(const ws::RightsToken& token, std::vector<int>* fds, bool close_on_exec) {
+@@ -325,14 +391,38 @@ bool PeekRights(const ws::RightsToken& token, std::vector<int>* fds, bool close_
+   return ReceiveDatagramRights(token, wire::kRightsPeek, fds, close_on_exec);
+ }
+ 
+-bool TakeRights(uint64_t queue, uint64_t limit, std::vector<int>* fds, bool close_on_exec) {
++bool TakeRights(uint64_t queue, uint64_t limit, uintptr_t socket, std::vector<int>* fds,
++                bool close_on_exec) {
++  return TakeQueue(wire::kRightsTake, queue, limit, socket, fds, close_on_exec);
++}
++
++bool BoundRights(uint64_t queue, uintptr_t socket, uint64_t* position, uint64_t* end) {
+   Request request;
+-  request.Put<uint32_t>(wire::kRightsTake);
++  request.Put<uint32_t>(wire::kRightsBound);
+   request.Put<uint64_t>(queue);
+-  request.Put<uint64_t>(limit);
++  request.Put<uint64_t>(socket);
+   std::lock_guard<std::mutex> lock(g_mutex);
+   Reply reply;
+-  return Call(request, &reply) && ReadDelivered(reply, fds, fds != nullptr, close_on_exec);
++  int32_t status;
++  uint32_t waiting;
++  if (!Call(request, &reply)) return false;
++  if (!reply.Get(&status) || !reply.Get(&waiting) || !reply.Get(position) || !reply.Get(end))
++    return errno = EIO, false;
++  if (status != 0) return errno = -status, false;
++  if (waiting == 0) return errno = ENOENT, false;
++  return true;
++}
++
++void RetireStream(uint16_t port, uint64_t queue, uintptr_t socket) {
++  const int saved = errno;
++  volatile LONG64* retired = RetiredOf(port);
++  if (retired != nullptr) {
++    // First the mark, which the broker reads under its queue lock: a deposit
++    // it accepts after this retire would otherwise wait forever.
++    InterlockedExchange64(retired, 1);
++    TakeQueue(wire::kRightsRetire, queue, UINT64_MAX, socket, nullptr, false);
++  }
++  errno = saved;
+ }
+ 
+ void CancelRights(const ws::RightsToken& token) {
+diff --git a/compat/posix/src/winsock.cc b/compat/posix/src/winsock.cc
+index 6ffd4cffb733d4fbb3f34b40b183b57158f58c2e..50e0b4c065a7b17fc7e830635de9a1a0df14f7d3 100644
+--- a/compat/posix/src/winsock.cc
++++ b/compat/posix/src/winsock.cc
+@@ -451,6 +451,29 @@ int BindInterface(Socket s, uint32_t ifindex) {
+ 
+ namespace {
+ void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description);  // AF_UNIX SOCK_SEQPACKET (N44)
++bool SeqpacketLastHolder(Socket s);
++void UnixDatagramBeforeClose(Socket s);
++
++// The last handle of an AF_UNIX pair end closes (N43): descriptors queued for
++// it can never be received, and Linux releases them with the socket
++// (unix_release_sock purges its queue). A stream end retires its queue at the
++// broker before the native close (the broker checks the handle); a datagram
++// end takes its unread datagrams and releases their groups. Another process
++// (or the broker, for an end in flight) holding the end keeps them queued.
++void UnixPairBeforeClose(Socket s, SocketDescription& description) {
++  if (!description.unix_stream_pair.load() && !description.unix_datagram_pair.load()) return;
++  if (!gesher::UnixRightsAvailable() || !SeqpacketLastHolder(s)) return;
++  if (description.unix_stream_pair.load()) {
++    uint16_t local, peer;
++    const int saved = errno;
++    if (StreamPorts(s, description, &local, &peer)) {
++      gesher::RetireStream(local, static_cast<uint64_t>(local) << 16 | peer, s);
++    }
++    errno = saved;
++  } else {
++    UnixDatagramBeforeClose(s);
++  }
++}
+ }  // namespace
+ 
+ int Close(Socket s, const std::shared_ptr<SocketDescription>& description, bool retain_failure) {
+@@ -460,6 +483,7 @@ int Close(Socket s, const std::shared_ptr<SocketDescription>& description, bool
+   }
+   if (!description) return closesocket(static_cast<SOCKET>(s)) == 0 ? 0 : Fail();
+   if (description->unix_seqpacket_pair.load()) SeqpacketBeforeCloseImpl(s, *description);
++  else UnixPairBeforeClose(s, *description);
+   {
+     std::lock_guard<std::mutex> lock(description->error_mutex);
+     description->native_closing = true;
+@@ -1374,6 +1398,43 @@ ptrdiff_t RecvUnixDatagram(Socket s, Buffer* buffers, size_t count, int flags, A
+   }
+ }
+ 
++// The last handle of a datagram pair end closes (UnixPairBeforeClose): its
++// unread datagrams are taken off the queue, and the descriptor groups they
++// carry released. Nothing else reads the end any more, so the native socket
++// is made nonblocking for the drain.
++void UnixDatagramBeforeClose(Socket s) {
++  std::unique_ptr<char, decltype(&std::free)> packet(
++      static_cast<char*>(std::malloc(kReceiveBuffer)), &std::free);
++  if (!packet) return;
++  const int saved = errno;
++  u_long nonblocking = 1;
++  ioctlsocket(static_cast<SOCKET>(s), FIONBIO, &nonblocking);
++  std::vector<RightsToken> discarded;
++  for (int i = 0; i < 4096; ++i) {
++    WSABUF buffer = {static_cast<ULONG>(kReceiveBuffer), packet.get()};
++    DWORD received = 0, flags = 0;
++    if (WSARecv(static_cast<SOCKET>(s), &buffer, 1, &received, &flags, nullptr, nullptr) != 0) {
++      // An ICMP port unreachable from an earlier send is reported once.
++      if (WSAGetLastError() == WSAECONNRESET || WSAGetLastError() == WSAEMSGSIZE) continue;
++      break;
++    }
++    const size_t n = received;
++    UnixDatagramHeader header = {};
++    if (n < kUnixRightsHeader) continue;
++    memcpy(&header, packet.get(), kUnixHeader);
++    if (header.magic != kUnixMagic || header.version != kUnixVersion || header.descriptors == 0 ||
++        header.size != kUnixRightsHeader) {
++      continue;
++    }
++    RightsToken carried;
++    memcpy(carried.value, packet.get() + kUnixHeader, sizeof(carried.value));
++    carried.count = header.descriptors;
++    discarded.push_back(carried);
++  }
++  for (const RightsToken& token : discarded) gesher::ClaimRights(token, nullptr);
++  errno = saved;
++}
++
+ // AF_UNIX SOCK_SEQPACKET pairs (N44): a loopback TCP connection carries the
+ // records, so they are reliable and ordered, a full peer blocks the sender
+ // (or EAGAIN), and a closed peer ends the connection. Each record starts with
+@@ -2025,12 +2086,89 @@ void StreamReceived(Socket s, SocketDescription& description, size_t bytes,
+   if (StreamPorts(s, description, &local, &peer)) {
+     const uint64_t end = gesher::AdvanceStream(local, false, bytes);
+     if (gesher::RightsDue(local, end)) {
+-      gesher::TakeRights(static_cast<uint64_t>(local) << 16 | peer, end, rights, close_on_exec);
++      gesher::TakeRights(static_cast<uint64_t>(local) << 16 | peer, end, s, rights, close_on_exec);
+     }
+   }
+   errno = saved;
+ }
+ 
++// The first `limit` bytes of `buffers` (into `out`).
++void FirstBytes(const Buffer* buffers, size_t count, size_t limit, std::vector<Buffer>* out) {
++  out->clear();
++  for (size_t i = 0; i < count && limit != 0; ++i) {
++    const size_t part = buffers[i].len < limit ? buffers[i].len : limit;
++    if (part != 0) out->push_back({buffers[i].data, part});
++    limit -= part;
++  }
++}
++
++// A read on an AF_UNIX stream pair (ADR 0088, N43). Linux keeps the bytes of
++// a sendmsg that carried descriptors as one chunk of the stream, and a read
++// ends after such a chunk (unix_stream_read_generic): it never returns bytes
++// sent after it, nor a second chunk's descriptors. Only bytes already queued
++// are read at a time: their groups were deposited before they were written,
++// so the broker's doorbell already shows any that begins among them, and the
++// read is cut at that chunk's end (kRightsBound). MSG_WAITALL goes on reading
++// until a chunk with descriptors ends the read.
++ptrdiff_t RecvUnixStream(Socket s, Buffer* buffers, size_t count, int flags, Address* from,
++                         std::shared_ptr<SocketDescription>& description, bool dont_wait,
++                         int* result_flags, std::vector<int>* stream_rights) {
++  const bool peek = (flags & kMsgPeek) != 0;
++  const bool close_on_exec = (flags & kMsgCmsgCloexec) != 0;
++  size_t total = 0;
++  for (size_t i = 0; i < count; ++i) total += buffers[i].len;
++  uint16_t local = 0, peer = 0;
++  if (total == 0 || !gesher::UnixRightsAvailable() || !StreamPorts(s, *description, &local, &peer)) {
++    const ptrdiff_t n = RecvOwnedRaw(s, buffers, count, flags, from, description, dont_wait, result_flags);
++    if (n > 0 && !peek) StreamReceived(s, *description, static_cast<size_t>(n), stream_rights, close_on_exec);
++    return n;
++  }
++  const uint64_t queue = static_cast<uint64_t>(local) << 16 | peer;
++  const bool wait_all = (flags & kMsgWaitAll) != 0 && !peek;
++  std::vector<Buffer> rest(buffers, buffers + count), part;
++  size_t got = 0;
++  for (;;) {
++    int available = 0;
++    if (Available(s, &available) < 0) available = 0;
++    if (available <= 0) {
++      // Nothing queued: wait for a byte, the end or an error as this read would.
++      char byte;
++      Buffer one = {&byte, 1};
++      const ptrdiff_t n = RecvOwnedRaw(s, &one, 1, (flags | kMsgPeek) & ~kMsgWaitAll, nullptr,
++                                       description, dont_wait, nullptr);
++      if (n <= 0) return got != 0 ? static_cast<ptrdiff_t>(got) : n;
++      if (Available(s, &available) < 0 || available <= 0) available = 1;
++    }
++    size_t limit = total - got < static_cast<size_t>(available) ? total - got : static_cast<size_t>(available);
++    bool chunk = false;
++    const uint64_t received = gesher::StreamPosition(local, false);
++    if (gesher::RightsDue(local, received + limit)) {
++      uint64_t first = 0, end = 0;
++      if (gesher::BoundRights(queue, s, &first, &end) && first < received + limit && end > received) {
++        if (end - received < limit) limit = static_cast<size_t>(end - received);
++        chunk = true;  // these bytes carry descriptors: the read ends with them
++      }
++    }
++    FirstBytes(rest.data(), rest.size(), limit, &part);
++    const ptrdiff_t n = RecvOwnedRaw(s, part.data(), part.size(), flags & ~kMsgWaitAll, from,
++                                     description, dont_wait, result_flags);
++    if (n <= 0) return got != 0 ? static_cast<ptrdiff_t>(got) : n;
++    if (!peek) StreamReceived(s, *description, static_cast<size_t>(n), stream_rights, close_on_exec);
++    got += static_cast<size_t>(n);
++    if (!wait_all || got == total || chunk) break;
++    // Past the bytes read: the rest of the caller's buffers.
++    size_t skip = static_cast<size_t>(n);
++    std::vector<Buffer> next;
++    for (const Buffer& b : rest) {
++      if (skip >= b.len) { skip -= b.len; continue; }
++      next.push_back({static_cast<char*>(b.data) + skip, b.len - skip});
++      skip = 0;
++    }
++    rest.swap(next);
++  }
++  return static_cast<ptrdiff_t>(got);
++}
++
+ }  // namespace
+ 
+ bool StreamPorts(Socket s, SocketDescription& description, uint16_t* local, uint16_t* peer) {
+@@ -2099,13 +2237,11 @@ static ptrdiff_t RecvOwnedBody(Socket s, Buffer* buffers, size_t count, int flag
+   }
+   if (rights != nullptr) *rights = {};
+   if (credentials != nullptr) *credentials = {};
+-  const ptrdiff_t n =
+-      RecvOwnedRaw(s, buffers, count, flags, from, description, dont_wait, result_flags);
+-  if (n > 0 && (flags & kMsgPeek) == 0 && description->unix_stream_pair.load()) {
+-    StreamReceived(s, *description, static_cast<size_t>(n), stream_rights,
+-                   (flags & kMsgCmsgCloexec) != 0);
++  if (description->unix_stream_pair.load()) {
++    return RecvUnixStream(s, buffers, count, flags, from, description, dont_wait, result_flags,
++                          stream_rights);
+   }
+-  return n;
++  return RecvOwnedRaw(s, buffers, count, flags, from, description, dont_wait, result_flags);
+ }
+ 
+ // Progress for edge-triggered and exclusive epoll registrations.

@@ -27,9 +27,15 @@ ROOT=Path(__file__).resolve().parents[2]
 # - #56 N33 gives pipe, FIFO and socket descriptions the read/short-write
 #   counters edge-triggered and exclusive epoll registrations compare, keeps a
 #   socket's registration on another number of its description, and lets a
-#   pipe readiness query wait 10 ms for a concurrent query. It is the newest,
-#   so it is listed and reversed first, before the N44 follow-up.
+#   pipe readiness query wait 10 ms for a concurrent query. It is listed and
+#   reversed right after N43, before the N44 follow-up.
+# - #56 N43 releases descriptors queued for an AF_UNIX pair end when its last
+#   handle closes, gives the broker per-sender quotas and authenticated
+#   stream queues (rights protocol 8), and ends a stream pair read after the
+#   bytes sent with descriptors. It is the newest, so it is listed and
+#   reversed first.
 SOURCE_TRANSITIONS=(
+ ('tools/net-tcp-priority/qualified/n43-ancillary-source','445b4531da456d2b2384b87b94079937034361c20f7349b4144b4d98726c0fb8'),
  ('tools/net-tcp-priority/qualified/n33-epoll-readiness-source','bf8da71c306ad60e6078647f2112ab40e7512c1fc2d093735624a307ac8c2105'),
  ('tools/net-tcp-priority/qualified/seqpacket-reset-source','dfb5e2d92eb08bfe07f2f8a968906c0bfce6e46f10a73566dba9156addc40192'),
  ('tools/net-tcp-priority/qualified/native-p0-source','1d4202cfc027554d574d3927bcf25d115e14cd9f526c41da698856a81b9bd560'),
@@ -78,7 +84,8 @@ for _stem,_sha in SOURCE_TRANSITIONS:
  for _path in transition_paths(_stem):_TRANSITION_TARGETS.setdefault(ROOT/_path,[]).append((_stem,_sha,_path))
 # Transitions cut after ADR 0098's private-maps additions (baseline at or after
 # them): reversed before those additions.
-_NEWER_THAN_PRIVATE_MAPS=('tools/net-tcp-priority/qualified/n33-epoll-readiness-source',
+_NEWER_THAN_PRIVATE_MAPS=('tools/net-tcp-priority/qualified/n43-ancillary-source',
+                         'tools/net-tcp-priority/qualified/n33-epoll-readiness-source',
                          'tools/net-tcp-priority/qualified/seqpacket-reset-source',
                          'tools/net-tcp-priority/qualified/native-p0-source',
                          'tools/net-tcp-priority/qualified/arm64-vdso-auxv-source',
