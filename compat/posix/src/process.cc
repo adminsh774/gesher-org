@@ -14,6 +14,7 @@
 // otherwise. SIGKILL ends any process. A process ended by a signal exits with
 // status 128 + the signal number.
 #include <errno.h>
+#include <io.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +39,7 @@
 
 #include <gesher/fork.h>
 #include <gesher/ptrace_state.h>
+#include <gesher/resource_limits.h>
 #include <gesher/tid.h>
 
 #include "internal.h"
@@ -288,18 +290,89 @@ pid_t getppid(void) {
   return alive ? static_cast<pid_t>(parent) : 1;
 }
 
+}  // extern "C"
+
 // --- resource limits ---------------------------------------------------------------
 //
-// Limits Windows does not enforce are reported as Linux's defaults and can be
-// lowered (and raised again up to the hard limit), as there; the fd limit is
-// the CRT's (8192), which sysconf(_SC_OPEN_MAX) reports too.
+// One table per process, in the executable's copy of gesher-base (every module
+// links gesher-base statically; they all resolve gesher_resource_owner_v1 in
+// the executable), with Linux's defaults; the fd limit is the CRT's (8192),
+// which sysconf(_SC_OPEN_MAX) reports too. What is enforced, and where
+// (docs/resource-limits.md):
+//
+//   RLIMIT_NOFILE  the bionic shim's descriptor-creating calls (EMFILE, EBADF
+//                  and EINVAL as Linux), with LowestFreeDescriptor below;
+//   RLIMIT_FSIZE   the bionic shim's write, truncate and allocate calls on
+//                  regular files (SIGXFSZ and EFBIG, short writes);
+//   RLIMIT_AS, RLIMIT_DATA  the smaller of the two soft limits is a Windows
+//                  job's per-process committed-memory limit: a commit past it
+//                  fails, so mmap and malloc fail with ENOMEM;
+//   RLIMIT_CPU     a watchdog thread samples the process's CPU time (user +
+//                  kernel): SIGXCPU at the soft limit and every second after
+//                  it, SIGKILL at the hard limit, as Linux's posix-cpu-timers.
+//
+// The others are reported and can be lowered (and raised again up to the
+// hard limit), as on Linux, without being enforced.
 
 namespace {
 
 constexpr int kLimits = 16;  // RLIMIT_NLIMITS
-std::mutex g_limits_mutex;
-struct rlimit g_limits[kLimits];
-bool g_limits_ready = false;
+
+// Linux's soft limits, as the lock-free reads see them before the table is
+// filled in (a reader racing the first fill sees these, never a 0).
+// RLIMIT_STACK's is the executable's stack reserve once filled in.
+constexpr uint64_t DefaultCurrent(int resource) {
+  return resource == RLIMIT_CORE || resource == RLIMIT_NICE || resource == RLIMIT_RTPRIO ? 0
+       : resource == RLIMIT_NOFILE    ? static_cast<uint64_t>(gesher::kDescriptorTableSize)
+       : resource == RLIMIT_MEMLOCK   ? 8 * 1024 * 1024
+       : resource == RLIMIT_SIGPENDING ? 63438
+       : resource == RLIMIT_MSGQUEUE  ? 819200
+                                      : RLIM_INFINITY;
+}
+
+struct ResourceOwner {
+  std::mutex mutex;
+  // Set (release) once `limits` is filled in, under `mutex`.
+  std::atomic<bool> ready{false};
+  struct rlimit limits[kLimits] = {};
+  // rlim_cur of each, for the enforcing paths' lock-free reads.
+  std::atomic<uint64_t> current[kLimits] = {
+      DefaultCurrent(0),  DefaultCurrent(1),  DefaultCurrent(2),  DefaultCurrent(3),
+      DefaultCurrent(4),  DefaultCurrent(5),  DefaultCurrent(6),  DefaultCurrent(7),
+      DefaultCurrent(8),  DefaultCurrent(9),  DefaultCurrent(10), DefaultCurrent(11),
+      DefaultCurrent(12), DefaultCurrent(13), DefaultCurrent(14), DefaultCurrent(15)};
+  // Reaped children (RUSAGE_CHILDREN).
+  gesher::ChildUsage children = {};
+  // RLIMIT_AS / RLIMIT_DATA: the job this process is in once one was set.
+  HANDLE memory_job = nullptr;
+  // RLIMIT_CPU: the watchdog and the event that wakes it when the limit
+  // changes. The thread is started under `cpu_start`, never under `mutex`.
+  std::mutex cpu_start;
+  HANDLE cpu_wake = nullptr;
+  std::atomic<bool> cpu_watchdog{false};
+};
+
+// Constant-initialized: modules loaded before the executable's static
+// constructors run already use it.
+ResourceOwner g_resource_owner;
+
+ResourceOwner& Resources() {
+  using OwnerFn = ResourceOwner* (*)();
+  static ResourceOwner* owner = [] {
+    auto get = reinterpret_cast<OwnerFn>(reinterpret_cast<void*>(
+        GetProcAddress(GetModuleHandleW(nullptr), "gesher_resource_owner_v1")));
+    // An executable without gesher-base (a host that only loads DLLs): this
+    // module's own table, which is then the process's only one.
+    return get != nullptr ? get() : &g_resource_owner;
+  }();
+  return *owner;
+}
+
+// In the fork set only where the table lives: every module registers in its
+// own registry, and the same lock twice would never be taken.
+std::mutex* OwnedResourceMutex() {
+  return &Resources() == &g_resource_owner ? &g_resource_owner.mutex : nullptr;
+}
 
 // The main thread's stack: the executable's stack reserve.
 rlim_t MainStack() {
@@ -309,18 +382,162 @@ rlim_t MainStack() {
   return nt->OptionalHeader.SizeOfStackReserve;
 }
 
-void InitLimits() {
-  if (g_limits_ready) return;
-  for (struct rlimit& l : g_limits) l = {RLIM_INFINITY, RLIM_INFINITY};
-  g_limits[RLIMIT_STACK] = {MainStack(), RLIM_INFINITY};
-  g_limits[RLIMIT_CORE] = {0, RLIM_INFINITY};  // no core dumps
-  g_limits[RLIMIT_NOFILE] = {8192, 8192};
-  g_limits[RLIMIT_MEMLOCK] = {8 * 1024 * 1024, 8 * 1024 * 1024};
-  g_limits[11] = {63438, 63438};          // RLIMIT_SIGPENDING
-  g_limits[12] = {819200, 819200};        // RLIMIT_MSGQUEUE
-  g_limits[13] = {0, 0};                  // RLIMIT_NICE
-  g_limits[14] = {0, 0};                  // RLIMIT_RTPRIO
-  g_limits_ready = true;
+void PublishLocked(ResourceOwner& owner, int resource) {
+  owner.current[resource].store(owner.limits[resource].rlim_cur, std::memory_order_release);
+}
+
+void InitLimitsLocked(ResourceOwner& owner) {
+  if (owner.ready.load(std::memory_order_relaxed)) return;
+  for (struct rlimit& l : owner.limits) l = {RLIM_INFINITY, RLIM_INFINITY};
+  owner.limits[RLIMIT_STACK] = {MainStack(), RLIM_INFINITY};
+  owner.limits[RLIMIT_CORE] = {0, RLIM_INFINITY};  // no core dumps
+  owner.limits[RLIMIT_NOFILE] = {gesher::kDescriptorTableSize, gesher::kDescriptorTableSize};
+  owner.limits[RLIMIT_MEMLOCK] = {8 * 1024 * 1024, 8 * 1024 * 1024};
+  owner.limits[RLIMIT_SIGPENDING] = {63438, 63438};
+  owner.limits[RLIMIT_MSGQUEUE] = {819200, 819200};
+  owner.limits[RLIMIT_NICE] = {0, 0};
+  owner.limits[RLIMIT_RTPRIO] = {0, 0};
+  for (int resource = 0; resource < kLimits; ++resource) PublishLocked(owner, resource);
+  owner.ready.store(true, std::memory_order_release);
+}
+
+// --- RLIMIT_AS / RLIMIT_DATA: a job's per-process committed-memory limit ---
+
+// The job lets every process this one starts leave it silently: Gesher does
+// not pass limits to a spawned program (its getrlimit reports the defaults),
+// so none of them is held to this process's limit either; and processes that
+// ask to leave a job (CREATE_BREAKAWAY_FROM_JOB) still may.
+constexpr DWORD kJobFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+
+// Applies min(as, data) (soft limits, bytes); errno on failure, with the
+// previous limit still in force.
+int ApplyMemoryLimitLocked(ResourceOwner& owner, rlim_t as, rlim_t data) {
+  const rlim_t limit = std::min(as, data);
+  if (limit == RLIM_INFINITY && owner.memory_job == nullptr) return 0;
+  if (owner.memory_job == nullptr) {
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job == nullptr) return gesher::ErrnoFromWin32(GetLastError());
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+    info.BasicLimitInformation.LimitFlags = kJobFlags;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof info) ||
+        !AssignProcessToJobObject(job, GetCurrentProcess())) {
+      const DWORD error = GetLastError();
+      CloseHandle(job);
+      return error == ERROR_ACCESS_DENIED ? EPERM : gesher::ErrnoFromWin32(error);
+    }
+    owner.memory_job = job;
+  }
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+  info.BasicLimitInformation.LimitFlags = kJobFlags;
+  if (limit != RLIM_INFINITY) {
+    info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    // Windows takes whole pages, at least one.
+    const rlim_t page = 4096;
+    const rlim_t bytes = std::max<rlim_t>(page, std::min<rlim_t>(limit, SIZE_MAX) & ~(page - 1));
+    info.ProcessMemoryLimit = static_cast<SIZE_T>(bytes);
+  }
+  if (!SetInformationJobObject(owner.memory_job, JobObjectExtendedLimitInformation, &info, sizeof info))
+    return gesher::ErrnoFromWin32(GetLastError());
+  return 0;
+}
+
+// --- RLIMIT_CPU: the watchdog ---
+
+uint64_t ProcessCpu100ns() {
+  FILETIME created, exited, kernel, user;
+  if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return 0;
+  auto ticks = [](FILETIME f) {
+    return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime;
+  };
+  return ticks(user) + ticks(kernel);
+}
+
+// A signal the kernel sends: through this process's own mailbox, the way
+// another process's kill() arrives (a thread of its own delivers it).
+void PostOwnSignal(int sig) {
+  const DWORD pid = GetCurrentProcessId();
+  HANDLE section = OpenFileMappingW(FILE_MAP_WRITE, FALSE, MailboxName(pid).c_str());
+  HANDLE event = OpenEventW(EVENT_MODIFY_STATE, FALSE, EventName(pid).c_str());
+  auto* mailbox = section != nullptr
+      ? static_cast<Mailbox*>(MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, sizeof(Mailbox)))
+      : nullptr;
+  if (mailbox != nullptr && event != nullptr) {
+    InterlockedExchange(&mailbox->senders[sig], 0);  // the kernel's
+    InterlockedOr64(&mailbox->pending, static_cast<LONG64>(1) << (sig - 1));
+    SetEvent(event);
+  } else {
+    raise(sig);
+  }
+  if (mailbox != nullptr) UnmapViewOfFile(mailbox);
+  if (section != nullptr) CloseHandle(section);
+  if (event != nullptr) CloseHandle(event);
+}
+
+DWORD WINAPI CpuWatchdog(void*) {
+  ResourceOwner& owner = Resources();
+  constexpr uint64_t kSecond = 10'000'000;  // 100 ns units
+  for (;;) {
+    rlim_t soft, hard;
+    HANDLE wake;
+    {
+      std::lock_guard<std::mutex> lock(owner.mutex);
+      soft = owner.limits[RLIMIT_CPU].rlim_cur;
+      hard = owner.limits[RLIMIT_CPU].rlim_max;
+      wake = owner.cpu_wake;
+    }
+    if (soft == RLIM_INFINITY && hard == RLIM_INFINITY) {
+      WaitForSingleObject(wake, INFINITE);
+      continue;
+    }
+    // Linux treats a limit of 0 as 1 second.
+    if (soft == 0) soft = 1;
+    const uint64_t cpu = ProcessCpu100ns();
+    if (hard != RLIM_INFINITY && cpu >= hard * kSecond) {
+      TerminateProcess(GetCurrentProcess(), gesher::SignalExitCode(SIGKILL));
+    }
+    uint64_t next = hard == RLIM_INFINITY ? UINT64_MAX : hard * kSecond;
+    if (soft != RLIM_INFINITY) {
+      if (cpu >= soft * kSecond) {
+        PostOwnSignal(SIGXCPU);
+        // Linux raises the soft limit a second at a time below the hard
+        // limit: the next SIGXCPU comes a second of CPU time later.
+        std::lock_guard<std::mutex> lock(owner.mutex);
+        struct rlimit& limit = owner.limits[RLIMIT_CPU];
+        if (limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < limit.rlim_max) {
+          limit.rlim_cur = std::max<rlim_t>(limit.rlim_cur, 1) + 1;
+          PublishLocked(owner, RLIMIT_CPU);
+        }
+        continue;
+      }
+      next = std::min<uint64_t>(next, soft * kSecond);
+    }
+    // CPU time grows by at most the number of processors per unit of real
+    // time: sleep for that share of what is left, between 10 ms and 1 s.
+    const uint64_t processors = std::max<DWORD>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS), 1);
+    const uint64_t left_ms = (next - cpu) / 10'000 / processors;
+    WaitForSingleObject(wake, static_cast<DWORD>(std::clamp<uint64_t>(left_ms, 10, 1000)));
+  }
+}
+
+// Starts the watchdog once; errno on failure. Called without `mutex` held:
+// the new thread takes it, and its start waits for the loader.
+int EnsureCpuWatchdog(ResourceOwner& owner) {
+  if (owner.cpu_watchdog.load(std::memory_order_acquire)) return 0;
+  std::lock_guard<std::mutex> start(owner.cpu_start);
+  if (owner.cpu_watchdog.load(std::memory_order_acquire)) return 0;
+  {
+    std::lock_guard<std::mutex> lock(owner.mutex);
+    if (owner.cpu_wake == nullptr) owner.cpu_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (owner.cpu_wake == nullptr) return gesher::ErrnoFromWin32(GetLastError());
+  }
+  if (!gesher::StartHelperThread(CpuWatchdog, nullptr, 64 * 1024)) return EAGAIN;
+  owner.cpu_watchdog.store(true, std::memory_order_release);
+  return 0;
+}
+
+// After RLIMIT_CPU changed: the watchdog looks again.
+void WakeCpuWatchdogLocked(ResourceOwner& owner) {
+  if (owner.cpu_wake != nullptr) SetEvent(owner.cpu_wake);
 }
 
 // Whether the caller's buffer can be written, as the kernel's copy_to_user
@@ -350,26 +567,132 @@ bool Writable(void* buffer, size_t size) {
   return true;
 }
 
+void ToTimeval(uint64_t t100, struct timeval* tv) {
+  tv->tv_sec = static_cast<long>(t100 / 10'000'000);
+  tv->tv_usec = static_cast<long>((t100 % 10'000'000) / 10);
+}
+
 }  // namespace
+
+GESHER_FORK_LOCK_PTR(gesher::kForkOrderLeaf, std::mutex, OwnedResourceMutex());
+
+namespace gesher {
+
+rlim_t CurrentLimit(int resource) {
+  if (resource < 0 || resource >= kLimits) return RLIM_INFINITY;
+  ResourceOwner& owner = Resources();
+  if (!owner.ready.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lock(owner.mutex);
+    InitLimitsLocked(owner);
+  }
+  return owner.current[resource].load(std::memory_order_acquire);
+}
+
+int LowestFreeDescriptor(int from, int limit) {
+  limit = std::min(limit, kDescriptorTableSize);
+  const int saved = errno;  // the CRT reports a free slot as EBADF
+  int found = -1;
+  for (int fd = std::max(from, 0); fd < limit; ++fd) {
+    // -2 is a standard descriptor the CRT keeps open without a handle.
+    if (_get_osfhandle(fd) == -1) {
+      found = fd;
+      break;
+    }
+  }
+  errno = saved;
+  return found;
+}
+
+bool RecordReapedChild(void* process) {
+  FILETIME created, exited, kernel, user;
+  if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) return false;
+  auto ticks = [](FILETIME f) {
+    return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime;
+  };
+  PROCESS_MEMORY_COUNTERS counters = {};
+  counters.cb = sizeof(counters);
+  const bool memory = K32GetProcessMemoryInfo(process, &counters, sizeof(counters)) != FALSE;
+  ResourceOwner& owner = Resources();
+  std::lock_guard<std::mutex> lock(owner.mutex);
+  owner.children.user_100ns += ticks(user);
+  owner.children.kernel_100ns += ticks(kernel);
+  if (memory) {
+    owner.children.maxrss_kib = std::max<uint64_t>(owner.children.maxrss_kib, counters.PeakWorkingSetSize / 1024);
+    owner.children.minflt += counters.PageFaultCount;
+  }
+  return true;
+}
+
+ChildUsage ReapedChildUsage() {
+  ResourceOwner& owner = Resources();
+  std::lock_guard<std::mutex> lock(owner.mutex);
+  return owner.children;
+}
+
+// In a forked child (ReinitializeAfterFork): its own children have used
+// nothing yet, and the clone has neither the parent's watchdog thread nor,
+// necessarily, its job; the limits it inherited are put in force again.
+void RearmResourceLimitsAfterFork() {
+  ResourceOwner& owner = Resources();
+  int error = 0;
+  bool cpu_limited = false;
+  {
+    std::lock_guard<std::mutex> lock(owner.mutex);
+    owner.children = {};
+    if (!owner.ready.load(std::memory_order_relaxed)) return;
+    owner.memory_job = nullptr;
+    owner.cpu_wake = nullptr;
+    owner.cpu_watchdog.store(false, std::memory_order_relaxed);
+    error = ApplyMemoryLimitLocked(owner, owner.limits[RLIMIT_AS].rlim_cur, owner.limits[RLIMIT_DATA].rlim_cur);
+    cpu_limited = owner.limits[RLIMIT_CPU].rlim_cur != RLIM_INFINITY ||
+                  owner.limits[RLIMIT_CPU].rlim_max != RLIM_INFINITY;
+  }
+  if (error == 0 && cpu_limited) error = EnsureCpuWatchdog(owner);
+  if (error != 0) {
+    std::fprintf(stderr, "gesher: forked child could not re-apply its resource limits (errno %d)\n", error);
+  }
+}
+
+}  // namespace gesher
+
+extern "C" {
+
+// The process's one table (Resources above): the executable's.
+__declspec(dllexport) void* gesher_resource_owner_v1() { return &g_resource_owner; }
 
 int getrlimit(int resource, struct rlimit* rlim) {
   if (resource < 0 || resource >= kLimits) return errno = EINVAL, -1;
   if (!Writable(rlim, sizeof(*rlim))) return errno = EFAULT, -1;
-  std::lock_guard<std::mutex> lock(g_limits_mutex);
-  InitLimits();
-  *rlim = g_limits[resource];
+  ResourceOwner& owner = Resources();
+  std::lock_guard<std::mutex> lock(owner.mutex);
+  InitLimitsLocked(owner);
+  *rlim = owner.limits[resource];
   return 0;
 }
 
 int setrlimit(int resource, const struct rlimit* rlim) {
   if (resource < 0 || resource >= kLimits) return errno = EINVAL, -1;
   if (rlim == nullptr) return errno = EFAULT, -1;
-  if (rlim->rlim_cur > rlim->rlim_max) return errno = EINVAL, -1;
-  std::lock_guard<std::mutex> lock(g_limits_mutex);
-  InitLimits();
+  const struct rlimit wanted = *rlim;
+  if (wanted.rlim_cur > wanted.rlim_max) return errno = EINVAL, -1;
+  ResourceOwner& owner = Resources();
+  // A finite CPU limit needs the watchdog running first (started unlocked).
+  if (resource == RLIMIT_CPU && (wanted.rlim_cur != RLIM_INFINITY || wanted.rlim_max != RLIM_INFINITY)) {
+    if (int error = EnsureCpuWatchdog(owner); error != 0) return errno = error, -1;
+  }
+  std::lock_guard<std::mutex> lock(owner.mutex);
+  InitLimitsLocked(owner);
   // Raising a hard limit needs CAP_SYS_RESOURCE, which no process here has.
-  if (rlim->rlim_max > g_limits[resource].rlim_max) return errno = EPERM, -1;
-  g_limits[resource] = *rlim;
+  if (wanted.rlim_max > owner.limits[resource].rlim_max) return errno = EPERM, -1;
+  if (resource == RLIMIT_AS || resource == RLIMIT_DATA) {
+    const rlim_t as = resource == RLIMIT_AS ? wanted.rlim_cur : owner.limits[RLIMIT_AS].rlim_cur;
+    const rlim_t data = resource == RLIMIT_DATA ? wanted.rlim_cur : owner.limits[RLIMIT_DATA].rlim_cur;
+    // A limit Windows does not take is not reported as set.
+    if (int error = ApplyMemoryLimitLocked(owner, as, data); error != 0) return errno = error, -1;
+  }
+  owner.limits[resource] = wanted;
+  PublishLocked(owner, resource);
+  if (resource == RLIMIT_CPU) WakeCpuWatchdogLocked(owner);
   return 0;
 }
 
@@ -385,20 +708,24 @@ int getrusage(int who, struct rusage* usage) {
   }
   if (usage == nullptr) return errno = EFAULT, -1;
   memset(usage, 0, sizeof(*usage));
-  if (who == RUSAGE_CHILDREN) return 0;  // children's times are not collected
+  if (who == RUSAGE_CHILDREN) {
+    const gesher::ChildUsage children = gesher::ReapedChildUsage();
+    ToTimeval(children.user_100ns, &usage->ru_utime);
+    ToTimeval(children.kernel_100ns, &usage->ru_stime);
+    usage->ru_maxrss = static_cast<long long>(children.maxrss_kib);
+    usage->ru_minflt = static_cast<long long>(children.minflt);
+    return 0;
+  }
   FILETIME create, exit, kernel, user;
   BOOL ok = who == RUSAGE_THREAD
                 ? GetThreadTimes(GetCurrentThread(), &create, &exit, &kernel, &user)
                 : GetProcessTimes(GetCurrentProcess(), &create, &exit, &kernel, &user);
   if (!ok) return gesher::FailWithLastError();
-  auto to_timeval = [](FILETIME ft, struct timeval* tv) {
-    unsigned long long t = (static_cast<unsigned long long>(ft.dwHighDateTime) << 32) |
-                           ft.dwLowDateTime;  // 100 ns units
-    tv->tv_sec = static_cast<long>(t / 10'000'000);
-    tv->tv_usec = static_cast<long>((t % 10'000'000) / 10);
+  auto ticks = [](FILETIME ft) {
+    return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;  // 100 ns units
   };
-  to_timeval(user, &usage->ru_utime);
-  to_timeval(kernel, &usage->ru_stime);
+  ToTimeval(ticks(user), &usage->ru_utime);
+  ToTimeval(ticks(kernel), &usage->ru_stime);
   PROCESS_MEMORY_COUNTERS counters = {};
   counters.cb = sizeof(counters);
   if (GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters))) {
@@ -1036,7 +1363,6 @@ void PrepareChildMailbox(DWORD pid, HANDLE process) {
 }  // namespace
 
 GESHER_FORK_LOCK(gesher::kForkOrderProcess, std::mutex, g_child_mailboxes_mutex);
-GESHER_FORK_LOCK(gesher::kForkOrderLeaf, std::mutex, g_limits_mutex);
 
 namespace gesher {
 
@@ -1153,6 +1479,9 @@ bool ReinitializeAfterFork() {
   // parent's signals. Its own mailbox is named by its own pid.
   g_mailbox = nullptr;
   if (!OpenMailbox(false)) return false;
+  // Its limits, inherited with the clone's memory, in force again; its own
+  // children's usage starts at zero (Linux's fork).
+  RearmResourceLimitsAfterFork();
   // The child's own ptrace state (ADR 0093): its section, named by its pid,
   // with the dumpable flag the parent had at the clone and no tracer or
   // ptracer exception, and its own guard, so that a tracer can stop it from

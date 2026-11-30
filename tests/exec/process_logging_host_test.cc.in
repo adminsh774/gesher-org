@@ -184,6 +184,15 @@ void ArgumentCases() {
         "the cut keeps whole UTF-8 characters");
 }
 
+// gesher/resource_limits.h: the reaped child's usage joins RUSAGE_CHILDREN.
+std::vector<HANDLE> reaped;
+namespace gesher {
+bool RecordReapedChild(void* process) {
+  reaped.push_back(process);
+  return true;
+}
+}  // namespace gesher
+
 #define fprintf FragmentedFprintf
 #define fflush FixtureFlush
 @WAIT_FOR_PROCESS_EXIT@
@@ -193,6 +202,7 @@ void ArgumentCases() {
 void Reset() {
   g_children.clear();
   closed.clear();
+  reaped.clear();
   writes.clear();
   combined_log.clear();
   waits = exit_queries = descriptor_queries = handle_queries = write_calls = stdio_calls = 0;
@@ -207,6 +217,7 @@ void CheckCleanup(jint pid, int status, int expected) {
   Check(g_children.count(pid) == 0 && g_children.size() == 1 && g_children.at(7) == kOtherChild,
         "removes only the waited child");
   Check(closed.size() == 1 && closed[0] == kChild, "closes only the child, never the borrowed sink");
+  Check(reaped.size() == 1 && reaped[0] == kChild, "records the reaped child's usage once");
 }
 
 void Case(jint pid, DWORD code, int expected) {

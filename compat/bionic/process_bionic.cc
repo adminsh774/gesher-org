@@ -26,6 +26,7 @@
 #include <gesher/fork.h>
 #include <gesher/environment_utf16.h>
 #include <gesher/logging.h>
+#include <gesher/resource_limits.h>
 
 #include <windows.h>
 
@@ -504,6 +505,8 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
         found = true;
         got = it->first;
         word = child.status;
+        // Its usage joins RUSAGE_CHILDREN once it is reaped (getrusage).
+        gesher::RecordReapedChild(child.process);
         if (usage != nullptr) FillRusage(child.process, usage);
         ReleaseChildLocked(it->first, child);
         g_children.erase(it);
@@ -1195,6 +1198,8 @@ void RegisterProcess(SymbolTable& t) {
 #undef E
   // Android's CA directory names over every path-taking entry.
   WrapSystemCacerts(t);
+  // RLIMIT_NOFILE and RLIMIT_FSIZE over the final entries.
+  WrapResourceLimits(t);
 }
 
 }  // namespace gesher::bionic

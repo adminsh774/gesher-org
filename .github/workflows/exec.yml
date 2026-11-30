@@ -51,6 +51,14 @@ jobs:
           cp work/realtime-reference/linux-results.json dist-exec/realtime-signals-linux.json
           cp work/realtime-reference/isolated-storage.json dist-exec/realtime-signals-storage.json
 
+      - name: Ordinary Linux resource-limit reference
+        run: |
+          set -euo pipefail
+          mkdir -p work/resource-limits
+          cc -std=c11 -O2 -Wall -Wextra -Werror -o work/resource-limits/resource-limits \
+            tests/exec/resource_limits_contract.c
+          work/resource-limits/resource-limits "$PWD/work/resource-limits/resource-limits" "$PWD/work/resource-limits"
+
       - name: Ordinary Linux alternate-signal-stack reference
         run: |
           set -euo pipefail
@@ -117,6 +125,11 @@ jobs:
             -o dist-exec/ptrace-contract-x86_64 tests/exec/ptrace_contract.c
           "$bin/aarch64-linux-android34-clang" -O2 -fstack-protector-strong -Wall -Wextra -Werror \
             -o dist-exec/ptrace-contract-arm64-v8a tests/exec/ptrace_contract.c
+          # Resource limits and reaped children's usage (N38): the Linux reference above.
+          "$bin/x86_64-linux-android34-clang" -std=c11 -O2 -Wall -Wextra -Werror \
+            -o dist-exec/resource-limits-x86_64 tests/exec/resource_limits_contract.c
+          "$bin/aarch64-linux-android34-clang" -std=c11 -O2 -Wall -Wextra -Werror \
+            -o dist-exec/resource-limits-arm64-v8a tests/exec/resource_limits_contract.c
           # Same public-API fixture as Linux and native Windows, loaded as ELF.
           "$bin/x86_64-linux-android34-clang" -std=c11 -O2 -g -Wall -Wextra -Werror \
             -o dist-exec/realtime-signals-x86_64 tests/exec/realtime_signals_contract.c

@@ -11,6 +11,20 @@
   -EvidenceDirectory (Join-Path $Dir 'realtime-signals-evidence/guest')
 if ($LASTEXITCODE -ne 0) { $failed++ }
 
+# Resource limits and reaped children's usage (roadmap N38,
+# docs/resource-limits.md): over-limit denial of descriptors (EMFILE), file
+# size (SIGXFSZ, EFBIG), committed memory (ENOMEM) and CPU time (SIGXCPU,
+# then SIGKILL, in a child), and the CPU time of real reaped children in
+# RUSAGE_CHILDREN, wait4 and times(). The same fixture passes on Linux (exec.yml).
+foreach ($limitsAbi in 'x86_64', 'arm64-v8a') {
+  $limitsProgram = NoDrive "$Dir/resource-limits-$limitsAbi"
+  $limitsDir = Join-Path $Dir "resource-limits-$limitsAbi.d"
+  New-Item -ItemType Directory -Force $limitsDir | Out-Null
+  Check "exec: resource limits are enforced and reaped children's usage is measured ($limitsAbi)" {
+    & "$Dir/gesher-exec.exe" --elf $limitsProgram 'resource-limits' $limitsProgram (NoDrive $limitsDir)
+  } @("resource limits ABI: $limitsAbi", 'resource limits: 0 failures')
+}
+
 # Alternate signal stacks for NDK programs: x86_64 handlers on a switched host
 # stack, ARM64 handlers with the translator's guest stack pointer there
 # (tests/exec/altstack_contract.c, built by exec.yml). Faults are not

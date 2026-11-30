@@ -340,7 +340,7 @@ RECEIPT_SOURCE_BLOCK=b'''  if ($null -ne $SourceIdentity) {
 # then EVERY earlier preservation assertion below still runs on its result.
 # Coupled OFD/stdio/pipe source files are pinned by the same qualification.
 # No supplier, socket core, fixture predicate, deadline or DAG is exempted.
-OFD_QUALIFICATION_SHA256 = 'caeea5f5dd515a2522011a0a1f0dc5271dadfa8929e87ac1393f668bf096e49b'
+OFD_QUALIFICATION_SHA256 = '0dc7b44ac7b546636b3be2ffa6f93489d47d9b6bd724354e4da07e84a034481e'
 # Shared line input changes only these five complete sources. Reverse their
 # exact pinned transition before the original OFD preservation checks below;
 # retain that earlier manifest, all its digests and its runtime approval state.
@@ -994,8 +994,8 @@ def preceding_storage_policy_sources(before_netlink):
 # This source check does not qualify Windows execution.
 CHILD_WAIT_PATH='compat/bionic/process_bionic.cc'
 CHILD_WAIT_PATCH='tools/net-tcp-priority/qualified/child-wait-source.patch'
-CHILD_WAIT_PATCH_SHA256='a2c8cecd2c71a63adee65f5c6339cb876ac288d0895bdad530035817e0fbb62e'
-CHILD_WAIT_SOURCE_SHA256='70222a932a0ea37339d8d5b320e838ae44ee5fc5ebf2d741baf39ae679ded59a'
+CHILD_WAIT_PATCH_SHA256='21e1fd07837c8ca2ca903e1aa437e9fe96377c27134e2bca765b5cf20fa508c4'
+CHILD_WAIT_SOURCE_SHA256='b557f72250f68c134162595ff5fbafdaf0a48f11ecc7e51f71e9aae7ef9950ca'
 
 def preceding_child_wait_source():
  current=(ROOT/CHILD_WAIT_PATH).read_bytes()

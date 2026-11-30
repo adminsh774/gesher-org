@@ -1,18 +1,20 @@
 diff --git a/compat/bionic/process_bionic.cc b/compat/bionic/process_bionic.cc
-index 576e95da8..fd8ce4168 100644
+index 576e95d..af732ff 100644
 --- a/compat/bionic/process_bionic.cc
 +++ b/compat/bionic/process_bionic.cc
-@@ -71,0 +72 @@ struct Child {
+@@ -28,0 +29 @@
++#include <gesher/resource_limits.h>
+@@ -71,0 +73 @@ struct Child {
 +  bool watched = false;
-@@ -80,0 +82 @@ std::map<int, Child> g_children;  // pid -> child
+@@ -80,0 +83 @@ std::map<int, Child> g_children;  // pid -> child
 +std::atomic<uint64_t> g_child_wait_generation{0};
-@@ -121 +123,2 @@ void ChildExited(int pid) {
+@@ -121 +124,2 @@ void ChildExited(int pid) {
 -    if (it == g_children.end()) return;
 +    if (it == g_children.end() || it->second.exited ||
 +        WaitForSingleObject(it->second.process, 0) != WAIT_OBJECT_0) return;
-@@ -131,0 +135 @@ void ChildExited(int pid) {
+@@ -131,0 +136 @@ void ChildExited(int pid) {
 +  ChildWaitStateChanged();
-@@ -154,7 +158 @@ DWORD WINAPI WatchChild(void* raw) {
+@@ -154,7 +159 @@ DWORD WINAPI WatchChild(void* raw) {
 -void Track(int pid, HANDLE process, int exit_signal = kSigchld, bool forked = false) {
 -  std::lock_guard<std::mutex> lock(g_children_mutex);
 -  Child& c = g_children[pid];
@@ -21,7 +23,7 @@ index 576e95da8..fd8ce4168 100644
 -  c.exit_signal = exit_signal;
 -  c.forked = forked;
 +bool StartChildWatcher(int pid, Child& child) {
-@@ -162,4 +160,3 @@ void Track(int pid, HANDLE process, int exit_signal = kSigchld, bool forked = fa
+@@ -162,4 +161,3 @@ void Track(int pid, HANDLE process, int exit_signal = kSigchld, bool forked = fa
 -    RegisterWaitForSingleObject(&c.wait, process, OnChildExit,
 -                                reinterpret_cast<void*>(static_cast<intptr_t>(pid)), INFINITE,
 -                                WT_EXECUTEONLYONCE);
@@ -29,12 +31,12 @@ index 576e95da8..fd8ce4168 100644
 +    return RegisterWaitForSingleObject(&child.wait, child.process, OnChildExit,
 +                                       reinterpret_cast<void*>(static_cast<intptr_t>(pid)), INFINITE,
 +                                       WT_EXECUTEONLYONCE) != FALSE;
-@@ -168,2 +165,2 @@ void Track(int pid, HANDLE process, int exit_signal = kSigchld, bool forked = fa
+@@ -168,2 +166,2 @@ void Track(int pid, HANDLE process, int exit_signal = kSigchld, bool forked = fa
 -  if (!DuplicateHandle(GetCurrentProcess(), process, GetCurrentProcess(), &own, SYNCHRONIZE, FALSE, 0)) {
 -    return;  // wait still sees its exit; only its exit signal is not sent
 +  if (!DuplicateHandle(GetCurrentProcess(), child.process, GetCurrentProcess(), &own, SYNCHRONIZE, FALSE, 0)) {
 +    return false;
-@@ -172,3 +169,15 @@ void Track(int pid, HANDLE process, int exit_signal = kSigchld, bool forked = fa
+@@ -172,3 +170,15 @@ void Track(int pid, HANDLE process, int exit_signal = kSigchld, bool forked = fa
 -  if (watch == nullptr || !gesher::StartHelperThread(WatchChild, watch, 64 * 1024)) {
 -    delete watch;
 -    CloseHandle(own);
@@ -53,24 +55,24 @@ index 576e95da8..fd8ce4168 100644
 +    c.exit_signal = exit_signal;
 +    c.forked = forked;
 +    c.watched = StartChildWatcher(pid, c);
-@@ -175,0 +185 @@ void Track(int pid, HANDLE process, int exit_signal = kSigchld, bool forked = fa
+@@ -175,0 +186 @@ void Track(int pid, HANDLE process, int exit_signal = kSigchld, bool forked = fa
 +  ChildWaitStateChanged();
-@@ -446,0 +457,2 @@ bool IsChild(int pid) {
+@@ -446,0 +458,2 @@ bool IsChild(int pid) {
 +struct ChildExitSignal { int pid, signal, status; };
 +
-@@ -453,0 +466,3 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
+@@ -453,0 +467,3 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
 +    // Capture before scanning either registry: a publisher can change state
 +    // after its scan and before this thread arms its wait.
 +    const uint64_t observed = g_child_wait_generation.load(std::memory_order_acquire);
-@@ -459 +474,4 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
+@@ -459 +475,4 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
 -    std::vector<HANDLE> running;  // duplicates: another thread may reap meanwhile
 +    bool found = false;
 +    bool needs_poll = traced;
 +    bool removed = false;
 +    std::vector<ChildExitSignal> auto_reaped_signals;
-@@ -462 +479,0 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
+@@ -462 +480,0 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
 -      bool found = false;
-@@ -471,6 +488 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
+@@ -471,6 +489 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
 -          HANDLE own = nullptr;
 -          if (running.size() < MAXIMUM_WAIT_OBJECTS &&
 -              DuplicateHandle(GetCurrentProcess(), child.process, GetCurrentProcess(), &own,
@@ -78,33 +80,36 @@ index 576e95da8..fd8ce4168 100644
 -            running.push_back(own);
 -          }
 +          needs_poll |= !child.watched;
-@@ -485 +497 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
+@@ -485 +498 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
 -          SendExitSignal(it->first, sig, child.status);
 +          if (sig != 0) auto_reaped_signals.push_back({it->first, sig, child.status});
-@@ -488,0 +501 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
+@@ -488,0 +502 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
 +          removed = true;
-@@ -496,0 +510 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
+@@ -493,0 +508,2 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
++        // Its usage joins RUSAGE_CHILDREN once it is reaped (getrusage).
++        gesher::RecordReapedChild(child.process);
+@@ -496,0 +513 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
 +        removed = true;
-@@ -499,4 +512,0 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
+@@ -499,4 +515,0 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
 -      if (got == 0 && !found && !traced) {
 -        for (HANDLE h : running) CloseHandle(h);
 -        return errno = 10 /*ECHILD*/, -1;
 -      }
-@@ -503,0 +514,3 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
+@@ -503,0 +517,3 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
 +    for (const auto& exited : auto_reaped_signals) SendExitSignal(exited.pid, exited.signal, exited.status);
 +    if (removed) ChildWaitStateChanged();
 +    if (!found && !traced) return errno = 10 /*ECHILD*/, -1;
-@@ -505 +517,0 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
+@@ -505 +520,0 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
 -      for (HANDLE h : running) CloseHandle(h);
-@@ -514,4 +526 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
+@@ -514,4 +529 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
 -    if ((options & kWNOHANG) != 0) {
 -      for (HANDLE h : running) CloseHandle(h);
 -      return 0;
 -    }
 +    if ((options & kWNOHANG) != 0) return 0;
-@@ -521 +529,0 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
+@@ -521 +532,0 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
 -      for (HANDLE h : running) CloseHandle(h);
-@@ -524,17 +532,8 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
+@@ -524,17 +535,8 @@ int CollectOne(int pid, int* status, int options, BionicRusage* usage = nullptr)
 -    // Wait for one of them to end. The thread waits as a signal waiter
 -    // (signals sent to the process are delivered to it, and a handler that
 -    // runs ends the wait with EINTR, or with SA_RESTART lets it go on), in
@@ -130,9 +135,12 @@ index 576e95da8..fd8ce4168 100644
 +      interrupted = true;  // look at the children once more first
 +    } else if (error != 0) {
 +      return errno = error, -1;
-@@ -1118,0 +1118,5 @@ unsigned BIONIC_SYSV SignalExitCodeForTranslator(int sig) { return gesher::Signa
+@@ -1118,0 +1121,5 @@ unsigned BIONIC_SYSV SignalExitCodeForTranslator(int sig) { return gesher::Signa
 +void ChildWaitStateChanged() {
 +  g_child_wait_generation.fetch_add(1, std::memory_order_release);
 +  NotifyInterruptibleWaiters();
 +}
 +
+@@ -1193,0 +1201,2 @@ void RegisterProcess(SymbolTable& t) {
++  // RLIMIT_NOFILE and RLIMIT_FSIZE over the final entries.
++  WrapResourceLimits(t);

@@ -1,7 +1,7 @@
 // gesher bionic shim: system-level functions beyond the core files
 // (docs/native-libs.md, ADR 0057): POSIX semaphores, scheduling parameters,
 // pthread spinlocks/barriers and the timed and attribute forms the core lacks,
-// resource usage, utime/utimes, clock_nanosleep, sysinfo, prctl, getrandom,
+// resource usage (with reaped children's), utime/utimes, clock_nanosleep, sysinfo, prctl, getrandom,
 // memfd_create, madvise, dup3, flock and lockf, statfs, the xattr
 // family, the mount table and mount. Registered (from
 // RegisterExtra) before the core files, so their definitions win.
@@ -16,6 +16,7 @@
 #include <gesher/xattr.h>
 #include <gesher/futex_interrupt.h>
 #include <gesher/record_locks.h>
+#include <gesher/resource_limits.h>
 
 #include <windows.h>
 // bcrypt.h needs windows.h first.
@@ -366,7 +367,12 @@ int BIONIC_SYSV Getrusage(int who, LinuxRusage* ru) {
     if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) return errno = kEINVAL, -1;
   } else if (who == 0) {  // RUSAGE_SELF
     if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) return errno = kEINVAL, -1;
-  } else if (who == -1) {  // RUSAGE_CHILDREN: none tracked
+  } else if (who == -1) {  // RUSAGE_CHILDREN: the children this process reaped
+    const gesher::ChildUsage children = gesher::ReapedChildUsage();
+    ru->ru_utime = Tv(static_cast<int64_t>(children.user_100ns));
+    ru->ru_stime = Tv(static_cast<int64_t>(children.kernel_100ns));
+    ru->ru_maxrss = static_cast<int64_t>(children.maxrss_kib);
+    ru->ru_minflt = static_cast<int64_t>(children.minflt);
     return 0;
   } else {
     return errno = kEINVAL, -1;
@@ -389,7 +395,9 @@ int64_t BIONIC_SYSV Times(LinuxTms* t) {
     GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
     t->tms_utime = FileTime100ns(u) / 100000;  // clock ticks of 10 ms (_SC_CLK_TCK 100)
     t->tms_stime = FileTime100ns(k) / 100000;
-    t->tms_cutime = t->tms_cstime = 0;
+    const gesher::ChildUsage children = gesher::ReapedChildUsage();
+    t->tms_cutime = static_cast<int64_t>(children.user_100ns / 100000);
+    t->tms_cstime = static_cast<int64_t>(children.kernel_100ns / 100000);
   }
   return static_cast<int64_t>(GetTickCount64() / 10);
 }

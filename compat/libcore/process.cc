@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <gesher/file_description.h>
+#include <gesher/resource_limits.h>
 #include <io.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -299,7 +300,8 @@ jint JNICALL WaitForProcessExit(JNIEnv*, jobject, jint pid) {
   GetExitCodeProcess(h, &code);
   {
     std::lock_guard<std::mutex> lock(g_mutex);
-    g_children.erase(pid);
+    // Reaped: its usage joins RUSAGE_CHILDREN (once, by the wait that took it).
+    if (g_children.erase(pid) != 0) gesher::RecordReapedChild(h);
     CloseHandle(h);
   }
   int status = ex::ExitStatus(code);

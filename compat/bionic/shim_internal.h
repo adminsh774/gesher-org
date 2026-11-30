@@ -167,6 +167,9 @@ void PtraceForkChild();
 int64_t RawSyscallX64(int64_t nr, const int64_t args[6]);
 // Last: exec/spawn/wait and unsupported fork/vfork entry points.
 void RegisterProcess(SymbolTable& table);  // process_bionic.cc
+// RLIMIT_NOFILE and RLIMIT_FSIZE over the table's descriptor and write
+// entries (resource_limits_bionic.cc); RegisterProcess calls it last.
+void WrapResourceLimits(SymbolTable& table);
 
 // kill() of another pid: the shim's own children (also those that exited
 // before exec), else gesher-base's mailbox (process_bionic.cc).
