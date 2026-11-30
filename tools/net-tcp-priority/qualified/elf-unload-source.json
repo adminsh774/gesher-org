@@ -4,7 +4,7 @@
     "compat/bionic/shim.cc": "26c600ee037de550d6a7deb685d1ad4a4c062933bc4438f1e46f5258153aa129"
   },
   "after_sha256": {
-    "compat/bionic/shim.cc": "162c7c25c3863e0a10171d50ed7b352465840ffd657068eba17f5611901dc095"
+    "compat/bionic/shim.cc": "deb0aef016e388c03cb2ae0e581a33bbf5e6a16670a382ba94d5646458864a50"
   },
-  "patch_sha256": "b293a09d4ed49b840bc3e543e5f7ba652978929b571e67de4f3de26864266ad9"
+  "patch_sha256": "f87a2b6f062033797e52ed4c59709b9249749e7ce68966e83bfe0b002125e949"
 }

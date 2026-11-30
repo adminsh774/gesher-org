@@ -47,7 +47,9 @@ $dir = 'C:\Path\To\elf-close-lifecycle-android'
 .\gesher-exec.exe --elf (Join-Path $dir 'elf-close-lifecycle') elf-close-lifecycle $dir
 ```
 
-The oracle exits zero when all 33 checks pass and one when any check fails.
+The oracle exits zero when all 33 checks pass (31 where the process cannot
+fork: the two fork checks then print SKIP; Gesher forks translated arm64-v8a
+code only) and one when any check fails.
 A loader or fixture setup failure exits two.
 
 ## Reference and remaining work

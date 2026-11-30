@@ -2,7 +2,9 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -51,9 +53,14 @@ static void check_events(ReadCount count, ReadEvent event, const int* expected,
 }
 
 // Forks; the child exits with how many times its child handlers ran there.
+// -2 when this process cannot fork (Gesher forks translated arm64-v8a code).
 static int fork_child_handlers(ReadEvent atfork_count) {
   const int before = atfork_count(2);
   pid_t pid = fork();
+  if (pid < 0 && (errno == ENOSYS || errno == EPERM)) {
+    printf("SKIP fork is not available here: %s\n", strerror(errno));
+    return -2;
+  }
   if (pid == 0) _exit(atfork_count(2) - before);
   int status = 0;
   if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return -1;
@@ -134,14 +141,19 @@ int main(int argc, char** argv) {
   check(instance != NULL && instance() == 1 && atfork_count(3) == 1,
         "the atfork library is constructed once");
   int child_calls = fork_child_handlers(atfork_count);
-  check(child_calls == 1 && atfork_count(0) == 1 && atfork_count(1) == 1,
-        "a fork runs its prepare, parent and child handlers");
+  const int forks = child_calls != -2;
+  if (forks) {
+    check(child_calls == 1 && atfork_count(0) == 1 && atfork_count(1) == 1,
+          "a fork runs its prepare, parent and child handlers");
+  }
   check(dlclose(atfork) == 0 && atfork_count(4) == 1,
         "its last close runs its finalizer despite the atfork handlers");
   check_unloaded(directory, "libn06_atfork.so", "the atfork library disappears after its last close");
-  child_calls = fork_child_handlers(atfork_count);
-  check(child_calls == 0 && atfork_count(0) == 1 && atfork_count(1) == 1,
-        "a fork after its unload runs none of its handlers");
+  if (forks) {
+    child_calls = fork_child_handlers(atfork_count);
+    check(child_calls == 0 && atfork_count(0) == 1 && atfork_count(1) == 1,
+          "a fork after its unload runs none of its handlers");
+  }
   atfork = open_library(directory, "libn06_atfork.so", RTLD_LOCAL);
   instance = atfork == NULL ? NULL
                             : (ReadCount)GESHER_N06_SYMBOL(atfork, "gesher_n06_atfork_instance");

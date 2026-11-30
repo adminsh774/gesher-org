@@ -21,7 +21,7 @@ ROOT=Path(__file__).resolve().parents[2]
 #   library, RTLD_NOLOAD is honoured for every path, and GESHER_TRACE_DL
 #   prints dlopen flags.
 SOURCE_TRANSITIONS=(
- ('tools/net-tcp-priority/qualified/elf-unload-source','1a8a51c1c24facb9a2f4f6cc97bc5dbff56b4449c919dd4f01b21c19dc82569f'),
+ ('tools/net-tcp-priority/qualified/elf-unload-source','c632bf8f5fa6454077e5020c24cd7e5d5d8690f585df66c942ca76561bd7fa9a'),
  ('tools/net-tcp-priority/qualified/arm64-vdso-auxv-source','de59d446a283074906121fd022858c7b690e2a0f04c69faadeb3915be58b051a'),
  ('tools/net-tcp-priority/qualified/seqpacket-source','adbd1d27a67dc69dff7c4888d31ae65cc1a251b6438110860e166ea526eb8d9f'),
  ('tools/net-tcp-priority/qualified/mprotect-alignment-source','0a207dec5295a27a0bfd90178c997702cff1e4d37129895efa1406d50a94b45f'),

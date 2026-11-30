@@ -936,10 +936,14 @@ see "After that" for what is left._
     library, until it ran, and an NDK camera or sensor callback (lifetime
     pins); a library whose finalizer registers one is still finalized but
     stays mapped until the destructor ran;
-  - an `atexit`/`__cxa_atexit(…, NULL)` or `pthread_atfork` registration of
-    its code: those run for the life of the process, so the library stays
-    loaded for good (entries with the library's `__dso_handle` are run by its
-    own finalizer through `__cxa_finalize`);
+  - an `atexit`/`__cxa_atexit(…, NULL)` registration of its code, or
+    `pthread_atfork` handlers registered without a dso: those run for the
+    life of the process, so the library stays loaded for good. Entries with
+    the library's `__dso_handle` do not keep it: its own finalizer's
+    `__cxa_finalize(dso)` runs its `__cxa_atexit` entries and then
+    unregisters its `pthread_atfork` handlers (the NDK's `pthread_atfork`
+    passes the dso), as bionic's `__unregister_atfork`, waiting for a fork
+    that is running handlers; a fork after the unload runs none of them;
   - `PT_TLS`: a library with thread-locals is not unloaded yet (its TLS
     module stays registered), and a library in a caller's reservation (see
     `android_dlopen_ext` above).
