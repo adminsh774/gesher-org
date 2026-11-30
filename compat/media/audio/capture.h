@@ -143,7 +143,8 @@ class CaptureStream {
             int64_t now_ns, std::optional<uint64_t> generation = std::nullopt);
 
   int Activate(uint64_t generation);
-  void Fail(int error);
+  // Returns the ended access, for the caller to release after its own locks.
+  std::shared_ptr<CaptureAccess> Fail(int error);
 
   CaptureEngine* engine_;
   CaptureParams params_;

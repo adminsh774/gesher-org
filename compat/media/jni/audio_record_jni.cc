@@ -450,10 +450,15 @@ int64_t HostStartRecordingOp(int64_t cookie) {
     return 0;
   }
   int64_t handle = 0;
-  // Registered before start(), which reports the session's first state through it.
-  if (env->RegisterNatives(cls, kRecordingAppOpMethods, 1) != 0) {
-    CheckException(env, "RecordingAppOp natives");
-  } else {
+  // Registered once, before the first start(), which reports the session's first
+  // state through it.
+  static std::once_flag registration;
+  static bool registered = false;
+  std::call_once(registration, [&] {
+    registered = env->RegisterNatives(cls, kRecordingAppOpMethods, 1) == 0;
+    if (!registered) CheckException(env, "RecordingAppOp natives");
+  });
+  if (registered) {
     jmethodID start = env->GetStaticMethodID(cls, "start", "(J)Lcom/gesher/server/RecordingAppOp;");
     if (start == nullptr) {
       env->ExceptionClear();

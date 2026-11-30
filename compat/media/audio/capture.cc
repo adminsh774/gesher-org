@@ -423,7 +423,14 @@ class CaptureEngine {
         info_ = InputInfo{};
         // Terminal errors are state, not synthetic audio. Fail wakes readers;
         // API-specific notification runs on the API's own callback thread.
-        for (auto& stream : targets) stream->Fail(kCaptureDeadObject);
+        std::vector<std::shared_ptr<CaptureAccess>> ended;
+        for (auto& stream : targets) ended.push_back(stream->Fail(kCaptureDeadObject));
+        // Ended accesses (app ops) are released without the engine lock: their
+        // host call must not block other streams' commands.
+        lock.unlock();
+        ended.clear();
+        targets.clear();
+        lock.lock();
         continue;
       }
       const uint32_t ch = source_->channels(), rate = source_->rate();
@@ -542,11 +549,13 @@ int CaptureStream::Activate(uint64_t generation) {
   return kOk;
 }
 
-void CaptureStream::Fail(int error) {
-  std::shared_ptr<CaptureAccess> access;  // recording ends with the device
+std::shared_ptr<CaptureAccess> CaptureStream::Fail(int error) {
+  // Recording ends with the device. The access is returned to the caller, which
+  // releases it (a call into the Java host) after its own locks.
+  std::shared_ptr<CaptureAccess> access;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    if (released_ || error_ != kOk) return;
+    if (released_ || error_ != kOk) return nullptr;
     error_ = error;
     started_ = false;
     ++generation_;
@@ -554,6 +563,7 @@ void CaptureStream::Fail(int error) {
   }
   cv_.notify_all();
   NotifyStateWake();
+  return access;
 }
 
 int CaptureStream::error() const {

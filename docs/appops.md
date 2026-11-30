@@ -267,7 +267,10 @@ and [SystemAppOpsHelper](https://android.googlesource.com/platform/frameworks/ba
 - Each delivered location, and a `getLastLocation` result, notes the location op last
   (`acceptLocationChange`); a denied note withholds that location. A denied note or an
   inactive `getCurrentLocation` request completes it with `null`, as
-  `GetCurrentLocationListenerRegistration` does.
+  `GetCurrentLocationListenerRegistration` does. `getLastLocation` checks the op before it
+  asks Windows for a position, so a denied application never causes a real Windows
+  location access; it receives `null`, and a cached location it was denied records the
+  rejection.
 - The service watches `OP_COARSE_LOCATION` and `OP_FINE_LOCATION` with
   `WATCH_FOREGROUND_CHANGES`. Mode changes, permission changes (which change these runtime
   modes) and the UID's foreground transitions re-evaluate the UID's existing registrations.
@@ -300,16 +303,30 @@ stop, device failure or release finishes it:
   the recorder runs and captures silence, as audioserver silences the client, and the op is
   not active.
 - The session watches `OP_RECORD_AUDIO` with `WATCH_FOREGROUND_CHANGES`. A mode or foreground
-  change mutes or unmutes the live recorder; AppOpsService pauses and resumes an accepted
-  start, and a session whose start was a soft denial starts the op once it is allowed, so
-  the op is active whenever the recorder delivers real input. Active-op observers see these
-  transitions.
+  change mutes or unmutes the live recorder. As `AudioPolicyService::setAppState_l` starts
+  recording on unsilencing and finishes it on silencing, the op is active exactly while the
+  recorder delivers real input: AppOpsService pauses and resumes an accepted start, and a
+  session whose start was a soft denial starts the op once it is allowed. Active-op
+  observers see these transitions.
 - The process's death ends the op through its client token and the UID process-death rule.
 
 Muting replaces the captured samples with silence after resampling; positions, timestamps
-and buffer accounting continue as for real input. Processes without the Java host (the
-standalone media probe and native host fixtures) start streams without a session. The
-session carries no attribution tag: the native layers do not see the `AttributionSource`.
+and buffer accounting continue as for real input. The media JNI (`audio_record_jni.cc`)
+installs the gate when it is loaded, so it applies in every `dalvikvm` process, the
+capture-test runtime included. There a start is denied when the process has no Java VM,
+no `RecordingAppOp` class, no AppOps service or no package: without that policy nothing
+authorizes recording. Binaries without the media JNI (`media_probe`, the native host
+fixtures) have no gate and start streams without a session. The session carries no
+attribution tag: the native layers do not see the `AttributionSource`.
+
+Known gap: audioserver's `updateUidStates_l` also silences clients of idle or background
+UIDs whatever their op mode. Gesher silences only through the op's mode. For an ordinary
+application this is the same, because a `RECORD_AUDIO` grant without
+`RECORD_BACKGROUND_AUDIO` (a role/internal permission) is `MODE_FOREGROUND`, which is
+evaluated against the UID's foreground microphone capability. A UID whose
+`OP_RECORD_AUDIO` is `MODE_ALLOWED` (a `RECORD_BACKGROUND_AUDIO` holder) keeps recording
+real input in the background, where Android would still silence it outside its assistant
+and call exceptions.
 
 ## Foreground state
 

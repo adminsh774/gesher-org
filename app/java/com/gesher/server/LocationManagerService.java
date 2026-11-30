@@ -672,6 +672,17 @@ public final class LocationManagerService extends ILocationManager.Default {
         synchronized (mLock) {
             last = mLast.get(provider);
         }
+        // An app whose op is denied gets nothing, and its request must not make Windows
+        // read the position (a real location access with its own indicator). A cached
+        // location it would have received still records the rejection, as the note does.
+        boolean platform = platform(packageName);
+        if (!platform && checkOp(asAppOp(level), uidOf(packageName), packageName)
+                != AppOpsManager.MODE_ALLOWED) {
+            if (last != null) {
+                noteOp(asAppOp(level), uidOf(packageName), packageName, attributionTag, null);
+            }
+            return null;
+        }
         if (last == null && !isTest(provider) && !LocationManager.PASSIVE_PROVIDER.equals(provider)) {
             if (WindowsLocation.enabled()) {
                 // Windows keeps a last position too: a cached one, if any, quickly.
@@ -690,7 +701,7 @@ public final class LocationManagerService extends ILocationManager.Default {
             }
         }
         // LocationProviderManager.getLastLocation: lastly, note the app op.
-        if (last != null && !platform(packageName) && noteOp(asAppOp(level), uidOf(packageName),
+        if (last != null && !platform && noteOp(asAppOp(level), uidOf(packageName),
                 packageName, attributionTag, null) != AppOpsManager.MODE_ALLOWED) {
             return null;
         }

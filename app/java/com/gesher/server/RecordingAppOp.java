@@ -32,10 +32,11 @@ import java.util.function.BooleanSupplier;
  * <li>Otherwise the op is started. When it is not allowed (MODE_IGNORED, or MODE_FOREGROUND
  * while the UID is in the background) the start is a soft denial: the recorder runs and
  * captures silence.
- * <li>Mode changes, foreground changes included, mute or unmute the recorder. A recorder
- * whose start was not accepted starts the op once it is allowed, so the op is active
- * whenever the recorder delivers real input; AppOpsService pauses and resumes an accepted
- * start itself.
+ * <li>Mode changes, foreground changes included, mute or unmute the recorder. As
+ * AudioPolicyService::setAppState_l starts recording on unsilencing and finishes it on
+ * silencing, the op is active exactly while the recorder delivers real input: a recorder
+ * whose start was not accepted starts the op once it is allowed, and AppOpsService pauses
+ * and resumes an accepted start itself.
  * <li>{@link #finish} finishes the op. The process's death ends it through the client
  * token and the UID's process death.
  * </ul>
