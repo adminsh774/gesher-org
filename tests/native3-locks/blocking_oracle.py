@@ -236,6 +236,23 @@ def run(executable, windows):
                         assert not child.reader.is_alive()
                         child.process.stdin.close()
                         child.process.stdout.close()
+            # Public F_SETLKW's wait when withdrawing its queued request
+            # (after a signal) or publishing the acquisition fails once: the
+            # call fails with that error and leaves no request queued.
+            for mode, error in (('interrupt-begin', 13), ('interrupt-commit', 5), ('main-commit', 5)):
+                control = Worker(executable, 'descriptor-controls', path, 7, mode)
+                try:
+                    fields = dict(item.split('=', 1) for item in control.receive('DESCRIPTOR_CONTROL', timeout=12))
+                    assert fields == dict(mode=mode, result='-1', errno=str(error), restarts='0',
+                                          begin_failures=str(int(mode.endswith('begin'))),
+                                          commit_failures=str(int(mode.endswith('commit'))),
+                                          queued='0', lock_published='0'), fields
+                    control.finish()
+                finally:
+                    if control.process.poll() is None:
+                        control.finish(killed=True)
+                rows.append(dict(descriptor=fields))
+                print('BLOCKING_DESCRIPTOR_ROW ' + json.dumps(fields, sort_keys=True), flush=True)
             for command in (7, 38):
                 control = Worker(executable, 'public-gaps', path, command, 'normal')
                 try:

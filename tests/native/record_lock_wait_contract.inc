@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -317,6 +318,240 @@ static void lock_interrupt(void) {
   unlink(path);
 }
 
+// Steady lock traffic elsewhere (other files' commits wake every waiter on
+// Gesher) must not keep a directed signal from interrupting a wait.
+struct lock_traffic {
+  int fd;
+  volatile int running;
+};
+static void* lock_traffic_main(void* raw) {
+  struct lock_traffic* t = (struct lock_traffic*)raw;
+  while (__atomic_load_n(&t->running, __ATOMIC_SEQ_CST)) {
+    lock_range(t->fd, F_OFD_SETLK, F_WRLCK, 0, 1);
+    lock_range(t->fd, F_OFD_SETLK, F_UNLCK, 0, 1);
+    // A commit every few ms, far more often than a waiter's 10 ms signal
+    // check. Without the pause this thread would hold Gesher's process-wide
+    // descriptor lock almost always, and that lock does not queue the other
+    // threads that wait for it fairly.
+    lock_sleep_ms(2);
+  }
+  return NULL;
+}
+
+static sigjmp_buf lock_jump;
+static volatile sig_atomic_t lock_jumped;
+static void lock_jump_out(int sig) {
+  (void)sig;
+  lock_jumped = 1;
+  siglongjmp(lock_jump, 1);
+}
+struct lock_jumper {
+  int fd;
+  volatile int state;  // 1 waiting, 2 came back by siglongjmp, 3 returned
+  int result;
+  volatile int release;
+};
+static void* lock_jumper_main(void* raw) {
+  struct lock_jumper* j = (struct lock_jumper*)raw;
+  if (sigsetjmp(lock_jump, 1) != 0) {
+    __atomic_store_n(&j->state, 2, __ATOMIC_SEQ_CST);
+    // Stay alive: a request left queued by a live thread is never pruned as
+    // a dead owner's, so a stale one would hold back the later waiter.
+    while (!__atomic_load_n(&j->release, __ATOMIC_SEQ_CST)) lock_sleep_ms(1);
+    return NULL;
+  }
+  __atomic_store_n(&j->state, 1, __ATOMIC_SEQ_CST);
+  j->result = lock_range(j->fd, F_OFD_SETLKW, F_WRLCK, 0, 10);
+  __atomic_store_n(&j->state, 3, __ATOMIC_SEQ_CST);
+  return NULL;
+}
+
+static void lock_signal_regressions(void) {
+  char path[64], other_path[64];
+  int a = lock_open_fixture(path, sizeof(path));
+  int b = open(path, O_RDWR), c = open(path, O_RDWR);
+  int traffic_fd = lock_open_fixture(other_path, sizeof(other_path));
+  check("signal regressions: descriptions of two files", a >= 0 && b >= 0 && c >= 0 && traffic_fd >= 0);
+  struct sigaction action;
+  memset(&action, 0, sizeof(action));
+  action.sa_handler = lock_on_signal;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGUSR1, &action, NULL);
+
+  // B1: a signal during steady commit traffic.
+  check("traffic: held", lock_range(a, F_OFD_SETLK, F_WRLCK, 0, 10) == 0);
+  struct lock_traffic traffic = {traffic_fd, 1};
+  pthread_t traffic_thread, thread;
+  check("traffic: another file's locks commit continuously",
+        pthread_create(&traffic_thread, NULL, lock_traffic_main, &traffic) == 0);
+  struct lock_waiter w;
+  lock_handled = 0;
+  check("traffic: a waiter blocks", lock_start(&thread, &w, b, F_OFD_SETLKW, F_WRLCK, 0, 10));
+  check("traffic: a signal directed at it", pthread_kill(thread, SIGUSR1) == 0);
+  check("traffic: still ends the wait with EINTR",
+        lock_wait_return(&w, 2000) && w.result == -1 && w.error == EINTR && lock_handled);
+  if (!lock_returned(&w)) lock_range(a, F_OFD_SETLK, F_UNLCK, 0, 10);
+  pthread_join(thread, NULL);
+  // Whatever the outcome, the next case starts with the range held over a.
+  lock_range(b, F_OFD_SETLK, F_UNLCK, 0, 10);
+  lock_range(a, F_OFD_SETLK, F_WRLCK, 0, 10);
+  __atomic_store_n(&traffic.running, 0, __ATOMIC_SEQ_CST);
+  pthread_join(traffic_thread, NULL);
+
+  // B2: a handler that leaves the wait with siglongjmp leaves no stale
+  // waiter behind: a later waiter gets the range as soon as it is free.
+  action.sa_handler = lock_jump_out;
+  sigaction(SIGUSR1, &action, NULL);
+  struct lock_jumper j = {b, 0, -2, 0};
+  pthread_t jumper;
+  lock_jumped = 0;
+  check("siglongjmp: a waiter blocks", pthread_create(&jumper, NULL, lock_jumper_main, &j) == 0);
+  while (__atomic_load_n(&j.state, __ATOMIC_SEQ_CST) == 0) lock_sleep_ms(1);
+  lock_sleep_ms(200);
+  check("siglongjmp: its handler jumps out of the wait", pthread_kill(jumper, SIGUSR1) == 0);
+  for (int i = 0; i < 3000 && __atomic_load_n(&j.state, __ATOMIC_SEQ_CST) != 2; ++i) lock_sleep_ms(1);
+  check("siglongjmp: the thread came back through siglongjmp and stays alive",
+        lock_jumped && __atomic_load_n(&j.state, __ATOMIC_SEQ_CST) == 2);
+  struct lock_waiter later;
+  check("siglongjmp: a later waiter", lock_start(&thread, &later, c, F_OFD_SETLKW, F_WRLCK, 0, 10));
+  struct timespec released;
+  clock_gettime(CLOCK_MONOTONIC, &released);
+  check("siglongjmp: the holder releases", lock_range(a, F_OFD_SETLK, F_UNLCK, 0, 10) == 0);
+  // A stale earlier request would hold the free range back for the whole
+  // 250 ms arrival grace (measured from the release, so never less); a commit
+  // wakes the later waiter at once.
+  const int later_returned = lock_wait_return(&later, 2000);
+  const long waited = later_returned ? (later.returned.tv_sec - released.tv_sec) * 1000 +
+                                           (later.returned.tv_nsec - released.tv_nsec) / 1000000
+                                     : -1;
+  printf("  siglongjmp: the later waiter returned %ld ms after the release\n", waited);
+  check("siglongjmp: the later waiter takes it at once (no stale earlier waiter)",
+        later_returned && later.result == 0 && waited >= 0 && waited < 200);
+  pthread_join(thread, NULL);
+  __atomic_store_n(&j.release, 1, __ATOMIC_SEQ_CST);
+  pthread_join(jumper, NULL);
+  check("siglongjmp: the jumped description can lock again",
+        lock_range(c, F_OFD_SETLK, F_UNLCK, 0, 10) == 0 && lock_range(b, F_OFD_SETLKW, F_WRLCK, 0, 10) == 0);
+  signal(SIGUSR1, SIG_DFL);
+  close(a);
+  close(b);
+  close(c);
+  close(traffic_fd);
+  unlink(path);
+  unlink(other_path);
+}
+
+// Re-entry after an SA_RESTART handler when waiters around the restarted one
+// left while its handler ran. Queue x, p, w, s, q; w's handler parks.
+// predecessor: x and s leave; w re-enters after p, its predecessor (its old
+// index 2 would put it after q). old index: p and s leave and r arrives; w
+// re-enters at index 2, before r (not at the end).
+static volatile int lock_parked, lock_unpark;
+static void lock_park(int sig) {
+  (void)sig;
+  __atomic_store_n(&lock_parked, 1, __ATOMIC_SEQ_CST);
+  while (!__atomic_load_n(&lock_unpark, __ATOMIC_SEQ_CST)) lock_sleep_ms(1);
+}
+
+// Releases the holder; each waiter, once it has the range, unlocks it.
+static void lock_serve(const char* name, int holder, struct lock_waiter** order, int n) {
+  int served[8] = {0}, all = 1, in_order = 1;
+  lock_range(holder, F_OFD_SETLK, F_UNLCK, 0, 10);
+  for (int step = 0; step < n && all; ++step) {
+    int winner = -1;
+    for (int ms = 0; ms < 3000 && winner < 0; ++ms) {
+      for (int i = 0; i < n && winner < 0; ++i)
+        if (!served[i] && lock_returned(order[i])) winner = i;
+      if (winner < 0) lock_sleep_ms(1);
+    }
+    if (winner < 0 || order[winner]->result != 0) {
+      all = 0;
+      break;
+    }
+    if (winner != step) in_order = 0;
+    served[winner] = 1;
+    lock_range(order[winner]->fd, F_OFD_SETLK, F_UNLCK, 0, 10);
+  }
+  char label[128];
+  snprintf(label, sizeof(label), "re-entry (%s): every waiter gets the range in turn", name);
+  check(label, all);
+#ifdef RECORD_LOCK_FIFO
+  snprintf(label, sizeof(label), "re-entry (%s): in arrival order, the restarted one in its place (Gesher)", name);
+  check(label, in_order);
+#else
+  (void)in_order;
+#endif
+}
+
+static void lock_reentry_case(int old_index) {
+  const char* name = old_index ? "old index" : "predecessor";
+  char path[64];
+  int a = lock_open_fixture(path, sizeof(path));
+  int fd[6];
+  int opened = a >= 0;
+  for (int i = 0; i < 6; ++i) {
+    fd[i] = open(path, O_RDWR);
+    opened &= fd[i] >= 0;
+  }
+  check("re-entry: descriptions", opened && lock_range(a, F_OFD_SETLK, F_WRLCK, 0, 10) == 0);
+  enum { X, P, W, S, Q, R };
+  pthread_t thread[6];
+  struct lock_waiter waiter[6];
+  int started = 1;
+  for (int i = X; i <= Q; ++i)
+    started &= lock_start(&thread[i], &waiter[i], fd[i], F_OFD_SETLKW, F_WRLCK, 0, 10);
+  check("re-entry: five waiters queue in order", started);
+  lock_parked = 0;
+  lock_unpark = 0;
+  check("re-entry: the middle waiter's SA_RESTART handler runs", pthread_kill(thread[W], SIGUSR1) == 0);
+  for (int i = 0; i < 3000 && !__atomic_load_n(&lock_parked, __ATOMIC_SEQ_CST); ++i) lock_sleep_ms(1);
+  check("re-entry: the handler is running", __atomic_load_n(&lock_parked, __ATOMIC_SEQ_CST));
+  const int first = old_index ? P : X;
+  pthread_kill(thread[first], SIGUSR2);
+  pthread_kill(thread[S], SIGUSR2);
+  check("re-entry: two other waiters leave with EINTR meanwhile",
+        lock_wait_return(&waiter[first], 3000) && waiter[first].result == -1 && waiter[first].error == EINTR &&
+            lock_wait_return(&waiter[S], 3000) && waiter[S].result == -1 && waiter[S].error == EINTR);
+  pthread_join(thread[first], NULL);
+  pthread_join(thread[S], NULL);
+  if (old_index)
+    check("re-entry: a new waiter arrives meanwhile",
+          lock_start(&thread[R], &waiter[R], fd[R], F_OFD_SETLKW, F_WRLCK, 0, 10));
+  __atomic_store_n(&lock_unpark, 1, __ATOMIC_SEQ_CST);
+  lock_sleep_ms(200);
+  check("re-entry: the restarted waiter waits again", !lock_returned(&waiter[W]));
+  if (old_index) {
+    struct lock_waiter* order[] = {&waiter[X], &waiter[Q], &waiter[W], &waiter[R]};
+    lock_serve(name, a, order, 4);
+    pthread_join(thread[R], NULL);
+  } else {
+    struct lock_waiter* order[] = {&waiter[P], &waiter[W], &waiter[Q]};
+    lock_serve(name, a, order, 3);
+  }
+  for (int i = X; i <= Q; ++i)
+    if (i != first && i != S) pthread_join(thread[i], NULL);
+  close(a);
+  for (int i = 0; i < 6; ++i)
+    if (fd[i] >= 0) close(fd[i]);
+  unlink(path);
+}
+
+static void lock_reentry(void) {
+  struct sigaction action;
+  memset(&action, 0, sizeof(action));
+  action.sa_handler = lock_park;
+  action.sa_flags = SA_RESTART;
+  sigemptyset(&action.sa_mask);
+  check("re-entry: a parking SA_RESTART SIGUSR1 handler", sigaction(SIGUSR1, &action, NULL) == 0);
+  action.sa_handler = lock_on_signal;
+  action.sa_flags = 0;
+  check("re-entry: a SIGUSR2 handler without SA_RESTART", sigaction(SIGUSR2, &action, NULL) == 0);
+  lock_reentry_case(0);
+  lock_reentry_case(1);
+  signal(SIGUSR1, SIG_DFL);
+  signal(SIGUSR2, SIG_DFL);
+}
+
 // Many waiters: the wait costs little CPU (a measurement, printed; the bound
 // is generous). Linux's waiters sleep in the kernel.
 static void lock_many_waiters(void) {
@@ -571,5 +806,7 @@ static void record_lock_contract(void) {
   lock_ofd_wakeups();
   lock_order();
   lock_interrupt();
+  lock_signal_regressions();
+  lock_reentry();
   lock_many_waiters();
 }

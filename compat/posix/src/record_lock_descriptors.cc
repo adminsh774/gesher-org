@@ -402,6 +402,21 @@ struct WaitEvent {
   HANDLE value = nullptr;
   ~WaitEvent() { if (value) CloseHandle(value); }
 };
+// Where a restarted wait re-enters the queue: before the waiter that followed
+// it, else after the one that preceded it, else at its old index (clamped):
+// its arrival place, whichever neighbours have left meanwhile.
+size_t ReentryIndex(const RegistryState& state, bool have_successor, const WaitingRequest& successor,
+                    bool have_predecessor, const WaitingRequest& predecessor, size_t index) {
+  if (have_successor) {
+    const size_t at = FindWait(state, successor);
+    if (at < state.wait_count) return at;
+  }
+  if (have_predecessor) {
+    const size_t at = FindWait(state, predecessor);
+    if (at < state.wait_count) return at + 1;
+  }
+  return index < state.wait_count ? index : state.wait_count;
+}
 // The waiter's named event (any authenticated user may signal it, as every
 // process's commit does): 0, or a Linux error.
 int CreateWaitEvent(const WaitingRequest& request, HANDLE* event) {
@@ -460,10 +475,12 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
   if (error) return errno = error, -1;
 
   bool registered = false, done = false;
-  // After an SA_RESTART restart the wait re-enters before the waiter that
-  // followed it (its arrival place), if that one is still queued.
+  // After an SA_RESTART restart the wait re-enters at its arrival place
+  // (ReentryIndex), whichever of its neighbours have left meanwhile.
   bool reenter = false;
-  WaitingRequest successor{};
+  WaitingRequest successor{}, predecessor{};
+  bool have_successor = false, have_predecessor = false;
+  size_t reentry_index = 0;
   ULONGLONG deferred_since = 0;  // since when an earlier waiter has held back a free range
   for (;;) {
     // The lock is tried first: a signal already pending does not fail a
@@ -481,6 +498,8 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
       RegistryState* state = nullptr;
       if (!error) error = local->registry.Begin(&state);
       if (error) break;
+      // What the authoritative registry holds if this transaction's commit fails.
+      const bool was_registered = registered;
       Pruned pruned{};
       PruneDeadOwners(state, &pruned);
       bool changed = pruned.references || pruned.process_locks || pruned.description_locks || pruned.waits;
@@ -493,7 +512,8 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
                              prepared.ofd ? -1 : static_cast<int32_t>(owner.low)};
         size_t position = FindWait(*state, request);
         // Not queued yet: the place it would take (its arrival place on re-entry).
-        if (!registered && reenter) position = FindWait(*state, successor);
+        if (!registered && reenter) position = ReentryIndex(*state, have_successor, successor, have_predecessor,
+                                                       predecessor, reentry_index);
         if (registered && position == state->wait_count) {
           // Pruned as unknown or lost: queue again at the end.
           if (state->wait_count == kWaitCapacity) error = ENOLCK;
@@ -540,6 +560,9 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
         CancelPending();
         if (!error) error = commit;
         done = false;
+        // Nothing was published: an entry queued before stays queued (the
+        // exit path retries its removal); one queued here never was.
+        registered = was_registered;
         if (allocated) { allocated->close_after_commit = true; ClosePrivate(allocated); }
       } else {
         // The lock is published; a failed private-anchor close is reported.
@@ -550,7 +573,7 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
       // between this reset and the wait below.
       if (!error && !done) ResetEvent(event.value);
       local->registry.Unlock();
-      if (error || done) { if (error) registered = false; break; }
+      if (error || done) { if (error && !commit) registered = false; break; }
     }
     // Wait without touching the registry: until a commit signals the event,
     // at most 250 ms (liveness: an owner that exited without unlocking, the
@@ -578,13 +601,21 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
       if (registered) {
         DescriptorGuard guard;
         RegistryState* state = nullptr;
-        if (!local->registry.Begin(&state)) {
-          const size_t at = FindWait(*state, request);
-          reenter = at + 1 < state->wait_count;
-          if (reenter) successor = state->waits[at + 1];
-          if (RemoveWait(state, request)) local->registry.Commit();
-          local->registry.Unlock();
-        }
+        error = local->registry.Begin(&state);
+        // Without the registry the entry cannot be withdrawn: fail with that
+        // error (the exit path retries the removal) rather than run handlers
+        // with a stale entry queued.
+        if (error) break;
+        const size_t at = FindWait(*state, request);
+        reenter = true;
+        reentry_index = at;
+        have_successor = at + 1 < state->wait_count;
+        if (have_successor) successor = state->waits[at + 1];
+        have_predecessor = at > 0 && at < state->wait_count;
+        if (have_predecessor) predecessor = state->waits[at - 1];
+        if (RemoveWait(state, request)) error = local->registry.Commit();
+        local->registry.Unlock();
+        if (error) break;
         registered = false;
       }
       CloseHandle(event.value);

@@ -278,7 +278,8 @@ int Registry::Validate() {
 int Registry::Begin(RegistryState** state, DWORD timeout, HANDLE cancel) {
   if (!disk_ || !staged_ || held_ || state == nullptr) return EINVAL;
 #ifdef GESHER_RECORD_WAIT_TEST
-  if (wait_test_hooks && wait_test_hooks->cleanup && wait_test_hooks->fail_begin) {
+  if (wait_test_hooks && wait_test_hooks->cleanup && wait_test_hooks->fail_begin &&
+      wait_test_hooks->begin_failures < wait_test_hooks->failure_limit) {
     ++wait_test_hooks->begin_failures;
     return EACCES;
   }
@@ -313,7 +314,8 @@ int Registry::Commit() {
   // bank authoritative. No fallback accepts an invalid active bank.
   MemoryBarrier();
 #ifdef GESHER_RECORD_WAIT_TEST
-  if (wait_test_hooks && wait_test_hooks->cleanup && wait_test_hooks->fail_commit) {
+  if (wait_test_hooks && wait_test_hooks->cleanup && wait_test_hooks->fail_commit &&
+      wait_test_hooks->commit_failures < wait_test_hooks->failure_limit) {
     ++wait_test_hooks->commit_failures;
     return EIO;  // Inactive bytes exist; authoritative bank is unchanged.
   }
