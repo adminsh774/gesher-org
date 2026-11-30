@@ -1198,7 +1198,10 @@ jobs:
             --output out/arm64_tls_lifecycle_test.exe
           # Immutable pre-change owner and matching reviewed measurement fixture.
           # The current fixture additionally checks later signal/fork lifecycle work.
-          git fetch --no-tags --depth=1 https://github.com/gesher-runtime/gesher.git d38b5549dc3963f8d491e9205f9b2743bb6d3745 c65f4b119f79c586aaec043f166efa3afb567e06
+          # Baseline objects are fetched from this fork: upstream
+          # (gesher-runtime/gesher) is unreachable, but the same SHAs exist
+          # in the fork's object database, so the baseline is identical.
+          git fetch --no-tags --depth=1 https://github.com/adminsh774/gesher-org.git d38b5549dc3963f8d491e9205f9b2743bb6d3745 c65f4b119f79c586aaec043f166efa3afb567e06
           python3 tools/test_arm64_tls_lifecycle.py --compile-only \
             --source-ref d38b5549dc3963f8d491e9205f9b2743bb6d3745 \
             --fixture-ref c65f4b119f79c586aaec043f166efa3afb567e06 \

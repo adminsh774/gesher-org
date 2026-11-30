@@ -57,7 +57,10 @@ foreach ($line in [IO.File]::ReadAllLines((Join-Path $packageDir 'gesher.iss')))
     foreach ($part in $line.Split(';')) {
         if ($part -notmatch '^\s*([A-Za-z]+):\s*(.*?)\s*$') { throw "Unsupported installer file entry: $line" }
         $key = $Matches[1]; $value = $Matches[2]
-        if ($fields.ContainsKey($key) -or $key -notin @('Source', 'DestDir', 'DestName', 'Flags', 'Languages')) {
+        # 'Attribs' is accepted explicitly but not preserved: the portable
+        # copy is fresh files, and the runtime marks the boot jars read-only
+        # at device start. Any other new directive must be handled here too.
+        if ($fields.ContainsKey($key) -or $key -notin @('Source', 'DestDir', 'DestName', 'Flags', 'Languages', 'Attribs')) {
             throw "Unsupported or duplicate installer file field: $key"
         }
         if ($value.StartsWith('"') -and $value.EndsWith('"')) { $value = $value.Substring(1, $value.Length - 2) }

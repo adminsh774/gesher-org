@@ -20,7 +20,7 @@ from release_version import (API, DIGEST, MAX_INSTALLER_SIZE, REPOSITORY, REPOSI
 
 
 CI_PATH = '.github/workflows/ci.yml'
-CI_ID = 389851347
+CI_ID = 435974595
 PUBLISH_PATH = '.github/workflows/publish-release.yml'
 PUBLISH_NAME = 'Publish Gesher release'
 PUBLISH_REF = f'{REPOSITORY}/{PUBLISH_PATH}@refs/heads/main'
