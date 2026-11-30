@@ -24,13 +24,39 @@ boundary between processes of the same Windows user.
   origination end for encryption and signing, after the consumption end for
   decryption and verification). Denials are `InvalidKeyException`s, as on Android.
   Public-key operations are ordinary software operations.
-- `KeyInfo` reports the stored authorization, `SECURITY_LEVEL_SOFTWARE` and
-  `isInsideSecureHardware() == false`.
+- A key that no longer exists (deleted, replaced under its alias, or used up) is
+  `KeyPermanentlyInvalidatedException`, as Android's provider reports keystore2's
+  `KEY_NOT_FOUND`.
+- Usage counts (`setMaxUsageCount`, generation and `KeyProtection` imports), as keystore2
+  enforces them: each finished operation with the private or secret key (`doFinal`,
+  `wrap`/`unwrap`, `sign`, `generateSecret`) uses the key once, an operation that is reset
+  or abandoned does not, and the last use deletes the key. An operation that finishes
+  after another took the last use fails (`ProviderException`, `SignatureException` or
+  `IllegalStateException`) without returning its result. The count is shared by the
+  app's processes through the store.
+- `KeyInfo` reports the stored authorization, the uses left
+  (`getRemainingUsageCount()`), `SECURITY_LEVEL_SOFTWARE`,
+  `isInsideSecureHardware() == false`, and no user authentication.
 
-Refused, because Gesher cannot enforce them: user authentication, user presence or
-confirmation, unlocked-device binding, usage counts, rollback resistance, key
-attestation and StrongBox (`StrongBoxUnavailableException` from `generateKey` /
-`generateKeyPair`).
+User authentication (`setUserAuthenticationRequired`, `setUserAuthenticationParameters`)
+is refused as Android refuses it on a device without enrolled biometrics and without a
+secure lock screen, which is what Gesher reports (`KeyguardManager.isDeviceSecure()` is
+false and no biometric authenticator exists, ADR 0091): `KeyGenerator.init` and
+`KeyPairGenerator.initialize` throw an `InvalidAlgorithmParameterException`, and
+`KeyStore.setEntry` a `KeyStoreException`, caused by an `IllegalStateException` with
+Android's message ("At least one biometric must be enrolled ..." when a Strong biometric
+alone is allowed, "Secure lock screen must be enabled ..." when the device credential is).
+No key requiring authentication is created, so `UserNotAuthenticatedException` and
+invalidation by biometric enrollment do not arise; Windows Hello confirms the device
+credential for BiometricPrompt but cannot yet release a keystore key (ADR 0091, phase 3).
+`setInvalidatedByBiometricEnrollment` and `setUserAuthenticationValidWhileOnBody`
+without authentication change nothing, as on Android.
+
+Refused at initialization (`InvalidAlgorithmParameterException`, `KeyStoreException` for
+imports), because Gesher cannot enforce them: user presence or confirmation, the
+unlocked-device binding (the Windows session lock is not connected to the keystore),
+rollback resistance and key attestation; StrongBox is refused by `generateKey` /
+`generateKeyPair` (`StrongBoxUnavailableException`).
 
 A `KeyPairGeneratorSpec`, and a private key stored without `KeyProtection`, get
 Android's legacy authorization: every digest and padding the algorithm supports,
@@ -82,7 +108,9 @@ the current format when first read, under the store lock:
 
 ## The store
 
-- One file per app, shared by its processes. Writers hold a lock file
+- One file per app, shared by its processes. It is written in format GKS4, or GKS5 (each
+  authorization with its uses left) while a key has a usage count, so a store without one
+  stays readable by versions that know only GKS4. Writers hold a lock file
   (`.gesher-keystore.lock`), reload the file, and publish a new version by writing
   a temporary file and renaming it over the store. A temporary file present while
   the lock is held was left by a writer that died before publishing; the next
@@ -110,7 +138,9 @@ the current format when first read, under the store lock:
 
 `tools/test_android_keystore.py` (framework CI job) runs the provider classes on a
 JVM with the platform JCA providers: generation, imports, allowed and denied
-operations, validity, StrongBox refusal, the GKS1 rewrite, unchanged-file reads,
+operations for each authorization (purposes, digests, block modes, paddings, randomized
+encryption, validity, usage counts), `KeyInfo` values, the user-authentication refusals
+and their exception types, StrongBox refusal, the GKS1 rewrite, unchanged-file reads,
 quarantine of an unreadable file, abandoned temporary files, and two writer
 processes sharing one store. `tests/apps/keystore` is a signed fixture app using the
 same API; the package job runs it on the installed Gesher runtime

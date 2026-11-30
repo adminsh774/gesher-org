@@ -1,6 +1,7 @@
 package com.gesher.app;
 
 import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
 import android.security.keystore.KeyProtection;
 
@@ -83,7 +84,10 @@ import javax.security.auth.x500.X500Principal;
  * the older KeyPairGeneratorSpec) or imported with KeyProtection. Apps get opaque key
  * handles: no encoding and no key material. Each Cipher, Mac, Signature and
  * KeyAgreement initialization checks the key's stored authorization (purpose, digest,
- * block mode, padding, validity), then runs the operation in a platform provider.
+ * block mode, padding, validity), then runs the operation in a platform provider; a
+ * finished operation uses a key with a usage count once, and the last use deletes it.
+ * Keys requiring user authentication are refused as on a device without a secure lock
+ * screen or an enrolled biometric, which is what Gesher reports.
  *
  * <p>Keys stored by Gesher before authorizations existed (format GKS1, and symmetric
  * keys without one in the formats after it) are restricted like Android's: they become
@@ -173,6 +177,11 @@ public final class AndroidKeyStore extends Provider {
     private static final int AUTH_MAGIC = 0x474b5332;  // "GKS2", optional symmetric authorization
     private static final int REVISION_MAGIC = 0x474b5333;  // "GKS3", persistent revision
     private static final int MAGIC = 0x474b5334;  // "GKS4", revision and every key's authorization
+    /**
+     * "GKS5": GKS4 with each authorization's remaining usage count. Written only while a key
+     * has a usage count, so a store without one stays readable by versions that know GKS4.
+     */
+    private static final int USES_MAGIC = 0x474b5335;
 
     /** One alias: a secret key, a private key and its chain, or a trusted certificate. */
     static final class Entry {
@@ -220,6 +229,10 @@ public final class AndroidKeyStore extends Provider {
             this.preservedAlgorithm = null;
         }
 
+        Entry withAuthorization(Authorization next) {
+            return new Entry(kind, key, chain, created, next);
+        }
+
         Key appKey(String alias) {
             if (authorization == null) return null;  // a trusted certificate
             if (kind == PRIVATE) {
@@ -233,7 +246,7 @@ public final class AndroidKeyStore extends Provider {
     static final class Store {
         /**
          * {@code modified} and {@code size}: the file's attributes when it was read, so an
-         * unchanged store is not opened again. {@code current}: written in format GKS4.
+         * unchanged store is not opened again. {@code current}: written in format GKS4 or GKS5.
          */
         private record Snapshot(UUID revision, Map<String, Entry> entries, long modified, long size,
                 boolean current) { }
@@ -374,6 +387,41 @@ public final class AndroidKeyStore extends Provider {
                 entries.put(alias, entry);
                 return true;
             });
+        }
+
+        /**
+         * One completed use of a key with a usage count, as keystore2 records it after a
+         * successful finish: the count goes down by one, and the last use deletes the key.
+         * Other processes of the app share the count (the update holds the store lock).
+         *
+         * @throws KeyPermanentlyInvalidatedException when the key no longer exists (deleted,
+         *     replaced, or its last use was taken by another operation)
+         */
+        static synchronized void consume(String alias, UUID id) throws KeyStoreException,
+                KeyPermanentlyInvalidatedException {
+            if (sFile == null) sync();
+            boolean[] found = {false};
+            Predicate<Map<String, Entry>> change = entries -> {
+                Entry entry = entries.get(alias);
+                if (entry == null || entry.hidden() || entry.authorization == null
+                        || !entry.authorization.id.equals(id)) {
+                    return false;
+                }
+                found[0] = true;
+                if (!entry.authorization.limited()) return false;
+                if (entry.authorization.uses <= 1) {
+                    entries.remove(alias);
+                } else {
+                    entries.put(alias, entry.withAuthorization(entry.authorization.usedOnce()));
+                }
+                return true;
+            };
+            if (sFile == null) {
+                change.test(sSnapshot.entries());
+            } else {
+                sSnapshot = update(sFile, change);
+            }
+            if (!found[0]) throw new KeyPermanentlyInvalidatedException();
         }
 
         static synchronized void remove(String alias) throws KeyStoreException {
@@ -528,10 +576,12 @@ public final class AndroidKeyStore extends Provider {
                 throws IOException, java.security.GeneralSecurityException {
             DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
             int magic = in.readInt();
-            if (magic != MAGIC && magic != REVISION_MAGIC && magic != AUTH_MAGIC && magic != LEGACY_MAGIC) {
+            if (magic != USES_MAGIC && magic != MAGIC && magic != REVISION_MAGIC && magic != AUTH_MAGIC
+                    && magic != LEGACY_MAGIC) {
                 throw new IOException("not a Gesher key store");
             }
-            UUID revision = magic == MAGIC || magic == REVISION_MAGIC
+            boolean current = magic == MAGIC || magic == USES_MAGIC;
+            UUID revision = current || magic == REVISION_MAGIC
                     ? new UUID(in.readLong(), in.readLong()) : null;
             if (cached != null && revision != null && revision.equals(cached.revision())) {
                 return new Snapshot(cached.revision(), cached.entries(), modified, size, cached.current());
@@ -583,10 +633,10 @@ public final class AndroidKeyStore extends Provider {
                 }
                 Authorization authorization = null;
                 if (magic != LEGACY_MAGIC && in.readBoolean()) {
-                    if (magic != MAGIC && kind != SECRET || kind == TRUSTED) {
+                    if (!current && kind != SECRET || kind == TRUSTED) {
                         throw new IOException("Invalid AndroidKeyStore authorization");
                     }
-                    authorization = Authorization.read(in, magic == MAGIC);
+                    authorization = Authorization.read(in, current, magic == USES_MAGIC);
                 }
                 if (kind == SECRET && authorization == null) {
                     // A symmetric key from before authorizations: restricted like Android's,
@@ -616,7 +666,7 @@ public final class AndroidKeyStore extends Provider {
                 out.put(alias, new Entry(kind, key, chain, created, authorization));
             }
             if (in.read() != -1) throw new IOException("Trailing bytes after the AndroidKeyStore entries");
-            return new Snapshot(revision, out, modified, size, magic == MAGIC);
+            return new Snapshot(revision, out, modified, size, current);
         }
 
         private static void write(File file, Snapshot next) throws IOException, KeyStoreException {
@@ -625,7 +675,11 @@ public final class AndroidKeyStore extends Provider {
             try {
                 try (FileOutputStream stream = new FileOutputStream(tmp.toFile());
                         DataOutputStream out = new DataOutputStream(new BufferedOutputStream(stream))) {
-                    out.writeInt(MAGIC);
+                    boolean uses = false;
+                    for (Entry entry : next.entries().values()) {
+                        uses |= entry.authorization != null && entry.authorization.limited();
+                    }
+                    out.writeInt(uses ? USES_MAGIC : MAGIC);
                     out.writeLong(next.revision().getMostSignificantBits());
                     out.writeLong(next.revision().getLeastSignificantBits());
                     out.writeInt(next.entries().size());
@@ -645,7 +699,7 @@ public final class AndroidKeyStore extends Provider {
                         out.writeInt(parts.length - 1);
                         for (int i = 1; i < parts.length; i++) writeBytes(out, parts[i]);
                         out.writeBoolean(entry.authorization != null);
-                        if (entry.authorization != null) entry.authorization.write(out);
+                        if (entry.authorization != null) entry.authorization.write(out, uses);
                     }
                     out.flush();
                     stream.getFD().sync();
@@ -698,11 +752,16 @@ public final class AndroidKeyStore extends Provider {
         }
     }
 
+    /**
+     * The handle's stored key. A key that no longer exists (deleted, replaced under its
+     * alias, or used up) is KeyPermanentlyInvalidatedException, as Android's provider
+     * reports keystore2's KEY_NOT_FOUND (KeyStoreCryptoOperationUtils.getInvalidKeyException).
+     */
     static Entry resolveSecret(StoredKey key) throws InvalidKeyException {
         Entry entry = Store.get(key.alias);
         if (entry == null || entry.kind != SECRET || entry.authorization == null
                 || !entry.authorization.id.equals(key.id)) {
-            throw new InvalidKeyException("AndroidKeyStore key no longer exists");
+            throw new KeyPermanentlyInvalidatedException();
         }
         return entry;
     }
@@ -711,9 +770,21 @@ public final class AndroidKeyStore extends Provider {
         Entry entry = Store.get(key.alias);
         if (entry == null || entry.kind != PRIVATE || entry.authorization == null
                 || !entry.authorization.id.equals(key.id)) {
-            throw new InvalidKeyException("AndroidKeyStore key no longer exists");
+            throw new KeyPermanentlyInvalidatedException();
         }
         return entry;
+    }
+
+    /**
+     * Called after an operation with a key that has a usage count finished: records the use
+     * (see {@link Store#consume}). The operation's result is not returned when this fails.
+     */
+    static void consumeUse(String alias, UUID id) throws InvalidKeyException {
+        try {
+            Store.consume(alias, id);
+        } catch (KeyStoreException e) {
+            throw new InvalidKeyException("Cannot record the key's use", e);
+        }
     }
 
     // --- KeyStore --------------------------------------------------------
@@ -911,7 +982,8 @@ public final class AndroidKeyStore extends Provider {
                         : AndroidKeyStorePrivateKeys.unrestricted(algorithm, bits,
                                 KeyProperties.ORIGIN_IMPORTED, UUID.randomUUID());
                 Store.put(alias, new Entry(PRIVATE, stored, chain.clone(), new Date(), authorization));
-            } catch (java.security.GeneralSecurityException e) {
+            } catch (java.security.GeneralSecurityException | IllegalStateException e) {
+                // IllegalStateException: user authentication (checkUserAuthentication).
                 throw new KeyStoreException(e);
             } finally {
                 java.util.Arrays.fill(encoded, (byte) 0);
@@ -949,7 +1021,8 @@ public final class AndroidKeyStore extends Provider {
                         algorithm, encoded.length * 8, protection);
                 Store.put(alias, new Entry(SECRET, new SecretKeySpec(encoded, algorithm),
                         new Certificate[0], new Date(), authorization));
-            } catch (InvalidAlgorithmParameterException e) {
+            } catch (InvalidAlgorithmParameterException | IllegalStateException e) {
+                // IllegalStateException: user authentication (checkUserAuthentication).
                 throw new KeyStoreException(e);
             } finally {
                 java.util.Arrays.fill(encoded, (byte) 0);
@@ -1123,8 +1196,7 @@ public final class AndroidKeyStore extends Provider {
             if (params instanceof android.security.keystore.KeyGenParameterSpec) {
                 android.security.keystore.KeyGenParameterSpec spec =
                         (android.security.keystore.KeyGenParameterSpec) params;
-                AndroidKeyStoreSecretKeys.validateProtection(spec,
-                        spec.isCriticalToDeviceEncryption(), spec.getMaxUsageCount());
+                AndroidKeyStoreSecretKeys.validateGeneration(spec, spec.isCriticalToDeviceEncryption());
                 if (spec.getNamespace() != android.security.keystore.KeyProperties.NAMESPACE_APPLICATION) {
                     throw new InvalidAlgorithmParameterException("Unsupported asymmetric key namespace");
                 }
