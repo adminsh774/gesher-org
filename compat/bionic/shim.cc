@@ -579,7 +579,7 @@ void BIONIC_SYSV CxaFinalize(void* dso);
     std::fflush(nullptr);
   }
   // Linux's exit_group walks every thread's robust futex list.
-  gesher::RobustListProcessExit();
+  gesher::RobustListProcessExit(static_cast<UINT>(code) & 0xff);
   TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code) & 0xff);
   for (;;) Sleep(INFINITE);
 }
@@ -592,7 +592,7 @@ void BIONIC_SYSV CxaFinalize(void* dso);
   if (gesher::InForkedChild()) EndForkedChild(code, false);
   std::fflush(stdout);
   std::fflush(stderr);
-  gesher::RobustListProcessExit();
+  gesher::RobustListProcessExit(static_cast<UINT>(code));
   ExitProcess(static_cast<UINT>(code));
 }
 

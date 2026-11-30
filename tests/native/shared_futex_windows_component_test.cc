@@ -46,6 +46,7 @@ int MemfdSharedMapHandleError(HANDLE, bool, bool*, std::shared_ptr<void>*) { ret
 void RenewMemfdWriteLeaseInChild(void*) {}
 void RegisterForkLock(int, const char*, ForkLockGet, const ForkLockOps*) {}
 bool InheritedAtFork(HANDLE) { return false; }
+DWORD SignalExitCode(int sig) { return 128 + static_cast<DWORD>(sig); }
 void ThreadLeaving() { abort(); }
 bool ForkSetHeld() { abort(); }
 }

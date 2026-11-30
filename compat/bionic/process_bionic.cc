@@ -1113,7 +1113,7 @@ unsigned BIONIC_SYSV SignalExitCodeForTranslator(int sig) { return gesher::Signa
   // ThreadAmILastThread (12).
   if (query != nullptr) query(GetCurrentThread(), 12, &last, sizeof(last), nullptr);
   if (last != 0 || ((gesher::InForkedChild() || SignalsAuthoritative()) && OnlyProgramThread())) {
-    gesher::RobustListProcessExit();
+    gesher::RobustListProcessExit(static_cast<UINT>(code) & 0xff);
     if (gesher::InForkedChild()) TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code) & 0xff);
     ExitProcess(static_cast<UINT>(code) & 0xff);
   }
