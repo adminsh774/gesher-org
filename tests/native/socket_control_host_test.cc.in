@@ -11,6 +11,7 @@
 #include <memory>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -36,7 +37,8 @@ bool StreamPorts(Socket, SocketDescription&, uint16_t*, uint16_t*) { return errn
 // socketpair fails with EOPNOTSUPP, as production does without one.
 namespace gesher {
 bool UnixRightsAvailable() { return errno = EOPNOTSUPP, false; }
-bool DepositRights(const std::vector<int>&, uint64_t, uint64_t, ws::RightsToken*) {
+bool DepositRights(const std::vector<int>&, uint64_t, uint64_t, uint64_t, uint64_t, uintptr_t,
+                   ws::RightsToken*) {
   return errno = EOPNOTSUPP, false;
 }
 void CancelRights(const ws::RightsToken&) {}

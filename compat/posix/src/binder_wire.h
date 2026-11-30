@@ -146,7 +146,9 @@ constexpr uint32_t kRightsVersion = 8;  // per-sender quotas, authenticated stre
 // that port, else 1 + the lowest position of the groups that wait. Only the
 // broker writes it; a read asks the broker only once it has read past such a
 // position.
-constexpr const wchar_t kRightsDoorbellPrefix[] = L"Local\\gesher-unix-rights-";
+// Both sections are named for the rights version (v8), so that a process of
+// another version never reads this broker's doorbell or positions as its own.
+constexpr const wchar_t kRightsDoorbellPrefix[] = L"Local\\gesher-unix-rights-v8-";
 constexpr uint32_t kRightsDoorbellSlots = 65536;
 // Stream positions: a shared section named kStreamPositionsPrefix + device, of
 // kRightsDoorbellSlots StreamPositions, one per stream pair end, by its local

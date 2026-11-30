@@ -1,6 +1,7 @@
 // gesher-base: the Linux socket API (<sys/socket.h>), over the Winsock side
 // in winsock.cc (see socket_internal.h). Only Linux's constants here.
 #include <errno.h>
+#include <limits.h>
 #include <linux/netlink.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -1171,6 +1172,16 @@ int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
     if (value == nullptr || len < sizeof(linger)) return errno = EINVAL, -1;
     linger l;
     memcpy(&l, value, sizeof(l));
+    // An AF_UNIX pair end (N43): Linux records SO_LINGER, and an AF_UNIX
+    // close never lingers or resets on it. Kept in the description, not on
+    // the loopback socket: there it would make the close of any one handle
+    // of the end (another process's, the descriptor broker's) linger or
+    // reset the connection for every holder.
+    if (IsUnixPairEnd(*state.description)) {
+      state.description->unix_linger.store(
+          l.l_onoff == 0 ? 0 : l.l_linger < 0 ? 1 : l.l_linger == INT_MAX ? INT_MAX : l.l_linger + 1);
+      return 0;
+    }
     return ws::SetLinger(state.socket, l.l_onoff != 0, l.l_linger);
   }
   if (level == IPPROTO_IP && name == IP_MULTICAST_IF) {
@@ -1303,7 +1314,13 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
     if (*len < sizeof(linger)) return errno = EINVAL, -1;
     bool on;
     int seconds;
-    if (ws::GetLinger(state.socket, &on, &seconds) < 0) return -1;
+    if (IsUnixPairEnd(*state.description)) {
+      const int stored = state.description->unix_linger.load();
+      on = stored != 0;
+      seconds = stored != 0 ? stored - 1 : 0;
+    } else if (ws::GetLinger(state.socket, &on, &seconds) < 0) {
+      return -1;
+    }
     linger l = {on ? 1 : 0, seconds};
     memcpy(value, &l, sizeof(l));
     *len = sizeof(l);

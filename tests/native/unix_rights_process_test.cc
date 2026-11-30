@@ -7,7 +7,8 @@
 // process that holds no end of a stream connection can neither take from,
 // inspect nor deposit into its queue. A child gets its end as Gesher passes a
 // socket to another process (TransferSocket/AdoptSocket: the handle and its
-// description's metadata), inherited by handle.
+// description's metadata), inherited by handle. A receiving end whose holder
+// is killed stops counting against its sender's quota.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -183,6 +184,14 @@ int ChildClose(char** argv) {
   return close(end) == 0 ? 0 : 11;
 }
 
+// Holds its end until it is killed.
+int ChildHold(char** argv) {
+  const int end = AdoptArgument(argv);
+  if (end < 0) return 10;
+  Sleep(60000);
+  return 0;
+}
+
 // Sends a descriptor of its own while the parent is over its quota.
 int ChildQuota() {
   int sv[2], pipefd[2];
@@ -272,6 +281,42 @@ void ReceiverClosedInChild(int type, const char* name) {
   close(sv[0]);
 }
 
+// A receiving end whose only holder is killed (no close runs): the broker
+// releases its queue once the connection is gone, here when this sender
+// next goes over its quota, so the groups stop counting against it.
+void ReceiverKilled() {
+  int sv[2], pipefd[2], other[2], spare[2];
+  Check("killed receiver: stream pair, pipes and a datagram pair",
+        socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe2(pipefd, O_NONBLOCK) == 0 &&
+            pipe(spare) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, other) == 0);
+  Check("killed receiver: the pipe's sole writer is queued", SendFd(sv[0], 'w', pipefd[1]) == 1);
+  close(pipefd[1]);
+  Child child;
+  Check("killed receiver: the receiving end goes to a child", StartChild("--hold", sv[1], "", &child));
+  close(sv[1]);
+  Sleep(300);
+  Check("killed receiver: the child holds it", ReadPipe(pipefd[0]) == -1);
+  TerminateProcess(child.process, 9);
+  WaitChild(&child);
+  Check("killed receiver: still queued after the kill", ReadPipe(pipefd[0]) == -1);
+  rlimit saved = {};
+  getrlimit(RLIMIT_NOFILE, &saved);
+  rlimit none = {0, saved.rlim_max};
+  setrlimit(RLIMIT_NOFILE, &none);
+  // One descriptor in flight is over a limit of 0: the broker first releases
+  // the dead receiver's queue, and then this one fits.
+  const bool sent = SendFd(other[0], 'q', spare[1]) == 1;
+  setrlimit(RLIMIT_NOFILE, &saved);
+  Check("killed receiver: its queue no longer counts against the sender", sent);
+  Check("killed receiver: and the writer was released (end of file)", ReadPipe(pipefd[0]) == 0);
+  close(pipefd[0]);
+  close(spare[0]);
+  close(spare[1]);
+  close(other[0]);
+  close(other[1]);
+  close(sv[0]);
+}
+
 void QuotaPerSender() {
   int sv[2], pipefd[2];
   Check("quota: datagram pair and pipe", socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0 && pipe(pipefd) == 0);
@@ -331,6 +376,7 @@ int main(int argc, char** argv) {
   if (argc >= 2 && strcmp(argv[1], "--receive") == 0 && argc >= 4) return ChildReceive(argv);
   if (argc >= 2 && strcmp(argv[1], "--close") == 0 && argc >= 4) return ChildClose(argv);
   if (argc >= 2 && strcmp(argv[1], "--quota") == 0) return ChildQuota();
+  if (argc >= 2 && strcmp(argv[1], "--hold") == 0 && argc >= 4) return ChildHold(argv);
   if (argc >= 2 && strcmp(argv[1], "--steal") == 0 && argc >= 3) return ChildSteal(argv);
   const char* device = getenv("GESHER_BINDER");
   if (device == nullptr || device[0] == '\0' || !gesher::UnixRightsAvailable()) {
@@ -344,6 +390,7 @@ int main(int argc, char** argv) {
   ReceiverClosedInChild(SOCK_SEQPACKET, "SOCK_SEQPACKET");
   QuotaPerSender();
   QueueAuthenticated();
+  ReceiverKilled();
   std::printf("unix rights processes: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }

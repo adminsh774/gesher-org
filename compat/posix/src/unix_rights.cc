@@ -157,9 +157,26 @@ bool Call(Request& request, Reply* reply) {
 // broker again (an AF_UNIX end that was in flight releases what waits for it).
 using DiscardedSockets = std::vector<std::pair<uintptr_t, uint64_t>>;
 
+// A discarded end's close may release ends that waited for it, whose closes
+// may release more: the thread's outermost call closes them all from a work
+// list, so a chain of ends nested in flight never deepens the stack.
+thread_local DiscardedSockets* t_discard_work = nullptr;
+
 void CloseDiscardedSockets(const DiscardedSockets& sockets) {
+  if (sockets.empty()) return;
+  if (t_discard_work != nullptr) {
+    t_discard_work->insert(t_discard_work->end(), sockets.begin(), sockets.end());
+    return;
+  }
   const int saved = errno;
-  for (const auto& socket : sockets) DiscardTransferredSocket(socket.first, socket.second);
+  DiscardedSockets work(sockets);
+  t_discard_work = &work;
+  while (!work.empty()) {
+    const auto socket = work.back();
+    work.pop_back();
+    DiscardTransferredSocket(socket.first, socket.second);
+  }
+  t_discard_work = nullptr;
   errno = saved;
 }
 

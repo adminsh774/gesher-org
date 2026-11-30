@@ -110,6 +110,9 @@ struct SocketDescription {
   // RecvOwned keep (binder_wire.h's kStreamPositionsPrefix).
   std::atomic<bool> unix_stream_pair{false};
   std::atomic<uint32_t> stream_ports{0};
+  // SO_LINGER of an AF_UNIX pair end (any of the three): 0 off, else 1 +
+  // seconds. Recorded only, as Linux does; never set on the loopback socket.
+  std::atomic<int> unix_linger{0};
   bool has_peer_credentials = false;  // SO_PEERCRED: the pair's creator, as on Linux
   int32_t peer_pid = 0;
   uint32_t peer_uid = 0, peer_gid = 0;

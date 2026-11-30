@@ -25,6 +25,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 static int failures;
@@ -470,6 +471,80 @@ static void test_quota(void) {
   close(sv[1]);
 }
 
+static double now_seconds(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+// SO_LINGER on AF_UNIX pair ends (N43): recorded and reported, as Linux does,
+// and it neither resets nor stalls the connection while descriptors pass
+// (each pass makes the broker open and close a handle of the end).
+static void test_linger(int linger_seconds) {
+  char what[128];
+  int sv[2], pipefd[2];
+  check("linger: SOCK_STREAM pair and pipe", socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(pipefd) == 0);
+  struct linger set = {1, linger_seconds}, got = {0, 0};
+  socklen_t len = sizeof(got);
+  snprintf(what, sizeof(what), "linger {1,%d}: set on both ends and reported", linger_seconds);
+  check(what, setsockopt(sv[0], SOL_SOCKET, SO_LINGER, &set, sizeof(set)) == 0 &&
+                  setsockopt(sv[1], SOL_SOCKET, SO_LINGER, &set, sizeof(set)) == 0 &&
+                  getsockopt(sv[0], SOL_SOCKET, SO_LINGER, &got, &len) == 0 && got.l_onoff == 1 &&
+                  got.l_linger == linger_seconds);
+  // Bytes stay unread in both directions while descriptors pass.
+  check("linger: unread bytes both ways", send(sv[0], "u", 1, 0) == 1 && send(sv[1], "v", 1, 0) == 1);
+  const double start = now_seconds();
+  int ok = 1;
+  char buf[8];
+  int fds[4];
+  size_t count = 0;
+  int flags = 0;
+  for (int i = 0; i < 4 && ok; ++i) {
+    ok = send_fds(sv[0], "d", 1, &pipefd[1], 1) == 1 &&
+         recv_fds(sv[1], buf, sizeof(buf), fds, 4, &count, &flags) >= 1 && count == 1;
+    close_all(fds, count);
+  }
+  snprintf(what, sizeof(what), "linger {1,%d}: descriptors pass", linger_seconds);
+  check(what, ok);
+  snprintf(what, sizeof(what), "linger {1,%d}: without a stall", linger_seconds);
+  check(what, now_seconds() - start < 1.0);
+  errno = 0;
+  snprintf(what, sizeof(what), "linger {1,%d}: the connection is intact both ways", linger_seconds);
+  check(what, send(sv[0], "x", 1, MSG_NOSIGNAL) == 1 && recv(sv[1], buf, 1, 0) == 1 && buf[0] == 'x' &&
+                  recv(sv[0], buf, 1, 0) == 1 && buf[0] == 'v');
+  close(pipefd[0]);
+  close(pipefd[1]);
+  close(sv[0]);
+  close(sv[1]);
+}
+
+// A chain of receiving ends in flight, each waiting in the previous one's
+// queue: closing the first releases them all, without deepening the stack
+// per link (N43), and the pipe writer at the end of the chain with them.
+static void test_release_chain(void) {
+  enum { kLinks = 48 };
+  int pairs[kLinks][2], pipefd[2];
+  int made = pipe2(pipefd, O_NONBLOCK | O_CLOEXEC) == 0;
+  int n = 0;
+  for (; made && n < kLinks; ++n) {
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pairs[n]) != 0) made = 0;
+  }
+  check("chain: pairs and pipe", made);
+  if (!made) return;
+  int queued = send_fds(pairs[kLinks - 1][0], "w", 1, &pipefd[1], 1) == 1;
+  close(pipefd[1]);
+  for (int i = kLinks - 1; i > 0 && queued; --i) {
+    queued = send_fds(pairs[i - 1][0], "r", 1, &pairs[i][1], 1) == 1;
+    close(pairs[i][1]);
+  }
+  check("chain: each receiving end waits in the previous one's queue", queued);
+  check("chain: the writer is held meanwhile", pipe_read_result(pipefd[0]) == -1);
+  close(pairs[0][1]);
+  check("chain: closing the first receiver releases the whole chain", pipe_read_result(pipefd[0]) == 0);
+  for (int i = 0; i < kLinks; ++i) close(pairs[i][0]);
+  close(pipefd[0]);
+}
+
 // A peek installs fresh descriptors but the next read still owns the message.
 static void test_peek_rights(int type, const char* name) {
   int sv[2], pipefd[2];
@@ -551,6 +626,9 @@ int gesher_selftest(void) {
   test_receiver_in_flight(SOCK_DGRAM, "SOCK_DGRAM");
   test_receiver_in_flight(SOCK_SEQPACKET, "SOCK_SEQPACKET");
   test_quota();
+  test_linger(0);
+  test_linger(5);
+  test_release_chain();
   if (failures == 0) printf("unix_rights: all passed\n");
   else printf("unix_rights: %d check(s) failed\n", failures);
   fflush(stdout);

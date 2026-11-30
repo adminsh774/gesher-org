@@ -35,7 +35,7 @@ ROOT=Path(__file__).resolve().parents[2]
 #   bytes sent with descriptors. It is the newest, so it is listed and
 #   reversed first.
 SOURCE_TRANSITIONS=(
- ('tools/net-tcp-priority/qualified/n43-ancillary-source','445b4531da456d2b2384b87b94079937034361c20f7349b4144b4d98726c0fb8'),
+ ('tools/net-tcp-priority/qualified/n43-ancillary-source','910b8a1eee70a64e293cc575902f00091032829829e084eff6aec959d5b54f2f'),
  ('tools/net-tcp-priority/qualified/n33-epoll-readiness-source','bf8da71c306ad60e6078647f2112ab40e7512c1fc2d093735624a307ac8c2105'),
  ('tools/net-tcp-priority/qualified/seqpacket-reset-source','dfb5e2d92eb08bfe07f2f8a968906c0bfce6e46f10a73566dba9156addc40192'),
  ('tools/net-tcp-priority/qualified/native-p0-source','1d4202cfc027554d574d3927bcf25d115e14cd9f526c41da698856a81b9bd560'),
