@@ -599,14 +599,177 @@ std::mutex g_guest_mapping_mutex;
 // constructor that maps under the ELF loader's lock (which the fork only
 // tries) goes on between rounds. The parent and child handlers run after it
 // is given back.
+//
+// The guest heap gate. The clone copies the address space while the
+// parent's other threads run on: only the state no thread changes during the
+// clone reaches the child consistent. The fork set and the locks above keep
+// threads out of Gesher's own state, and ntdll holds the heap's lock for the
+// clone, but the heap's low-fragmentation front end (which serves nearly
+// every small block) allocates and frees without that lock. A guest thread
+// in malloc or free at the clone could leave the child a heap whose bucket
+// and block records disagree, and the child's first allocations from that
+// bucket would fail it (heap corruption ends a process without a signal).
+// Bionic's own fork keeps every thread out of the allocator for the fork
+// (its allocators' pthread_atfork handlers lock every arena); this gate does
+// the same for the guest's malloc family (below): each call counts itself in
+// while the gate is open, and the fork, at the start of a round after the
+// mapping lock, closes the gate and waits briefly for the calls in progress
+// to leave. Such a call holds no lock the fork holds (the fork set is not
+// held yet; a heap call takes no Gesher lock but the aligned-block table's,
+// which is in the set), so they leave at once unless preempted; a round in
+// which they do not leave in time gives everything back like any round that
+// finds a lock busy. Threads that call the guest malloc while it is closed
+// wait for it to open, as they would for an arena lock.
+constexpr size_t kHeapGateSlots = 64;  // spread over cache lines: no shared write per call
+struct alignas(64) HeapGateSlot {
+  std::atomic<int32_t> inside{0};
+};
+HeapGateSlot g_heap_gate_slots[kHeapGateSlots];
+std::atomic<int32_t> g_heap_gate_closed{0};
+std::atomic<uint32_t> g_heap_gate_next{0};
+thread_local int32_t t_heap_gate_depth = 0;
+thread_local int32_t t_heap_gate_slot = -1;
+// How long a round waits for the heap calls in progress to leave.
+constexpr ULONGLONG kHeapGateDrainMs = 50;
+
+class GuestHeapCall {
+ public:
+  GuestHeapCall() {
+    // Nested (a guest handler that interrupted this thread's heap call): the
+    // outer call already counts this thread.
+    if (t_heap_gate_depth++ > 0) return;
+    if (t_heap_gate_slot < 0) {
+      t_heap_gate_slot =
+          static_cast<int32_t>(g_heap_gate_next.fetch_add(1, std::memory_order_relaxed) % kHeapGateSlots);
+    }
+    std::atomic<int32_t>& inside = g_heap_gate_slots[t_heap_gate_slot].inside;
+    for (unsigned waits = 0;;) {
+      // Counted in, then the gate checked; the fork closes it, then reads the
+      // counts (both sequentially consistent): one of the two sees the other.
+      inside.fetch_add(1, std::memory_order_seq_cst);
+      if (g_heap_gate_closed.load(std::memory_order_seq_cst) == 0) return;
+      inside.fetch_sub(1, std::memory_order_seq_cst);
+      while (g_heap_gate_closed.load(std::memory_order_acquire) != 0) {
+        if (waits++ < 64) SwitchToThread();
+        else Sleep(1);
+      }
+    }
+  }
+  ~GuestHeapCall() {
+    if (--t_heap_gate_depth > 0) return;
+    // Release: the fork that sees this thread out sees its heap writes done.
+    g_heap_gate_slots[t_heap_gate_slot].inside.fetch_sub(1, std::memory_order_release);
+  }
+  GuestHeapCall(const GuestHeapCall&) = delete;
+  GuestHeapCall& operator=(const GuestHeapCall&) = delete;
+};
+
+// The calling thread's own count: 1 while it is inside a heap call. A fork
+// from a guest handler that interrupted one of this thread's heap calls (a
+// crash reporter's SIGSEGV handler forking for a fault inside free, which
+// fault_signals delivers on this thread) must not wait for itself: it would
+// fail every round until the fork set's deadline. Such a fork leaves the
+// child that heap call's state, as a fork from a signal handler does on Linux.
+int32_t OwnHeapGateCount(size_t slot) {
+  return t_heap_gate_depth > 0 && t_heap_gate_slot == static_cast<int32_t>(slot) ? 1 : 0;
+}
+
+bool HeapGateEmpty() {
+  for (size_t i = 0; i < kHeapGateSlots; ++i) {
+    if (g_heap_gate_slots[i].inside.load(std::memory_order_seq_cst) != OwnHeapGateCount(i)) return false;
+  }
+  return true;
+}
+
+// Closes the gate and waits (bounded) for the heap calls in progress; false,
+// with the gate open again, when one is still inside at the bound.
+bool CloseHeapGate() {
+  g_heap_gate_closed.store(1, std::memory_order_seq_cst);
+  const ULONGLONG start = GetTickCount64();
+  for (unsigned i = 0; !HeapGateEmpty(); ++i) {
+    if (GetTickCount64() - start >= kHeapGateDrainMs) {
+      g_heap_gate_closed.store(0, std::memory_order_seq_cst);
+      return false;
+    }
+    if (i < 64) SwitchToThread();
+    else Sleep(1);
+  }
+  return true;
+}
+
+void OpenHeapGate() { g_heap_gate_closed.store(0, std::memory_order_seq_cst); }
+
+// In the child: none of the parent's other threads exists, so none is inside
+// or waiting; the forking thread keeps only its own count (a heap call a
+// handler interrupted, left when the handler returns).
+void ResetHeapGateInChild() {
+  for (size_t i = 0; i < kHeapGateSlots; ++i) {
+    g_heap_gate_slots[i].inside.store(OwnHeapGateCount(i), std::memory_order_relaxed);
+  }
+  g_heap_gate_closed.store(0, std::memory_order_seq_cst);
+}
+
 int GESHER_SYSV GuestMappingForFork(int op) {
-  if (op == 0) return g_guest_mapping_mutex.try_lock() ? 1 : 0;
+  if (op == 0) {
+    if (!g_guest_mapping_mutex.try_lock()) return 0;
+    if (!CloseHeapGate()) {
+      g_guest_mapping_mutex.unlock();
+      return 0;
+    }
+    return 1;
+  }
   if (op == 1) {
+    OpenHeapGate();
     g_guest_mapping_mutex.unlock();
   } else {
+    ResetHeapGateInChild();
     new (&g_guest_mapping_mutex) std::mutex();  // the parent's waiters are not the child's
   }
   return 1;
+}
+
+// The guest's malloc family: the shim's functions inside the heap gate.
+void* g_malloc = nullptr;
+void* g_free = nullptr;
+void* g_calloc = nullptr;
+void* g_realloc = nullptr;
+void* g_reallocarray = nullptr;
+void* g_posix_memalign = nullptr;
+void* g_memalign = nullptr;
+void* g_aligned_alloc = nullptr;
+
+void* GESHER_SYSV GuestMalloc(size_t n) {
+  GuestHeapCall call;
+  return reinterpret_cast<void*(GESHER_SYSV*)(size_t)>(g_malloc)(n);
+}
+void GESHER_SYSV GuestFree(void* p) {
+  if (p == nullptr) return;  // touches no heap
+  GuestHeapCall call;
+  reinterpret_cast<void(GESHER_SYSV*)(void*)>(g_free)(p);
+}
+void* GESHER_SYSV GuestCalloc(size_t n, size_t m) {
+  GuestHeapCall call;
+  return reinterpret_cast<void*(GESHER_SYSV*)(size_t, size_t)>(g_calloc)(n, m);
+}
+void* GESHER_SYSV GuestRealloc(void* p, size_t n) {
+  GuestHeapCall call;
+  return reinterpret_cast<void*(GESHER_SYSV*)(void*, size_t)>(g_realloc)(p, n);
+}
+void* GESHER_SYSV GuestReallocarray(void* p, size_t count, size_t size) {
+  GuestHeapCall call;
+  return reinterpret_cast<void*(GESHER_SYSV*)(void*, size_t, size_t)>(g_reallocarray)(p, count, size);
+}
+int GESHER_SYSV GuestPosixMemalign(void** out, size_t align, size_t size) {
+  GuestHeapCall call;
+  return reinterpret_cast<int(GESHER_SYSV*)(void**, size_t, size_t)>(g_posix_memalign)(out, align, size);
+}
+void* GESHER_SYSV GuestMemalign(size_t align, size_t size) {
+  GuestHeapCall call;
+  return reinterpret_cast<void*(GESHER_SYSV*)(size_t, size_t)>(g_memalign)(align, size);
+}
+void* GESHER_SYSV GuestAlignedAlloc(size_t align, size_t size) {
+  GuestHeapCall call;
+  return reinterpret_cast<void*(GESHER_SYSV*)(size_t, size_t)>(g_aligned_alloc)(align, size);
 }
 
 using GuestMappingLock = std::lock_guard<std::mutex>;
@@ -1186,6 +1349,26 @@ bool InitGuestLibc() {
   g_signal_exit_code = reinterpret_cast<unsigned(GESHER_SYSV*)(int)>(Host("__gesher_signal_exit_code"));
   for (const char* n : {"fork", "vfork"}) Override(n, reinterpret_cast<void*>(&GuestFork));
   Override("_Fork", reinterpret_cast<void*>(&GuestUnderscoreFork));
+  // The malloc family inside the heap gate a fork closes (GuestMappingForFork).
+  struct HeapFunction {
+    const char* name;
+    void** host;
+    void* wrapper;
+  };
+  const HeapFunction heap_functions[] = {
+      {"malloc", &g_malloc, reinterpret_cast<void*>(&GuestMalloc)},
+      {"free", &g_free, reinterpret_cast<void*>(&GuestFree)},
+      {"calloc", &g_calloc, reinterpret_cast<void*>(&GuestCalloc)},
+      {"realloc", &g_realloc, reinterpret_cast<void*>(&GuestRealloc)},
+      {"reallocarray", &g_reallocarray, reinterpret_cast<void*>(&GuestReallocarray)},
+      {"posix_memalign", &g_posix_memalign, reinterpret_cast<void*>(&GuestPosixMemalign)},
+      {"memalign", &g_memalign, reinterpret_cast<void*>(&GuestMemalign)},
+      {"aligned_alloc", &g_aligned_alloc, reinterpret_cast<void*>(&GuestAlignedAlloc)},
+  };
+  for (const HeapFunction& f : heap_functions) {
+    *f.host = Host(f.name);
+    if (*f.host != nullptr) Override(f.name, f.wrapper);
+  }
   g_sigaction = Host("sigaction");
 
   g_spawn_addopen = Host("posix_spawn_file_actions_addopen");

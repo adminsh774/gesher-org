@@ -130,6 +130,28 @@ resume it, and nothing has asked for it.
   locks: on Linux they run before any kernel lock), and given back before the
   parent and child handlers.
 
+  With the mapping lock the round closes the guest heap gate. The clone
+  copies the address space while the parent's other threads run on, and
+  ntdll's lock for the clone covers only the heap's back end: its
+  low-fragmentation front end, which serves nearly every small block,
+  allocates and frees without that lock, so a guest thread in `malloc` or
+  `free` at the clone could leave the child a heap whose records disagree
+  (heap corruption ends a process without a signal). As bionic's allocators
+  lock every arena around a fork, the guest's `malloc`, `free`, `calloc`,
+  `realloc`, `reallocarray`, `posix_memalign`, `memalign` and
+  `aligned_alloc` (the translator's wrappers of the shim's) count
+  themselves in while the gate is open; the round closes it and waits up to
+  50 ms for the calls in progress to leave (they hold no lock of the set
+  yet), failing like a round that found a lock busy if one does not. Threads
+  that call them meanwhile wait until the parent reopens the gate after the
+  clone; the child resets it. A fork from a guest handler that interrupted
+  the forking thread's own heap call (a crash reporter forking from a
+  `SIGSEGV` handler for a fault inside `free`) does not wait for that call,
+  which the child keeps. Host code that allocates directly (the
+  shim's own allocations inside other libc functions, ART's and other
+  libraries' threads) is not behind the gate: a parent's thread allocating
+  there at the clone remains a risk for the child's heap.
+
   Before them (order 50) comes the helper lock: Gesher's own helper threads
   (a forked child's mailbox thread and child watchers, the spawn broker) hold
   it while they work and are started only once their loader initialisation is
