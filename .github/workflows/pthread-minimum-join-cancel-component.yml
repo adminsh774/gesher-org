@@ -12,7 +12,7 @@ jobs:
   diagnostic-producer:
     needs: source-authority
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 25
     env:
       GESHER_MINIMUM_JOIN_COLLECT_AUTHORIZED_SOURCE: ${{ needs.source-authority.outputs.source }}
     steps:
