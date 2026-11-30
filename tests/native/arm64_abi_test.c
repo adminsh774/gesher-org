@@ -511,14 +511,14 @@ static void test_libc_image(void) {
     uint64_t target = (uint64_t)(uintptr_t)&hooked_getpid;
     memcpy(&hook[2], &target, sizeof(target));
     memcpy(entry, hook, sizeof(hook));
-    __builtin___clear_cache((char*)entry, (char*)entry + sizeof(hook));
+    __builtin___clear_cache((char*)entry, (char*)entry + 16);
   }
   pid_t (*by_dlsym)(void) = (pid_t(*)(void))dlsym(RTLD_DEFAULT, "getpid");
   check("an inline hook on libc.so's getpid takes calls and dlsym's pointer",
         ok && getpid() == 4242 && by_dlsym() == 4242);
   if (ok) {
     memcpy(entry, saved, sizeof(saved));
-    __builtin___clear_cache((char*)entry, (char*)entry + sizeof(saved));
+    __builtin___clear_cache((char*)entry, (char*)entry + 16);
     ok = mprotect((void*)first, page, PROT_READ | PROT_EXEC) == 0;
   }
   check("the restored getpid is the real one again", ok && getpid() == pid && pid != 4242);

@@ -19,6 +19,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -46,7 +47,7 @@ std::atomic<const void*> g_vdso{nullptr};
 // The libc.so image's thunk for each function (InstallLibc): written once
 // before arm64 code runs, read without a lock after.
 const std::unordered_map<std::string, void*>* g_libc_thunks = nullptr;
-constexpr char kLibcThunkPrefix[] = "__gesher_arm64_libc:";
+constexpr std::string_view kLibcThunkPrefix = "__gesher_arm64_libc:";
 // The main program's headers (InstallLibc), which guest_libc.cc's
 // getauxval(AT_PHDR) asks for by the reserved name below.
 std::atomic<const void*> g_program_phdr{nullptr};
@@ -61,9 +62,9 @@ void* HostResolve(const char* name) {
     return const_cast<void*>(g_program_phdr.load(std::memory_order_acquire));
   }
   // The libc.so image's entry for a function (guest_libc.cc's dlsym).
-  if (std::strncmp(name, kLibcThunkPrefix, sizeof(kLibcThunkPrefix) - 1) == 0) {
+  if (std::string_view(name).starts_with(kLibcThunkPrefix)) {
     if (g_libc_thunks == nullptr) return nullptr;
-    auto it = g_libc_thunks->find(name + sizeof(kLibcThunkPrefix) - 1);
+    auto it = g_libc_thunks->find(std::string(name).substr(kLibcThunkPrefix.size()));
     return it != g_libc_thunks->end() ? it->second : nullptr;
   }
   if (void* a = gesher::elf::ResolveBionic(name)) return a;
