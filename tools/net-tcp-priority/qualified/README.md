@@ -8,13 +8,24 @@ digests of both endpoints, and the policy reverses the patch before it runs
 every older check on the bytes that check reviewed. These files are source
 identity only; none of them qualifies native or Windows execution.
 
+## Robust-walk exit status transition (`robust-exit-status-source.*`)
+
+The N29 follow-up to #752 passes each bionic exit path's own exit status
+(`shim.cc`, `extra_bionic.cc`, `process_bionic.cc`) to the robust walk, whose
+watchdog ends a process still alive after the walk with that status. It is
+the newest transition, listed and reversed first. After a reviewed change to
+these sources run
+
+    python3 tools/net-tcp-priority/qualified/regenerate-robust-exit-status-source.py
+    python3 tools/net-tcp-priority/test-selected-policy.py --selftest
+
 ## Process-shared futex transition (`pshared-futex-source.*`)
 
 Issue #56 N29 changes four pinned sources: `posix.cmake` builds
 `robust_list.cc`, and the bionic exit paths in `shim.cc`, `extra_bionic.cc`
 and `process_bionic.cc` walk the robust futex lists (and `shim.cc` restarts
-an interrupted `FUTEX_LOCK_PI`). It is the newest transition, listed and
-reversed first. After a reviewed change to these sources run
+an interrupted `FUTEX_LOCK_PI`). It is listed and reversed right after the
+robust-walk exit status transition. After a reviewed change to these sources run
 
     python3 tools/net-tcp-priority/qualified/regenerate-pshared-futex-source.py
     python3 tools/net-tcp-priority/test-selected-policy.py --selftest

@@ -146,10 +146,22 @@ events (the process ID and creation time; created only if new, open to the
 user alone), waits for it up to two seconds before terminating the process.
 A walk that cannot finish in time (a suspended thread holding a lock it
 needs) leaves the rest unwalked and the process still ends; without a walker
-the ending thread walks with the others running. Any process of the same
-user can signal the request event (as it could kill the process): the walk
-then hands on the robust locks, and a watchdog resumes the suspended threads
-if the process is still alive ten seconds later. Two paths walk with the other threads running, as
+the ending thread walks with the others running. A walk implies the
+process's death, as on Linux, where only an ending thread or process walks:
+the walker walks once and never resumes the threads it suspended, and a
+watchdog ends the process if it is still alive five seconds after the walk
+began, past the two-second wait in which the requester normally ends it
+itself. A thread of the process that ends it records its exit status with
+the request, and the watchdog ends the process with that status, so an
+ending that blocks after the walk (on a lock a suspended thread holds) still
+reports what it asked for; the exit paths flush stdio before the walk. A
+request from another process (Gesher's `kill(2)`, or a process of the same
+user that signals the request event itself, as it could kill the process)
+gets the status `SIGKILL` gives it (`128 + 9`, or Gesher's forked-child
+signal status where that applies): the walk, its robust locks handed on with
+`FUTEX_OWNER_DIED`, and the process's death as from `SIGKILL`. A second
+request during or after the walk is answered when the walk is done, without
+another walk. Two paths walk with the other threads running, as
 they must keep running: `exit` (at its exit handlers, which may still need
 them) and `exec` (Gesher's exec keeps the process to forward signals to the
 new program); a lock one of them takes after the walk is not released. A

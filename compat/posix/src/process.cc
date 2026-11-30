@@ -112,7 +112,7 @@ void Deliver(int sig) {
   if (sa.sa_handler == SIG_DFL) {
     if (DefaultIgnores(sig)) return;
     if (sig == SIGTERM || sig == SIGINT || sig == SIGHUP) {
-      gesher::RobustListProcessExit();
+      gesher::RobustListProcessExit(gesher::SignalExitCode(sig));
       TerminateProcess(GetCurrentProcess(), gesher::SignalExitCode(sig));
     }
   }

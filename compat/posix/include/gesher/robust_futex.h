@@ -34,12 +34,16 @@ inline void RobustListThreadExit() {
   if (fn != nullptr) fn();
 }
 
-// This process ends now (the caller terminates it next): every other thread
-// is suspended, then every thread's robust list is walked (bounded wait).
-inline void RobustListProcessExit() {
-  using Fn = void (*)();
-  static const Fn fn = robust_detail::Export<Fn>("gesher_robust_process_exit_v1");
-  if (fn != nullptr) fn();
+// This process ends now with Windows exit code `status` (the caller
+// terminates it next): every other thread is suspended for good, then every
+// thread's robust list is walked (bounded wait). A walk implies the process's
+// death: if the caller's own ending then blocks (on a lock a suspended thread
+// holds), the process is terminated with `status` a few seconds later.
+// Flush what the ending flushes before this call, not after.
+inline void RobustListProcessExit(DWORD status) {
+  using Fn = void (*)(DWORD);
+  static const Fn fn = robust_detail::Export<Fn>("gesher_robust_process_exit_v2");
+  if (fn != nullptr) fn(status);
 }
 
 // exec replaces the program: every thread's robust list is walked, with the
