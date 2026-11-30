@@ -93,6 +93,24 @@ class PlanTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "invalid selected"):
                 planner.verify(self.ci, invalid, results)
 
+    def test_fork_scoped_jobs_may_skip_on_ci(self):
+        # Full CI selects every work job, but on this fork the canonical-only
+        # provenance gates (and their dependents) report "skipped" by design.
+        selected = sorted(self.ci.work)
+        results = {
+            job: {"result": "success" if job in set(selected) | self.ci.always else "skipped"}
+            for job in self.ci.needs
+        }
+        for job in ["native2", "compile", "linux-reference", "supplier-correlation", "windows"]:
+            results[job] = {"result": "skipped"}
+        planner.verify(self.ci, selected, results, planner.CI_ALLOWED_SKIPPED)
+        # Without the fork tolerance the same results still fail.
+        with self.assertRaisesRegex(ValueError, "reported 'skipped', expected success"):
+            planner.verify(self.ci, selected, results)
+        # A skip outside the tolerated set still fails.
+        bad = dict(results) | {"build": {"result": "skipped"}}
+        with self.assertRaisesRegex(ValueError, "build"):
+            planner.verify(self.ci, selected, bad, planner.CI_ALLOWED_SKIPPED)
 
     def test_track_changes_select_owners_and_consumed_helpers(self):
         path = "tests/windows/tracks/61-aot2.ps1"

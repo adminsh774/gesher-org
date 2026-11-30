@@ -21,6 +21,18 @@ ALWAYS = {
     "arm64-windows": {"plan", "source-identity"},
 }
 
+# Fork: on gesher-org the upstream provenance gates are scoped to the
+# canonical repository and report "skipped", and the jobs that consume
+# their artifacts skip with them (supplier-correlation needs compile;
+# windows needs compile, linux-reference and supplier-correlation).
+# Those skips are expected, so the ci required check tolerates them.
+# Keep in sync with the allowed_skipped set in the "Require every job
+# on push or manual runs" step of .github/workflows/ci.yml.
+CI_ALLOWED_SKIPPED = frozenset({
+    "native2", "compile", "linux-reference", "supplier-correlation",
+    "windows", "test-shards", "core-suppliers",
+})
+
 # build starts in parallel and waits for this same-run artifact after compiling.
 ARTIFACT_DEPENDENCIES = {"ci": {"build": {"build-framework-assets"}}}
 
@@ -222,7 +234,7 @@ def plan(workflow, name):
     return jobs, reason
 
 
-def verify(workflow, selected, results):
+def verify(workflow, selected, results, allowed_skipped=frozenset()):
     if (not isinstance(selected, list)
             or any(not isinstance(job, str) for job in selected)
             or len(set(selected)) != len(selected)
@@ -237,7 +249,7 @@ def verify(workflow, selected, results):
     for job, details in results.items():
         actual = details.get("result") if isinstance(details, dict) else None
         expected = "success" if job in required else "skipped"
-        if actual != expected:
+        if actual != expected and not (actual == "skipped" and job in allowed_skipped):
             mismatches.append(f"{job} reported {actual!r}, expected {expected}")
     if mismatches:
         raise ValueError("\n".join(mismatches))
@@ -295,7 +307,8 @@ def main():
                 actual = json.loads(os.environ[key.upper()])
                 if actual != expected:
                     raise ValueError("selection differs from the independently recomputed plan: " + key)
-            verify(workflow, values["selected"], json.loads(os.environ["JOB_RESULTS"]))
+            verify(workflow, values["selected"], json.loads(os.environ["JOB_RESULTS"]),
+                   CI_ALLOWED_SKIPPED if args.workflow == "ci" else frozenset())
             if args.workflow == "ci":
                 from github_jobs import get_jobs
                 repo = os.environ["GITHUB_REPOSITORY"]
