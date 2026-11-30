@@ -132,6 +132,13 @@ static void Admission(void) {
   if (p == MAP_FAILED) return;
   memset(p, 'W', 3 * page_size);
   Result(p + 1, 0, MADV_DONTNEED, EINVAL, "unaligned address is invalid even at zero length");
+  errno = 0;
+  Check(mprotect(p + 1, 0, PROT_READ) == -1 && errno == EINVAL,
+        "mprotect: unaligned address is invalid even at zero length");
+  errno = 0;
+  Check(mprotect(MAP_FAILED, 0, PROT_READ | PROT_EXEC) == -1 && errno == EINVAL,
+        "mprotect of MAP_FAILED is invalid even at zero length");
+  Check(mprotect(p, 0, PROT_READ) == 0, "mprotect: an aligned zero-length range succeeds");
   Result(p, 0, 999, EINVAL, "unknown advice is invalid even at zero length");
   Result(p, SIZE_MAX, MADV_DONTNEED, EINVAL, "page rounding overflow is rejected");
   Result((void*)(UINTPTR_MAX - (page_size - 1)), 2 * page_size, MADV_DONTNEED,

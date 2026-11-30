@@ -1813,8 +1813,12 @@ int munmap(void* addr, size_t length) {
 
 int mprotect(void* addr, size_t length, int prot) {
   TRACE("mprotect(%p, 0x%zx, %d)\n", addr, length, prot);
-  if (length == 0) return 0;
   State& s = state();
+  // Linux (do_mprotect_pkey) rejects an unaligned start before it accepts a
+  // zero length. Appdome's loader passes MAP_FAILED from a failed mmap and
+  // takes 0 for success, then flushes the cache from there (#683).
+  if (reinterpret_cast<uintptr_t>(addr) % s.page_size != 0) return errno = EINVAL, -1;
+  if (length == 0) return 0;
   std::lock_guard<std::mutex> registry_guard(s.lock);
   if ((prot & PROT_WRITE) != 0) {
     // A shared view mapped after its memfd's write seal stays read-only.

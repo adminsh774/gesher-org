@@ -12,7 +12,10 @@ ROOT=Path(__file__).resolve().parents[2]
 # - #683 maps only the main thread's Linux TID to the process ID.
 # - #692 counts and lists this process's threads without a system-wide snapshot.
 # - #691 presents arm64-v8a ABI properties to arm64-only app processes.
+# - #683 (#725) makes mprotect of an unaligned start EINVAL before the
+#   zero-length success, as Linux's do_mprotect_pkey does.
 SOURCE_TRANSITIONS=(
+ ('tools/net-tcp-priority/qualified/mprotect-alignment-source','0a207dec5295a27a0bfd90178c997702cff1e4d37129895efa1406d50a94b45f'),
  ('tools/net-tcp-priority/qualified/apk-zip-dlopen-source','151e46faad01a5397e8cf5c6295855898cb0bb2f1cd5cd4b3f28dd3ddd69b054'),
  ('tools/net-tcp-priority/qualified/procfs-perf-source','dbdf5cd8c33df76348a2bbc3428d8079c39f5d3f33b0b23dd032f6bfd088f932'),
  ('tools/net-tcp-priority/qualified/arm64-abi-source','e0fb001fbc6287003ceb6c007e10f02bb16abebab537e702682f98fc9e44f92c'),
@@ -53,12 +56,22 @@ def preceding_transition_source(stem,receipt_sha256,path,current):
 _TRANSITION_TARGETS={}
 for _stem,_sha in SOURCE_TRANSITIONS:
  for _path in transition_paths(_stem):_TRANSITION_TARGETS.setdefault(ROOT/_path,[]).append((_stem,_sha,_path))
-def _read_source_before_transitions(self):
+# Transitions cut after ADR 0098's private-maps additions (baseline at or after
+# them): reversed before those additions.
+_NEWER_THAN_PRIVATE_MAPS=('tools/net-tcp-priority/qualified/mprotect-alignment-source',)
+def _source_before_newer_than_private_maps(self):
  data=_SOURCE_BYTES(self)
- # ADR 0098's private-maps additions are newer than every transition: reversed first.
+ for stem,sha,path in _TRANSITION_TARGETS.get(self,()):
+  if stem in _NEWER_THAN_PRIVATE_MAPS:data=preceding_transition_source(stem,sha,path,data)
+ return data
+def _read_source_before_transitions(self):
+ data=_source_before_newer_than_private_maps(self)
+ targets=_TRANSITION_TARGETS.get(self,())
+ # ADR 0098's private-maps additions are newer than every other transition.
  for path in globals().get('PRIVATE_MAPS_SHA256',()):
   if self==ROOT/path:data=preceding_private_maps_source(path,data)
- for stem,sha,path in _TRANSITION_TARGETS.get(self,()):data=preceding_transition_source(stem,sha,path,data)
+ for stem,sha,path in targets:
+  if stem not in _NEWER_THAN_PRIVATE_MAPS:data=preceding_transition_source(stem,sha,path,data)
  return data
 _read_source_before_transitions.gesher_source_bytes=_SOURCE_BYTES
 Path.read_bytes=_read_source_before_transitions
@@ -1233,7 +1246,7 @@ def private_maps_negative_controls():
  from unittest.mock import patch
  controls=0
  for path,replacements in PRIVATE_MAPS_REPLACEMENTS.items():
-  current=_SOURCE_BYTES(ROOT/path)
+  current=_source_before_newer_than_private_maps(ROOT/path)
   baseline=preceding_private_maps_source(path,current)
   assert baseline!=current,'empty private-maps transition: '+path
   addition=replacements[0][1]
@@ -1671,6 +1684,7 @@ def transition_negative_controls():
   (GLES_PROPERTY_PATCH,b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/apk-zip-dlopen-source.patch',b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/gettid-source.patch',b'@@',b'@x'),
+  ('tools/net-tcp-priority/qualified/mprotect-alignment-source.patch',b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/procfs-perf-source.patch',b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/arm64-abi-source.patch',b'@@',b'@x'),
   (NETLINK_PATCH,b'@@',b'@x'),
