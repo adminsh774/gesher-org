@@ -18,6 +18,11 @@
 //                           which it does not define and has no DT_NEEDED for:
 //                           bound through the global scope to whatever
 //                           loaded library defines it.
+//   GESHER_DLEXT_LIFECYCLE  a constructor and a finalizer that count in this
+//                           instance's .bss and in dlext_test.c's counters
+//                           (bound through the global scope), and a .bss
+//                           global: whether a dlclose unloaded it and a dlopen
+//                           loaded a fresh copy.
 
 #if defined(GESHER_DLEXT_TLS_FAIL)
 extern __thread int gesher_dlext_missing_tls;
@@ -50,6 +55,30 @@ int gesher_dlext_thread_dtor(int* flag) {
 __thread int gesher_dlext_tls_value = 5;
 __thread char gesher_dlext_tls_bytes[64] = {1, 2, 3};
 int gesher_dlext_tls_get(void) { return gesher_dlext_tls_value + gesher_dlext_tls_bytes[63]; }
+#endif
+
+#if defined(GESHER_DLEXT_LIFECYCLE)
+#include <unistd.h>
+extern int gesher_dlext_lifecycle_constructions __attribute__((weak));
+extern int gesher_dlext_lifecycle_finalizations __attribute__((weak));
+static int g_constructed;  // .bss: zero in each fresh copy
+static int g_scratch;      // .bss
+__attribute__((constructor)) static void LifecycleInit(void) {
+  ++g_constructed;
+  if (&gesher_dlext_lifecycle_constructions != 0) {
+    __atomic_fetch_add(&gesher_dlext_lifecycle_constructions, 1, __ATOMIC_SEQ_CST);
+  }
+}
+__attribute__((destructor)) static void LifecycleFini(void) {
+  // A slow finalizer: another thread's dlopen arrives while it runs.
+  usleep(200);
+  if (&gesher_dlext_lifecycle_finalizations != 0) {
+    __atomic_fetch_add(&gesher_dlext_lifecycle_finalizations, 1, __ATOMIC_SEQ_CST);
+  }
+}
+int gesher_dlext_constructed(void) { return g_constructed; }
+void gesher_dlext_scratch_set(int value) { g_scratch = value; }
+int gesher_dlext_scratch_get(void) { return g_scratch; }
 #endif
 
 #if defined(GESHER_DLEXT_USER)

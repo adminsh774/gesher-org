@@ -15,7 +15,7 @@
 //     and the caller's; a span reaching unmapped address space fails cleanly;
 //   - Chrome's pattern: a 0xc000000 reservation whose tail is unmapped after
 //     the load, then the library's code and data used;
-//   - dlclose keeps a reserved library loaded, as every library in gesher;
+//   - dlclose keeps a reserved library loaded (an ordinary one is unloaded);
 //     the caller may then unmap its reservation (or map over it), and the
 //     library leaves dl_iterate_phdr, dladdr and dlsym without running its
 //     code - only when the munmap/mmap succeeds; its TLS keeps initializing
@@ -24,7 +24,13 @@
 //     segment crossing from one of the caller's mappings into another fails
 //     before anything is mapped;
 //   - FORCE_LOAD with a bare name returns the loaded library (bionic finds it
-//     by soname first), with a path it fails (no second copy).
+//     by soname first), with a path it fails (no second copy);
+//   - dlclose is reference counted, as in bionic: the last one runs the
+//     library's finalizers and unmaps it, RTLD_NOLOAD no longer finds it, and
+//     the next dlopen runs its constructors again over fresh .data/.bss (the
+//     Unity/Tuanjie engine reload of issue #738); RTLD_GLOBAL alone does not
+//     keep a library loaded, RTLD_NODELETE does; a dlopen racing another
+//     thread's last dlclose of the same library waits for it and succeeds.
 //
 // The libraries it loads (tests/native/dlext_target.c) are in the search
 // directory the driver passes: gesher_set_search_dir() (elf_load_test) or
@@ -277,6 +283,50 @@ static void check_loaded_at(void* h, const char* name, uint8_t* res) {
   check("  its code and data work", h != NULL && answer_of(h) == 42);
 }
 
+// Counted by the constructors and finalizers of the GESHER_DLEXT_LIFECYCLE
+// libraries (dlext_target.c), which bind to these through the global scope.
+int gesher_dlext_lifecycle_constructions;
+int gesher_dlext_lifecycle_finalizations;
+static int constructions(void) {
+  return __atomic_load_n(&gesher_dlext_lifecycle_constructions, __ATOMIC_SEQ_CST);
+}
+static int finalizations(void) {
+  return __atomic_load_n(&gesher_dlext_lifecycle_finalizations, __ATOMIC_SEQ_CST);
+}
+
+// A GESHER_DLEXT_LIFECYCLE library's exports, looked up in `handle`.
+struct lifecycle {
+  int (*constructed)(void);  // its constructor's count in this instance
+  void (*set)(int);          // writes a .bss global
+  int (*get)(void);          // reads it
+};
+static int lifecycle_of(void* handle, struct lifecycle* l) {
+  memset(l, 0, sizeof(*l));
+  if (handle == NULL) return 0;
+  l->constructed = (int (*)(void))dlsym(handle, "gesher_dlext_constructed");
+  l->set = (void (*)(int))dlsym(handle, "gesher_dlext_scratch_set");
+  l->get = (int (*)(void))dlsym(handle, "gesher_dlext_scratch_get");
+  return l->constructed != NULL && l->set != NULL && l->get != NULL;
+}
+
+// A thread opening and closing a library in a loop while another does too.
+struct race_thread {
+  const char* path;
+  int opened, wrong, closed;
+};
+static void* RaceThread(void* arg) {
+  struct race_thread* t = (struct race_thread*)arg;
+  for (int i = 0; i < 100; ++i) {
+    void* h = dlopen(t->path, RTLD_NOW);
+    if (h == NULL) continue;
+    ++t->opened;
+    struct lifecycle l;
+    if (!lifecycle_of(h, &l) || l.constructed() != 1 || answer_of(h) != 42) ++t->wrong;
+    if (dlclose(h) == 0) ++t->closed;
+  }
+  return NULL;
+}
+
 // A thread that registers a thread_local destructor of a library, then waits.
 struct dtor_thread {
   int (*reg)(int*);
@@ -400,8 +450,13 @@ static int run(void) {
     h = android_dlopen_ext(path, RTLD_NOW, NULL);
     check("a null extinfo loads like dlopen", h != NULL && answer_of(h) == 42);
     dlclose(h);
-    check("  dlclose of a library not in a reservation keeps it loaded",
-          query("libdlext_d.so").found && answer_of(h) == 42);
+    // The last reference to an ordinary library: Android unloads it, and a
+    // later open loads it again.
+    check("  dlclose of the last reference unloads a library not in a reservation",
+          !query("libdlext_d.so").found);
+    h = android_dlopen_ext(path, RTLD_NOW, NULL);
+    check("  and the library loads again afterwards", h != NULL && answer_of(h) == 42 &&
+          query("libdlext_d.so").found);
   }
 
   // --- FORCE_LOAD of a library not loaded yet is an ordinary load -----------
@@ -872,6 +927,98 @@ static int run(void) {
     check("dlopen (no reservation) of a library with a gap: it works",
           hg != NULL && answer_of(hg) == 42);
     check("  and the pages between its segments are PROT_NONE and mapped", gaps > 0 && gaps_ok);
+  }
+
+  // --- dlclose at the last reference unloads; dlopen then loads afresh -----
+  {
+    char path[600];
+    path_of(path, sizeof(path), "libdlext_reload.so");
+    const int c0 = constructions(), f0 = finalizations();
+    void* a = dlopen(path, RTLD_NOW);
+    void* b = dlopen(path, RTLD_NOW);
+    struct lifecycle l;
+    if (!setup("libdlext_reload.so loads, with its lifecycle exports",
+               lifecycle_of(a, &l) && b == a)) {
+      return failures;
+    }
+    check("two dlopens of a library run its constructor once",
+          l.constructed() == 1 && constructions() - c0 == 1);
+    l.set(1234);  // a .bss global
+    check("  dlclose of one of its two references keeps it, running no finalizer",
+          dlclose(b) == 0 && query("libdlext_reload.so").found && finalizations() == f0 &&
+              l.get() == 1234);
+    check("  the last dlclose runs its finalizer once and unloads it",
+          dlclose(a) == 0 && finalizations() - f0 == 1 && !query("libdlext_reload.so").found);
+    check("  RTLD_NOLOAD no longer finds it", dlopen(path, RTLD_NOW | RTLD_NOLOAD) == NULL);
+    check("  a dlclose of the closed handle fails", dlclose(a) != 0 && dlerror() != NULL);
+    a = dlopen(path, RTLD_NOW);
+    check("dlopen after the last dlclose loads it again", lifecycle_of(a, &l) &&
+          query("libdlext_reload.so").found && answer_of(a) == 42);
+    check("  its constructor ran again: the fresh copy's counter is 1",
+          a != NULL && l.constructed() == 1 && constructions() - c0 == 2);
+    check("  a .bss global written before the dlclose reads 0", a != NULL && l.get() == 0);
+    check("  and its last dlclose unloads it again", a != NULL && dlclose(a) == 0 &&
+          finalizations() - f0 == 2 && !query("libdlext_reload.so").found);
+  }
+
+  // --- RTLD_GLOBAL alone does not keep a library loaded (bionic) -----------
+  {
+    char path[600];
+    path_of(path, sizeof(path), "libdlext_global.so");
+    const int f0 = finalizations();
+    void* g = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+    check("dlopen(RTLD_GLOBAL) loads a library", g != NULL && answer_of(g) == 42);
+    check("  its last dlclose unloads it (RTLD_GLOBAL is not RTLD_NODELETE)",
+          g != NULL && dlclose(g) == 0 && finalizations() - f0 == 1 &&
+              !query("libdlext_global.so").found);
+  }
+
+  // --- RTLD_NODELETE keeps it loaded, with its state --------------------------
+  {
+    char path[600];
+    path_of(path, sizeof(path), "libdlext_nodelete.so");
+    const int f0 = finalizations();
+    void* n = dlopen(path, RTLD_NOW | RTLD_NODELETE);
+    struct lifecycle l;
+    if (!setup("libdlext_nodelete.so loads with RTLD_NODELETE", lifecycle_of(n, &l))) {
+      return failures;
+    }
+    l.set(77);
+    check("dlclose of a RTLD_NODELETE library returns 0 and keeps it loaded",
+          dlclose(n) == 0 && query("libdlext_nodelete.so").found && finalizations() == f0);
+    void* again = dlopen(path, RTLD_NOW | RTLD_NOLOAD);
+    struct lifecycle l2;
+    check("  RTLD_NOLOAD finds the same library, its state and constructor count kept",
+          again == n && lifecycle_of(again, &l2) && l2.get() == 77 && l2.constructed() == 1);
+    if (again != NULL) dlclose(again);
+  }
+
+  // --- a dlopen racing another thread's last dlclose -------------------------
+  {
+    char path[600];
+    path_of(path, sizeof(path), "libdlext_race.so");
+    const int c0 = constructions(), f0 = finalizations();
+    struct race_thread t[2];
+    pthread_t threads[2];
+    int started = 0;
+    for (int i = 0; i < 2; ++i) {
+      memset(&t[i], 0, sizeof(t[i]));
+      t[i].path = path;
+      started += pthread_create(&threads[i], NULL, RaceThread, &t[i]) == 0;
+    }
+    if (!setup("two threads opening and closing libdlext_race.so", started == 2)) return failures;
+    for (int i = 0; i < 2; ++i) pthread_join(threads[i], NULL);
+    char line[200];
+    snprintf(line, sizeof(line),
+             "200 dlopen/dlclose from two threads: every dlopen succeeds (%d loads)",
+             constructions() - c0);
+    check(line, t[0].opened == 100 && t[1].opened == 100 && t[0].closed == 100 &&
+          t[1].closed == 100);
+    check("  each sees a constructed copy (constructor count 1) that works",
+          t[0].wrong == 0 && t[1].wrong == 0);
+    check("  every copy loaded was finalized once, and none remains",
+          constructions() - c0 >= 1 && constructions() - c0 == finalizations() - f0 &&
+              !query("libdlext_race.so").found);
   }
 
   if (failures == 0) {
