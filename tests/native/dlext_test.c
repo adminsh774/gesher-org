@@ -675,7 +675,7 @@ static int run(void) {
       return failures;
     }
     check("dlclose of a library in a reservation returns 0", dlclose(hc) == 0);
-    check("  it stays loaded and works (gesher never unloads)",
+    check("  it stays loaded and works (a reservation keeps it resident)",
           query("libdlext_close.so").found && marker() == 7 && answer_of(hc) == 42 &&
               dlsym(RTLD_DEFAULT, "gesher_dlext_close_marker") == (void*)marker);
     check("  the caller then unmaps its reservation", munmap(r, big) == 0);
