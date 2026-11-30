@@ -227,9 +227,6 @@ and high in the address space, with free space below: that address is then
   calls it runs the hook with its arguments, the backup reaches ART's original
   and ART's body runs once; an unhooked one runs ART's body; a hook runs on a
   thread that never ran loaded code, with working TLS.
-  `tools/net-tcp-priority/test-selected-policy.py` reverses the exact
-  `procfs.cc`/`mman.cc`/`internal.h` additions before its earlier transitions
-  (the OFD qualification is unchanged).
 - **ART's own side in CI:** `gesher.ArtLayerDispatchTest` (track 40, in
   `jni-test.dex`) loads `art_lsplant_test.so` into the VM, which hooks the
   stand-in's `SetStatus`, `RegisterNative` and `UnregisterNative` Dobby's way;

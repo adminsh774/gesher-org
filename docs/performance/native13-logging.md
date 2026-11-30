@@ -132,9 +132,10 @@ Six added negative mutations cover generation ordering, snapshot coherence,
 device identity, the shared root setter, the public revision type and the exact
 transition patch. Four property mutations also run with the new file hash
 deliberately refreshed: the original receipt or reverse transition must still
-reject them. The ordinary `test-vector-policy.py` CI entry point runs these
-controls alongside its existing vector, descriptor, priority, census and receipt
-controls. A changed hash alone does not qualify changed behavior.
+reject them. A changed hash alone does not qualify changed behavior.
+
+The exact source-pin gate and its receipts described above were later removed
+from CI; the behavior contracts listed below remain.
 
 When the selected property source requires it, the Windows fixture now compiles
 the complete production environment owner, table and font writer, with the
@@ -155,8 +156,6 @@ composed fixture remains required.
 Focused repair checks:
 
 ```sh
-python3 tools/net-tcp-priority/test-selected-policy.py --selftest
-python3 tools/net-tcp-priority/test-vector-policy.py
 python3 tools/net-tcp-priority/test-selected-supplier.py
 python3 tools/host-pthread-authority/minimum_receipt.py selftest
 python3 tools/test_environment_contracts.py
