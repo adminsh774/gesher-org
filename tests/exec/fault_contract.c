@@ -93,7 +93,7 @@ __asm__(
     ".globl fc_npe_stub\n"
     ".p2align 4\n"
     "fc_npe_stub:\n  movl $0x77, %eax\n  ret\n");
-FC_ABI long fc_div(long a, long b);
+FC_ABI int64_t fc_div(int64_t a, int64_t b);
 FC_ABI double fc_fdiv(double a, double b);
 extern char fc_div_insn[], fc_div_resume[], fc_fdiv_insn[];
 #else
@@ -124,10 +124,10 @@ __asm__(
     ".p2align 2\n"
     "fc_npe_stub:\n  mov x0, #0x77\n  ret\n");
 #endif
-FC_ABI long fc_load(const volatile long* p);
-FC_ABI void fc_store(volatile long* p, long v);
-FC_ABI long fc_ill(void);
-FC_ABI long fc_trap(void);
+FC_ABI int64_t fc_load(const volatile int64_t* p);
+FC_ABI void fc_store(volatile int64_t* p, int64_t v);
+FC_ABI int64_t fc_ill(void);
+FC_ABI int64_t fc_trap(void);
 extern char fc_load_insn[], fc_load_resume[], fc_store_insn[], fc_store_resume[];
 extern char fc_ill_insn[], fc_ill_resume[], fc_trap_insn[], fc_trap_resume[], fc_npe_stub[];
 
@@ -158,7 +158,7 @@ static uintptr_t get_arg0(void* ctx) {
 #endif
 }
 // The result register (rax, x0).
-static void set_result(void* ctx, long value) {
+static void set_result(void* ctx, int64_t value) {
   ucontext_t* uc = (ucontext_t*)ctx;
 #if defined(__x86_64__)
   uc->uc_mcontext.gregs[REG_RAX] = (greg_t)value;
@@ -177,7 +177,7 @@ typedef struct {
 } Seen;
 static Seen seen;
 static uintptr_t resume_at;  // where the handler continues, 0: leave the pc
-static long result_value;
+static int64_t result_value;
 static int npe_style;        // the null case: a call into fc_npe_stub
 
 static void record(int sig, siginfo_t* info, void* ctx) {
@@ -229,7 +229,7 @@ static void install(int sig, int flags) {
   check(sigaction(sig, &action, NULL) == 0, "install the handler");
 }
 
-static void reset(uintptr_t resume, long value) {
+static void reset(uintptr_t resume, int64_t value) {
   memset(&seen, 0, sizeof(seen));
   resume_at = resume;
   result_value = value;
@@ -258,12 +258,12 @@ static long page_size(void) { return sysconf(_SC_PAGESIZE); }
 // --- maperr: a read of an unmapped page ---------------------------------------
 static void maperr_case(void) {
   install(SIGSEGV, 0);
-  long* p = (long*)mmap(NULL, (size_t)page_size(), PROT_READ | PROT_WRITE,
+  int64_t* p = (int64_t*)mmap(NULL, (size_t)page_size(), PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   check(p != MAP_FAILED, "map a page");
   check(munmap(p, (size_t)page_size()) == 0, "unmap it again");
   reset((uintptr_t)fc_load_resume, 0x5eed);
-  long value = fc_load(p);
+  int64_t value = fc_load(p);
   common(SIGSEGV, "maperr");
   printf("  si_code %d si_addr %p pc %p (insn %p) arg0 %p\n", seen.code, (void*)seen.addr,
          (void*)seen.pc, (void*)fc_load_insn, (void*)seen.arg0);
@@ -285,8 +285,8 @@ static void maperr_case(void) {
 // --- accerr: a write to a read-only page -------------------------------------
 static void accerr_case(void) {
   install(SIGSEGV, 0);
-  volatile long* p = (volatile long*)mmap(NULL, (size_t)page_size(), PROT_READ | PROT_WRITE,
-                                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  volatile int64_t* p = (volatile int64_t*)mmap(NULL, (size_t)page_size(), PROT_READ | PROT_WRITE,
+                                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   check(p != MAP_FAILED, "map a page");
   *p = 5;
   check(mprotect((void*)p, (size_t)page_size(), PROT_READ) == 0, "make it read-only");
@@ -319,7 +319,7 @@ static void null_case(void) {
   install(SIGSEGV, 0);
   reset(0, 0);
   npe_style = 1;
-  long value = fc_load((const volatile long*)16);
+  int64_t value = fc_load((const volatile int64_t*)16);
   common(SIGSEGV, "null");
   check(seen.code == SEGV_MAPERR && seen.addr == 16,
         "null: SEGV_MAPERR at the field's offset from null");
@@ -333,7 +333,7 @@ static void null_case(void) {
 static void ill_case(void) {
   install(SIGILL, 0);
   reset((uintptr_t)fc_ill_resume, 0x1111);
-  long value = fc_ill();
+  int64_t value = fc_ill();
   common(SIGILL, "ill");
   printf("  si_code %d si_addr %p pc %p (insn %p)\n", seen.code, (void*)seen.addr,
          (void*)seen.pc, (void*)fc_ill_insn);
@@ -354,7 +354,7 @@ static void fpe_case(void) {
 #if defined(__x86_64__)
   install(SIGFPE, 0);
   reset((uintptr_t)fc_div_resume, -7);
-  long value = fc_div(7, 0);
+  int64_t value = fc_div(7, 0);
   common(SIGFPE, "fpe");
   printf("  si_code %d si_addr %p pc %p (insn %p)\n", seen.code, (void*)seen.addr,
          (void*)seen.pc, (void*)fc_div_insn);
@@ -364,9 +364,9 @@ static void fpe_case(void) {
   check(seen.trapno == 0, "fpe: REG_TRAPNO is #DE");
   check(value == -7, "fpe: execution continued after it with the handler's result");
   reset((uintptr_t)fc_div_resume, -8);
-  value = fc_div((long)((unsigned long)1 << 63), -1);
+  value = fc_div(INT64_MIN, -1);
   check(seen.calls == 1 && seen.code == FPE_INTDIV && value == -8,
-        "fpe: a quotient that does not fit (LONG_MIN / -1) is FPE_INTDIV too");
+        "fpe: a quotient that does not fit (INT64_MIN / -1) is FPE_INTDIV too");
   mask_restored();
 #else
   check(1, "fpe: not applicable (ARM64 integer division does not trap)");
@@ -383,7 +383,7 @@ static void trap_case(void) {
   // Linux: TRAP_BRKPT at the BRK, which the pc still points at.
   reset((uintptr_t)fc_trap_resume, 0x33);
 #endif
-  long value = fc_trap();
+  int64_t value = fc_trap();
   common(SIGTRAP, "trap");
   printf("  si_code %d si_addr %p pc %p (insn %p)\n", seen.code, (void*)seen.addr,
          (void*)seen.pc, (void*)fc_trap_insn);
@@ -454,7 +454,7 @@ static void fpregs_case(void) {
 static void resethand_case(void) {
   install(SIGILL, SA_RESETHAND);
   reset((uintptr_t)fc_ill_resume, 0x2222);
-  long value = fc_ill();
+  int64_t value = fc_ill();
   check(seen.calls == 1 && value == 0x2222, "resethand: the handler ran and the code continued");
   struct sigaction now;
   check(sigaction(SIGILL, NULL, &now) == 0 && now.sa_handler == SIG_DFL,
@@ -479,13 +479,13 @@ static void longjmp_case(void) {
   enum { kRounds = 8 };
   for (int i = 0; i < kRounds; ++i) {
     JUMP_SAVE(&jump);
-    if (JUMP_SET(&jump) == 0) fc_load((const volatile long*)32);
+    if (JUMP_SET(&jump) == 0) fc_load((const volatile int64_t*)32);
   }
   check(jumped == kRounds, "longjmp: every fault reached the handler, which left by a jump");
   mask_restored();
   install(SIGSEGV, 0);
   reset((uintptr_t)fc_load_resume, 9);
-  check(fc_load((const volatile long*)32) == 9 && seen.calls == 1,
+  check(fc_load((const volatile int64_t*)32) == 9 && seen.calls == 1,
         "longjmp: a handler that returns still gets the next fault");
 }
 
