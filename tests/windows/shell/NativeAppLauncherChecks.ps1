@@ -69,6 +69,12 @@ function New-Installation([string] $Directory) {
     [IO.File]::WriteAllText((Join-Path $Directory 'framework-res.apk'), 'framework-res')
     [IO.File]::WriteAllText((Join-Path $Directory 'build.prop'), "ro.build.version.sdk=36`n")
     [IO.File]::WriteAllText((Join-Path $Directory 'gesher-version.ini'), "[Gesher]`r`nVersion=1.2.3`r`n")
+    # The boot classpath jars a real installation ships (gesher-app.exe marks
+    # them read-only at device start, #769); the fake install carries them so
+    # the launch checks run the same path.
+    foreach ($bootJar in 'core-oj', 'core-libart', 'core-icu4j', 'framework', 'gesher-app') {
+        [IO.File]::WriteAllText((Join-Path $Directory "$bootJar.jar"), $bootJar)
+    }
 }
 New-Installation $install
 
@@ -215,6 +221,20 @@ try {
     $r = Invoke-NativeApp $exe @('list')
     Assert-NativeApp ($r.Code -eq 0 -and [IO.File]::ReadAllText($dstJar) -eq 'jar-v3-held-by-a-reader') "the released optional library jar is refreshed: $($r.Code) $($r.Output)"
     Assert-NativeApp ((Get-Item -LiteralPath $dstJar).IsReadOnly) 'the refreshed optional library jar is ReadOnly'
+
+    # The boot classpath jars in the install directory are read-only (ART's
+    # dynamic-code rule, #769): a device start marks them, and repairs a
+    # writable one, so an app that builds a PathClassLoader over a boot jar
+    # is not refused.
+    foreach ($bootJar in 'core-oj', 'core-libart', 'core-icu4j', 'framework', 'gesher-app') {
+        Assert-NativeApp ((Get-Item -LiteralPath (Join-Path $install "$bootJar.jar")).IsReadOnly) "boot jar $bootJar.jar is ReadOnly after a device start"
+    }
+
+    # Repairing an existing writable boot jar marks it ReadOnly.
+    (Get-Item -LiteralPath (Join-Path $install 'core-oj.jar')).IsReadOnly = $false
+    $r = Invoke-NativeApp $exe @('list')
+    Assert-NativeApp ($r.Code -eq 0) "repairing a writable boot jar exits 0: $($r.Code) $($r.Output)"
+    Assert-NativeApp ((Get-Item -LiteralPath (Join-Path $install 'core-oj.jar')).IsReadOnly) 'an existing writable boot jar is marked ReadOnly'
 
     # The caller's launch error file goes to the Launcher as an argument, not the environment.
     $env:GESHER_LAUNCH_ERROR_FILE = Join-Path $work 'launch error.txt'

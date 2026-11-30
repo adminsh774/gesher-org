@@ -391,16 +391,17 @@ holds no state of the window session's, so it is usable from there as is.
   editor's InputConnection; without an editor, characters the key map
   cannot type still reach the focused view as `ACTION_MULTIPLE` KeyEvents.
 - One process: an InputChannel's fd cannot cross processes yet (gesher-base
-  does not duplicate sockets into another process).
+  does not duplicate sockets into another process). No current launch mode
+  needs one to cross: the pair is created in the app process and both ends
+  stay there (window session, ViewRootImpl and the IME instance are all
+  in-process).
 - Not built: MotionPredictor, InputFlags, the Rust InputVerifier,
-  InputQueue (NativeActivity's input), InputDevice natives
-  (`android_view_InputDevice` is not registered), non-pinch touchpad gestures,
-  pointer capture, drag events, `WM_POINTER` for the mouse
+  InputDevice natives (`android_view_InputDevice` is not registered),
+  non-pinch touchpad gestures, pointer capture, drag-out to Explorer
+  (drag-in is built), `WM_POINTER` for the mouse
   (EnableMouseInPointer is off).
 - Event ids are a counter per connection; no HMAC (`INVALID_HMAC`), so
   `InputManager.verifyInputEvent` cannot verify Gesher's events.
-- The window's modifiers are left-hand only (`META_SHIFT_LEFT_ON`...) and
-  have no Meta (Windows key) or Num Lock state.
 
 ### CI runs
 

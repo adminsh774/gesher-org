@@ -1,4 +1,6 @@
 # Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
+# This fork (adminsh774/gesher-org) publishes its own releases, so every update URL
+# and the redirect allow-list name this repository rather than gesher-runtime/gesher.
 # Dot-source safe: definitions only. The control panel runs network work in a
 # separate runspace; reading preferences or a version never loads the transport.
 
@@ -108,8 +110,8 @@ function Assert-GesherUpdateRelease([object] $Release) {
     $tagVersion = ConvertTo-GesherStableVersion $Release.Tag -AllowTagPrefix
     if (-not $version -or $version -cne $tagVersion) { throw 'Invalid Gesher release version.' }
     $assetName = "gesher-setup-$version.exe"
-    $releaseUrl = "https://github.com/gesher-runtime/gesher/releases/tag/$($Release.Tag)"
-    $downloadUrl = "https://github.com/gesher-runtime/gesher/releases/download/$($Release.Tag)/$assetName"
+    $releaseUrl = "https://github.com/adminsh774/gesher-org/releases/tag/$($Release.Tag)"
+    $downloadUrl = "https://github.com/adminsh774/gesher-org/releases/download/$($Release.Tag)/$assetName"
     if ($Release.AssetName -isnot [string] -or $Release.Url -isnot [string] -or $Release.DownloadUrl -isnot [string] -or
         $Release.AssetName -cne $assetName -or $Release.Url -cne $releaseUrl -or $Release.DownloadUrl -cne $downloadUrl) {
         throw 'The release does not contain the expected official Gesher installer.'
@@ -131,7 +133,7 @@ function Assert-GesherUpdateRelease([object] $Release) {
     # be the official asset of the same tag.
     $hasChecksums = $Release.PSObject.Properties['ChecksumsUrl'] -and $null -ne $Release.ChecksumsUrl
     if ($hasChecksums) {
-        $checksumsUrl = "https://github.com/gesher-runtime/gesher/releases/download/$($Release.Tag)/SHA256SUMS.txt"
+        $checksumsUrl = "https://github.com/adminsh774/gesher-org/releases/download/$($Release.Tag)/SHA256SUMS.txt"
         if ($Release.ChecksumsUrl -isnot [string] -or $Release.ChecksumsUrl -cne $checksumsUrl) {
             throw 'The release does not contain the expected official checksum list.'
         }
@@ -208,7 +210,7 @@ using System.Threading;
 
 namespace Gesher.Updates {
     public static class Transport {
-        const string Latest = "https://api.github.com/repos/gesher-runtime/gesher/releases/latest";
+        const string Latest = "https://api.github.com/repos/adminsh774/gesher-org/releases/latest";
         const int JsonLimit = 1024 * 1024;
 
         static HttpClient CreateClient() {
@@ -234,7 +236,7 @@ namespace Gesher.Updates {
             }
             string host = uri.DnsSafeHost;
             if (host == "github.com") {
-                if (!uri.AbsolutePath.StartsWith("/gesher-runtime/gesher/releases/download/", StringComparison.Ordinal) || uri.Query.Length != 0)
+                if (!uri.AbsolutePath.StartsWith("/adminsh774/gesher-org/releases/download/", StringComparison.Ordinal) || uri.Query.Length != 0)
                     throw new InvalidDataException("The installer URL is not in the official repository.");
             } else if (host != "release-assets.githubusercontent.com" &&
                        host != "objects.githubusercontent.com" &&

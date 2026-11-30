@@ -299,6 +299,15 @@ $env:ANDROID_TZDATA_ROOT = NoDrive "$here/tzdata"  # in place (docs/posix.md)
 # gesher-app.jar comes after framework.jar: its placeholders for classes
 # framework.jar lacks must not shadow real ones.
 $jars = 'core-oj', 'core-libart', 'core-icu4j', 'framework', 'gesher-app'
+# The boot jars are loaded from $here and apps open them through DexFile (ART's
+# read-only dynamic-code rule, patches/art/0810, #769): a writable boot jar
+# kills any app that builds a PathClassLoader over it. The installer ships them
+# read-only; a device start repairs an existing writable install the same way
+# gesher-app.exe does.
+foreach ($bootJar in $jars) {
+  $bootJarItem = Get-Item -LiteralPath (Join-Path $here "$bootJar.jar") -ErrorAction Stop
+  if (-not $bootJarItem.IsReadOnly) { $bootJarItem.IsReadOnly = $true }
+}
 $bcp = ($jars | ForEach-Object { NoDrive "$here/$_.jar" }) -join ':'
 # The boot image (docs/boot-image.md) is installed next to the jars, in framework\x86_64.
 # The device's own processes (this launcher, the system server it starts) run nterp and

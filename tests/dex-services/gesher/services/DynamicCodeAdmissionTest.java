@@ -3,6 +3,7 @@ package gesher.services;
 
 import dalvik.system.DexClassLoader;
 import dalvik.system.InMemoryDexClassLoader;
+import dalvik.system.PathClassLoader;
 import java.io.File;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -84,6 +85,52 @@ public final class DynamicCodeAdmissionTest {
         byte[] bytes = Files.readAllBytes(writable.toPath());
         Class<?> memory = new InMemoryDexClassLoader(ByteBuffer.wrap(bytes), parent).loadClass(NAME);
         check(memory != DynamicCodeAdmissionTest.class, "In-memory class shared the app identity");
+
+        // Aurora Store (#769): an app that builds a PathClassLoader over a boot jar
+        // must construct it at target 34+ when the jar is read-only, and be refused
+        // when it is writable. Construction itself opens the DEX
+        // (DexPathList.makeDexElements), so no class needs loading from it. The
+        // boot jar is copied into the scratch directory: the test never mutates
+        // the real install directory, whose jars the launcher marks read-only
+        // (tests/windows/shell/NativeAppLauncherChecks.ps1 covers that half).
+        if (args.length > 3) {
+            File bootJar = new File(args[3], "core-oj.jar");
+            check(bootJar.isFile(), "Boot jar not found: " + bootJar);
+            File bootWritable = new File(work, "boot-writable-" + target + ".jar");
+            File bootReadOnly = new File(work, "boot-readonly-" + target + ".jar");
+            Files.copy(bootJar.toPath(), bootWritable.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            Files.copy(bootJar.toPath(), bootReadOnly.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            check(bootWritable.setWritable(true) && bootWritable.canWrite(), "Boot fixture is not writable");
+            check(bootReadOnly.setReadOnly() && !bootReadOnly.canWrite(), "Boot fixture is not read-only");
+            PathClassLoader bootLoader = null;
+            Throwable bootFailure = null;
+            try {
+                bootLoader = new PathClassLoader(bootReadOnly.getPath(), optimized.getPath(), parent);
+            } catch (Throwable t) {
+                bootFailure = securityCause(t);
+                if (bootFailure == null) throw t;
+            }
+            check(bootFailure == null && bootLoader != null,
+                    "Target " + target + " refused a read-only boot jar in a PathClassLoader");
+            if (target >= 34) {
+                bootFailure = null;
+                try {
+                    new PathClassLoader(bootWritable.getPath(), optimized.getPath(), parent);
+                } catch (Throwable t) {
+                    bootFailure = securityCause(t);
+                    if (bootFailure == null) throw t;
+                }
+                check(bootFailure != null,
+                        "Target " + target + " loaded a writable boot jar in a PathClassLoader");
+                String bootExpected = "Writable dex file '" + bootWritable.getPath() + "' is not allowed.";
+                check(bootExpected.equals(bootFailure.getMessage()),
+                        "Unexpected exception text: " + bootFailure.getMessage() + " (expected " + bootExpected + ")");
+            } else {
+                new PathClassLoader(bootWritable.getPath(), optimized.getPath(), parent);
+            }
+            System.out.println("DynamicCodeAdmissionTest boot jar passed: target " + target);
+        }
+
         System.out.println("DynamicCodeAdmissionTest all passed: target " + target + ", " + checks + " checks");
     }
 }

@@ -7,8 +7,9 @@ Android apps use the network through libcore (sockets, DNS), Conscrypt (TLS and
 most of JCA, over BoringSSL), OkHttp (`HttpURLConnection`), and the
 Connectivity module (`ConnectivityManager`, served by ConnectivityService).
 Gesher had libcore's sockets over Winsock ([0009](0009-socket-fds.md)) but no
-BoringSSL, no Conscrypt or OkHttp on the boot class path, and a
-ConnectivityManager that said there was no network.
+BoringSSL, no Conscrypt or OkHttp on the boot class path, and only a
+placeholder ConnectivityManager that said there was no network — the service
+this decision builds replaces it.
 
 ## Decision
 - **BoringSSL is a Windows library** (`cmake/aosp/boringssl.cmake`), built from

@@ -114,8 +114,8 @@ try {
     [IO.File]::WriteAllText($payload, 'verified fixture bytes; never executed')
     $release = [pscustomobject]@{
         Version = '0.2.0'; Tag = 'v0.2.0'; AssetName = 'gesher-setup-0.2.0.exe'
-        Url = 'https://github.com/gesher-runtime/gesher/releases/tag/v0.2.0'
-        DownloadUrl = 'https://github.com/gesher-runtime/gesher/releases/download/v0.2.0/gesher-setup-0.2.0.exe'
+        Url = 'https://github.com/adminsh774/gesher-org/releases/tag/v0.2.0'
+        DownloadUrl = 'https://github.com/adminsh774/gesher-org/releases/download/v0.2.0/gesher-setup-0.2.0.exe'
         Size = (Get-Item -LiteralPath $payload).Length
         Sha256 = (Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash
     }
