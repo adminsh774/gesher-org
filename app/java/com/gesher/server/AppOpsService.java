@@ -66,6 +66,7 @@ public final class AppOpsService extends IAppOpsService.Default {
     private final Map<Integer, PendingState> mPendingStates = new HashMap<>();
     private final Map<Integer, java.util.concurrent.ScheduledFuture<?>> mStateTimers = new HashMap<>();
     private final Map<IBinder, Client> mClients = new HashMap<>();
+    private long mStartSequence;  // Guarded by mLock: creation order of attributed starts.
     private final Map<OpKey, History> mHistory = new HashMap<>();
     private final Map<IBinder, ModeWatcher> mWatchers = new HashMap<>();
     private final CopyOnWriteArrayList<ModeChangedListener> mModeListeners = new CopyOnWriteArrayList<>();
@@ -402,6 +403,8 @@ public final class AppOpsService extends IAppOpsService.Default {
     private void refreshUidStatesLocked() {
         Map<Integer, UidState> observed = mStateSource.get();
         Map<Integer, UidState> changed = new HashMap<>();
+        Set<Integer> died = new HashSet<>();
+        List<Client> emptied = List.of();
         long now = SystemClock.elapsedRealtime();
         synchronized (mLock) {
             Set<Integer> uids = new HashSet<>(mUidStates.keySet()); uids.addAll(observed.keySet());
@@ -410,9 +413,17 @@ public final class AppOpsService extends IAppOpsService.Default {
                 UidState next = observed.getOrDefault(uid, UidState.absent());
                 PendingState pending = mPendingStates.get(uid);
                 boolean capabilityLost = (old.capabilities & next.capabilities) != old.capabilities;
-                boolean immediate = !observed.containsKey(uid) || next.state < old.state
+                boolean present = observed.containsKey(uid);
+                boolean immediate = !present || next.state < old.state
                         || (next.state <= UID_STATE_MAX_LAST_NON_RESTRICTED && !capabilityLost);
-                if (old.equals(next)) { mPendingStates.remove(uid); cancelStateTimer(uid); continue; }
+                if (old.equals(next)) {
+                    mPendingStates.remove(uid); cancelStateTimer(uid);
+                    // A cached UID's state equals an absent one's; its process existence
+                    // still matters, as AOSP's UID_STATE_NONEXISTENT does.
+                    if (present) mUidStates.putIfAbsent(uid, next);
+                    else if (mUidStates.remove(uid) != null) died.add(uid);
+                    continue;
+                }
                 if (!immediate && pending == null) {
                     long delay = old.state <= UID_STATE_FOREGROUND_SERVICE ? 5000 : 1000;
                     pending = new PendingState(next, now + delay);
@@ -422,14 +433,17 @@ public final class AppOpsService extends IAppOpsService.Default {
                     pending = new PendingState(next, pending.deadline); mPendingStates.put(uid, pending);
                 }
                 if (immediate || pending != null && now >= pending.deadline) {
-                    if (observed.containsKey(uid)) mUidStates.put(uid, next); else mUidStates.remove(uid);
+                    if (present) mUidStates.put(uid, next);
+                    else if (mUidStates.remove(uid) != null) died.add(uid);
                     mPendingStates.remove(uid); cancelStateTimer(uid); changed.put(uid, old);
                     for (Client client : mClients.values()) for (Started started : client.starts.values()) {
                         if (started.key.uid == uid && started.running) moveRunningState(started);
                     }
                 }
             }
+            if (!died.isEmpty()) emptied = finishDeadUidStartsLocked(died);
         }
+        for (Client client : emptied) releaseEmpty(client);
         if (!changed.isEmpty()) {
             refreshRunningOperations();
             for (int uid : changed.keySet()) for (ApkPackage pkg : packagesForUid(uid)) {
@@ -441,6 +455,31 @@ public final class AppOpsService extends IAppOpsService.Default {
                 }
             }
         }
+    }
+    /**
+     * Android 16 AppOpsService.onUidProcessDeath (finish_running_ops_for_killed_packages,
+     * enabled in the bp1a release): when a UID's last process is gone, every operation the
+     * UID started ends, whichever client token started it, and so does every later link of
+     * an attribution chain one of those operations belonged to. Unlike AOSP's single
+     * finished() call, a nested start is retired completely, as a dead client's would be.
+     * Caller holds mLock; returns the clients left empty, to release outside it.
+     */
+    private List<Client> finishDeadUidStartsLocked(Set<Integer> died) {
+        Map<Integer, Long> chains = new HashMap<>();
+        for (Client client : mClients.values()) for (Started started : client.starts.values()) {
+            if (died.contains(started.key.uid) && started.chain != ATTRIBUTION_CHAIN_ID_NONE) {
+                chains.merge(started.chain, started.sequence, Math::min);
+            }
+        }
+        List<Client> emptied = new ArrayList<>();
+        for (Client client : mClients.values()) {
+            if (client.starts.values().removeIf(started -> {
+                Long first = started.chain == ATTRIBUTION_CHAIN_ID_NONE ? null : chains.get(started.chain);
+                if (!died.contains(started.key.uid) && (first == null || started.sequence < first)) return false;
+                stopRunning(started); return true;
+            }) && client.starts.isEmpty()) emptied.add(client);
+        }
+        return emptied;
     }
     private void cancelStateTimer(int uid) {
         java.util.concurrent.ScheduledFuture<?> timer = mStateTimers.remove(uid);
@@ -477,6 +516,7 @@ public final class AppOpsService extends IAppOpsService.Default {
         final int chain;
         final int operationFlags;
         final AppOpsManager.OpEventProxyInfo proxy;
+        final long sequence = ++mStartSequence;
         long stateKey;
         int nesting = 1;
         boolean running;
@@ -998,8 +1038,11 @@ public final class AppOpsService extends IAppOpsService.Default {
         boolean trusted = trustedProxy(source, receiver);
         OpKey proxied = key(op, receiver);
         if (!(skip && trustedSkip(source))) {
-            SyncNotedAppOp proxy = note(key(op, source), trusted ? OP_FLAG_TRUSTED_PROXY : OP_FLAG_UNTRUSTED_PROXY, null);
+            OpKey proxyKey = key(op, source);
+            SyncNotedAppOp proxy = note(proxyKey, trusted ? OP_FLAG_TRUSTED_PROXY : OP_FLAG_UNTRUSTED_PROXY, null);
             if (proxy.getOpMode() != MODE_ALLOWED) return result(proxy.getOpMode(), proxied);
+            // AOSP noteProxyOperationImpl: an untrusted proxy is told about its own access.
+            if (!trusted) collectAsync(proxyKey, "proxy " + message);
         }
         SyncNotedAppOp result = note(proxied, trusted ? OP_FLAG_TRUSTED_PROXIED : OP_FLAG_UNTRUSTED_PROXIED,
                 new AppOpsManager.OpEventProxyInfo(source.uid, source.packageName, attribution(packageFor(source.uid, source.packageName), source.attributionTag)));
@@ -1021,17 +1064,25 @@ public final class AppOpsService extends IAppOpsService.Default {
         AttributionSourceState receiver = chain.get(1);
         if (source.deviceId != 0 || receiver.deviceId != 0) return result(MODE_IGNORED, key(op, receiver));
         OpKey proxy = key(op, source), proxied = key(op, receiver);
-        boolean omitProxy = skip && trustedSkip(source);
+        boolean callerTrusted = trustedSkip(source);
+        boolean omitProxy = skip && callerTrusted;
+        // AOSP startProxyOperationImpl: a trusted caller's chain marked ATTRIBUTION_FLAG_TRUSTED
+        // (PermissionChecker's registered chains) makes the proxy trusted too.
+        boolean chainTrusted = callerTrusted && chainId != ATTRIBUTION_CHAIN_ID_NONE
+                && ((proxyFlags | receiverFlags) & ATTRIBUTION_FLAG_TRUSTED) != 0;
+        boolean trusted = trustedProxy(source, receiver) || chainTrusted;
         refreshUidStates();
         int mode = proxied.device != 0 ? MODE_IGNORED : effective(op, proxied.uid, proxied.name);
         if (!shouldStart(mode, startDefault)) return result(mode, proxied);
         if (!omitProxy) {
             SyncNotedAppOp started = start(token, proxy, startDefault, proxyFlags, chainId,
-                    trustedProxy(source, receiver) ? OP_FLAG_TRUSTED_PROXY : OP_FLAG_UNTRUSTED_PROXY, null);
-            if (started.getOpMode() != MODE_ALLOWED) return result(started.getOpMode(), proxied);
+                    trusted ? OP_FLAG_TRUSTED_PROXY : OP_FLAG_UNTRUSTED_PROXY, null);
+            // AOSP returns the proxy's own result when the proxy cannot start.
+            if (started.getOpMode() != MODE_ALLOWED) return started;
+            if (!trusted) collectAsync(proxy, "proxy " + message);
         }
         SyncNotedAppOp result = start(token, proxied, startDefault, receiverFlags, chainId,
-                trustedProxy(source, receiver) ? OP_FLAG_TRUSTED_PROXIED : OP_FLAG_UNTRUSTED_PROXIED,
+                trusted ? OP_FLAG_TRUSTED_PROXIED : OP_FLAG_UNTRUSTED_PROXIED,
                 new AppOpsManager.OpEventProxyInfo(proxy.uid, proxy.name, proxy.tag));
         if (result.getOpMode() != MODE_ALLOWED && !omitProxy) finish(token, proxy);
         if (collect && result.getOpMode() == MODE_ALLOWED) collectAsync(proxied, message);

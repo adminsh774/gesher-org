@@ -224,6 +224,26 @@ ends the delivery. Package replacement retires obsolete starts, observers and co
 including their token death registrations. A historical proxy event is not reported
 as a currently running proxy.
 
+When a UID's last process is gone (no live, ready process record of the current
+package generation remains), every operation the UID started ends, whichever client
+token started it, as Android 16's `AppOpsService.onUidProcessDeath` does with
+`finish_running_ops_for_killed_packages` (enabled in the `bp1a` release
+configuration). Every later link of an attribution chain that one of those
+operations belonged to also ends; earlier links and the UID's unrelated peers
+continue. This covers starts held by server-side tokens that never die with the
+application, such as a camera capture's. Unlike AOSP's single `finished()` call per
+client, a nested start is retired completely, as a dead client's is. A new process
+of the UID does not resurrect the retired starts, and a late `finishOp` is a no-op.
+
+Proxy accounting follows `noteProxyOperationImpl`/`startProxyOperationImpl`. A proxy is
+trusted when it holds `UPDATE_APP_OPS_STATS`, when the receiver blames itself (the
+caller is the receiving UID) or, for a start, when a trusted caller (a registered
+attribution chain or an `UPDATE_APP_OPS_STATS` holder) passes an attribution chain ID
+with `ATTRIBUTION_FLAG_TRUSTED`. Otherwise the proxy and receiver records carry the
+untrusted proxy flags, and the proxy receives its own asynchronous note
+(`"proxy " + message`). A rejected proxy note answers for the receiver; a rejected proxy
+start returns the proxy's own result, as on Android.
+
 Foreground state comes from authenticated task/process records and selected
 foreground-service types, including while-in-use eligibility at service start.
 A background process does not receive capabilities merely because an activity
@@ -267,10 +287,17 @@ user denial, compatibility/review clearing, republication, requester removal,
 modern upgrade, runtime-only reconciliation, boot recovery after a failed deferred
 write, and a legitimate regrant before queued process cleanup. Existing rollback
 and generation-reentry regressions remain required.
+The F08 sections (`modeMatrix`, `proxyAttribution`, `uidProcessDeath`) run each of the
+five modes as package and UID modes through raw check, check, note and start (including
+`startIfModeDefault` and `MODE_FOREGROUND` for cached and top process state), their
+history and noted/active/mode observers, an app-op permission's `MODE_DEFAULT`
+resolution through PermissionChecker, trusted/untrusted/self-blame/trusted-chain proxy
+flags, proxy result identities, a proxied `MODE_DEFAULT`, proxy client death, and UID
+process death with server-held, nested and chained starts.
 
 The Windows `framework-fixes` track runs the fixture through generated AppOps and
 PermissionChecker Binder Parcel transports. Its required success marker includes
-`494 checks; binder=true`. `tools/test_appops.py` runs the same service contracts on a host JDK
+`629 checks; binder=true`. `tools/test_appops.py` runs the same service contracts on a host JDK
 with the existing declared JNI identity/clock boundary. Its host-only setup also
 supplies the pinned permission definitions, including their background and
 restriction metadata, when framework assets are

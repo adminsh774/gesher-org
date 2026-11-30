@@ -707,9 +707,11 @@ int BIONIC_SYSV AtQuickExit(void (BIONIC_SYSV* fn)()) {
   for (auto it = fns.rbegin(); it != fns.rend(); ++it) (*it)();
   std::fflush(nullptr);
 #ifdef GESHER_FORK_LOCK
-  gesher::RobustListProcessExit();  // as exit_group walks the robust lists
-  // A forked child runs no DLL detach routines (ADR 0092).
-  if (gesher::InForkedChild()) TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code) & 0xff);
+  // As exit_group walks the robust lists. A forked child runs no DLL detach
+  // routines (ADR 0092).
+  const bool forked = gesher::InForkedChild();
+  gesher::RobustListProcessExit(forked ? static_cast<UINT>(code) & 0xff : static_cast<UINT>(code));
+  if (forked) TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code) & 0xff);
 #endif
   ExitProcess(static_cast<UINT>(code));
 }

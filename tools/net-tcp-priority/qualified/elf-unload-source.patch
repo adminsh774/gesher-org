@@ -1,5 +1,5 @@
 diff --git a/compat/bionic/shim.cc b/compat/bionic/shim.cc
-index ca88e2bd3..9553d9276 100644
+index dcc45e7c8..bfc5fc1ce 100644
 --- a/compat/bionic/shim.cc
 +++ b/compat/bionic/shim.cc
 @@ -1053 +1053 @@ void BIONIC_SYSV CxaFinalize(void* dso) {

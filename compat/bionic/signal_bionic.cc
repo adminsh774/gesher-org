@@ -481,16 +481,22 @@ size_t MinSigstksz() {
   std::fprintf(stderr, "gesher bionic: signal %d (SIG%s) with its default action: terminating\n",
                sig, sig < 32 && kNames[sig] ? kNames[sig] : "RT");
   if (DefaultDumpsCore(sig)) PrintGuestState();
-  // The kernel walks every thread's robust futex list as the signal ends it.
-  gesher::RobustListProcessExit();
   // A forked child ends as Linux ends a process a signal kills: no stdio
   // flush (its buffers are copies of the parent's), no exit work, and an exit
-  // code its parent reads as that signal (ADR 0092).
-  if (gesher::InForkedChild()) TerminateProcess(GetCurrentProcess(), gesher::ForkSignalExitCode(sig));
-  std::fflush(stdout);
-  std::fflush(stderr);
+  // code its parent reads as that signal (ADR 0092). Elsewhere stdio is
+  // flushed while the other threads still run: after the walk below one of
+  // them, stopped for good, could hold a stream's lock.
+  const bool forked = gesher::InForkedChild();
+  if (!forked) {
+    std::fflush(stdout);
+    std::fflush(stderr);
+  }
+  const DWORD status = forked ? gesher::ForkSignalExitCode(sig) : gesher::SignalExitCode(sig);
+  // The kernel walks every thread's robust futex list as the signal ends it.
+  gesher::RobustListProcessExit(status);
+  if (forked) TerminateProcess(GetCurrentProcess(), status);
   if (DefaultDumpsCore(sig) && !gesher::UsesForkExitCodes()) std::abort();
-  ExitProcess(gesher::SignalExitCode(sig));
+  ExitProcess(status);
 }
 
 // Queueing and synchronous sigwait do not request a handler frame. Validate
