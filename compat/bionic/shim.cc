@@ -1047,13 +1047,16 @@ void BIONIC_SYSV CxaFinalize(void* dso) {
       std::lock_guard<std::mutex> lock(g_atexit_mutex);
       auto it = g_atexit.rbegin();
       while (it != g_atexit.rend() && dso != nullptr && it->dso != dso) ++it;
-      if (it == g_atexit.rend()) return;
+      if (it == g_atexit.rend()) break;
       e = *it;
       g_atexit.erase(std::next(it).base());
     }
     if (e.func) e.func(e.arg);
     if (e.plain) e.plain();
   }
+  // bionic's __cxa_finalize: then the library's pthread_atfork handlers go
+  // (__unregister_atfork), so its unload leaves none behind.
+  if (dso != nullptr) UnregisterAtfork(dso);
 }
 int BIONIC_SYSV Atexit(void (BIONIC_SYSV* func)(void)) {
   gesher::elf::KeepResidentForAddress(reinterpret_cast<void*>(func));

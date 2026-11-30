@@ -12,4 +12,6 @@ shared=(-O2 -Wall -Wextra -Werror -shared -fPIC -nostdlib -Wl,--hash-style=both)
   -DGESHER_N06_DEPENDENCY -o "$out/libn06_dep.so" "$src/library.c" -L"$out" -ln06_trace
 "$cc" "${shared[@]}" -Wl,-soname,libn06_root.so '-Wl,-rpath,$ORIGIN' \
   -o "$out/libn06_root.so" "$src/library.c" -L"$out" -ln06_dep -ln06_trace
+"$cc" -O2 -Wall -Wextra -Werror -shared -fPIC -Wl,-soname,libn06_atfork.so '-Wl,-rpath,$ORIGIN' \
+  -o "$out/libn06_atfork.so" "$src/atfork.c" -L"$out" -ln06_trace
 "$cc" -O2 -Wall -Wextra -Werror -o "$out/elf-close-lifecycle" "$src/oracle.c" -ldl

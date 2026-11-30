@@ -233,7 +233,10 @@ bool InterruptibleAddressWait(volatile void* address, const void* compare, size_
 // in gesher-base's fork set (gesher/fork.h); in the child, while they are
 // still held, each part drops what belonged to the parent's other threads.
 // pthread_bionic.cc: the thread registry and pthread_atfork handlers.
-int RegisterAtfork(void* prepare, void* parent, void* child);
+int RegisterAtfork(void* prepare, void* parent, void* child, void* dso);
+// Drops the handlers registered with `dso` (__cxa_finalize(dso), as bionic's
+// __unregister_atfork), after any fork running handlers has finished.
+void UnregisterAtfork(void* dso);
 void RunAtforkPrepare();
 void RunAtforkParent();
 void RunAtforkChild();

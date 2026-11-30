@@ -23,6 +23,9 @@
 //                           (bound through the global scope), and a .bss
 //                           global: whether a dlclose unloaded it and a dlopen
 //                           loaded a fresh copy.
+//   GESHER_DLEXT_ATFORK     with GESHER_DLEXT_LIFECYCLE: its constructor also
+//                           registers pthread_atfork handlers (with its
+//                           __dso_handle, through the NDK's crtbegin_so).
 
 #if defined(GESHER_DLEXT_TLS_FAIL)
 extern __thread int gesher_dlext_missing_tls;
@@ -63,8 +66,15 @@ extern int gesher_dlext_lifecycle_constructions __attribute__((weak));
 extern int gesher_dlext_lifecycle_finalizations __attribute__((weak));
 static int g_constructed;  // .bss: zero in each fresh copy
 static int g_scratch;      // .bss
+#if defined(GESHER_DLEXT_ATFORK)
+#include <pthread.h>
+static void AtforkHandler(void) {}
+#endif
 __attribute__((constructor)) static void LifecycleInit(void) {
   ++g_constructed;
+#if defined(GESHER_DLEXT_ATFORK)
+  pthread_atfork(AtforkHandler, AtforkHandler, AtforkHandler);
+#endif
   if (&gesher_dlext_lifecycle_constructions != 0) {
     __atomic_fetch_add(&gesher_dlext_lifecycle_constructions, 1, __ATOMIC_SEQ_CST);
   }

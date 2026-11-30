@@ -30,7 +30,9 @@
 //     the next dlopen runs its constructors again over fresh .data/.bss (the
 //     Unity/Tuanjie engine reload of issue #738); RTLD_GLOBAL alone does not
 //     keep a library loaded, RTLD_NODELETE does; a dlopen racing another
-//     thread's last dlclose of the same library waits for it and succeeds.
+//     thread's last dlclose of the same library waits for it and succeeds;
+//     pthread_atfork handlers a library registered do not keep it loaded
+//     (its __cxa_finalize unregisters them, as in bionic).
 //
 // The libraries it loads (tests/native/dlext_target.c) are in the search
 // directory the driver passes: gesher_set_search_dir() (elf_load_test) or
@@ -960,6 +962,27 @@ static int run(void) {
     check("  a .bss global written before the dlclose reads 0", a != NULL && l.get() == 0);
     check("  and its last dlclose unloads it again", a != NULL && dlclose(a) == 0 &&
           finalizations() - f0 == 2 && !query("libdlext_reload.so").found);
+  }
+
+  // --- pthread_atfork handlers do not keep their library loaded ------------
+  {
+    char path[600];
+    path_of(path, sizeof(path), "libdlext_atfork.so");
+    const int f0 = finalizations();
+    void* a = dlopen(path, RTLD_NOW);
+    struct lifecycle l;
+    if (!setup("libdlext_atfork.so loads and registers pthread_atfork handlers",
+               lifecycle_of(a, &l) && l.constructed() == 1)) {
+      return failures;
+    }
+    l.set(99);
+    check("the last dlclose of a library with pthread_atfork handlers unloads it",
+          dlclose(a) == 0 && finalizations() - f0 == 1 && !query("libdlext_atfork.so").found);
+    a = dlopen(path, RTLD_NOW);
+    check("  and it loads again afresh (constructor count 1, .bss 0)",
+          lifecycle_of(a, &l) && l.constructed() == 1 && l.get() == 0);
+    check("  and unloads again", a != NULL && dlclose(a) == 0 && finalizations() - f0 == 2 &&
+          !query("libdlext_atfork.so").found);
   }
 
   // --- RTLD_GLOBAL alone does not keep a library loaded (bionic) -----------

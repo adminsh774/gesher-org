@@ -1078,14 +1078,23 @@ int BIONIC_SYSV gesher_bionic_cxa_thread_atexit_impl(void (BIONIC_SYSV* dtor)(vo
 // pthread_atfork/__register_atfork: run by fork in translated arm64 code
 // (process_bionic.cc, ADR 0092), as bionic runs them: prepare handlers last
 // registered first, parent and child handlers in registration order.
+// A library's handlers carry its __dso_handle (the NDK's pthread_atfork, in
+// crtbegin_so, passes it): its __cxa_finalize(dso), run by its finalizer when
+// dlclose unloads it, unregisters them (UnregisterAtfork), as bionic does.
+// Handlers without a dso can never be unregistered: their library stays
+// loaded for good.
 int BIONIC_SYSV gesher_bionic_register_atfork(void* prepare, void* parent, void* child, void* dso) {
-  // The fork hook table retains callbacks for the process lifetime: their
-  // library is never unloaded.
-  elf::KeepResidentForAddress(dso);
-  elf::KeepResidentForAddress(prepare);
-  elf::KeepResidentForAddress(parent);
-  elf::KeepResidentForAddress(child);
-  return gesher::bionic::RegisterAtfork(prepare, parent, child);
+  if (dso == nullptr) {
+    elf::KeepResidentForAddress(prepare);
+    elf::KeepResidentForAddress(parent);
+    elf::KeepResidentForAddress(child);
+  }
+  return gesher::bionic::RegisterAtfork(prepare, parent, child, dso);
+}
+// A pthread_atfork that reaches the shim itself (not the NDK's crtbegin_so
+// wrapper) has no dso argument.
+int BIONIC_SYSV gesher_bionic_pthread_atfork(void* prepare, void* parent, void* child) {
+  return gesher_bionic_register_atfork(prepare, parent, child, nullptr);
 }
 
 }  // extern "C"
@@ -1099,9 +1108,17 @@ struct AtforkHandlers {
   void* prepare;
   void* parent;
   void* child;
+  void* dso;  // the registering library's __dso_handle, or null
 };
 std::mutex g_atfork_mutex;
 std::vector<AtforkHandlers> g_atfork;
+// Forks running handlers (prepare taken, parent or child not yet done), under
+// g_atfork_mutex: an unregistration waits for them, so no handler of a
+// library runs after its unload (bionic holds its atfork lock from prepare to
+// parent/child). A handler that unregisters on its own thread does not wait.
+std::condition_variable g_atfork_cv;
+int g_atfork_running = 0;
+thread_local bool t_running_atfork = false;
 
 std::vector<AtforkHandlers> AtforkSnapshot() {
   std::lock_guard<std::mutex> lock(g_atfork_mutex);
@@ -1113,21 +1130,44 @@ void CallHandler(void* handler) {
 
 }  // namespace
 
-int RegisterAtfork(void* prepare, void* parent, void* child) {
+int RegisterAtfork(void* prepare, void* parent, void* child, void* dso) {
   std::lock_guard<std::mutex> lock(g_atfork_mutex);
-  g_atfork.push_back({prepare, parent, child});
+  g_atfork.push_back({prepare, parent, child, dso});
   return 0;
 }
 
+void UnregisterAtfork(void* dso) {
+  if (dso == nullptr) return;
+  std::unique_lock<std::mutex> lock(g_atfork_mutex);
+  if (!t_running_atfork) g_atfork_cv.wait(lock, [] { return g_atfork_running == 0; });
+  std::erase_if(g_atfork, [dso](const AtforkHandlers& h) { return h.dso == dso; });
+}
+
 void RunAtforkPrepare() {
-  std::vector<AtforkHandlers> handlers = AtforkSnapshot();
+  std::vector<AtforkHandlers> handlers;
+  {
+    std::lock_guard<std::mutex> lock(g_atfork_mutex);
+    ++g_atfork_running;
+    handlers = g_atfork;
+  }
+  t_running_atfork = true;
   for (auto it = handlers.rbegin(); it != handlers.rend(); ++it) CallHandler(it->prepare);
 }
 void RunAtforkParent() {
   for (const AtforkHandlers& h : AtforkSnapshot()) CallHandler(h.parent);
+  t_running_atfork = false;
+  {
+    std::lock_guard<std::mutex> lock(g_atfork_mutex);
+    if (g_atfork_running > 0) --g_atfork_running;
+  }
+  g_atfork_cv.notify_all();
 }
 void RunAtforkChild() {
   for (const AtforkHandlers& h : AtforkSnapshot()) CallHandler(h.child);
+  t_running_atfork = false;
+  // Only the forking thread exists here: no other fork is running.
+  std::lock_guard<std::mutex> lock(g_atfork_mutex);
+  g_atfork_running = 0;
 }
 
 void PthreadForkPrepare() {
@@ -1392,7 +1432,7 @@ void RegisterPthread(SymbolTable& t) {
 #undef P
   t["__cxa_thread_atexit_impl"] = reinterpret_cast<void*>(&gesher_bionic_cxa_thread_atexit_impl);
   t["__register_atfork"] = reinterpret_cast<void*>(&gesher_bionic_register_atfork);
-  t["pthread_atfork"] = reinterpret_cast<void*>(&gesher_bionic_register_atfork);
+  t["pthread_atfork"] = reinterpret_cast<void*>(&gesher_bionic_pthread_atfork);
 }
 
 }  // namespace gesher::bionic
@@ -1400,6 +1440,7 @@ void RegisterPthread(SymbolTable& t) {
 // fork (gesher/fork.h): the thread registry, descriptor slabs, keys and
 // pthread_atfork list in a forked child.
 GESHER_FORK_LOCK(gesher::kForkOrderProcess, std::mutex, gesher::bionic::g_atfork_mutex);
+GESHER_FORK_LOCK(gesher::kForkOrderLeaf, std::condition_variable, gesher::bionic::g_atfork_cv);
 GESHER_FORK_LOCK(gesher::kForkOrderProcess, std::mutex, gesher::bionic::g_threads_mutex);
 GESHER_FORK_LOCK(gesher::kForkOrderProcess, std::mutex, gesher::bionic::g_descriptor_mutex);
 GESHER_FORK_LOCK(gesher::kForkOrderProcess, std::mutex, gesher::bionic::g_keys_mutex);

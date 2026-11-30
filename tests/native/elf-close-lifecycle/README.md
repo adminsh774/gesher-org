@@ -11,7 +11,10 @@ close. Reopening the graph checks fresh initialization and state. An
 independent open of the dependency keeps it live until its own last close.
 Each successful `RTLD_NOLOAD` lookup is balanced with a close. A final
 `RTLD_NODELETE` open verifies that releasing its handle preserves the existing
-mapping, state and dependencies.
+mapping, state and dependencies. A library that registers `pthread_atfork`
+handlers (with its `__dso_handle`, as the NDK's crtbegin does) runs them on a
+fork while loaded, is still unloaded by its last close, runs none of them on
+a fork after that, and reopens as a fresh copy.
 
 ## Build and run
 
@@ -44,7 +47,7 @@ $dir = 'C:\Path\To\elf-close-lifecycle-android'
 .\gesher-exec.exe --elf (Join-Path $dir 'elf-close-lifecycle') elf-close-lifecycle $dir
 ```
 
-The oracle exits zero when all 26 checks pass and one when any check fails.
+The oracle exits zero when all 33 checks pass and one when any check fails.
 A loader or fixture setup failure exits two.
 
 ## Reference and remaining work

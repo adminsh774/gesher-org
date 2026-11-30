@@ -3,6 +3,8 @@
 
 #include <dlfcn.h>
 #include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #ifndef GESHER_N06_CALL
 #define GESHER_N06_CALL
@@ -46,6 +48,16 @@ static void check_events(ReadCount count, ReadEvent event, const int* expected,
   }
   puts("");
   check(matches, label);
+}
+
+// Forks; the child exits with how many times its child handlers ran there.
+static int fork_child_handlers(ReadEvent atfork_count) {
+  const int before = atfork_count(2);
+  pid_t pid = fork();
+  if (pid == 0) _exit(atfork_count(2) - before);
+  int status = 0;
+  if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return -1;
+  return WEXITSTATUS(status);
 }
 
 int main(int argc, char** argv) {
@@ -112,6 +124,31 @@ int main(int argc, char** argv) {
   advance = (ReadCount)GESHER_N06_SYMBOL(root, "gesher_n06_root_advance");
   check(advance != NULL && advance() == 2, "NODELETE preserves the existing mapping and data");
   check(dlclose(root) == 0, "close balances the NODELETE NOLOAD reference");
+  // pthread_atfork handlers registered with the library's __dso_handle are
+  // unregistered by its __cxa_finalize: they do not keep it loaded, and a
+  // fork after its unload runs none of them.
+  ReadEvent atfork_count = (ReadEvent)GESHER_N06_SYMBOL(trace, "gesher_n06_atfork_count");
+  void* atfork = open_library(directory, "libn06_atfork.so", RTLD_LOCAL);
+  if (atfork_count == NULL || atfork == NULL) return 2;
+  ReadCount instance = (ReadCount)GESHER_N06_SYMBOL(atfork, "gesher_n06_atfork_instance");
+  check(instance != NULL && instance() == 1 && atfork_count(3) == 1,
+        "the atfork library is constructed once");
+  int child_calls = fork_child_handlers(atfork_count);
+  check(child_calls == 1 && atfork_count(0) == 1 && atfork_count(1) == 1,
+        "a fork runs its prepare, parent and child handlers");
+  check(dlclose(atfork) == 0 && atfork_count(4) == 1,
+        "its last close runs its finalizer despite the atfork handlers");
+  check_unloaded(directory, "libn06_atfork.so", "the atfork library disappears after its last close");
+  child_calls = fork_child_handlers(atfork_count);
+  check(child_calls == 0 && atfork_count(0) == 1 && atfork_count(1) == 1,
+        "a fork after its unload runs none of its handlers");
+  atfork = open_library(directory, "libn06_atfork.so", RTLD_LOCAL);
+  instance = atfork == NULL ? NULL
+                            : (ReadCount)GESHER_N06_SYMBOL(atfork, "gesher_n06_atfork_instance");
+  check(instance != NULL && instance() == 1 && atfork_count(3) == 2,
+        "reopening constructs a fresh copy");
+  check(atfork != NULL && dlclose(atfork) == 0 && atfork_count(4) == 2,
+        "close the reopened atfork library");
   check(dlclose(trace) == 0, "close independent trace reference");
   printf("ELF ordinary close lifecycle: %d checks, %d failures\n", checks, failures);
   return failures != 0;
