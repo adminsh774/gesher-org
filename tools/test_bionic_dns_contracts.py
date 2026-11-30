@@ -38,7 +38,8 @@ def main() -> int:
         "@DNS_FREE@": section(source, "void BIONIC_SYSV Freeaddrinfo(BionicAddrinfo* a) {", "const char* BIONIC_SYSV GaiStrerror("),
     }
     registrations = []
-    for name in ("getaddrinfo", "android_getaddrinfofornetwork", "freeaddrinfo"):
+    for name in ("getaddrinfo", "android_getaddrinfofornetwork", "freeaddrinfo", "android_getaddrinfofornet",
+                 "gethostbyname2", "android_gethostbynamefornet", "android_gethostbyaddrfornet"):
         found = re.findall(r'^  E\("' + name + r'", [A-Za-z_][A-Za-z0-9_]*\);$', source, re.M)
         if len(found) != 1:
             raise ValueError("missing or ambiguous public DNS registration: " + name)
@@ -69,7 +70,7 @@ def main() -> int:
         if args.sanitize:
             env["UBSAN_OPTIONS"] = "halt_on_error=1:" + env.get("UBSAN_OPTIONS", "")
         failed = []
-        for case in ("public", "allocation", "backend_errors", "flags", "hints"):
+        for case in ("public", "allocation", "backend_errors", "flags", "hints", "fornet"):
             result = subprocess.run([str(executable), case], env=env, cwd=folder, text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
             print(result.stdout, end="", flush=True)

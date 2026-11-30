@@ -2,6 +2,7 @@
 // synthetic backend lists. Numeric public cases use real host getaddrinfo.
 #include "shim_internal.h"
 
+#include <arpa/inet.h>
 #include <array>
 #include <cerrno>
 #include <cstdio>
@@ -10,6 +11,9 @@
 #include <dlfcn.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <string>
+#include <vector>
 
 static int failures;
 static void check(const char* label, bool ok) {
@@ -28,6 +32,17 @@ struct BackendRow { addrinfo info; sockaddr_storage address; char name[32]; };
 static std::array<BackendRow, 3> rows;
 static int backend_calls, backend_frees;
 static uint32_t last_index;
+// The process binding and the raw resolver the *fornet lookups use.
+static uint32_t bound_interface;
+static uint32_t process_interface() { return bound_interface; }
+static uint32_t last_res_index = UINT32_MAX;
+static std::string last_question;
+static int res_nquery(uint32_t index, const char* name, int, int, uint32_t) {
+  last_res_index = index;
+  last_question = name;
+  return -ENETDOWN;
+}
+static int res_nresult(int, int*, uint8_t*, size_t) { return -EBADF; }
 static addrinfo last_hints;
 static bool had_hints;
 static void reset(int failure) {
@@ -115,11 +130,17 @@ namespace {
 @DNS_FREE@
 #define gesher_getaddrinfo_interface dns_transport::lookup
 #define freeaddrinfo dns_transport::release
+#define gesher_process_interface dns_transport::process_interface
+#define gesher_res_nquery dns_transport::res_nquery
+#define gesher_res_nresult dns_transport::res_nresult
 @DNS_CONVERTER@
 @DNS_NETWORK_INDEX@
 @DNS_NETWORK_WRAPPER@
 #undef freeaddrinfo
 #undef gesher_getaddrinfo_interface
+#undef gesher_process_interface
+#undef gesher_res_nquery
+#undef gesher_res_nresult
 }
 void RegisterDnsContracts(SymbolTable& t) {
 #define E(name, fn) t[name] = reinterpret_cast<void*>(&fn)
@@ -299,6 +320,55 @@ static void test_hints() {
     accounting = false;
   }
 }
+// The netId lookups reach the network they name: its interface for
+// getaddrinfo, and its DNS servers for a reverse lookup.
+static void test_fornet() {
+  using Fornet = int (*)(const char*, const char*, const addrinfo_contract_row*, unsigned, unsigned,
+                         addrinfo_contract_row**);
+  using ByName2 = hostent* (*)(const char*, int);
+  using ByAddr = hostent* (*)(const void*, unsigned, int, unsigned, unsigned);
+  auto fornet = reinterpret_cast<Fornet>(dns_symbol(nullptr, "android_getaddrinfofornet"));
+  auto byname2 = reinterpret_cast<ByName2>(dns_symbol(nullptr, "gethostbyname2"));
+  auto byaddr = reinterpret_cast<ByAddr>(dns_symbol(nullptr, "android_gethostbyaddrfornet"));
+  const unsigned netids[] = {112, 112 | 0x80000000u, 0};
+  for (unsigned netid : netids) {
+    reset(0);
+    addrinfo_contract_row* result = nullptr;
+    int rc = fornet("host.example", "80", nullptr, netid, 0, &result);
+    check("android_getaddrinfofornet: a netId resolves on its network's interface",
+          rc == 0 && backend_calls == 1 && last_index == (netid == 0 ? UINT32_MAX : 12u));
+    release_guest(result);
+  }
+  reset(0);
+  bound_interface = 7;
+  hostent* host = byname2("host.example", AF_INET);
+  check("gethostbyname2(AF_INET) of a bound process resolves on its network",
+        host != nullptr && backend_calls == 1 && last_index == UINT32_MAX && host->h_length == 4 &&
+            std::strcmp(host->h_name, "numeric.example") == 0 && host->h_addr_list[0] != nullptr &&
+            host->h_addr_list[1] != nullptr && host->h_addr_list[2] == nullptr);
+  reset(0);
+  host = byname2(host != nullptr ? host->h_name : "x", AF_INET);
+  check("gethostbyname2: a previous result's h_name as the name", host != nullptr &&
+                                                                   std::strcmp(host->h_name, "numeric.example") == 0);
+  accounting = false;
+  const unsigned char v4[4] = {127, 0, 0, 1};
+  unsigned char v6[16] = {};
+  v6[0] = 0x20;
+  v6[1] = 0x01;
+  v6[15] = 0xab;
+  errno = 0;
+  check("android_gethostbyaddrfornet: a netId asks its network's DNS servers for the PTR record",
+        byaddr(v4, 4, AF_INET, 112, 0) == nullptr && errno == ENETDOWN && h_errno == NETDB_INTERNAL &&
+            last_res_index == 12 && last_question == "1.0.0.127.in-addr.arpa");
+  errno = 0;
+  check("android_gethostbyaddrfornet: the IPv6 PTR name",
+        byaddr(v6, 16, AF_INET6, 112, 0) == nullptr && errno == ENETDOWN &&
+            last_question == "b.a.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.1.0.0.2.ip6.arpa");
+  last_res_index = UINT32_MAX;
+  check("android_gethostbyaddrfornet: NETID_UNSET of a bound process asks the bound network",
+        byaddr(v4, 4, AF_INET, 0, 0) == nullptr && last_res_index == 0);
+  bound_interface = 0;
+}
 int main(int argc, char** argv) {
   if (argc != 2) return 2;
   if (std::strcmp(argv[1], "public") == 0) test_addrinfo_contracts();
@@ -306,6 +376,7 @@ int main(int argc, char** argv) {
   else if (std::strcmp(argv[1], "backend_errors") == 0) test_backend_errors();
   else if (std::strcmp(argv[1], "flags") == 0) test_flags();
   else if (std::strcmp(argv[1], "hints") == 0) test_hints();
+  else if (std::strcmp(argv[1], "fornet") == 0) test_fornet();
   else return 2;
   return failures == 0 ? 0 : 1;
 }

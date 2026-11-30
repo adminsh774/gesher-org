@@ -37,6 +37,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace gesher::bionic {
@@ -385,6 +386,253 @@ int BIONIC_SYSV GetaddrinfoForNetwork(uint64_t handle, const char* node, const c
   return GetaddrinfoOnInterface(node, service, hints, res, index);
 }
 
+// bionic's resolver entry points that take a netId (resolv_netid.h) rather
+// than a Network handle: NETID_UNSET (0) is the process's network, any other
+// value a Network's netId (its handle >> 32). The top bit,
+// NETID_USE_LOCAL_NAMESERVERS, names the same network. The socket mark
+// (SO_MARK, for the netd routing policy) has no Windows counterpart and is
+// not used.
+bool NetIdIndex(uint32_t netid, uint32_t* index) {
+  netid &= ~0x80000000u;
+  if (netid == 0) {
+    *index = UINT32_MAX;  // The process binding, otherwise Windows' default.
+    return true;
+  }
+  if (netid <= 100 || netid > INT32_MAX) return false;
+  *index = netid - 100;
+  return true;
+}
+
+// A numeric IPv4 or IPv6 address, which bionic answers without asking any
+// network.
+bool NumericAddress(const char* text) {
+  unsigned char address[16];
+  return text != nullptr &&
+         (inet_pton(AF_INET, text, address) == 1 || inet_pton(AF_INET6, text, address) == 1);
+}
+
+// An unknown netId is EINVAL: Gesher does not pick another network for a
+// name (netd falls back to the app's default one). A numeric address needs
+// no network, as in bionic, which answers it before asking netd.
+int BIONIC_SYSV GetaddrinfoForNet(const char* node, const char* service, const BionicAddrinfo* hints,
+                                  uint32_t netid, uint32_t /*mark*/, BionicAddrinfo** res) {
+  uint32_t index = 0;
+  if (!NetIdIndex(netid, &index)) {
+    if (NumericAddress(node)) return GetaddrinfoOnInterface(node, service, hints, res, UINT32_MAX);
+    if (res != nullptr) *res = nullptr;
+    return errno = EINVAL, EaiOut(EAI_SYSTEM);
+  }
+  return GetaddrinfoOnInterface(node, service, hints, res, index);
+}
+
+// gethostbyname2's and the *fornet lookups' results: like gesher-base's
+// gethostbyname, a per-thread record the next call on the thread replaces.
+struct HostByName {
+  hostent entry{};
+  std::vector<char> name;
+  std::vector<char> addresses;
+  std::vector<char*> address_list;
+  char* aliases[1] = {nullptr};
+};
+thread_local HostByName t_host_by_name;
+
+hostent* HostLookupFailure(int h_error, int error = 0) {
+  if (error != 0) errno = error;
+  h_errno = h_error;
+  return nullptr;
+}
+
+// A name's addresses of family `af` (AF_INET or AF_INET6) through the
+// resolver getaddrinfo uses, on the network `index` (GetaddrinfoOnInterface).
+hostent* HostByNameOnInterface(const char* name, int af, uint32_t index) {
+  if (name == nullptr) return HostLookupFailure(NETDB_INTERNAL, EINVAL);
+  if (af != AF_INET && af != AF_INET6) return HostLookupFailure(NETDB_INTERNAL, EAFNOSUPPORT);
+  // IPv4 on Windows' default network (no network asked for, the process not
+  // bound to one) is gethostbyname itself.
+  if (af == AF_INET && index == UINT32_MAX && gesher_process_interface() == 0) {
+    return gethostbyname(name);
+  }
+  if (*name == '\0') return HostLookupFailure(HOST_NOT_FOUND);
+  BionicAddrinfo hints{};
+  hints.ai_family = af;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = 0x2;  // bionic AI_CANONNAME
+  BionicAddrinfo* list = nullptr;
+  const int rc = GetaddrinfoOnInterface(name, nullptr, &hints, &list, index);
+  if (rc != 0) {
+    switch (rc) {
+      case 1: return HostLookupFailure(HOST_NOT_FOUND);    // EAI_ADDRFAMILY
+      case 2: return HostLookupFailure(TRY_AGAIN);         // EAI_AGAIN
+      case 6: return HostLookupFailure(NETDB_INTERNAL, ENOMEM);  // EAI_MEMORY
+      case 7: return HostLookupFailure(NO_DATA);           // EAI_NODATA
+      case 8: return HostLookupFailure(HOST_NOT_FOUND);    // EAI_NONAME
+      case 11: return HostLookupFailure(NETDB_INTERNAL);   // EAI_SYSTEM: errno is set
+      default: return HostLookupFailure(NO_RECOVERY);
+    }
+  }
+  HostByName& host = t_host_by_name;
+  const size_t length = af == AF_INET ? 4 : 16;
+  const size_t offset = af == AF_INET ? 4 : 8;  // sin_addr, sin6_addr
+  // The canonical name, unless the resolver gave the address text instead
+  // (a lookup on one interface rebuilds its results from numeric addresses).
+  const char* canonical = list->ai_canonname != nullptr && !NumericAddress(list->ai_canonname)
+                              ? list->ai_canonname
+                              : name;
+  // `name` may be the previous result's h_name, which this replaces.
+  std::vector<char> new_name(canonical, canonical + std::strlen(canonical) + 1);
+  host.name.swap(new_name);
+  host.addresses.clear();
+  for (const BionicAddrinfo* a = list; a != nullptr; a = a->ai_next) {
+    if (a->ai_family != af || a->ai_addr == nullptr || a->ai_addrlen < offset + length) continue;
+    const char* address = reinterpret_cast<const char*>(a->ai_addr) + offset;
+    bool seen = false;
+    for (size_t i = 0; i < host.addresses.size() && !seen; i += length) {
+      seen = std::memcmp(host.addresses.data() + i, address, length) == 0;
+    }
+    if (!seen) host.addresses.insert(host.addresses.end(), address, address + length);
+  }
+  Freeaddrinfo(list);
+  if (host.addresses.empty()) return HostLookupFailure(NO_DATA);
+  host.address_list.clear();
+  for (size_t i = 0; i < host.addresses.size(); i += length) {
+    host.address_list.push_back(host.addresses.data() + i);
+  }
+  host.address_list.push_back(nullptr);
+  host.entry = {host.name.data(), host.aliases, af, static_cast<int>(length), host.address_list.data()};
+  h_errno = NETDB_SUCCESS;
+  return &host.entry;
+}
+
+hostent* BIONIC_SYSV Gethostbyname2(const char* name, int af) {
+  return HostByNameOnInterface(name, af, UINT32_MAX);
+}
+
+hostent* BIONIC_SYSV GethostbynameForNet(const char* name, int af, uint32_t netid, uint32_t /*mark*/) {
+  uint32_t index = 0;
+  if (!NetIdIndex(netid, &index)) {
+    if (!NumericAddress(name)) return HostLookupFailure(NETDB_INTERNAL, EINVAL);
+    index = UINT32_MAX;
+  }
+  return HostByNameOnInterface(name, af, index);
+}
+
+// The PTR question for an address: d.c.b.a.in-addr.arpa, or the reversed
+// nibbles under ip6.arpa.
+std::string ReverseName(const unsigned char* address, int af) {
+  char part[8];
+  std::string out;
+  if (af == AF_INET) {
+    for (int i = 3; i >= 0; --i) {
+      std::snprintf(part, sizeof(part), "%u.", address[i]);
+      out += part;
+    }
+    return out + "in-addr.arpa";
+  }
+  static const char kHex[] = "0123456789abcdef";
+  for (int i = 15; i >= 0; --i) {
+    out += kHex[address[i] & 15];
+    out += '.';
+    out += kHex[address[i] >> 4];
+    out += '.';
+  }
+  return out + "ip6.arpa";
+}
+
+// A name in a DNS message at `at` (labels and compression pointers) as text,
+// or false if it is malformed.
+bool MessageName(const uint8_t* message, size_t size, size_t at, std::string* out) {
+  out->clear();
+  for (int jumps = 0; at < size;) {
+    const uint8_t n = message[at];
+    if (n == 0) return true;
+    if ((n & 0xc0) == 0xc0) {
+      if (at + 1 >= size || ++jumps > 32) return false;
+      at = static_cast<size_t>((n & 0x3f) << 8 | message[at + 1]);
+      continue;
+    }
+    if ((n & 0xc0) != 0 || at + 1 + n > size || out->size() + n + 1 > 255) return false;
+    if (!out->empty()) *out += '.';
+    out->append(reinterpret_cast<const char*>(message + at + 1), n);
+    at += 1 + n;
+  }
+  return false;
+}
+
+// Skips a name at `*at`.
+bool SkipName(const uint8_t* message, size_t size, size_t* at) {
+  while (*at < size) {
+    const uint8_t n = message[*at];
+    if (n == 0) { ++*at; return true; }
+    if ((n & 0xc0) == 0xc0) { *at += 2; return *at <= size; }
+    if ((n & 0xc0) != 0) return false;
+    *at += 1 + n;
+  }
+  return false;
+}
+
+// A reverse lookup on the network `index` (0: the process's binding): the
+// PTR record from that network's DNS servers, as android_res_nquery asks
+// them. h_name is the first PTR name; the address is the one asked about.
+hostent* HostByAddressOnInterface(const void* address, uint32_t length, int af, uint32_t index) {
+  if (af != AF_INET && af != AF_INET6) return HostLookupFailure(NETDB_INTERNAL, EAFNOSUPPORT);
+  if (address == nullptr || length != (af == AF_INET ? 4u : 16u)) {
+    return HostLookupFailure(NETDB_INTERNAL, EINVAL);
+  }
+  const auto* bytes = static_cast<const unsigned char*>(address);
+  const std::string question = ReverseName(bytes, af);
+  const int fd = gesher_res_nquery(index, question.c_str(), 1 /* IN */, 12 /* PTR */, 0);
+  if (fd < 0) return HostLookupFailure(NETDB_INTERNAL, -fd);
+  pollfd ready = {fd, POLLIN, 0};
+  while (poll(&ready, 1, -1) < 0 && errno == EINTR) {
+  }
+  std::vector<uint8_t> answer(65535);
+  int rcode = 0;
+  const int size = gesher_res_nresult(fd, &rcode, answer.data(), answer.size());
+  if (size < 0) return HostLookupFailure(NETDB_INTERNAL, -size);
+  if (rcode == 3) return HostLookupFailure(HOST_NOT_FOUND);  // NXDOMAIN
+  if (rcode == 2) return HostLookupFailure(TRY_AGAIN);       // SERVFAIL
+  if (rcode != 0) return HostLookupFailure(NO_RECOVERY);
+  const uint8_t* m = answer.data();
+  const size_t total = static_cast<size_t>(size);
+  const unsigned questions = m[4] << 8 | m[5], answers = m[6] << 8 | m[7];
+  size_t at = 12;
+  for (unsigned i = 0; i < questions; ++i) {
+    if (!SkipName(m, total, &at) || at + 4 > total) return HostLookupFailure(NO_RECOVERY);
+    at += 4;
+  }
+  std::string ptr;
+  for (unsigned i = 0; i < answers && ptr.empty(); ++i) {
+    if (!SkipName(m, total, &at) || at + 10 > total) return HostLookupFailure(NO_RECOVERY);
+    const unsigned type = m[at] << 8 | m[at + 1];
+    const size_t data_length = static_cast<size_t>(m[at + 8] << 8 | m[at + 9]);
+    at += 10;
+    if (at + data_length > total) return HostLookupFailure(NO_RECOVERY);
+    if (type == 12 && !MessageName(m, total, at, &ptr)) return HostLookupFailure(NO_RECOVERY);
+    at += data_length;
+  }
+  if (ptr.empty()) return HostLookupFailure(NO_DATA);
+  HostByName& host = t_host_by_name;
+  host.name.assign(ptr.c_str(), ptr.c_str() + ptr.size() + 1);
+  host.addresses.assign(bytes, bytes + length);
+  host.address_list = {host.addresses.data(), nullptr};
+  host.entry = {host.name.data(), host.aliases, af, static_cast<int>(length), host.address_list.data()};
+  h_errno = NETDB_SUCCESS;
+  return &host.entry;
+}
+
+// A reverse lookup on a network asks that network's DNS servers. Without a
+// network asked for or bound, it is gethostbyaddr itself.
+hostent* BIONIC_SYSV GethostbyaddrForNet(const void* address, uint32_t length, int af,
+                                         uint32_t netid, uint32_t /*mark*/) {
+  uint32_t index = 0;
+  if (!NetIdIndex(netid, &index)) return HostLookupFailure(NETDB_INTERNAL, EINVAL);
+  if (index == UINT32_MAX) {
+    if (gesher_process_interface() == 0) return gethostbyaddr(address, length, af);
+    index = 0;  // the process's binding
+  }
+  return HostByAddressOnInterface(address, length, af, index);
+}
+
 int BIONIC_SYSV ResNquery(uint64_t handle, const char* name, int dns_class, int type, uint32_t flags) {
   uint32_t index = 0;
   return NetworkIndex(handle, &index) ? gesher_res_nquery(index, name, dns_class, type, flags) : -ENONET;
@@ -681,6 +929,9 @@ void RegisterSocket(SymbolTable& t) {
   E("android_setprocnetwork", SetProcNetwork);
   E("android_setsocknetwork", SetSockNetwork);
   E("android_getaddrinfofornetwork", GetaddrinfoForNetwork);
+  E("android_getaddrinfofornet", GetaddrinfoForNet);
+  E("android_gethostbynamefornet", GethostbynameForNet);
+  E("android_gethostbyaddrfornet", GethostbyaddrForNet);
   E("android_res_nquery", ResNquery);
   E("android_res_nsend", ResNsend);
   E("android_res_nresult", ResNresult);
@@ -689,6 +940,7 @@ void RegisterSocket(SymbolTable& t) {
   E("gai_strerror", GaiStrerror);
   E("getnameinfo", Getnameinfo);
   E("gethostbyname", Gethostbyname);
+  E("gethostbyname2", Gethostbyname2);
   E("gethostbyaddr", Gethostbyaddr);
   E("getservbyname", Getservbyname);
   E("getservbyport", Getservbyport);
