@@ -479,6 +479,14 @@ uint64_t GESHER_SYSV GuestGetauxval(uint64_t type) {
     case 16: return kHwcap;                                // AT_HWCAP
     case 26: return 0;                                     // AT_HWCAP2
     case 15: return reinterpret_cast<uint64_t>(kPlatform);  // AT_PLATFORM
+    case 33: {                                             // AT_SYSINFO_EHDR
+      // The vDSO is the translator's (arm64_runtime.cc), not the host's: x86_64
+      // code in the process keeps the shim's answer.
+      void* const vdso = Host("__gesher_arm64_vdso");
+      if (vdso != nullptr) return reinterpret_cast<uint64_t>(vdso);
+      SetErrno(2);  // ENOENT
+      return 0;
+    }
     default:
       return g_getauxval != nullptr
                  ? reinterpret_cast<uint64_t(GESHER_SYSV*)(uint64_t)>(g_getauxval)(type)

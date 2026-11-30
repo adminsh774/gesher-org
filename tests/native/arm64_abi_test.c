@@ -31,6 +31,7 @@
 #include <android/log.h>
 #include <arpa/inet.h>
 #include <dlfcn.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
@@ -240,6 +241,148 @@ static void test_syscall_auxv(void) {
   check("MRS ID_AA64ISAR0_EL1: AES+PMULL, SHA1, SHA2, CRC32; no atomics", isar0 == 0x11120);
   check("MRS ID_AA64ISAR1_EL1: no feature beyond the hwcaps", isar1 == 0);
   check("MRS MPIDR_EL1: the kernel's safe value", mpidr == 0x80000000ul);
+}
+
+// --- vDSO ------------------------------------------------------------------------------
+// linux-vdso.so.1 as arm64 code finds it: AT_SYSINFO_EHDR, its dynamic section,
+// the SysV hash and the LINUX_2.6.39 version. Code also copies its functions
+// and runs the copies (Appdome's loader, #683).
+struct vdso_image {
+  uintptr_t bias;
+  const Elf64_Sym* symtab;
+  const char* strtab;
+  const uint32_t* hash;
+  const Elf64_Half* versym;
+  const Elf64_Verdef* verdef;
+};
+
+static int vdso_open(struct vdso_image* v, const unsigned char* base) {
+  memset(v, 0, sizeof(*v));
+  const Elf64_Ehdr* eh = (const Elf64_Ehdr*)base;
+  if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_type != ET_DYN ||
+      eh->e_machine != EM_AARCH64) {
+    return 0;
+  }
+  const Elf64_Phdr* ph = (const Elf64_Phdr*)(base + eh->e_phoff);
+  const Elf64_Dyn* dyn = NULL;
+  int loads = 0;
+  for (int i = 0; i < eh->e_phnum; ++i) {
+    if (ph[i].p_type == PT_LOAD && loads++ == 0) v->bias = (uintptr_t)base - ph[i].p_vaddr;
+    if (ph[i].p_type == PT_DYNAMIC) dyn = (const Elf64_Dyn*)(base + ph[i].p_offset);
+  }
+  if (loads != 1 || dyn == NULL) return 0;
+  for (; dyn->d_tag != DT_NULL; ++dyn) {
+    const uintptr_t p = v->bias + dyn->d_un.d_ptr;
+    if (dyn->d_tag == DT_HASH) v->hash = (const uint32_t*)p;
+    if (dyn->d_tag == DT_SYMTAB) v->symtab = (const Elf64_Sym*)p;
+    if (dyn->d_tag == DT_STRTAB) v->strtab = (const char*)p;
+    if (dyn->d_tag == DT_VERSYM) v->versym = (const Elf64_Half*)p;
+    if (dyn->d_tag == DT_VERDEF) v->verdef = (const Elf64_Verdef*)p;
+  }
+  return v->hash && v->symtab && v->strtab && v->versym && v->verdef;
+}
+
+static unsigned long vdso_elf_hash(const char* name) {
+  unsigned long h = 0;
+  for (const unsigned char* p = (const unsigned char*)name; *p; ++p) {
+    h = (h << 4) + *p;
+    unsigned long g = h & 0xf0000000ul;
+    if (g) h ^= g >> 24;
+    h &= ~g;
+  }
+  return h;
+}
+
+// The symbol `name` at version `version`, as bionic's linker looks it up.
+static const Elf64_Sym* vdso_symbol(const struct vdso_image* v, const char* name,
+                                    const char* version) {
+  const uint32_t nbucket = v->hash[0];
+  const uint32_t* bucket = &v->hash[2];
+  const uint32_t* chain = &v->hash[2 + nbucket];
+  for (uint32_t i = bucket[vdso_elf_hash(name) % nbucket]; i != STN_UNDEF; i = chain[i]) {
+    const Elf64_Sym* sym = &v->symtab[i];
+    if (strcmp(v->strtab + sym->st_name, name) != 0 || sym->st_shndx == SHN_UNDEF) continue;
+    const Elf64_Verdef* def = v->verdef;
+    for (;;) {
+      if ((def->vd_flags & VER_FLG_BASE) == 0 && def->vd_ndx == (v->versym[i] & 0x7fff)) {
+        const Elf64_Verdaux* aux = (const Elf64_Verdaux*)((const char*)def + def->vd_aux);
+        if (strcmp(v->strtab + aux->vda_name, version) == 0) return sym;
+      }
+      if (def->vd_next == 0) break;
+      def = (const Elf64_Verdef*)((const char*)def + def->vd_next);
+    }
+  }
+  return NULL;
+}
+
+static long timespec_ms(const struct timespec* a, const struct timespec* b) {
+  return (b->tv_sec - a->tv_sec) * 1000 + (b->tv_nsec - a->tv_nsec) / 1000000;
+}
+
+static void test_vdso(void) {
+  const unsigned char* base = (const unsigned char*)getauxval(AT_SYSINFO_EHDR);
+  struct vdso_image v;
+  check("getauxval(AT_SYSINFO_EHDR): an arm64 ET_DYN image", base != NULL && vdso_open(&v, base));
+  if (base == NULL || !vdso_open(&v, base)) return;
+  typedef int (*clock_fn)(clockid_t, struct timespec*);
+  typedef int (*gtod_fn)(struct timeval*, void*);
+  const Elf64_Sym* cg = vdso_symbol(&v, "__kernel_clock_gettime", "LINUX_2.6.39");
+  const Elf64_Sym* gr = vdso_symbol(&v, "__kernel_clock_getres", "LINUX_2.6.39");
+  const Elf64_Sym* gt = vdso_symbol(&v, "__kernel_gettimeofday", "LINUX_2.6.39");
+  const Elf64_Sym* sr = vdso_symbol(&v, "__kernel_rt_sigreturn", "LINUX_2.6.39");
+  check("vDSO exports arm64 Linux's four symbols at LINUX_2.6.39",
+        cg && gr && gt && sr && vdso_symbol(&v, "__kernel_clock_gettime", "LINUX_2.6") == NULL);
+  if (!cg || !gr || !gt) return;
+  clock_fn clock_gettime_v = (clock_fn)(v.bias + cg->st_value);
+  struct timespec before, got, after;
+  clock_gettime(CLOCK_MONOTONIC, &before);
+  int rc = clock_gettime_v(CLOCK_MONOTONIC, &got);
+  clock_gettime(CLOCK_MONOTONIC, &after);
+  check("__kernel_clock_gettime(CLOCK_MONOTONIC) reads the clock",
+        rc == 0 && timespec_ms(&before, &got) >= 0 && timespec_ms(&got, &after) >= 0);
+  check("__kernel_clock_gettime of an unknown clock is -EINVAL",
+        clock_gettime_v((clockid_t)1000, &got) == -EINVAL);
+  struct timespec res = {0, 0};
+  check("__kernel_clock_getres(CLOCK_MONOTONIC)",
+        ((clock_fn)(v.bias + gr->st_value))(CLOCK_MONOTONIC, &res) == 0 &&
+            res.tv_sec == 0 && res.tv_nsec > 0);
+  struct timeval tv;
+  time_t now = time(NULL);
+  check("__kernel_gettimeofday agrees with time()",
+        ((gtod_fn)(v.bias + gt->st_value))(&tv, NULL) == 0 && tv.tv_sec >= now - 1 &&
+            tv.tv_sec <= now + 2);
+
+  // A copy of the function runs where it was copied to.
+  unsigned char* page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  int copied = page != MAP_FAILED && cg->st_size > 0 && cg->st_size <= 4096;
+  if (copied) {
+    memcpy(page, (const void*)(v.bias + cg->st_value), cg->st_size);
+    copied = mprotect(page, 4096, PROT_READ | PROT_EXEC) == 0;
+    __builtin___clear_cache((char*)page, (char*)page + cg->st_size);
+  }
+  check("a copy of __kernel_clock_gettime runs",
+        copied && ((clock_fn)page)(CLOCK_REALTIME, &got) == 0 && got.tv_sec >= now - 1);
+  if (page != MAP_FAILED) munmap(page, 4096);
+
+  // /proc/self/auxv and /proc/self/maps say the same.
+  int fd = open("/proc/self/auxv", O_RDONLY);
+  uint64_t pair[2], sysinfo = 0, hwcap = 0;
+  while (fd >= 0 && read(fd, pair, sizeof(pair)) == (ssize_t)sizeof(pair) && pair[0] != AT_NULL) {
+    if (pair[0] == AT_SYSINFO_EHDR) sysinfo = pair[1];
+    if (pair[0] == AT_HWCAP) hwcap = pair[1];
+  }
+  if (fd >= 0) close(fd);
+  check("/proc/self/auxv: AT_SYSINFO_EHDR and getauxval's AT_HWCAP",
+        sysinfo == (uint64_t)(uintptr_t)base && hwcap == getauxval(AT_HWCAP));
+  FILE* maps = fopen("/proc/self/maps", "r");
+  char line[512];
+  int named = 0;
+  while (maps != NULL && fgets(line, sizeof(line), maps) != NULL) {
+    unsigned long start = strtoul(line, NULL, 16);
+    if (start == (unsigned long)(uintptr_t)base && strstr(line, "[vdso]") != NULL) named = 1;
+  }
+  if (maps != NULL) fclose(maps);
+  check("/proc/self/maps names the vDSO [vdso]", named);
 }
 
 #include "raw_descriptor_syscall_contract.inc"
@@ -1237,6 +1380,7 @@ int gesher_selftest(const char* dir) {
   check("arm64 setjmp callee registers, SP and FP environment", Arm64SetjmpRegisters() == 0);
   test_stat_epoll(dir != NULL ? dir : ".");
   test_syscall_auxv();
+  test_vdso();
   test_raw_file_syscalls();
   test_atomics();
   test_lse_atomics();

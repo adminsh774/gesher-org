@@ -64,6 +64,22 @@ int main(int argc, char** argv) {
 
   gesher::bionic::InstallBionicShim();
   Check("arm64 translator available", arm64::EnsureLoaded());
+#if defined(__x86_64__)
+  // Host (x86_64) code in the same process keeps the host CPU in getauxval
+  // once the translator runs: only arm64 code's getauxval and /proc/self/auxv
+  // describe the translated CPU (compat/posix/src/procfs.cc).
+  using HostGetauxvalFn = uint64_t(__attribute__((sysv_abi))*)(uint64_t);
+  auto host_getauxval =
+      reinterpret_cast<HostGetauxvalFn>(gesher::bionic::LookupBionicSymbol("getauxval"));
+  const char* host_platform =
+      host_getauxval != nullptr ? reinterpret_cast<const char*>(host_getauxval(15)) : nullptr;
+  Check("x86_64 getauxval(AT_PLATFORM) stays x86_64",
+        host_platform != nullptr && std::strcmp(host_platform, "x86_64") == 0);
+  Check("x86_64 getauxval(AT_HWCAP) is not the arm64 one",
+        host_getauxval != nullptr && host_getauxval(16) != arm64::kGuestHwcap);
+  Check("x86_64 getauxval(AT_SYSINFO_EHDR) is not the arm64 vDSO",
+        host_getauxval != nullptr && host_getauxval(33) == 0);
+#endif
 
   elf::LoadOptions options;
   for (int i = 2; i < argc; ++i) options.search_paths.emplace_back(argv[i]);

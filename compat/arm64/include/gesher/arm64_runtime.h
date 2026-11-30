@@ -71,8 +71,10 @@ void* GuestSymbol(const char* name);
 // The guest TLSDESC resolver for static TLS (descriptor word 1 = TP offset).
 void* TlsDescStatic();
 
-// The AT_HWCAP the guest sees: FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32.
-constexpr uint64_t kGuestHwcap = 0xFB;
+// The AT_HWCAP the guest sees: FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32 and
+// CPUID, the translator's own (compat/arm64/dll/translator.h kGuestHwcap):
+// getauxval, /proc/self/auxv and IFUNC resolvers all get this value.
+constexpr uint64_t kGuestHwcap = 0x8FB;
 
 // Runs a guest executable's _start on this thread with the Linux initial
 // stack `block` (argc, argv, envp, auxv; `words` words). Does not return

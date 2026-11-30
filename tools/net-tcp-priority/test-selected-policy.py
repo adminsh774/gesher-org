@@ -13,9 +13,12 @@ ROOT=Path(__file__).resolve().parents[2]
 # - #683 maps only the main thread's Linux TID to the process ID.
 # - #692 counts and lists this process's threads without a system-wide snapshot.
 # - #691 presents arm64-v8a ABI properties to arm64-only app processes.
+# - #683 gives arm64 guest code a vDSO (AT_SYSINFO_EHDR, [vdso]) and the
+#   translated CPU's AT_HWCAP/AT_HWCAP2/AT_PLATFORM in /proc/self/auxv.
 # - #683 (#725) makes mprotect of an unaligned start EINVAL before the
 #   zero-length success, as Linux's do_mprotect_pkey does.
 SOURCE_TRANSITIONS=(
+ ('tools/net-tcp-priority/qualified/arm64-vdso-auxv-source','de59d446a283074906121fd022858c7b690e2a0f04c69faadeb3915be58b051a'),
  ('tools/net-tcp-priority/qualified/seqpacket-source','adbd1d27a67dc69dff7c4888d31ae65cc1a251b6438110860e166ea526eb8d9f'),
  ('tools/net-tcp-priority/qualified/mprotect-alignment-source','0a207dec5295a27a0bfd90178c997702cff1e4d37129895efa1406d50a94b45f'),
  ('tools/net-tcp-priority/qualified/apk-zip-dlopen-source','151e46faad01a5397e8cf5c6295855898cb0bb2f1cd5cd4b3f28dd3ddd69b054'),
@@ -60,7 +63,8 @@ for _stem,_sha in SOURCE_TRANSITIONS:
  for _path in transition_paths(_stem):_TRANSITION_TARGETS.setdefault(ROOT/_path,[]).append((_stem,_sha,_path))
 # Transitions cut after ADR 0098's private-maps additions (baseline at or after
 # them): reversed before those additions.
-_NEWER_THAN_PRIVATE_MAPS=('tools/net-tcp-priority/qualified/mprotect-alignment-source',)
+_NEWER_THAN_PRIVATE_MAPS=('tools/net-tcp-priority/qualified/arm64-vdso-auxv-source',
+                          'tools/net-tcp-priority/qualified/mprotect-alignment-source')
 def _source_before_newer_than_private_maps(self):
  data=_SOURCE_BYTES(self)
  for stem,sha,path in _TRANSITION_TARGETS.get(self,()):
@@ -1689,6 +1693,7 @@ def transition_negative_controls():
   ('tools/net-tcp-priority/qualified/mprotect-alignment-source.patch',b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/procfs-perf-source.patch',b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/arm64-abi-source.patch',b'@@',b'@x'),
+  ('tools/net-tcp-priority/qualified/arm64-vdso-auxv-source.patch',b'@@',b'@x'),
   (NETLINK_PATCH,b'@@',b'@x'),
   ('compat/posix/src/socket.cc',b'if (protocol != NETLINK_ROUTE)',b'if (protocol == NETLINK_ROUTE)'),
   # The media P0 transition admits its exact reviewed delta only: a changed

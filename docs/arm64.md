@@ -183,6 +183,28 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   If that frequency exceeds CNTFRQ_EL0's 32 bits, both use a 1 GHz scale;
   conversion uses a 128-bit intermediate so long-running hosts do not overflow.
 
+- **vDSO** (`compat/arm64/arm64_vdso.cc`): when the translator loads, the
+  arm64 runtime maps `linux-vdso.so.1` into the process, as arm64 Linux does
+  for every process. It is one read-only page registered as guest code.
+  - **What the image has:** an ET_DYN object linked at 0, with one PT_LOAD and
+    a PT_DYNAMIC, a SysV hash, version definitions and section headers. It
+    exports the arm64 kernel's symbols at `LINUX_2.6.39`:
+    `__kernel_rt_sigreturn`, `__kernel_gettimeofday`, `__kernel_clock_gettime`
+    and `__kernel_clock_getres`.
+  - **What each function does:** each one is the system call that the
+    kernel's own vDSO falls back to (`mov x8, #nr; svc #0; ret`). That makes
+    it position-independent, so a copy runs too.
+  - **Where it shows up:**
+    - `getauxval(AT_SYSINFO_EHDR)` and `/proc/self/auxv` (first entry) give
+      its address;
+    - `/proc/self/maps` names it `[vdso]`;
+    - from then on, `/proc/self/auxv` describes the translated CPU: AT_HWCAP
+      and AT_HWCAP2 as `getauxval` reports them, and AT_PLATFORM `aarch64`.
+      Before this, the file gave arm64 code the host's x86 CPUID bits.
+  - **Why:** Appdome's loader (Clalit, #683) sizes a buffer from the vDSO's
+    symbols. Without a vDSO the size was 0, and the loader went on with a
+    failed `mmap`.
+
 - **Instruction cache**: a guest's `IC IVAU` lines (CTR_EL0's IminLine,
   64 bytes) collect into a per-thread range that goes to every live Jit at
   the next `ISB` (`hook_isb`; `__builtin___clear_cache` ends with one), or
