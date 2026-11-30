@@ -1,0 +1,13 @@
+{
+  "baseline": "37c77eea4838ecfc9fe0cc834b76f0cfef989dee",
+  "before_sha256": {
+    "compat/bionic/shim.cc": "72e73c246de8eccc46023159e3d4e7eff38508c4df2c1284c67e70297ca58dad",
+    "compat/posix/src/procfs.cc": "0f7a31e6a54335b981522a1f2998a285b134b15012c54aa3b316d8dcfcddf46e"
+  },
+  "after_sha256": {
+    "compat/bionic/shim.cc": "953f523a3310e1a5be072653c47424dfe3aaf2bd6ac9bfcc4d520ca3d44a59ce",
+    "compat/posix/src/procfs.cc": "7223dda550ebbe48de26dec6ef693f62e14e414cdeb4999cbc1dc6bf453ebb5f"
+  },
+  "patch_sha256": "a631c439cdab70ad7400861a1a69568ef6ead1a07a7607cb4cd20fd0ed859930",
+  "native_runtime_approval": false
+}
