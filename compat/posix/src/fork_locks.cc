@@ -1,6 +1,7 @@
 // gesher-base: the fork-lock registry (gesher/fork.h, ADR 0092).
 #include <gesher/fork.h>
 #include <gesher/logging.h>
+#include <gesher/robust_futex.h>
 
 #include <errno.h>
 #include <windows.h>
@@ -244,6 +245,10 @@ thread_local bool t_left = false;
 void ThreadLeaving() {
   if (t_left) return;
   t_left = true;
+  // The thread's robust futex list (set_robust_list), as Linux walks it once
+  // the thread has left user space: after its key and thread_local
+  // destructors, before the gate (the walk may wait for a futex queue).
+  RobustListThreadExit();
   AcquireSRWLockShared(&g_exit_gate);
   const Leaving self{GetCurrentThreadId(), ThreadCreated(GetCurrentThread())};
   AcquireSRWLockExclusive(&g_leaving_lock);

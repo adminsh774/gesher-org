@@ -557,7 +557,7 @@ $intentUriGrantsCode = $LASTEXITCODE
 Check 'services: Intent URI grants, IBinder owner lifecycle and non-system ignore' {
   $global:LASTEXITCODE = $intentUriGrantsCode
   $intentUriGrantsOut
-} @('IntentUriGrantContractTest passed: 28 checks')
+} @('IntentUriGrantContractTest passed: 44 checks')
 
 # Caller identity and URI snapshots must survive actual ActivityThread delivery,
 # relaunch and results, including a PendingIntent holder cleared by its own send.

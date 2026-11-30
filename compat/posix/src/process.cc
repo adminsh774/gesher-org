@@ -22,6 +22,7 @@
 #include <unistd.h>
 #include <windows.h>
 #include <psapi.h>
+#include <gesher/robust_futex.h>
 #include <shlobj.h>
 #include <winternl.h>
 
@@ -111,6 +112,7 @@ void Deliver(int sig) {
   if (sa.sa_handler == SIG_DFL) {
     if (DefaultIgnores(sig)) return;
     if (sig == SIGTERM || sig == SIGINT || sig == SIGHUP) {
+      gesher::RobustListProcessExit();
       TerminateProcess(GetCurrentProcess(), gesher::SignalExitCode(sig));
     }
   }
@@ -221,6 +223,9 @@ int gesher_kill_other(pid_t pid, int sig) {
     const DWORD killed = gesher::IsForkedChild(static_cast<DWORD>(pid))
                              ? gesher::ForkSignalExitCode(SIGKILL)
                              : 128 + SIGKILL;
+    // The kernel walks a killed process's robust futex lists; a process
+    // that registered one walks it before it is terminated.
+    gesher::RobustListBeforeKill(static_cast<DWORD>(pid));
     if (!TerminateProcess(process, killed)) result = gesher::FailWithLastError();
   } else if (sig == SIGSTOP || sig == SIGCONT) {
     NtProcessFn fn = NtFunction(sig == SIGSTOP ? "NtSuspendProcess" : "NtResumeProcess");

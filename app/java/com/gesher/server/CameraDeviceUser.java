@@ -945,10 +945,15 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
                 disconnected = mDisconnected;
             }
             // A disconnect during the open: close the device before the disconnect proceeds.
-            if (disconnected && capture != null) capture.close();
-            synchronized (mLock) {
-                mOpening = false;
-                mLock.notifyAll();
+            // The open ends whether or not the close succeeds, so a disconnect never waits
+            // for an open that is over.
+            try {
+                if (disconnected && capture != null) capture.close();
+            } finally {
+                synchronized (mLock) {
+                    mOpening = false;
+                    mLock.notifyAll();
+                }
             }
         }
         if (disconnected) {

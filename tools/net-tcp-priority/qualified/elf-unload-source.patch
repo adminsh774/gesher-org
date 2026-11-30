@@ -1,97 +1,31 @@
 diff --git a/compat/bionic/shim.cc b/compat/bionic/shim.cc
-index c6b650992..46d5056a2 100644
+index ca88e2bd3..9553d9276 100644
 --- a/compat/bionic/shim.cc
 +++ b/compat/bionic/shim.cc
-@@ -28,0 +29 @@
-+#include <dlfcn.h>
-@@ -1035,0 +1037,2 @@ int BIONIC_SYSV CxaAtexit(void (BIONIC_SYSV* func)(void*), void* arg, void* dso)
-+  // Without a dso the entry runs only at exit: its library stays loaded.
-+  if (dso == nullptr) gesher::elf::KeepResidentForAddress(reinterpret_cast<void*>(func));
-@@ -1047 +1050 @@ void BIONIC_SYSV CxaFinalize(void* dso) {
+@@ -1053 +1053 @@ void BIONIC_SYSV CxaFinalize(void* dso) {
 -      if (it == g_atexit.rend()) return;
 +      if (it == g_atexit.rend()) break;
-@@ -1053,0 +1057,3 @@ void BIONIC_SYSV CxaFinalize(void* dso) {
+@@ -1059,0 +1060,3 @@ void BIONIC_SYSV CxaFinalize(void* dso) {
 +  // bionic's __cxa_finalize: then the library's pthread_atfork handlers go
 +  // (__unregister_atfork), so its unload leaves none behind.
 +  if (dso != nullptr) UnregisterAtfork(dso);
-@@ -1055,0 +1062 @@ int BIONIC_SYSV Atexit(void (BIONIC_SYSV* func)(void)) {
-+  gesher::elf::KeepResidentForAddress(reinterpret_cast<void*>(func));
-@@ -1079,2 +1086,3 @@ std::string DirOf(const std::string& path) {
--// GESHER_TRACE_DL: each dlopen and its outcome, and each dlsym that finds
--// nothing, on stderr (an app's log): what a library looked for and lacked.
-+// GESHER_TRACE_DL: each dlopen with its flags and outcome, each dlsym that
-+// finds nothing, and what each dlclose unloads or keeps and why (the ELF
-+// loader), on stderr (an app's log): what a library looked for and lacked.
-@@ -1136,3 +1144,2 @@ void* DlOpenUnsupported(uint64_t flags) {
--// bionic's RTLD_NOLOAD (<dlfcn.h>, LP64); honoured for libraries stored in an
--// APK (zip_library.cc), not yet for other paths.
--constexpr int kRtldNoload = 0x4;
-+// The <dlfcn.h> flags (gesher-base's, bionic's LP64 values) apply to guest
-+// callers unchanged.
-@@ -1143 +1150,2 @@ void* BIONIC_SYSV DlOpen(const char* filename, int flags) {
+@@ -1147 +1150,2 @@ void* BIONIC_SYSV DlOpen(const char* filename, int flags) {
 -    std::fprintf(stderr, "gesher dl: dlopen(\"%s\") = %s%s%s\n", filename ? filename : "(null)",
 +    std::fprintf(stderr, "gesher dl: dlopen(\"%s\", flags=0x%x) = %s%s%s\n",
 +                 filename ? filename : "(null)", static_cast<unsigned>(flags),
-@@ -1157,3 +1165,3 @@ void* BIONIC_SYSV AndroidDlOpenExt(const char* filename, int flags,
+@@ -1161,3 +1165,3 @@ void* BIONIC_SYSV AndroidDlOpenExt(const char* filename, int flags,
 -                 "gesher dl: android_dlopen_ext(\"%s\", flags=0x%llx, reserved_addr=%p, "
 -                 "reserved_size=0x%zx) = %s%s%s\n",
 -                 filename ? filename : "(null)",
 +                 "gesher dl: android_dlopen_ext(\"%s\", flags=0x%x, extinfo flags=0x%llx, "
 +                 "reserved_addr=%p, reserved_size=0x%zx) = %s%s%s\n",
 +                 filename ? filename : "(null)", static_cast<unsigned>(flags),
-@@ -1193,0 +1202,6 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
-+  // Every handle returned below holds a reference that dlclose releases. Only
-+  // RTLD_NODELETE (or the object's DF_1_NODELETE) keeps a library loaded past
-+  // its last dlclose, as in bionic; RTLD_GLOBAL does not.
-+  const bool no_load = (flags & RTLD_NOLOAD) != 0;
-+  options.no_load = no_load;
-+  options.keep_resident = (flags & RTLD_NODELETE) != 0;
-@@ -1211 +1225 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
--    if ((flags & kRtldNoload) != 0) {
-+    if (no_load) {
-@@ -1237,4 +1251,7 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
--  // Already loaded: the same handle, where it is, whatever reservation
--  // extinfo offers (bionic finds a loaded library before it maps anything).
--  if (gesher::elf::Library* existing = gesher::elf::Find(base)) {
--    if (force_second_copy) return DlOpenUnsupported(kDlextForceLoad);
-+  // Already loaded: the same handle, with another reference, where it is,
-+  // whatever reservation extinfo offers (bionic finds a loaded library before
-+  // it maps anything).
-+  if (force_second_copy) {
-+    if (gesher::elf::Find(base) != nullptr) return DlOpenUnsupported(kDlextForceLoad);
-+  } else if (gesher::elf::Library* existing =
-+                 gesher::elf::OpenLoaded(base, options.keep_resident)) {
-@@ -1242,0 +1260,4 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
-+  if (no_load) {
-+    return DlOpenFail(std::string("library \"") + filename +
-+                      "\" wasn't loaded and RTLD_NOLOAD prevented it");
-+  }
-@@ -1267 +1288 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
--  } else if (!dir.empty()) {
-+  } else if (!no_load && !dir.empty()) {
-@@ -1299,5 +1320,17 @@ void* BIONIC_SYSV DlSym(void* handle, const char* symbol) {
--// dlclose: libraries stay loaded for the life of the process, also one loaded
--// into a caller's reservation (android_dlopen_ext). The caller may unmap that
--// reservation after dlclose; the library then leaves every list
--// (gesher::elf::ForgetReservedMappings, from munmap).
--int BIONIC_SYSV DlClose(void*) { return 0; }
-+// dlclose: releases the handle's reference. At a library's last one (and its
-+// dependents'), its finalizers run and it is unmapped, as bionic does; a later
-+// dlopen loads it afresh. RTLD_NODELETE, DF_1_NODELETE, PT_TLS and a caller's
-+// reservation (android_dlopen_ext) keep a library loaded: the caller may still
-+// unmap that reservation after dlclose; the library then leaves every list
-+// (gesher::elf::ForgetReservedMappings, from munmap). The platform libraries
-+// the shim implements and dlopen(NULL) are never unloaded.
-+int BIONIC_SYSV DlClose(void* handle) {
-+  if (handle == reinterpret_cast<void*>(-2) || IsPlatformLibraryHandle(handle)) return 0;
-+  if (gesher::elf::Close(static_cast<gesher::elf::Library*>(handle))) return 0;
-+  t_dlerror = "dlclose failed: invalid or already closed handle";
-+  t_has_dlerror = true;
+@@ -1209 +1213,3 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
+-  const bool keep_resident = (flags & (RTLD_NODELETE | RTLD_GLOBAL)) != 0;
++  // Only RTLD_NODELETE (or the object's DF_1_NODELETE) keeps a library loaded
++  // past its last dlclose, as in bionic; RTLD_GLOBAL does not.
++  const bool keep_resident = (flags & RTLD_NODELETE) != 0;
+@@ -1310,0 +1317,3 @@ int BIONIC_SYSV DlClose(void* handle) {
 +  if (TraceDl()) {
 +    std::fprintf(stderr, "gesher dl: dlclose(%p) = -1: %s\n", handle, t_dlerror.c_str());
 +  }
-+  return -1;
-+}
-@@ -1348 +1381 @@ int BIONIC_SYSV DlIteratePhdr(int (BIONIC_SYSV* cb)(BionicPhdrInfo*, size_t, voi
--    info.dlpi_subs = 0;
-+    info.dlpi_subs = in.subs;

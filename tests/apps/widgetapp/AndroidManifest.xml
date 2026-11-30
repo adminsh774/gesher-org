@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- App Widget providers for the widget tests (docs/app-widgets.md): CounterProvider (a
+     resizable, reconfigurable widget with optional configuration, periodic updates, a
+     click PendingIntent and a collection from a RemoteViewsService), ConfiguredProvider
+     (configuration required), SimpleProvider (no configuration, home screen and keyguard,
+     an alternative definition under its own meta-data key), and NotAProvider (the update
+     action without provider meta-data, which is no provider). AppWidgetServiceRuntimeTest
+     parses it; widgethost.apk hosts CounterProvider's widget on the device. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.gesher.widgetapp"
+    android:versionCode="1"
+    android:versionName="1.0">
+    <application
+        android:label="@string/app_name"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        <receiver
+            android:name=".CounterProvider"
+            android:label="@string/counter_label"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/counter_info" />
+        </receiver>
+        <receiver
+            android:name=".ConfiguredProvider"
+            android:label="@string/configured_label"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/configured_info" />
+        </receiver>
+        <receiver
+            android:name=".SimpleProvider"
+            android:label="@string/simple_label"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/simple_info" />
+            <meta-data
+                android:name="com.gesher.widgetapp.alternative"
+                android:resource="@xml/simple_info_alternative" />
+        </receiver>
+        <receiver
+            android:name=".NotAProvider"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+        </receiver>
+        <service
+            android:name=".ListService"
+            android:permission="android.permission.BIND_REMOTEVIEWS"
+            android:exported="false" />
+        <activity
+            android:name=".ConfigureActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

@@ -196,6 +196,17 @@ bool LookupSocket(int fd, SocketFd* state) {
   return true;
 }
 
+int FindSocketAlias(const void* description, int except) {
+  if (description == nullptr || socket_count.load(std::memory_order_acquire) == 0) return -1;
+  std::lock_guard<std::mutex> lock(table_mutex);
+  int alias = -1;
+  for (const auto& [fd, state] : table) {
+    // The lowest live number, so the choice does not depend on hash order.
+    if (fd != except && state.description.get() == description && (alias < 0 || fd < alias)) alias = fd;
+  }
+  return alias;
+}
+
 
 void RegisterDevice(int fd, Device device) {
   // The OFD was allocated by FdFromHandle before this descriptor is published.
@@ -456,6 +467,13 @@ int WriteFileDescription(const DescriptorSnapshotPtr& snapshot, const void* byte
       ? TransferPipe(snapshot, const_cast<void*>(bytes), count, true)
       : TransferFileHandle(snapshot->handle, const_cast<void*>(bytes), count, true, append);
   if (result > 0 && HasPollWaiters() && GetFileType(snapshot->handle) == FILE_TYPE_PIPE) WakePollers();
+  // A write that found the pipe full: an edge-triggered epoll registration
+  // then waits for the room that follows (epoll.cc).
+  if (result < 0 && errno == EAGAIN && HasPollWaiters()) {
+    const int saved = errno;
+    WakeEdgeWaiters();
+    errno = saved;
+  }
   return result;
 }
 }  // namespace gesher

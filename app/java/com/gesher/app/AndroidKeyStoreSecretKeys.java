@@ -139,26 +139,72 @@ final class AndroidKeyStoreSecretKeys {
         return bits >= 64 && bits <= 512 && bits % 8 == 0;
     }
 
-    static void validateProtection(UserAuthArgs auth, boolean critical, int useCount)
+    /**
+     * User authentication, as Android's KeyStore2ParameterUtils.addUserAuthArgs decides it on
+     * a device without enrolled biometrics and without a secure lock screen (gatekeeper's root
+     * secure user id 0), which is what Gesher reports: no biometric authenticator (ADR 0091)
+     * and {@code KeyguardManager.isDeviceSecure() == false}. Gesher's software keystore
+     * cannot bind a key to an authentication either, so no key requiring one is created:
+     * a key usable without the authentication would claim a protection that does not exist.
+     * KeyGenerator and KeyPairGenerator initialization wrap the exception in an
+     * InvalidAlgorithmParameterException, KeyStore.setEntry in a KeyStoreException, as
+     * Android's provider does.
+     *
+     * @throws IllegalStateException with Android's message for the requested authenticators
+     */
+    static void checkUserAuthentication(UserAuthArgs auth) {
+        if (!auth.isUserAuthenticationRequired()) return;
+        int type = auth.getUserAuthenticationType();
+        if (type == (AUTH_BIOMETRIC_STRONG | AUTH_DEVICE_CREDENTIAL)) {
+            if (auth.getBoundToSpecificSecureUserId() != 0) {
+                throw new IllegalStateException("The Gesher software keystore cannot bind a key to"
+                        + " a secure user id");
+            }
+            throw new IllegalStateException(NO_SECURE_LOCK_SCREEN);
+        }
+        if ((type & AUTH_BIOMETRIC_STRONG) != 0) {
+            throw new IllegalStateException("At least one biometric must be enrolled to create keys"
+                    + " requiring user authentication for every use");
+        }
+        if ((type & AUTH_DEVICE_CREDENTIAL) != 0) throw new IllegalStateException(NO_SECURE_LOCK_SCREEN);
+        throw new IllegalStateException("Invalid or no authentication type specified.");
+    }
+
+    private static final String NO_SECURE_LOCK_SCREEN =
+            "Secure lock screen must be enabled to create keys requiring user authentication";
+
+    /**
+     * Protections Gesher's software keystore cannot provide, refused when the key is
+     * requested: trusted user presence and confirmation (no StrongBox, no confirmation UI),
+     * an unlocked-device binding (the Windows session lock is not connected to the keystore;
+     * docs/keystore.md), and the platform's critical-to-device-encryption flag.
+     * Authentication itself is {@link #checkUserAuthentication}, checked first.
+     */
+    static void validateProtection(UserAuthArgs auth, boolean critical)
             throws InvalidAlgorithmParameterException {
-        if (auth.isUserAuthenticationRequired() || auth.isUserConfirmationRequired()
-                || auth.isUserPresenceRequired() || auth.isUnlockedDeviceRequired()
-                || auth.isUserAuthenticationValidWhileOnBody()
-                || auth.getBoundToSpecificSecureUserId() != 0 || critical) {
+        if (auth.isUserConfirmationRequired() || auth.isUserPresenceRequired()
+                || auth.isUnlockedDeviceRequired() || critical) {
             throw new InvalidAlgorithmParameterException(
                     "The Gesher software keystore cannot enforce this authentication policy");
         }
-        if (useCount != UNRESTRICTED_USAGE_COUNT) {
-            throw new InvalidAlgorithmParameterException(
-                    "The Gesher software keystore cannot enforce a usage count");
+    }
+
+    /** {@link #checkUserAuthentication} and {@link #validateProtection} for a key generator. */
+    static void validateGeneration(UserAuthArgs auth, boolean critical)
+            throws InvalidAlgorithmParameterException {
+        try {
+            checkUserAuthentication(auth);
+        } catch (IllegalStateException e) {
+            throw new InvalidAlgorithmParameterException(e);
         }
+        validateProtection(auth, critical);
     }
 
     static Authorization generated(String algorithm, int bits, KeyGenParameterSpec spec)
             throws InvalidAlgorithmParameterException {
         // A StrongBox request is refused by generateKey (StrongBoxUnavailableException), as
         // Android's AndroidKeyStoreKeyGeneratorSpi; initialization accepts it.
-        validateProtection(spec, spec.isCriticalToDeviceEncryption(), spec.getMaxUsageCount());
+        validateGeneration(spec, spec.isCriticalToDeviceEncryption());
         if (spec.getNamespace() != NAMESPACE_APPLICATION || spec.getAttestationChallenge() != null
                 || spec.getAttestKeyAlias() != null || spec.getAlgorithmParameterSpec() != null) {
             throw new InvalidAlgorithmParameterException(
@@ -168,7 +214,8 @@ final class AndroidKeyStoreSecretKeys {
                 spec.getBlockModes(), spec.getEncryptionPaddings(), spec.getSignaturePaddings(),
                 spec.isDigestsSpecified() ? spec.getDigests() : null,
                 spec.isRandomizedEncryptionRequired(), spec.getKeyValidityStart(),
-                spec.getKeyValidityForOriginationEnd(), spec.getKeyValidityForConsumptionEnd());
+                spec.getKeyValidityForOriginationEnd(), spec.getKeyValidityForConsumptionEnd())
+                .withUses(spec.getMaxUsageCount());
     }
 
     static Authorization imported(String algorithm, int bits, KeyProtection spec)
@@ -179,11 +226,16 @@ final class AndroidKeyStoreSecretKeys {
                 spec.isDigestsSpecified() ? spec.getDigests() : null,
                 spec.isRandomizedEncryptionRequired(), spec.getKeyValidityStart(),
                 spec.getKeyValidityForOriginationEnd(), spec.getKeyValidityForConsumptionEnd())
-                .forNewKey();
+                .withUses(spec.getMaxUsageCount()).forNewKey();
     }
 
+    /**
+     * @throws IllegalStateException for user authentication, which KeyStore.setEntry reports
+     *     as a KeyStoreException caused by it, as Android's provider
+     */
     static void validateImportProtection(KeyProtection spec) throws InvalidAlgorithmParameterException {
-        validateProtection(spec, spec.isCriticalToDeviceEncryption(), spec.getMaxUsageCount());
+        checkUserAuthentication(spec);
+        validateProtection(spec, spec.isCriticalToDeviceEncryption());
         if (spec.isStrongBoxBacked() || spec.isRollbackResistant()) {
             throw new InvalidAlgorithmParameterException(
                     "The Gesher software keystore cannot enforce this hardware protection");
@@ -251,17 +303,24 @@ final class AndroidKeyStoreSecretKeys {
         final Date start;
         final Date originationEnd;
         final Date consumptionEnd;
+        /**
+         * The uses left (KeyMint's USAGE_COUNT_LIMIT as keystore2 keeps it: the remaining
+         * count), or {@link KeyProperties#UNRESTRICTED_USAGE_COUNT}. Never 0: the key is
+         * deleted with its last use.
+         */
+        final int uses;
 
         Authorization(UUID id, int bits, int origin, int purposes, String[] modes,
                 String[] paddings, String[] signaturePaddings, String[] digests, boolean randomized,
                 Date start, Date originationEnd, Date consumptionEnd) {
             this(id, bits, origin, purposes, modes, paddings, signaturePaddings, digests, new String[0],
-                    randomized, start, originationEnd, consumptionEnd);
+                    randomized, start, originationEnd, consumptionEnd, UNRESTRICTED_USAGE_COUNT);
         }
 
         Authorization(UUID id, int bits, int origin, int purposes, String[] modes,
                 String[] paddings, String[] signaturePaddings, String[] digests, String[] mgf1Digests,
-                boolean randomized, Date start, Date originationEnd, Date consumptionEnd) {
+                boolean randomized, Date start, Date originationEnd, Date consumptionEnd, int uses) {
+            this.uses = uses;
             this.mgf1Digests = mgf1Digests;
             this.id = id;
             this.bits = bits;
@@ -283,17 +342,42 @@ final class AndroidKeyStoreSecretKeys {
 
         Authorization withId(UUID newId) {
             return new Authorization(newId, bits, origin, purposes, modes, paddings,
-                    signaturePaddings, digests, mgf1Digests, randomized, start, originationEnd, consumptionEnd);
+                    signaturePaddings, digests, mgf1Digests, randomized, start, originationEnd, consumptionEnd,
+                    uses);
         }
 
         Authorization withBits(int keyBits) {
             return new Authorization(id, keyBits, origin, purposes, modes, paddings,
-                    signaturePaddings, digests, mgf1Digests, randomized, start, originationEnd, consumptionEnd);
+                    signaturePaddings, digests, mgf1Digests, randomized, start, originationEnd, consumptionEnd,
+                    uses);
         }
 
         Authorization withMgf1Digests(String[] digests) {
             return new Authorization(id, bits, origin, purposes, modes, paddings,
-                    signaturePaddings, this.digests, digests, randomized, start, originationEnd, consumptionEnd);
+                    signaturePaddings, this.digests, digests, randomized, start, originationEnd, consumptionEnd,
+                    uses);
+        }
+
+        /** {@code count}: KeyGenParameterSpec/KeyProtection getMaxUsageCount(). */
+        Authorization withUses(int count) throws InvalidAlgorithmParameterException {
+            if (count != UNRESTRICTED_USAGE_COUNT && count <= 0) {
+                throw new InvalidAlgorithmParameterException("Invalid maximum usage count " + count);
+            }
+            return new Authorization(id, bits, origin, purposes, modes, paddings,
+                    signaturePaddings, digests, mgf1Digests, randomized, start, originationEnd, consumptionEnd,
+                    count);
+        }
+
+        boolean limited() {
+            return uses != UNRESTRICTED_USAGE_COUNT;
+        }
+
+        /** After one use of a key with more than one left. */
+        Authorization usedOnce() {
+            if (uses <= 1) throw new IllegalStateException("The last use deletes the key");
+            return new Authorization(id, bits, origin, purposes, modes, paddings,
+                    signaturePaddings, digests, mgf1Digests, randomized, start, originationEnd, consumptionEnd,
+                    uses - 1);
         }
 
         /**
@@ -313,11 +397,14 @@ final class AndroidKeyStoreSecretKeys {
             return new KeyInfo(alias, false, origin, bits, start, originationEnd, consumptionEnd,
                     purposes, paddings, signaturePaddings, digests, modes, false, -1, 0,
                     false, false, false, false, false, false,
-                    SECURITY_LEVEL_SOFTWARE, UNRESTRICTED_USAGE_COUNT);
+                    SECURITY_LEVEL_SOFTWARE, uses);
         }
 
-        /** The current layout (store format GKS4), with signature paddings. */
-        void write(DataOutputStream out) throws IOException {
+        /**
+         * The current layout: store format GKS4, with signature paddings; GKS5
+         * ({@code withUses}) adds the remaining usage count.
+         */
+        void write(DataOutputStream out, boolean withUses) throws IOException {
             out.writeLong(id.getMostSignificantBits());
             out.writeLong(id.getLeastSignificantBits());
             out.writeInt(bits);
@@ -332,18 +419,27 @@ final class AndroidKeyStoreSecretKeys {
             writeDate(out, start);
             writeDate(out, originationEnd);
             writeDate(out, consumptionEnd);
+            if (withUses) out.writeInt(uses);
         }
 
-        /** {@code withSignaturePaddings}: GKS4; earlier formats stored symmetric keys only. */
-        static Authorization read(DataInputStream in, boolean withSignaturePaddings) throws IOException {
+        /**
+         * {@code withSignaturePaddings}: GKS4 and GKS5; earlier formats stored symmetric keys
+         * only. {@code withUses}: GKS5.
+         */
+        static Authorization read(DataInputStream in, boolean withSignaturePaddings, boolean withUses)
+                throws IOException {
             UUID id = new UUID(in.readLong(), in.readLong());
             int bits = in.readInt(), origin = in.readInt(), purposes = in.readInt();
             String[] modes = readNames(in), paddings = readNames(in);
             String[] signatures = withSignaturePaddings ? readNames(in) : new String[0];
             String[] digests = readNames(in);
             String[] mgf1 = withSignaturePaddings ? readNames(in) : new String[0];
+            boolean randomized = in.readBoolean();
+            Date start = readDate(in), originationEnd = readDate(in), consumptionEnd = readDate(in);
+            int uses = withUses ? in.readInt() : UNRESTRICTED_USAGE_COUNT;
+            if (uses != UNRESTRICTED_USAGE_COUNT && uses <= 0) throw new IOException("Invalid usage count");
             return new Authorization(id, bits, origin, purposes, modes, paddings, signatures, digests, mgf1,
-                    in.readBoolean(), readDate(in), readDate(in), readDate(in));
+                    randomized, start, originationEnd, consumptionEnd, uses);
         }
 
         private static void writeNames(DataOutputStream out, String[] names) throws IOException {
@@ -453,6 +549,8 @@ final class AndroidKeyStoreSecretKeys {
         private StoredKey key;
         private int purpose;
         private boolean finished;
+        /** The key has a usage count: each finished operation uses it once. */
+        private boolean limited;
 
         AesCipher(String mode, String padding) {
             this.mode = mode;
@@ -519,7 +617,19 @@ final class AndroidKeyStoreSecretKeys {
             }
             this.purpose = purpose;
             finished = false;
+            limited = policy.limited();
             return entry.key;
+        }
+
+        /** The operation finished: record the use of a key with a usage count. */
+        private void finish() {
+            finished = true;
+            if (!limited) return;
+            try {
+                AndroidKeyStore.consumeUse(key.alias, key.id);
+            } catch (InvalidKeyException e) {
+                throw new ProviderException(e);
+            }
         }
 
         private Cipher operation() {
@@ -601,7 +711,7 @@ final class AndroidKeyStoreSecretKeys {
                 throws IllegalBlockSizeException, BadPaddingException {
             Cipher cipher = operation();
             byte[] result = input == null ? cipher.doFinal() : cipher.doFinal(input, offset, len);
-            finished = true;
+            finish();
             return result;
         }
 
@@ -611,7 +721,7 @@ final class AndroidKeyStoreSecretKeys {
             Cipher cipher = operation();
             int written = input == null ? cipher.doFinal(output, outOffset)
                     : cipher.doFinal(input, offset, len, output, outOffset);
-            finished = true;
+            finish();
             return written;
         }
 
@@ -619,14 +729,14 @@ final class AndroidKeyStoreSecretKeys {
         protected int engineDoFinal(ByteBuffer input, ByteBuffer output)
                 throws ShortBufferException, IllegalBlockSizeException, BadPaddingException {
             int written = operation().doFinal(input, output);
-            finished = true;
+            finish();
             return written;
         }
 
         @Override
         protected byte[] engineWrap(Key key) throws IllegalBlockSizeException, InvalidKeyException {
             byte[] result = operation().wrap(key);
-            finished = true;
+            finish();
             return result;
         }
 
@@ -634,7 +744,7 @@ final class AndroidKeyStoreSecretKeys {
         protected Key engineUnwrap(byte[] wrapped, String algorithm, int type)
                 throws InvalidKeyException, NoSuchAlgorithmException {
             Key result = operation().unwrap(wrapped, algorithm, type);
-            finished = true;
+            finish();
             return result;
         }
     }
@@ -670,6 +780,7 @@ final class AndroidKeyStoreSecretKeys {
         private Mac delegate;
         private StoredKey key;
         private boolean reset;
+        private boolean limited;
 
         Hmac(String algorithm, String digest, int length) {
             this.algorithm = algorithm;
@@ -696,6 +807,7 @@ final class AndroidKeyStoreSecretKeys {
                     delegate = mac;
                     this.key = stored;
                     reset = false;
+                    limited = entry.authorization.limited();
                     return;
                 } catch (NoSuchAlgorithmException e) {
                     // Try the next platform provider.
@@ -726,6 +838,13 @@ final class AndroidKeyStoreSecretKeys {
         protected byte[] engineDoFinal() {
             byte[] result = operation().doFinal();
             reset = true;
+            if (limited) {
+                try {
+                    AndroidKeyStore.consumeUse(key.alias, key.id);
+                } catch (InvalidKeyException e) {
+                    throw new ProviderException(e);
+                }
+            }
             return result;
         }
         @Override

@@ -36,9 +36,11 @@ void SetBionicResolver(SymbolResolver resolver);
 
 // Options for a load.
 struct LoadOptions {
-  // Directories searched for a DT_NEEDED soname, in order, before the resolver.
+  // Default directories for a DT_NEEDED soname, after the requester's RUNPATH.
   // The APK's extracted lib/x86_64 goes here.
   std::vector<std::string> search_paths;
+  // The executable's LD_LIBRARY_PATH takes priority over RUNPATH.
+  std::vector<std::string> environment_search_paths;
   // When true, missing DT_NEEDED libraries that the bionic resolver can satisfy
   // symbol-by-symbol (libc.so, libm.so, libdl.so, liblog.so, libandroid.so,
   // libc++_shared.so provided by the shim) are not an error.
@@ -69,29 +71,25 @@ struct LoadOptions {
   // the span is checked against the end of the address space, not
   // reserved_size), and every mapping the load will make must replace pages
   // of one mapping of the caller's (gesher-base's MAP_FIXED condition);
-  // otherwise the load fails before anything is mapped. The object stays
-  // resident after its last dlclose; if the caller unmaps the reservation,
-  // ForgetReservedMappings.
+  // otherwise the load fails before anything is mapped. The object is never
+  // unloaded; if the caller unmaps the reservation, ForgetReservedMappings.
   bool use_reserved = false;
   void* reserved_addr = nullptr;
   size_t reserved_size = 0;
   bool reserved_hint = false;
-  // RTLD_NOLOAD: return an object already loaded (with another reference),
-  // never map one.
-  bool no_load = false;
-  // RTLD_NODELETE: the object, once returned, is never unloaded (as an object
-  // with DF_1_NODELETE). RTLD_GLOBAL alone does not keep it resident.
-  bool keep_resident = false;
-  // LoadFileRange with ANDROID_DLEXT_FORCE_LOAD: an object already loaded from
-  // the path is not returned (this loader cannot map a second copy).
+  // FORCE_LOAD can map a new file, but requesting another copy of the same
+  // already loaded file is unsupported.
   bool reject_loaded_file = false;
+  // For Load(): accept an already-linked instance of the opened file only.
+  bool no_load = false;
+  // RTLD_NODELETE keeps the group resident (RTLD_GLOBAL alone does not, as in
+  // bionic).
+  bool keep_resident = false;
 };
 
 // Loads the ELF object at `path`. On success returns a handle and runs its
 // init functions; on failure returns nullptr and sets *error. The file must be
-// an ELF64 little-endian x86-64 ET_DYN object. Every handle returned by Load,
-// LoadFromMemory, LoadFileRange and OpenLoaded holds one reference, which
-// Close releases (dlopen/dlclose).
+// an ELF64 little-endian x86-64 ET_DYN object.
 Library* Load(const char* path, std::string* error, const LoadOptions& options = {});
 
 // Loads from a buffer already in memory (e.g. a segment read from the APK zip).
@@ -112,15 +110,16 @@ Library* LoadFromMemory(const char* name, const void* data, size_t size, std::st
 // (matched by that string, not by the file's device and inode as bionic
 // does); a library of the same base name loaded from elsewhere is a
 // different one, in both directions (Load() never returns an object loaded
-// by this). `was_loaded`, when given, tells whether the object was already
-// loaded (decided under the same lock as the load); with
+// by this). A returned object holds a reference, as Load's do (Close
+// releases it). `was_loaded`, when given, tells whether the object was
+// already loaded (decided under the same lock as the load); with
 // options.reject_loaded_file such an object is not returned (FORCE_LOAD),
 // and with options.no_load only such an object is (RTLD_NOLOAD).
 Library* LoadFileRange(const char* path, int fd, uint64_t offset, uint64_t size,
                        std::string* error, const LoadOptions& options = {},
                        bool* was_loaded = nullptr);
-// The object LoadFileRange loaded as `path`, or nullptr. Takes no reference:
-// the result may be unloaded by another thread's dlclose.
+// The object LoadFileRange loaded as `path`, or nullptr (RTLD_NOLOAD,
+// ANDROID_DLEXT_FORCE_LOAD).
 Library* FindFileRange(const char* path);
 
 // The address of exported symbol `name` in `library` (and its dependencies),
@@ -139,36 +138,34 @@ void* ResolveBionic(const char* name);
 // Is `library` an arm64-v8a object (run by the arm64 translator, ADR 0047)?
 bool IsAarch64(Library* library);
 
-// Opens the already-loaded object whose soname or file base name is `name`
-// with another reference (dlopen of a bare name), running its constructors if
-// they have not started. Returns nullptr on a miss.
+// Opens an already-linked object by soname, running its
+// constructors if they have not started. Returns nullptr on a miss.
 Library* OpenLoaded(const char* name, bool keep_resident = false);
 
-// Returns the already-loaded object whose soname or file base name is `name`,
-// or nullptr, without taking a reference or starting its constructors.
+// Looks up an already-linked object by soname or file base name without
+// starting its constructors.
 Library* Find(const char* name);
 
-// The soname (DT_SONAME, else the file base name) of a loaded object.
+// The effective SONAME of a loaded object, empty when it has none.
 const char* Soname(Library* library);
 
-// Releases one reference that Load, LoadFromMemory, LoadFileRange or
-// OpenLoaded returned (dlclose). When no reference, pin or dependent keeps a
-// load group, its finalizers run (DT_FINI_ARRAY in reverse, then DT_FINI, in
-// reverse order of initialization) and its mappings are removed, as bionic
-// unloads a library at its last reference; a later load maps it afresh.
-// Returns false for a handle that is not loaded or holds no reference.
+// Releases one explicit Load/OpenLoaded reference. Runs finalizers and retires
+// an unreachable load group when its mapping can be reclaimed safely.
 bool Close(Library* library);
+
+// Pins an ELF object named by an address in its mapping, for a runtime-owned
+// callback whose lifetime can outlast a public handle. Null when there is no object.
+Library* RetainForAddress(const void* address);
+void ReleaseLifetimePin(Library* library);
+void KeepResidentForAddress(const void* address);
 
 // The ELF object whose mapping contains `address`, for a runtime-owned
 // callback whose lifetime can outlast a public handle; null when no object
-// contains it. The object stays mapped until ReleaseLifetimePin (null is
-// accepted).
+// contains it. Release each result with ReleaseLifetimePin (null is accepted).
+// Here it only names the containing object and does not keep it mapped; a
+// loader that retires unreachable objects gives the pin its lifetime meaning.
 Library* RetainForAddress(const void* address);
 void ReleaseLifetimePin(Library* library);
-// The ELF object whose mapping contains `address` is never unloaded (the
-// process-lifetime callbacks of atexit(nullptr dso) and pthread_atfork). Takes
-// no loader lock: applied by the next collection.
-void KeepResidentForAddress(const void* address);
 
 // The app unmaps or maps over [addr, addr + length) (munmap, MAP_FIXED), which
 // it may do with its reservation after dlclose (android_dlopen_ext): an object
@@ -191,7 +188,7 @@ struct PhdrInfo {
   uint16_t phnum = 0;
   size_t tls_modid = 0;          // 0 when the object has no PT_TLS
   uint64_t adds = 0;             // objects loaded so far (dlpi_adds)
-  uint64_t subs = 0;             // objects unloaded so far (dlpi_subs)
+  uint64_t subs = 0;             // objects retired so far (dlpi_subs)
 };
 
 // Calls `fn` for each loaded (not closed) object, in load order, until it

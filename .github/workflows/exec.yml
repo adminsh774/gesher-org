@@ -64,7 +64,7 @@ jobs:
           set -euo pipefail
           mkdir -p work
           cc -O2 -g -Wall -Wextra -Werror -pthread -o work/altstack-linux tests/exec/altstack_contract.c
-          for case in contract deliver nested longjmp autodisarm load overflow; do
+          for case in contract deliver nested longjmp autodisarm load overflow refault; do
             timeout 60 work/altstack-linux "$case"
           done
 

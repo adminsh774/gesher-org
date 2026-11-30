@@ -51,6 +51,8 @@ def main() -> int:
     host = (ROOT / "tests/native/epoll_eventfd_edges_host.cc.in").read_text()
     if host.count("@EPOLL_SOURCE@") != 1:
         raise ValueError("ambiguous complete epoll source marker")
+    if "void RefreshTimerFd(" in sources["timerfd"]:
+        host = host.replace("bool RefreshTimerFd(TimerFd&);", "void RefreshTimerFd(TimerFd&);")
     host = "#define GESHER_READONLY_EDGES 1\n" + host.replace("@EPOLL_SOURCE@", epoll)
     extension = (ROOT / "tests/native/epoll_readonly_edges_host.cc.in").read_text()
     pieces = {
@@ -88,6 +90,8 @@ int main() {
         for header in ("timerfd.h", "resume.h"):
             (directory / "gesher" / header).write_text(read("compat/posix/include/gesher/" + header))
         (directory / "poll_scratch.h").write_text(read("compat/posix/src/poll_scratch.h"))
+        if '#include "epoll_progress.h"' in epoll:
+            (directory / "epoll_progress.h").write_text(read("compat/posix/src/epoll_progress.h"))
         (directory / "epoll_readonly_edges_host.cc").write_text(extension)
         for role, content in (("reference", reference), ("production-host", host)):
             path, binary = directory / (role + ".cc"), directory / role

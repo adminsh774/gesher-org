@@ -142,9 +142,8 @@ int DeliverAll(ThreadState* self) {
 
 @ENTRY_POINTS@
 
-// sigwait/sigsuspend/pause and the production wait they use. Every case queues
-// an already-deliverable record first or uses a zero timeout, so a correct wait
-// returns without blocking; a watchdog fails a wait that blocks instead.
+// sigwait/sigsuspend/pause and the production wait they use. A watchdog bounds
+// the blocking cases.
 @SUSPEND@
 
 static int checks, failures;
@@ -322,8 +321,8 @@ static void PendingDelivery() {
           state.mask == (timer_bit | still_blocked) && input == (low_bit | high_bit));
     check("one delivery point consumes both queues including signal64",
           deliveries == 1 && dispatched.size() == 5);
-    const int signals[] = {10, 10, 64, 64, 64};
-    const uint64_t values[] = {301, 304, 302, 303, 305};
+    const int signals[] = {10, 64, 64, 10, 64};
+    const uint64_t values[] = {301, 302, 303, 304, 305};
     if (dispatched.size() == 5) for (unsigned i = 0; i < 5; ++i) {
       check("production selection preserves priority, thread ownership and RT FIFO",
             dispatched[i].sig == signals[i] && IsRecord(dispatched[i].info, signals[i], values[i]) &&
@@ -503,8 +502,8 @@ static void TranslatedReceiver() {
         rc == kENOSYS && state.pending.Mask() == Bit(10) && state.any_pending &&
         S().process_pending.Mask() == 0 && queued_records == 1);
   check("it does not hold back the higher-numbered signals behind it",
-        dispatched.size() == 2 && dispatched[0].sig == 12 && IsRecord(dispatched[0].info, 12, 803) &&
-        dispatched[1].sig == 64 && IsRecord(dispatched[1].info, 64, 804));
+        dispatched.size() == 2 && dispatched[0].sig == 64 && IsRecord(dispatched[0].info, 64, 804) &&
+        dispatched[1].sig == 12 && IsRecord(dispatched[1].info, 12, 803));
   CheckRetained(false, 10, 802);
 }
 
@@ -560,7 +559,7 @@ static void WaitSets() {
   errno = ERANGE;
   int rc = Sigtimedwait(&set, &info, &zero);
   check("a runtime-reserved signal is removed from the wait set",
-        rc == -1 && errno == EAGAIN && set == Bit(33));
+        rc == -1 && errno == kEAGAIN && set == Bit(33));
   CheckRetained(false, 33, 901);
 
   variation = 1;
@@ -594,6 +593,23 @@ static void WaitSets() {
         rc == 0 && sig == 10 && errno == ERANGE && S().process_pending.Mask() == 0 &&
         state.mask == (timer_bit | low_bit) && dispatched.empty());
 
+  phase = "sigwait thread and process priority";
+  const int sigsys = 31;
+  set = low_bit | high_bit | Bit(sigsys);
+  Reset(timer_bit | set);
+  Queue(true, 10, 907);
+  Queue(false, 10, 908);
+  Queue(false, 64, 909);
+  Queue(false, sigsys, 910);
+  const int expected[] = {sigsys, 10, 64, 10};
+  const uint64_t payloads[] = {910, 908, 909, 907};
+  for (int i = 0; i < 4; ++i) {
+    info = {};
+    rc = Sigtimedwait(&set, &info, &zero);
+    check("sigwait takes its own queue before shared process signals, with synchronous priority",
+          rc == expected[i] && IsRecord(info, expected[i], payloads[i]));
+  }
+
   phase = "null signal sets";
   variation = 0;
   Reset(timer_bit | low_bit);
@@ -617,6 +633,120 @@ static void WaitSets() {
   check("sigtimedwait(nullptr) fails with EFAULT before checking the timeout",
         rc == -1 && errno == EFAULT);
   CheckRetained(false, 10, 906);
+}
+
+static void WaitInterrupts() {
+  phase = "synchronous signal wait interruption";
+  const LinuxTimespec timeout{0, 100000000};
+  const LinuxTimespec zero{0, 0};
+  const uint64_t set = high_bit;
+  const uint64_t mask = timer_bit | high_bit;
+  for (bool process : {false, true}) {
+    variation = process;
+    Reset(mask);
+    Queue(process, 10, 1001);
+    BionicSiginfo info{};
+    info.value = sentinel;
+    errno = ERANGE;
+    const int rc = Sigtimedwait(&set, &info, &timeout);
+    check("caught signal interrupts the timed wait and runs on its receiver",
+          rc == -1 && errno == EINTR && dispatched.size() == 1 &&
+          IsRecord(dispatched.front().info, 10, 1001) && dispatched.front().mask == mask);
+    check("interrupted wait preserves the mask, set and result buffer",
+          state.mask == mask && set == high_bit && info.value == sentinel && state.waiting_for == 0);
+    check("the interrupt source is no longer pending",
+          state.pending.Mask() == 0 && !state.any_pending &&
+          S().process_pending.Mask() == 0 && !g_process_pending);
+  }
+
+  variation = 2;
+  Reset(mask);
+  Queue(false, 10, 1002);
+  Queue(true, 64, 1003);
+  BionicSiginfo info{};
+  check("a selected signal takes priority over pending interruption",
+        Sigtimedwait(&set, &info, &timeout) == 64 && IsRecord(info, 64, 1003) && dispatched.empty());
+  check("a zero-duration empty poll does not report interruption",
+        Sigtimedwait(&set, &info, &zero) == -1 && errno == kEAGAIN && dispatched.empty());
+  CheckRetained(false, 10, 1002);
+
+  variation = 3;
+  Reset(mask | low_bit);
+  Queue(false, 10, 1004);
+  check("a masked and unselected signal does not interrupt",
+        Sigtimedwait(&set, &info, &timeout) == -1 && errno == kEAGAIN && dispatched.empty());
+  CheckRetained(false, 10, 1004);
+
+  variation = 4;
+  Reset(mask);
+  Queue(false, 10, 1005);
+  S().actions[10].handler = kSigIgn;
+  check("discarding an ignored pending signal does not interrupt",
+        Sigtimedwait(&set, &info, &timeout) == -1 && errno == kEAGAIN && dispatched.empty());
+  check("the ignored signal was drained", state.pending.Mask() == 0 && !state.any_pending);
+
+  for (bool retry : {false, true}) {
+    variation = retry ? 6 : 5;
+    Reset(mask);
+    Queue(false, 10, 1006);
+    // If a wait did not handle the first record, the wanted signal still
+    // releases it so the same harness can report the exact negative.
+    std::thread producer([] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      std::lock_guard<std::mutex> lock(S().mutex);
+      Queue(true, 64, 1007);
+      S().sent.notify_all();
+    });
+    int signal = -1;
+    const int rc = retry ? Sigwait(&set, &signal) : Sigwaitinfo(&set, &info);
+    const int observed_errno = errno;
+    producer.join();
+    check("the unrelated signal was handled once",
+          dispatched.size() == 1 && IsRecord(dispatched.front().info, 10, 1006));
+    if (retry) {
+      check("sigwait retries until its requested signal arrives",
+            rc == 0 && signal == 64 && S().process_pending.Mask() == 0);
+    } else {
+      check("sigwaitinfo returns EINTR and leaves the later selected signal for the next wait",
+            rc == -1 && observed_errno == EINTR &&
+            Sigtimedwait(&set, &info, &zero) == 64 && IsRecord(info, 64, 1007));
+    }
+  }
+
+  // A pending unblocked signal whose action this thread cannot run here stays
+  // pending and does not end the wait, for each refusal and on either queue.
+  // The refusals are a translated SA_SIGINFO handler with no guest code under
+  // way and a default stop (an SA_ONSTACK handler is delivered on its stack).
+  // The last kind is the interval timer's SIGALRM with such a translated
+  // handler: it stays one pending record.
+  for (int kind = 0; kind < 3; ++kind) for (bool process : {false, true}) {
+    variation = 10 + 2 * kind + process;
+    const int refused = kind == 1 ? 20 : kind == 2 ? 14 : 10;
+    const uint64_t value = 1100 + kind;
+    Reset(mask);
+    Queue(process, refused, value);
+    auto& action = S().actions[refused];
+    if (kind == 0 || kind == 2) { action.handler = kTranslatedHandler; action.sa_flags = kSaSiginfo; }
+    if (kind == 1) action.handler = kSigDfl;
+    BionicSiginfo waited{};
+    errno = ERANGE;
+    check("a signal this thread cannot run does not end a timed wait",
+          Sigtimedwait(&set, &waited, &timeout) == -1 && errno == kEAGAIN && dispatched.empty());
+    check("which stays pending on its queue",
+          (process ? S().process_pending.Mask() : state.pending.Mask()) == Bit(refused));
+    std::thread producer([] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      std::lock_guard<std::mutex> lock(S().mutex);
+      Queue(true, 64, 1200);
+      S().sent.notify_all();
+    });
+    int signal = -1;
+    const int rc = Sigwait(&set, &signal);
+    producer.join();
+    check("and the wait still returns the signal it asked for",
+          rc == 0 && signal == 64 && dispatched.empty() && state.waiting_for == 0);
+    CheckRetained(process, refused, value);
+  }
 }
 
 static std::mutex watchdog_mutex;
@@ -761,6 +891,7 @@ int main() {
   TranslatedReceiver();
   SuspendMasks();
   WaitSets();
+  WaitInterrupts();
   Reset(timer_bit);
   check("all fixture-owned pending records are released", queued_records == 0);
   std::printf("Bionic mask entry points: %d checks, %d failures; actual pending/action/delivery helpers; "

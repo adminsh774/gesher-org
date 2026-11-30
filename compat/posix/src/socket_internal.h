@@ -46,6 +46,7 @@ inline constexpr int kMsgDontRoute = 4;
 inline constexpr int kMsgWaitAll = 8;
 inline constexpr int kMsgTrunc = 16;
 inline constexpr int kMsgCmsgCloexec = 32;
+inline constexpr int kMsgControlTrunc = 64;
 
 // Options with an int value. Timeouts are in milliseconds.
 enum class Option {
@@ -87,6 +88,10 @@ struct SocketDescription {
   bool legacy_connect_active = false;  // non-owned connect/disconnect serialization
   std::shared_ptr<ConnectOperation> connect_operation;  // cleared after drain
   std::atomic<bool> nonblocking{false}, reuse_addr{false};
+  // Edge-triggered and exclusive epoll registrations (epoll_progress.cc):
+  // bytes received (connections accepted on a listener) through this
+  // description, and sends that came up short (EAGAIN or partial).
+  std::atomic<uint64_t> edge_consumed{0}, edge_short_writes{0};
   std::mutex error_mutex;
   std::mutex status_mutex;
   std::mutex native_call_mutex;  // legacy control call vs physical close, never poll
@@ -118,6 +123,12 @@ struct SocketDescription {
   // The peer reset the connection (closed with records unread): 1 until a
   // read reports ECONNRESET once, then 2 (reads return 0, writes EPIPE).
   std::atomic<int> seqpacket_reset{0};
+  // The peer's reset marker is queued behind records: ECONNRESET was reported
+  // first (as Linux reports the pending error), the records are read next.
+  std::atomic<bool> seqpacket_reset_early{false};
+  // The peer's end arrived and the queue, walked once, held no reset marker:
+  // nothing arrives after that end, so the walk is not repeated.
+  std::atomic<bool> seqpacket_gone_scanned{false};
   // A read took the peer's end marker (its SHUT_WR): reads return 0 from now on.
   std::atomic<bool> seqpacket_peer_write_shutdown{false};
   // What Windows did not take of the last record sent (send mutex): it goes
@@ -233,6 +244,9 @@ int UnixSeqpacketShutdown(Socket s, SocketDescription& description, bool read, b
 // is pending, kSeqpacketPollRdHup for POLLRDHUP, POLLERR until a reset is read).
 inline constexpr short kSeqpacketPollRdHup = 0x4000;  // a bit no WSAPOLLFD event uses
 short SeqpacketPollAdjust(Socket s, SocketDescription& description, short r, int events, bool* suppressed);
+// Do `n` bytes queued at a seqpacket end hold the peer's reset marker? The
+// walk stops at a record not wholly inside them (tests: seqpacket_queue_host_test).
+bool SeqpacketQueueHoldsReset(const char* queued, size_t n);
 // A stream pair end's loopback ports (SocketDescription::stream_ports, cached
 // there); false with errno if they cannot be known.
 bool StreamPorts(Socket s, SocketDescription& description, uint16_t* local, uint16_t* peer);
@@ -407,6 +421,8 @@ bool DepositRights(const std::vector<int>& fds, uint64_t queue, uint64_t positio
 // adopted). With `fds` null, the descriptors are discarded. close_on_exec
 // belongs to this receive, not to the sender's descriptor or the shared OFD.
 bool ClaimRights(const ws::RightsToken& token, std::vector<int>* fds, bool close_on_exec = false);
+// A datagram peek installs independent descriptors and leaves its group queued.
+bool PeekRights(const ws::RightsToken& token, std::vector<int>* fds, bool close_on_exec);
 // The groups of a stream connection's queue whose position is below `limit`.
 bool TakeRights(uint64_t queue, uint64_t limit, std::vector<int>* fds, bool close_on_exec = false);
 // A sender's deposit whose message was not sent: discarded, if still queued.
@@ -430,5 +446,11 @@ int RegisterSocket(const SocketFd& state);
 int RegisterNetlinkSocket(bool nonblocking, int sock_type);
 // False if fd is not a socket.
 bool LookupSocket(int fd, SocketFd* state);
+// Another fd than `except` on the same socket description, or -1: an epoll
+// registration outlives the closed number while the socket stays open.
+int FindSocketAlias(const void* description, int except);
+// A send that came up short may end an edge-triggered epoll registration's
+// reported writability: wakes waits once such a registration exists (epoll.cc).
+void WakeEdgeWaiters();
 
 }  // namespace gesher

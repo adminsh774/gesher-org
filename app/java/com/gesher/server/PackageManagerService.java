@@ -1245,9 +1245,8 @@ public final class PackageManagerService extends IPackageManager.Default {
     /**
      * The device's system features (docs/e2e.md): a phone-sized window with a mouse
      * (touchscreen and faketouch, matching {@link com.gesher.app.DeviceProfile#configuration()},
-     * both orientations). app_widgets is not declared: Gesher cannot yet discover widget
-     * providers or bind and update widgets, so apps see a device without App Widgets
-     * (AppWidgetManager is unavailable to them, as on such a device).
+     * both orientations) and App Widgets ({@link AppWidgetService}, with Gesher Widgets as
+     * the device's host; docs/app-widgets.md).
      * FEATURE_WIFI follows the real WLAN adapters (docs/wifi.md); no Wi-Fi Direct, Aware,
      * RTT or Passpoint feature is claimed. Sensors follow the ones SensorManager lists
      * ({@link #addSensorFeatures}). Telephony (docs/telephony.md) is there only when
@@ -1278,8 +1277,10 @@ public final class PackageManagerService extends IPackageManager.Default {
             new android.util.ArrayMap<>();
 
     static {
-        // Advertise App Widgets once the runtime can discover providers and bind widgets.
-        for (String name : new String[] {PackageManager.FEATURE_TOUCHSCREEN,
+        // App Widgets: AppWidgetService discovers providers and binds widgets for hosts,
+        // and Gesher Widgets is the device's host (docs/app-widgets.md).
+        for (String name : new String[] {PackageManager.FEATURE_APP_WIDGETS,
+                PackageManager.FEATURE_TOUCHSCREEN,
                 PackageManager.FEATURE_FAKETOUCH, PackageManager.FEATURE_SCREEN_PORTRAIT,
                 PackageManager.FEATURE_SCREEN_LANDSCAPE}) {
             android.content.pm.FeatureInfo f = new android.content.pm.FeatureInfo();

@@ -66,8 +66,8 @@ enum class ZipLibraryResult {
                   // not found`; with kNoLoad and nothing loaded (kForceNoLoad:
                   // always), bionic's
                   // `library "<path>" wasn't loaded and RTLD_NOLOAD prevented it`
-  kAlreadyLoaded, // kForceLoad and the library is loaded (*library): this
-                  // loader cannot load a second copy
+  kAlreadyLoaded, // kForceLoad and the library is loaded (no reference is
+                  // taken): this loader cannot load a second copy
 };
 ZipLibraryResult LoadZipLibrary(const char* path, const gesher::elf::LoadOptions& options,
                                 ZipLibraryMode mode, gesher::elf::Library** library,

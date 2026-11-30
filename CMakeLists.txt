@@ -129,6 +129,10 @@ target_compile_definitions(madvise_probe PRIVATE GESHER_MADVISE_MAIN)
 target_compile_options(madvise_probe PRIVATE -Wall -Wextra -Werror)
 set_target_properties(madvise_probe PROPERTIES LINKER_LANGUAGE CXX)
 
+# Native SIGSEGV delivery and recovery through the Windows exception bridge.
+add_executable(fault_context_probe probes/posix/fault_context_probe.cc)
+target_compile_options(fault_context_probe PRIVATE -Wall -Wextra -Werror)
+
 # eventfd and epoll, for libutils' Looper; also run in CI on Windows.
 add_executable(epoll_probe probes/posix/epoll_probe.cc)
 target_compile_options(epoll_probe PRIVATE -Wall -Wextra -Werror)
@@ -171,6 +175,12 @@ add_executable(xattr_fd_host_test tests/native/xattr_fd_host_test.cc)
 target_compile_options(xattr_fd_host_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(xattr_fd_host_test PRIVATE gesher_posix advapi32)
 
+# AF_UNIX SOCK_SEQPACKET (N44): the walk over queued record bytes that finds
+# the peer's reset marker, against queues that end inside a record.
+add_executable(seqpacket_queue_host_test tests/native/seqpacket_queue_host_test.cc)
+target_compile_options(seqpacket_queue_host_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(seqpacket_queue_host_test PRIVATE gesher_posix)
+
 add_executable(storage_policy_host_test tests/native/storage_policy_host_test.cc)
 target_compile_options(storage_policy_host_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(storage_policy_host_test PRIVATE gesher_posix sqlite)
@@ -208,6 +218,10 @@ target_link_libraries(netlink_route_test PRIVATE gesher_posix)
 add_executable(pipe_kernel_test tests/native/pipe_kernel_test.cc)
 target_compile_options(pipe_kernel_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(pipe_kernel_test PRIVATE gesher_posix)
+
+add_executable(pipe_epoll_alias_probe tests/native/pipe_epoll_alias_probe.cc)
+target_compile_options(pipe_epoll_alias_probe PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(pipe_epoll_alias_probe PRIVATE gesher_posix)
 
 add_executable(revocable_file_test tests/native/revocable_file_test.cc)
 target_compile_options(revocable_file_test PRIVATE -Wall -Wextra -Werror)
@@ -396,6 +410,13 @@ target_link_libraries(traversal_test PRIVATE gesher_posix)
 add_executable(futex_test tests/native/futex_test.cc)
 target_compile_options(futex_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(futex_test PRIVATE gesher_posix)
+
+# Separate processes on one MAP_SHARED file: requeue, both clocks, interrupt,
+# PI hand-off and owner death, robust lists (futex_process_contract_test.inc;
+# the same source runs on the Linux kernel in tools/test_futex_contracts.py).
+add_executable(futex_process_test tests/native/futex_process_test.cc)
+target_compile_options(futex_process_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(futex_process_test PRIVATE gesher_posix)
 
 add_executable(realtime_signals_test tests/native/realtime_signals_test.cc)
 target_compile_options(realtime_signals_test PRIVATE -Wall -Wextra -Werror)

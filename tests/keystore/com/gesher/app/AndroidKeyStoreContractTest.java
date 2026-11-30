@@ -5,6 +5,7 @@ import android.security.keystore.KeyExpiredException;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyInfo;
 import android.security.keystore.KeyNotYetValidException;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
 import android.security.keystore.KeyProtection;
 import android.security.keystore.StrongBoxUnavailableException;
@@ -46,7 +47,9 @@ import java.util.Set;
 import javax.crypto.Cipher;
 import javax.crypto.KeyAgreement;
 import javax.crypto.KeyGenerator;
+import javax.crypto.Mac;
 import javax.crypto.SecretKey;
+import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.SecretKeySpec;
 
 import static android.security.keystore.KeyProperties.*;
@@ -73,6 +76,23 @@ public final class AndroidKeyStoreContractTest {
         } catch (Throwable failure) {
             if (expected.isInstance(failure)) { checks++; return; }
             throw new AssertionError(message + ": expected " + expected.getSimpleName() + ", got " + failure, failure);
+        }
+        throw new AssertionError(message + ": expected " + expected.getSimpleName());
+    }
+
+    /** {@code expected}, caused by {@code cause} with {@code message}, as Android's provider wraps it. */
+    private static void rejectsWithCause(Class<? extends Throwable> expected, Class<? extends Throwable> cause,
+            String causeMessage, String message, Work work) throws Exception {
+        try {
+            work.run();
+        } catch (Throwable failure) {
+            if (expected.isInstance(failure) && cause.isInstance(failure.getCause())
+                    && causeMessage.equals(failure.getCause().getMessage())) {
+                checks++;
+                return;
+            }
+            throw new AssertionError(message + ": expected " + expected.getSimpleName() + " caused by "
+                    + cause.getSimpleName() + " (" + causeMessage + "), got " + failure, failure);
         }
         throw new AssertionError(message + ": expected " + expected.getSimpleName());
     }
@@ -361,6 +381,276 @@ public final class AndroidKeyStoreContractTest {
         rejects(StrongBoxUnavailableException.class, "StrongBox at key pair generation", pairs::generateKeyPair);
     }
 
+    // --- symmetric keys ----------------------------------------------------------------
+
+    private static SecretKey secret(String algorithm, KeyGenParameterSpec spec) throws Exception {
+        KeyGenerator generator = KeyGenerator.getInstance(algorithm, "AndroidKeyStore");
+        generator.init(spec);
+        return generator.generateKey();
+    }
+
+    private static KeyInfo secretInfo(SecretKey key) throws Exception {
+        return (KeyInfo) SecretKeyFactory.getInstance(key.getAlgorithm(), "AndroidKeyStore")
+                .getKeySpec(key, KeyInfo.class);
+    }
+
+    private static byte[] randomBytes(int length) {
+        byte[] bytes = new byte[length];
+        new SecureRandom().nextBytes(bytes);
+        return bytes;
+    }
+
+    private static byte[] mac(String algorithm, SecretKey key) throws Exception {
+        Mac mac = Mac.getInstance(algorithm);
+        mac.init(key);
+        return mac.doFinal(DATA);
+    }
+
+    /** Purposes, block modes, paddings, randomized encryption and digests of AES and HMAC keys. */
+    private static void symmetricOperations() throws Exception {
+        SecretKey gcm = secret("AES", new KeyGenParameterSpec.Builder("aes-gcm", PURPOSE_ENCRYPT | PURPOSE_DECRYPT)
+                .setBlockModes(BLOCK_MODE_GCM).setEncryptionPaddings(ENCRYPTION_PADDING_NONE).build());
+        check(gcm.getEncoded() == null && gcm.getFormat() == null, "A generated AES key is opaque");
+        Cipher encrypt = Cipher.getInstance("AES/GCM/NoPadding");
+        encrypt.init(Cipher.ENCRYPT_MODE, gcm);
+        byte[] sealed = encrypt.doFinal(DATA);
+        Cipher decrypt = Cipher.getInstance("AES/GCM/NoPadding");
+        decrypt.init(Cipher.DECRYPT_MODE, gcm, encrypt.getParameters());
+        check(Arrays.equals(DATA, decrypt.doFinal(sealed)), "An authorized AES/GCM round trip");
+        rejects(InvalidAlgorithmParameterException.class, "a caller-provided IV with randomized encryption", () ->
+                Cipher.getInstance("AES/GCM/NoPadding").init(Cipher.ENCRYPT_MODE, gcm,
+                        new javax.crypto.spec.GCMParameterSpec(128, randomBytes(12))));
+        rejects(InvalidKeyException.class, "an unauthorized block mode", () ->
+                Cipher.getInstance("AES/CBC/NoPadding").init(Cipher.ENCRYPT_MODE, gcm));
+        rejects(InvalidKeyException.class, "an HMAC operation with an AES key", () -> mac("HmacSHA256", gcm));
+
+        SecretKey cbc = secret("AES", new KeyGenParameterSpec.Builder("aes-cbc", PURPOSE_DECRYPT)
+                .setBlockModes(BLOCK_MODE_CBC).setEncryptionPaddings(ENCRYPTION_PADDING_NONE)
+                .setRandomizedEncryptionRequired(false).build());
+        rejects(InvalidKeyException.class, "an unauthorized encryption purpose", () ->
+                Cipher.getInstance("AES/CBC/NoPadding").init(Cipher.ENCRYPT_MODE, cbc));
+        rejects(InvalidKeyException.class, "an unauthorized encryption padding", () ->
+                Cipher.getInstance("AES/CBC/PKCS7Padding").init(Cipher.DECRYPT_MODE, cbc,
+                        new javax.crypto.spec.IvParameterSpec(randomBytes(16))));
+        Cipher cbcDecrypt = Cipher.getInstance("AES/CBC/NoPadding");
+        cbcDecrypt.init(Cipher.DECRYPT_MODE, cbc, new javax.crypto.spec.IvParameterSpec(randomBytes(16)));
+        check(cbcDecrypt.doFinal(new byte[16]).length == 16, "An authorized AES/CBC decryption");
+        rejects(InvalidAlgorithmParameterException.class, "randomized encryption with ECB", () ->
+                KeyGenerator.getInstance("AES", "AndroidKeyStore").init(
+                        new KeyGenParameterSpec.Builder("aes-ecb", PURPOSE_ENCRYPT)
+                                .setBlockModes(BLOCK_MODE_ECB).setEncryptionPaddings(ENCRYPTION_PADDING_NONE)
+                                .build()));
+
+        SecretKey hmac = secret("HmacSHA256", new KeyGenParameterSpec.Builder("hmac", PURPOSE_SIGN).build());
+        check(mac("HmacSHA256", hmac).length == 32, "An authorized HMAC");
+        rejects(InvalidKeyException.class, "an HMAC with another digest", () -> mac("HmacSHA512", hmac));
+        rejects(InvalidAlgorithmParameterException.class, "an HMAC key with another digest", () ->
+                KeyGenerator.getInstance("HmacSHA256", "AndroidKeyStore").init(
+                        new KeyGenParameterSpec.Builder("hmac-sha512", PURPOSE_SIGN).setDigests(DIGEST_SHA512).build()));
+        SecretKey verifyOnly = secret("HmacSHA256", new KeyGenParameterSpec.Builder("hmac-verify", PURPOSE_VERIFY)
+                .build());
+        rejects(InvalidKeyException.class, "an HMAC without the sign purpose", () -> mac("HmacSHA256", verifyOnly));
+
+        Date future = new Date(System.currentTimeMillis() + 86_400_000L);
+        Date past = new Date(System.currentTimeMillis() - 86_400_000L);
+        SecretKey early = secret("AES", new KeyGenParameterSpec.Builder("aes-future", PURPOSE_ENCRYPT | PURPOSE_DECRYPT)
+                .setBlockModes(BLOCK_MODE_GCM).setEncryptionPaddings(ENCRYPTION_PADDING_NONE)
+                .setKeyValidityStart(future).build());
+        rejects(KeyNotYetValidException.class, "an AES key before its validity start", () ->
+                Cipher.getInstance("AES/GCM/NoPadding").init(Cipher.ENCRYPT_MODE, early));
+        SecretKey ended = secret("AES", new KeyGenParameterSpec.Builder("aes-ended", PURPOSE_ENCRYPT | PURPOSE_DECRYPT)
+                .setBlockModes(BLOCK_MODE_GCM).setEncryptionPaddings(ENCRYPTION_PADDING_NONE)
+                .setKeyValidityForOriginationEnd(past).build());
+        rejects(KeyExpiredException.class, "AES encryption after the origination end", () ->
+                Cipher.getInstance("AES/GCM/NoPadding").init(Cipher.ENCRYPT_MODE, ended));
+        Cipher stillDecrypts = Cipher.getInstance("AES/GCM/NoPadding");
+        stillDecrypts.init(Cipher.DECRYPT_MODE, ended, new javax.crypto.spec.GCMParameterSpec(128, randomBytes(12)));
+        check(stillDecrypts.getProvider() instanceof AndroidKeyStore.CryptoOperations,
+                "The origination end does not limit decryption");
+        SecretKey consumed = secret("HmacSHA256", new KeyGenParameterSpec.Builder("hmac-consumed", PURPOSE_SIGN)
+                .setKeyValidityForConsumptionEnd(past).build());
+        check(mac("HmacSHA256", consumed).length == 32, "The consumption end does not limit signing");
+
+        KeyInfo info = secretInfo(gcm);
+        check(info.getKeystoreAlias().equals("aes-gcm") && info.getKeySize() == 128
+                        && info.getOrigin() == ORIGIN_GENERATED
+                        && info.getPurposes() == (PURPOSE_ENCRYPT | PURPOSE_DECRYPT)
+                        && Arrays.equals(info.getBlockModes(), new String[] {BLOCK_MODE_GCM})
+                        && Arrays.equals(info.getEncryptionPaddings(), new String[] {ENCRYPTION_PADDING_NONE}),
+                "AES KeyInfo reports the stored authorization");
+        check(!info.isInsideSecureHardware() && info.getSecurityLevel() == SECURITY_LEVEL_SOFTWARE
+                        && !info.isUserAuthenticationRequired()
+                        && !info.isUserAuthenticationRequirementEnforcedBySecureHardware()
+                        && !info.isUserAuthenticationValidWhileOnBody()
+                        && !info.isInvalidatedByBiometricEnrollment()
+                        && !info.isTrustedUserPresenceRequired() && !info.isUserConfirmationRequired()
+                        && info.getRemainingUsageCount() == UNRESTRICTED_USAGE_COUNT,
+                "KeyInfo reports a software key without user authentication or a usage count");
+        check(Arrays.equals(secretInfo(hmac).getDigests(), new String[] {DIGEST_SHA256}),
+                "HMAC KeyInfo reports the key's digest");
+        KeyInfo endedInfo = secretInfo(ended);
+        check(past.equals(endedInfo.getKeyValidityForOriginationEnd()) && endedInfo.getKeyValidityStart() == null,
+                "KeyInfo reports the validity dates");
+
+        // An AES import with KeyProtection keeps exactly its authorization.
+        KeyStore store = keyStore();
+        byte[] raw = new byte[32];
+        new SecureRandom().nextBytes(raw);
+        store.setEntry("aes-import", new KeyStore.SecretKeyEntry(new SecretKeySpec(raw, "AES")),
+                new KeyProtection.Builder(PURPOSE_DECRYPT).setBlockModes(BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(ENCRYPTION_PADDING_NONE).build());
+        SecretKey imported = (SecretKey) store.getKey("aes-import", null);
+        check(imported.getEncoded() == null, "An imported AES key is opaque");
+        Cipher outside = Cipher.getInstance("AES/GCM/NoPadding");
+        outside.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(raw, "AES"));
+        byte[] outsideText = outside.doFinal(DATA);
+        Cipher inside = Cipher.getInstance("AES/GCM/NoPadding");
+        inside.init(Cipher.DECRYPT_MODE, imported, outside.getParameters());
+        check(Arrays.equals(DATA, inside.doFinal(outsideText)), "An imported AES key decrypts");
+        rejects(InvalidKeyException.class, "an import's unauthorized purpose", () ->
+                Cipher.getInstance("AES/GCM/NoPadding").init(Cipher.ENCRYPT_MODE, imported));
+        KeyInfo importedInfo = secretInfo(imported);
+        check(importedInfo.getOrigin() == ORIGIN_IMPORTED && importedInfo.getKeySize() == 256
+                        && importedInfo.getPurposes() == PURPOSE_DECRYPT
+                        && Arrays.equals(importedInfo.getBlockModes(), new String[] {BLOCK_MODE_GCM}),
+                "An AES import's KeyInfo reports its KeyProtection");
+        rejects(java.security.KeyStoreException.class, "a secret key import without KeyProtection", () ->
+                store.setEntry("aes-unprotected", new KeyStore.SecretKeyEntry(new SecretKeySpec(raw, "AES")), null));
+        Arrays.fill(raw, (byte) 0);
+    }
+
+    /**
+     * setMaxUsageCount: keystore2 counts each finished operation (Enforcements.after_finish)
+     * and deletes the key with its last use; KeyInfo reports the uses left.
+     */
+    private static void usageCounts(File dir) throws Exception {
+        File file = new File(dir, ".gesher-keystore");
+        KeyStore store = keyStore();
+        SecretKey hmac = secret("HmacSHA256", new KeyGenParameterSpec.Builder("hmac-twice", PURPOSE_SIGN)
+                .setMaxUsageCount(2).build());
+        check(secretInfo(hmac).getRemainingUsageCount() == 2, "KeyInfo reports the usage count");
+        check(magic(file) == 0x474b5335, "A store with a usage count is written as GKS5");
+        Mac first = Mac.getInstance("HmacSHA256");
+        first.init(hmac);
+        first.update(DATA);
+        first.reset();  // an abandoned operation is not a use
+        check(secretInfo(hmac).getRemainingUsageCount() == 2, "An operation that did not finish is not a use");
+        byte[] tag = mac("HmacSHA256", hmac);
+        check(secretInfo(hmac).getRemainingUsageCount() == 1, "A finished operation uses the key once");
+        // A restart reads back the uses left.
+        AndroidKeyStore.Store.useFileForTesting(file);
+        check(secretInfo((SecretKey) keyStore().getKey("hmac-twice", null)).getRemainingUsageCount() == 1,
+                "The uses left survive a restart");
+        check(Arrays.equals(tag, mac("HmacSHA256", hmac)), "The last use runs");
+        check(!keyStore().containsAlias("hmac-twice"), "The last use deletes the key");
+        rejects(KeyPermanentlyInvalidatedException.class, "a used-up key", () -> mac("HmacSHA256", hmac));
+
+        KeyPair once = pair("EC", new KeyGenParameterSpec.Builder("ec-once", PURPOSE_SIGN)
+                .setDigests(DIGEST_SHA256).setMaxUsageCount(1).build());
+        check(info(once.getPrivate()).getRemainingUsageCount() == 1, "An EC key reports its usage count");
+        Signature concurrent = Signature.getInstance("SHA256withECDSA");
+        concurrent.initSign(once.getPrivate());
+        byte[] sig = sign("SHA256withECDSA", once.getPrivate(), DATA);
+        check(verify("SHA256withECDSA", once.getPublic(), DATA, sig)
+                        && verify("SHA256withECDSA", once.getPublic(), DATA, sig),
+                "Public-key verification does not use the private key");
+        check(!keyStore().containsAlias("ec-once"), "A single-use key is deleted after its use");
+        concurrent.update(DATA);
+        rejects(java.security.SignatureException.class, "a second operation started before the last use",
+                concurrent::sign);
+        rejects(KeyPermanentlyInvalidatedException.class, "a deleted single-use key",
+                () -> sign("SHA256withECDSA", once.getPrivate(), DATA));
+
+        byte[] raw = new byte[16];
+        new SecureRandom().nextBytes(raw);
+        store.setEntry("aes-limited", new KeyStore.SecretKeyEntry(new SecretKeySpec(raw, "AES")),
+                new KeyProtection.Builder(PURPOSE_ENCRYPT | PURPOSE_DECRYPT).setBlockModes(BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(ENCRYPTION_PADDING_NONE).setMaxUsageCount(2).build());
+        SecretKey limited = (SecretKey) keyStore().getKey("aes-limited", null);
+        check(secretInfo(limited).getRemainingUsageCount() == 2, "An import keeps its usage count");
+        Cipher encrypt = Cipher.getInstance("AES/GCM/NoPadding");
+        encrypt.init(Cipher.ENCRYPT_MODE, limited);
+        byte[] sealed = encrypt.doFinal(DATA);
+        Cipher decrypt = Cipher.getInstance("AES/GCM/NoPadding");
+        decrypt.init(Cipher.DECRYPT_MODE, limited, encrypt.getParameters());
+        check(Arrays.equals(DATA, decrypt.doFinal(sealed)), "Each finished cipher operation is one use");
+        check(!keyStore().containsAlias("aes-limited") && magic(file) == 0x474b5334,
+                "Without a key with a usage count the store is GKS4 again");
+        rejects(KeyPermanentlyInvalidatedException.class, "a used-up imported key", () ->
+                Cipher.getInstance("AES/GCM/NoPadding").init(Cipher.ENCRYPT_MODE, limited));
+        Arrays.fill(raw, (byte) 0);
+    }
+
+    /**
+     * Gesher has no secure lock screen and no biometric (KeyguardManager.isDeviceSecure() is
+     * false, ADR 0091): keys requiring user authentication are refused as on such a device,
+     * never created without the protection.
+     */
+    private static void userAuthentication(File pkcs12) throws Exception {
+        String biometric = "At least one biometric must be enrolled to create keys requiring user"
+                + " authentication for every use";
+        String lockScreen = "Secure lock screen must be enabled to create keys requiring user authentication";
+        KeyGenerator aes = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+        rejectsWithCause(InvalidAlgorithmParameterException.class, IllegalStateException.class, biometric,
+                "a key requiring biometric authentication", () -> aes.init(
+                        new KeyGenParameterSpec.Builder("auth-biometric", PURPOSE_ENCRYPT | PURPOSE_DECRYPT)
+                                .setBlockModes(BLOCK_MODE_GCM).setEncryptionPaddings(ENCRYPTION_PADDING_NONE)
+                                .setUserAuthenticationRequired(true).build()));
+        rejectsWithCause(InvalidAlgorithmParameterException.class, IllegalStateException.class, lockScreen,
+                "a key requiring the device credential", () -> aes.init(
+                        new KeyGenParameterSpec.Builder("auth-credential", PURPOSE_ENCRYPT | PURPOSE_DECRYPT)
+                                .setBlockModes(BLOCK_MODE_GCM).setEncryptionPaddings(ENCRYPTION_PADDING_NONE)
+                                .setUserAuthenticationRequired(true)
+                                .setUserAuthenticationParameters(30, AUTH_DEVICE_CREDENTIAL).build()));
+        rejectsWithCause(InvalidAlgorithmParameterException.class, IllegalStateException.class, lockScreen,
+                "a key requiring a biometric or the device credential", () -> aes.init(
+                        new KeyGenParameterSpec.Builder("auth-either", PURPOSE_ENCRYPT | PURPOSE_DECRYPT)
+                                .setBlockModes(BLOCK_MODE_GCM).setEncryptionPaddings(ENCRYPTION_PADDING_NONE)
+                                .setUserAuthenticationRequired(true)
+                                .setUserAuthenticationParameters(0, AUTH_BIOMETRIC_STRONG | AUTH_DEVICE_CREDENTIAL)
+                                .build()));
+        rejects(IllegalStateException.class, "a generator after a refused initialization", aes::generateKey);
+        KeyPairGenerator ec = KeyPairGenerator.getInstance("EC", "AndroidKeyStore");
+        rejectsWithCause(InvalidAlgorithmParameterException.class, IllegalStateException.class, biometric,
+                "a key pair requiring user authentication", () -> ec.initialize(
+                        new KeyGenParameterSpec.Builder("auth-ec", PURPOSE_SIGN).setDigests(DIGEST_SHA256)
+                                .setUserAuthenticationRequired(true).setInvalidatedByBiometricEnrollment(true)
+                                .build()));
+        KeyStore store = keyStore();
+        rejectsWithCause(java.security.KeyStoreException.class, IllegalStateException.class, lockScreen,
+                "an import requiring user authentication", () -> store.setEntry("auth-import",
+                        new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[16], "AES")),
+                        new KeyProtection.Builder(PURPOSE_DECRYPT).setBlockModes(BLOCK_MODE_GCM)
+                                .setEncryptionPaddings(ENCRYPTION_PADDING_NONE).setUserAuthenticationRequired(true)
+                                .setUserAuthenticationParameters(60, AUTH_DEVICE_CREDENTIAL).build()));
+        KeyStore source = KeyStore.getInstance("PKCS12");
+        try (FileInputStream in = new FileInputStream(pkcs12)) {
+            source.load(in, "android".toCharArray());
+        }
+        rejectsWithCause(java.security.KeyStoreException.class, IllegalStateException.class, biometric,
+                "a private key import requiring user authentication", () -> store.setEntry("auth-import-ec",
+                        new KeyStore.PrivateKeyEntry((PrivateKey) source.getKey("ec", "android".toCharArray()),
+                                source.getCertificateChain("ec")),
+                        new KeyProtection.Builder(PURPOSE_SIGN).setDigests(DIGEST_SHA256)
+                                .setUserAuthenticationRequired(true).build()));
+        for (String alias : new String[] {"auth-biometric", "auth-credential", "auth-either", "auth-ec",
+                "auth-import", "auth-import-ec"}) {
+            check(!store.containsAlias(alias), "A key requiring user authentication is not stored: " + alias);
+        }
+        rejects(InvalidAlgorithmParameterException.class, "an unlocked-device binding", () -> aes.init(
+                new KeyGenParameterSpec.Builder("unlocked", PURPOSE_ENCRYPT | PURPOSE_DECRYPT)
+                        .setBlockModes(BLOCK_MODE_GCM).setEncryptionPaddings(ENCRYPTION_PADDING_NONE)
+                        .setUnlockedDeviceRequired(true).build()));
+        // Settings that only qualify user authentication do nothing without it, as on Android.
+        SecretKey plain = secret("AES", new KeyGenParameterSpec.Builder("auth-qualifiers", PURPOSE_ENCRYPT)
+                .setBlockModes(BLOCK_MODE_GCM).setEncryptionPaddings(ENCRYPTION_PADDING_NONE)
+                .setInvalidatedByBiometricEnrollment(false).setUserAuthenticationValidWhileOnBody(true).build());
+        KeyInfo info = secretInfo(plain);
+        check(!info.isUserAuthenticationRequired() && !info.isInvalidatedByBiometricEnrollment()
+                        && !info.isUserAuthenticationValidWhileOnBody(),
+                "Authentication qualifiers without authentication are not reported");
+    }
+
     // --- the store ---------------------------------------------------------------------
 
     private static void writeBytes(DataOutputStream out, byte[] bytes) throws Exception {
@@ -432,7 +722,10 @@ public final class AndroidKeyStoreContractTest {
         check(magic(file) == 0x474b5334 && contains(Files.readAllBytes(file.toPath()), dsa)
                         && siblings(file, ".gesher-keystore.unreadable-").length == 0,
                 "The unsupported key stays byte for byte in the rewritten store");
-        check(!oldTemporary.exists(), "The GKS1 temporary name is swept under the lock");
+        File[] keptTemporary = siblings(file, ".gesher-keystore.abandoned-");
+        check(!oldTemporary.exists() && keptTemporary.length == 1
+                        && Arrays.equals(new byte[] {1, 2, 3}, Files.readAllBytes(keptTemporary[0].toPath())),
+                "The GKS1 temporary next to a store is kept under an abandoned name, not deleted");
 
         // An app that cannot see the hidden key creates one under the same alias: the hidden
         // key's bytes move to a side store first instead of being lost.
@@ -454,6 +747,52 @@ public final class AndroidKeyStoreContractTest {
         check(keptAfterDelete.length == 1 && contains(Files.readAllBytes(keptAfterDelete[0].toPath()), dsa)
                         && keyStore().containsAlias("kept-aes"),
                 "Deleting a hidden entry kept its key bytes in a side store");
+    }
+
+    /** A GKS1 writer that died between deleting the store and renaming its temporary. */
+    private static void adoptedLegacyTemporary(File dir, File pkcs12) throws Exception {
+        File file = new File(dir, "gks1-temporary/.gesher-keystore");
+        Files.createDirectories(file.getParentFile().toPath());
+        KeyStore source = KeyStore.getInstance("PKCS12");
+        try (FileInputStream in = new FileInputStream(pkcs12)) {
+            source.load(in, "android".toCharArray());
+        }
+        byte[] dsa = ((PrivateKey) source.getKey("dsa", "android".toCharArray())).getEncoded();
+        byte[] aes = new byte[16];
+        new SecureRandom().nextBytes(aes);
+        File temporary = new File(file.getParentFile(), ".gesher-keystore.tmp");
+        Files.write(temporary.toPath(), legacyStoreWithDsa(aes, dsa, source.getCertificate("dsa")));
+        AndroidKeyStore.Store.useFileForTesting(file);
+        check(keyStore().containsAlias("kept-aes") && !temporary.exists() && magic(file) == 0x474b5334,
+                "A GKS1 temporary without its store is adopted as the store");
+    }
+
+    /** Keys made before the Application exists do not replace hidden entries' bytes. */
+    private static void earlyKeysKeepHiddenEntries(File dir, File pkcs12) throws Exception {
+        File file = new File(dir, "early/.gesher-keystore");
+        Files.createDirectories(file.getParentFile().toPath());
+        KeyStore source = KeyStore.getInstance("PKCS12");
+        try (FileInputStream in = new FileInputStream(pkcs12)) {
+            source.load(in, "android".toCharArray());
+        }
+        byte[] dsa = ((PrivateKey) source.getKey("dsa", "android".toCharArray())).getEncoded();
+        byte[] aes = new byte[16];
+        new SecureRandom().nextBytes(aes);
+        Files.write(file.toPath(), legacyStoreWithDsa(aes, dsa, source.getCertificate("dsa")));
+        AndroidKeyStore.Store.startInMemoryForTesting();
+        KeyGenerator generator = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+        generator.init(new KeyGenParameterSpec.Builder("legacy-dsa", PURPOSE_ENCRYPT)
+                .setBlockModes(BLOCK_MODE_GCM).setEncryptionPaddings(ENCRYPTION_PADDING_NONE).build());
+        generator.generateKey();
+        AndroidKeyStore.Store.attachForTesting(file);
+        KeyStore store = keyStore();
+        // KeyStore.load does not read the store; the first access merges the early keys.
+        check(store.containsAlias("legacy-dsa") && store.containsAlias("kept-aes"),
+                "Early keys merge into the store once the Application exists, keeping its other keys");
+        File[] kept = siblings(file, ".gesher-keystore.preserved-");
+        check(kept.length == 1 && contains(Files.readAllBytes(kept[0].toPath()), dsa),
+                "An early key under a hidden entry's alias kept the hidden key's bytes in a side store: "
+                        + Arrays.toString(file.getParentFile().list()));
     }
 
     /** An app-inserted provider never receives raw key bytes. */
@@ -681,6 +1020,9 @@ public final class AndroidKeyStoreContractTest {
                 validity();
                 imports(pkcs12);
                 strongBox();
+                symmetricOperations();
+                usageCounts(dir);
+                userAuthentication(pkcs12);
                 // The same keys and authorizations after a restart (a fresh read of the file).
                 AndroidKeyStore.Store.useFileForTesting(new File(dir, ".gesher-keystore"));
                 KeyInfo restarted = info(keyStore().getKey("rsa-sign", null));
@@ -690,6 +1032,8 @@ public final class AndroidKeyStoreContractTest {
                 appProviders(pkcs12);
                 legacyUpgrade(dir, pkcs12);
                 unsupportedLegacyKey(dir, pkcs12);
+                adoptedLegacyTemporary(dir, pkcs12);
+                earlyKeysKeepHiddenEntries(dir, pkcs12);
                 abandonedTemporaries(dir);
                 System.out.println("AndroidKeyStoreContractTest passed: " + checks + " checks");
             }

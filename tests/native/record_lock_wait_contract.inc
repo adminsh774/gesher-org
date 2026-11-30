@@ -323,18 +323,27 @@ static void lock_interrupt(void) {
 struct lock_traffic {
   int fd;
   volatile int running;
+  long commits;
+  struct timespec start, end;
 };
 static void* lock_traffic_main(void* raw) {
   struct lock_traffic* t = (struct lock_traffic*)raw;
+  clock_gettime(CLOCK_MONOTONIC, &t->start);
   while (__atomic_load_n(&t->running, __ATOMIC_SEQ_CST)) {
     lock_range(t->fd, F_OFD_SETLK, F_WRLCK, 0, 1);
     lock_range(t->fd, F_OFD_SETLK, F_UNLCK, 0, 1);
-    // A commit every few ms, far more often than a waiter's 10 ms signal
-    // check. Without the pause this thread would hold Gesher's process-wide
-    // descriptor lock almost always, and that lock does not queue the other
-    // threads that wait for it fairly.
-    lock_sleep_ms(2);
+    t->commits += 2;
+    // About 1 ms between pairs, far more often than a waiter's 10 ms signal
+    // check. Spun on the clock, holding no lock: a sleep can take a whole
+    // 15.6 ms timer tick on Windows, and without any pause this thread
+    // would hold Gesher's process-wide descriptor lock almost always (that
+    // lock does not queue the other threads that wait for it fairly).
+    struct timespec paused;
+    clock_gettime(CLOCK_MONOTONIC, &paused);
+    while (lock_elapsed_ms(&paused) < 1) {
+    }
   }
+  clock_gettime(CLOCK_MONOTONIC, &t->end);
   return NULL;
 }
 
@@ -380,7 +389,10 @@ static void lock_signal_regressions(void) {
 
   // B1: a signal during steady commit traffic.
   check("traffic: held", lock_range(a, F_OFD_SETLK, F_WRLCK, 0, 10) == 0);
-  struct lock_traffic traffic = {traffic_fd, 1};
+  struct lock_traffic traffic;
+  memset(&traffic, 0, sizeof(traffic));
+  traffic.fd = traffic_fd;
+  traffic.running = 1;
   pthread_t traffic_thread, thread;
   check("traffic: another file's locks commit continuously",
         pthread_create(&traffic_thread, NULL, lock_traffic_main, &traffic) == 0);
@@ -397,6 +409,10 @@ static void lock_signal_regressions(void) {
   lock_range(a, F_OFD_SETLK, F_WRLCK, 0, 10);
   __atomic_store_n(&traffic.running, 0, __ATOMIC_SEQ_CST);
   pthread_join(traffic_thread, NULL);
+  const double traffic_ms = (traffic.end.tv_sec - traffic.start.tv_sec) * 1000.0 +
+                            (traffic.end.tv_nsec - traffic.start.tv_nsec) / 1e6;
+  printf("  traffic: %ld commits in %.0f ms, one every %.2f ms\n", traffic.commits, traffic_ms,
+         traffic.commits ? traffic_ms / traffic.commits : 0.0);
 
   // B2: a handler that leaves the wait with siglongjmp leaves no stale
   // waiter behind: a later waiter gets the range as soon as it is free.
@@ -476,7 +492,7 @@ static void lock_serve(const char* name, int holder, struct lock_waiter** order,
   snprintf(label, sizeof(label), "re-entry (%s): every waiter gets the range in turn", name);
   check(label, all);
 #ifdef RECORD_LOCK_FIFO
-  snprintf(label, sizeof(label), "re-entry (%s): in arrival order, the restarted one in its place (Gesher)", name);
+  snprintf(label, sizeof(label), "re-entry (%s): queue order, the restarted waiter at its re-entry place (Gesher)", name);
   check(label, in_order);
 #else
   (void)in_order;

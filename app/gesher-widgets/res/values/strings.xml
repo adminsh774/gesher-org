@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Gesher Widgets</string>
+    <string name="add_widget">Add widget</string>
+    <string name="empty">No widgets yet. Choose \"Add widget\" to place a widget from your apps.</string>
+    <string name="choose_widget">Choose a widget</string>
+    <string name="no_providers">None of your apps offers widgets.</string>
+    <string name="widget_entry">%1$s (%2$s)</string>
+    <string name="widget_options">Widget options</string>
+    <string name="menu_taller">Taller</string>
+    <string name="menu_shorter">Shorter</string>
+    <string name="menu_reconfigure">Widget settings</string>
+    <string name="menu_remove">Remove</string>
+    <string name="widget_failed">This widget could not be added.</string>
+    <string name="bind_title">Create widget and allow access?</string>
+    <string name="bind_message">%1$s wants to add the widget \"%2$s\" from %3$s and access its data.</string>
+    <string name="bind_always">Always allow %1$s to create widgets and access their data</string>
+    <string name="bind_create">Create</string>
+    <string name="cancel">Cancel</string>
+    <string name="pin_title">Add to Gesher Widgets?</string>
+    <string name="pin_message">\"%1$s\" from %2$s</string>
+    <string name="pin_add">Add</string>
+</resources>

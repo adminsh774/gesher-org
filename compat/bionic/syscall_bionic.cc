@@ -25,6 +25,7 @@
 
 #include <errno.h>
 #include <string.h>
+#include <sys/syscall.h>
 
 #include <algorithm>
 #include <atomic>
@@ -342,6 +343,11 @@ int64_t RawSyscallX64(int64_t nr, const int64_t a[6]) {
     if (fn == nullptr) return -kENOSYS;
     int64_t r = fn(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
     return r == -1 ? -errno : r;
+  }
+  if (nr == 273 || nr == 274) {         // set_robust_list, get_robust_list
+    // Pointers and sizes as the kernel takes them (compat/posix syscall.cc).
+    const long r = ::syscall(static_cast<long>(nr), a[0], a[1], a[2]);
+    return r == -1 ? -(errno != 0 ? errno : kEINVAL) : r;
   }
   if (nr < 0 || static_cast<uint64_t>(nr) >= kMaxNr) return -kENOSYS;
   const ResolvedCall& call = Calls()[nr];

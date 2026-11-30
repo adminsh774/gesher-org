@@ -13,6 +13,8 @@
 
 #include <memory>
 
+#include "epoll_progress.h"
+
 namespace gesher {
 
 struct EventFd;
@@ -60,7 +62,8 @@ std::shared_ptr<Inotify> LookupInotify(int fd);
 struct TimerFd;
 // A caller can run after resume before Windows dispatches the power callback.
 // Sample the selected clock when acquiring readiness, as read/gettime do.
-void RefreshTimerFd(TimerFd& timer);
+// True when sampling the timer published new readable readiness.
+bool RefreshTimerFd(TimerFd& timer);
 int RegisterTimerFd(std::shared_ptr<TimerFd> timer, std::shared_ptr<EventFd> readiness);
 std::shared_ptr<TimerFd> LookupTimerFd(int fd);
 int ReadTimerFd(TimerFd& timer, void* buf, unsigned int count);
@@ -69,6 +72,14 @@ int ReadTimerFd(TimerFd& timer, void* buf, unsigned int count);
 // Virtual registrations instead belong to their shared event object: aliases
 // and actual in-flight I/O retain them, while epoll observations do not.
 void ForgetEpollEntries(int fd);
+// A write that came up short: wakes pollers once a generic edge (EPOLLET or
+// EPOLLEXCLUSIVE pipe, FIFO or socket) registration exists (epoll.cc).
+void WakeEdgeWaiters();
+struct OpenFileDescription;
+std::shared_ptr<OpenFileDescription> LookupPipeDescription(int fd);
+// Descriptor publication/replacement is locked by the caller. The returned
+// numeric alias is borrowed and never extends the native pipe's lifetime.
+int FindPipeAlias(int fd);
 
 // A pipe has no handle to wait for, and WSAPoll waits for sockets only, so a
 // poll over a pipe, or over sockets and eventfds, would see a write only on

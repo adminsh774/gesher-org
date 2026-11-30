@@ -11,6 +11,7 @@ import android.security.keystore.KeyExpiredException;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyInfo;
 import android.security.keystore.KeyNotYetValidException;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
 import android.security.keystore.KeyProtection;
 import android.security.keystore.StrongBoxUnavailableException;
@@ -357,9 +358,43 @@ public final class KeySpecCases {
                 rejectKey(InvalidKeyException.class, () -> Cipher.getInstance("AES/GCM/NoPadding")
                         .init(Cipher.ENCRYPT_MODE, key));
             });
+            checks.run("hmac-usage-count", () -> {
+                SecretKey key = generate(HMAC, spec("usage-count", KeyProperties.PURPOSE_SIGN)
+                        .setMaxUsageCount(2).build());
+                require(keyInfo(key).getRemainingUsageCount() == 2, "usage count not reported");
+                mac(key);
+                require(keyInfo(key).getRemainingUsageCount() == 1, "a finished use was not counted");
+                mac(key);
+                require(!store.containsAlias(PREFIX + "usage-count"), "kept a used-up key");
+                rejectKey(KeyPermanentlyInvalidatedException.class, () -> mac(key));
+            });
             KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
             if (keyguard != null && !keyguard.isDeviceSecure()) {
                 checks.run("rsa-required-authentication", () -> requireUnenrolledRsaRejected(store));
+                checks.run("aes-required-credential", () -> {
+                    KeyGenParameterSpec protectedKey = aes("auth-credential", KeyProperties.BLOCK_MODE_GCM)
+                            .setUserAuthenticationRequired(true)
+                            .setUserAuthenticationParameters(30, KeyProperties.AUTH_DEVICE_CREDENTIAL).build();
+                    try {
+                        KeyGenerator.getInstance(AES, PROVIDER).init(protectedKey);
+                        throw new AssertionError("required the device credential without a secure lock screen");
+                    } catch (InvalidAlgorithmParameterException expected) {
+                        require(expected.getCause() instanceof IllegalStateException,
+                                "the refusal is not caused by the missing lock screen: " + expected.getCause());
+                    }
+                    try {
+                        store.setEntry(PREFIX + "auth-import", new KeyStore.SecretKeyEntry(
+                                new SecretKeySpec(new byte[16], AES)), new KeyProtection.Builder(
+                                        KeyProperties.PURPOSE_DECRYPT).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                                        .setUserAuthenticationRequired(true).build());
+                        throw new AssertionError("imported a key requiring user authentication");
+                    } catch (KeyStoreException expected) {
+                        require(expected.getCause() instanceof IllegalStateException,
+                                "the import refusal is not caused by the missing lock screen");
+                        require(!store.containsAlias(PREFIX + "auth-import"), "stored a rejected import");
+                    }
+                });
             }
             if (!context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)) {
                 checks.run("ec-strongbox-unavailable", () -> {
@@ -394,6 +429,9 @@ public final class KeySpecCases {
             generator.initialize(protectedKey);
             throw new AssertionError("required user authentication without an enrolled credential");
         } catch (InvalidAlgorithmParameterException expected) {
+            // As Android's provider on a device without an enrolled biometric.
+            require(expected.getCause() instanceof IllegalStateException,
+                    "the refusal is not caused by the missing biometric: " + expected.getCause());
             try {
                 generator.generateKeyPair();
                 throw new AssertionError("reused pre-rejection state");

@@ -54,6 +54,9 @@ foreach ($transactionExe in 'elf_load_transaction_test.exe', 'elf_load_transacti
     & "$Dir/$transactionExe" (NoDrive "$Dir/elf-load-transaction")
   } @('elf_load_transaction_test all passed')
 }
+Check 'ELF loader: LD_LIBRARY_PATH takes priority over the requesting object RUNPATH' {
+  & "$Dir/elf_load_transaction_test.exe" (NoDrive "$Dir/elf-load-transaction") '--runpath-environment'
+} @('elf_load_transaction_test all passed')
 
 # textrel.so contains dynamic relocations into a read-only pointer table.
 # Its constructor and selftest both require the relocated pointers to work.
@@ -201,6 +204,13 @@ Check 'native libs: AF_UNIX SOCK_SEQPACKET records, backpressure, shutdown and d
   & "$Dir/elf_load_test.exe" (NoDrive "$Dir/unix_seqpacket_test.so")
 } @('unix_seqpacket: all passed (with a broker)', 'unix_seqpacket: all passed (without a broker)',
     'elf_load_test all passed')
+
+# The walk over a seqpacket end's queued bytes that finds the peer's reset
+# marker stays inside them when they end mid-record (each case ends at an
+# inaccessible page).
+Check 'native libs: AF_UNIX SOCK_SEQPACKET queue walk stays inside queued bytes that end mid-record' {
+  & "$Dir/seqpacket_queue_host_test.exe"
+} @('seqpacket queue walk: ', ' checks, 0 failures')
 
 # Blocking record locks (N36, tests/native/record_lock_wait_contract.inc, which
 # the Linux reference also runs): F_SETLKW/F_OFD_SETLKW wake on unlock, close

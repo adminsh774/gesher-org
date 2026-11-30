@@ -84,6 +84,8 @@ public final class ApkPackage {
 
     public final String apkPath;
     public final ParsedPackage parsed;
+    /** Activity name to requireContentUriPermissionFromCaller, read once from {@link #parsed}. */
+    private volatile java.util.Map<String, Integer> mRequiredContentUriPermissions;
     public final String packageName;
     public final SharedLibraryGraph sharedLibraries;
     private final List<String> mLauncherActivities = new ArrayList<>();
@@ -228,7 +230,12 @@ public final class ApkPackage {
         // Resolve the newly parsed APK, including before an install replaces the old one.
         sharedLibraries = SharedLibraryRegistry.resolve(parsed);
         mHasCode = parsed.isDeclaredHavingCode() && hasDex(apkPath);
+        java.util.Map<String, Integer> requiredUriPermissions = new java.util.HashMap<>();
         for (ParsedActivity a : parsed.getActivities()) {
+            int requiredUriPermission = a.getRequireContentUriPermissionFromCaller();
+            if (requiredUriPermission != ActivityInfo.CONTENT_URI_PERMISSION_NONE) {
+                requiredUriPermissions.put(a.getName(), requiredUriPermission);
+            }
             boolean launcher = false;
             boolean info = false;
             for (ParsedIntentInfo intentInfo : a.getIntents()) {
@@ -240,6 +247,8 @@ public final class ApkPackage {
             if (info) mInfoActivities.add(a.getName());
             if (launcher) mLauncherActivities.add(a.getName());
         }
+        mRequiredContentUriPermissions = requiredUriPermissions.isEmpty() ? java.util.Collections.emptyMap()
+                : java.util.Collections.unmodifiableMap(requiredUriPermissions);
         mDataStorage = AppDataStorage.installed(new File(Device.dataDir()), packageName);
         mDataDir = mDataStorage.credential.toString();
     }
@@ -805,6 +814,7 @@ public final class ApkPackage {
         long generated = flags | PackageManager.MATCH_DISABLED_COMPONENTS | (providerQuery ? DIRECT_BOOT : 0);
         PackageInfo pi = PackageInfoCommonUtils.generate(parsed, generated, 0 /* userId */);
         installed(pi.applicationInfo, state, flags);
+        requiredContentUriPermissions(pi.activities);
         pi.activities = installedComponents(pi.activities, pi.applicationInfo, flags, state);
         pi.receivers = installedComponents(pi.receivers, pi.applicationInfo, flags, state);
         pi.services = installedComponents(pi.services, pi.applicationInfo, flags, state);
@@ -824,6 +834,32 @@ public final class ApkPackage {
         pi.firstInstallTime = mInstallTime;
         pi.lastUpdateTime = mUpdateTime;
         return GmsSignatureSpoofing.maybeSpoofPackageInfo(this, pi, flags);
+    }
+
+    /**
+     * The manifest's {@code android:requireContentUriPermissionFromCaller}, which the
+     * system's PackageInfoUtils copies into each ActivityInfo but PackageInfoCommonUtils
+     * omits. Activity starts enforce it (UriGrants.enforceRequiredContentUriPermission) and
+     * applications read it from PackageManager.
+     */
+    private void requiredContentUriPermissions(ActivityInfo[] activities) {
+        if (activities == null) return;
+        java.util.Map<String, Integer> required = mRequiredContentUriPermissions;
+        if (required == null) {
+            // Set by the constructor; read once here for a package built without it.
+            java.util.Map<String, Integer> values = new java.util.HashMap<>();
+            for (ParsedActivity activity : parsed.getActivities()) {
+                int value = activity.getRequireContentUriPermissionFromCaller();
+                if (value != ActivityInfo.CONTENT_URI_PERMISSION_NONE) values.put(activity.getName(), value);
+            }
+            mRequiredContentUriPermissions = required = values.isEmpty()
+                    ? java.util.Collections.emptyMap() : java.util.Collections.unmodifiableMap(values);
+        }
+        if (required.isEmpty()) return;
+        for (ActivityInfo info : activities) {
+            Integer value = info == null ? null : required.get(info.name);
+            if (value != null) info.requireContentUriPermissionFromCaller = value;
+        }
     }
 
     /** Apply installed state once, including provider startup and activity-options queries. */

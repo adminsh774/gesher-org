@@ -312,14 +312,36 @@ final class PendingIntents {
 
     int sendActivity(IIntentSender target, Intent fillIn, String resolvedType, Bundle options,
             ActivityLaunch launch) {
+        return sendActivity(target, fillIn, resolvedType, options, launch, 0, 0);
+    }
+
+    /**
+     * PendingIntentRecord.sendInner for startActivityIntentSender. Any capability is sent
+     * (RemoteViews clicks use it for broadcast PendingIntents); only an activity capability
+     * starts an activity, with the caller's result route, and its launch applies the
+     * caller's flags. Another capability takes the caller's flags here, only when mutable
+     * and never the immutable (URI grant) flags, as sendInner does.
+     */
+    int sendActivity(IIntentSender target, Intent fillIn, String resolvedType, Bundle options,
+            ActivityLaunch launch, int flagsMask, int flagsValues) {
         Record r = record(target);
-        if (r == null || r.type != ActivityManager.INTENT_SENDER_ACTIVITY) return ActivityManager.START_CANCELED;
+        if (r == null) return ActivityManager.START_CANCELED;
+        if (r.type != ActivityManager.INTENT_SENDER_ACTIVITY) {
+            return send(r, 0, fillIn, resolvedType, null, null, null, options, flagsMask, flagsValues);
+        }
         return send(r, 0, fillIn, resolvedType, null, null, launch, options);
     }
 
     private int send(Record r, int code, Intent fillIn, String resolvedType,
             IIntentReceiver finishedReceiver, String requiredPermission,
             ActivityLaunch activityLaunch, Bundle options) {
+        return send(r, code, fillIn, resolvedType, finishedReceiver, requiredPermission,
+                activityLaunch, options, 0, 0);
+    }
+
+    private int send(Record r, int code, Intent fillIn, String resolvedType,
+            IIntentReceiver finishedReceiver, String requiredPermission,
+            ActivityLaunch activityLaunch, Bundle options, int flagsMask, int flagsValues) {
         final Intent intent;
         final Intent[] activityIntents;
         final String[] activityTypes;
@@ -382,6 +404,10 @@ final class PendingIntents {
         if (fillIn != null && (r.flags & PendingIntent.FLAG_IMMUTABLE) == 0) {
             int changes = intent.fillIn(fillIn, r.flags);
             if ((changes & Intent.FILL_IN_DATA) != 0) type = resolvedType;
+        }
+        if ((r.flags & PendingIntent.FLAG_IMMUTABLE) == 0 && flagsMask != 0) {
+            int mask = flagsMask & ~Intent.IMMUTABLE_FLAGS;
+            intent.setFlags((intent.getFlags() & ~mask) | (flagsValues & mask));
         }
         if (activityTypes != null) activityTypes[activityTypes.length - 1] = type;
         // Signing identity permits a future send after a safe update. This invocation

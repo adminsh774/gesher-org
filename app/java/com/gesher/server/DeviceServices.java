@@ -8,9 +8,7 @@ import android.app.AppOpsManager;
 import android.app.SyncNotedAppOp;
 import android.app.admin.IDevicePolicyManager;
 import android.app.trust.ITrustManager;
-import android.content.ComponentName;
 import android.content.pm.IShortcutService;
-import android.content.pm.ParceledListSlice;
 import android.content.pm.verify.domain.DomainOwner;
 import android.content.pm.verify.domain.DomainSet;
 import android.content.pm.verify.domain.DomainVerificationInfo;
@@ -26,8 +24,6 @@ import android.os.IThermalService;
 import android.view.ISensitiveContentProtectionManager;
 
 import com.android.internal.app.IAppOpsService;
-import com.android.internal.appwidget.IAppWidgetHost;
-import com.android.internal.appwidget.IAppWidgetService;
 import com.android.internal.os.IDropBoxManagerService;
 
 /**
@@ -117,44 +113,6 @@ final class DeviceServices {
         @Override public boolean unregisterThermalHeadroomListener(android.os.IThermalHeadroomListener l) {
             java.util.Objects.requireNonNull(l, "listener");
             return false;
-        }
-    }
-
-    /**
-     * {@code appwidget}: a launcher that hosts no widgets yet. Apps ask which of their
-     * widgets exist (none) to update them; pinning is not supported.
-     */
-    static final class AppWidgetService extends IAppWidgetService.Default {
-        @Override
-        public int[] getAppWidgetIds(ComponentName providerComponent) {
-            return new int[0];
-        }
-
-        @Override
-        public int[] getAppWidgetIdsForHost(String callingPackage, int hostId) {
-            return new int[0];
-        }
-
-        @Override
-        public ParceledListSlice getInstalledProvidersForProfile(int categoryFilter,
-                int profileId, String packageName) {
-            return ParceledListSlice.emptyList();
-        }
-
-        @Override
-        public ParceledListSlice startListening(IAppWidgetHost host, String callingPackage,
-                int hostId, int[] appWidgetIds) {
-            return ParceledListSlice.emptyList();
-        }
-
-        @Override
-        public Bundle getAppWidgetOptions(String callingPackage, int appWidgetId) {
-            return new Bundle();
-        }
-
-        @Override
-        public int getMaxBitmapMemory() {
-            return 6 * 1080 * 2400;
         }
     }
 

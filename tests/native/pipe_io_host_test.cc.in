@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -45,7 +46,7 @@ struct OVERLAPPED { HANDLE hEvent = nullptr; };
 struct IO_STATUS_BLOCK {};
 using PIO_STATUS_BLOCK = IO_STATUS_BLOCK*;
 enum FILE_INFORMATION_CLASS { FilePipeLocalInformation };
-struct FILE_PIPE_LOCAL_INFORMATION { ULONG NamedPipeState, ReadDataAvailable, WriteQuotaAvailable; };
+struct FILE_PIPE_LOCAL_INFORMATION { ULONG NamedPipeState, ReadDataAvailable, WriteQuotaAvailable, InboundQuota; };
 constexpr DWORD ERROR_SUCCESS = 0, ERROR_BROKEN_PIPE = 109, ERROR_PIPE_BUSY = 231,
     ERROR_PIPE_NOT_CONNECTED = 233, ERROR_NO_DATA = 232, ERROR_OPERATION_ABORTED = 995,
     ERROR_MORE_DATA = 234, ERROR_NOACCESS = 998, ERROR_INVALID_USER_BUFFER = 1784,
@@ -107,7 +108,7 @@ static LONG Query(HANDLE file, PIO_STATUS_BLOCK, void* output, ULONG size, FILE_
   if (poll(&descriptor, 1, 0) < 0) return -errno;
   *static_cast<FILE_PIPE_LOCAL_INFORMATION*>(output) = {
       (descriptor.revents & (POLLERR | POLLHUP)) != 0 ? 4u : 3u,
-      static_cast<ULONG>(used), static_cast<ULONG>(capacity - used)};
+      static_cast<ULONG>(used), static_cast<ULONG>(capacity - used), static_cast<ULONG>(capacity)};
   return 0;
 }
 static ULONG Convert(LONG error) { return static_cast<ULONG>(-error); }
@@ -230,6 +231,8 @@ namespace gesher {
 struct OpenFileDescription {
   Handle admission;
   HANDLE pipe_mutex = &admission;
+  std::atomic<int> pipe_capacity{0};
+  std::atomic<uint64_t> edge_consumed{0}, edge_short_writes{0};
   int flags;
   bool known = true, owned = true;
   explicit OpenFileDescription(int value) : flags(value) { admission.kind = Kind::Mutex; }
@@ -265,6 +268,7 @@ static int ReadFileDescription(const DescriptorSnapshotPtr&, void*, unsigned) {
 static int TransferFifo(const DescriptorSnapshotPtr&, void*, unsigned, bool, HANDLE, HANDLE) { std::abort(); }
 static int PollFifo(const DescriptorSnapshotPtr&, short, short*) { std::abort(); }
 static int FifoBytesAvailable(const DescriptorSnapshotPtr&, int*) { std::abort(); }
+static int FifoCapacity(const DescriptorSnapshotPtr&) { std::abort(); }
 // gesher/fork.h (ADR 0092): this fixture is never a forked child, so its
 // transfers keep their asynchronous cancellation.
 static bool InForkedChild() { return false; }
@@ -475,6 +479,8 @@ int main() {
   Check("failed atomic write changed no bytes", gesher::PipeBytesAvailable(r, &buffered) == 0 && buffered == capacity - 1024);
   buffered = 73;
   Check("writer FIONREAD fails without fabricated count", gesher::PipeBytesAvailable(w, &buffered) == -1 && errno == EOPNOTSUPP && buffered == 73);
+  Check("reported capacity is the pipe's allocation, not its free space",
+        gesher::PipeCapacity(r) == capacity && gesher::PipeCapacity(w) == capacity);
   Check("drain remaining contents", read(reader.fd, payload.data(), payload.size()) == capacity - 1024);
   Check("zero length read does not wait", gesher::TransferPipe(r, nullptr, 0, false) == 0);
   Check("immediate operations allocate no cancellation wait or handles", created_waits.load() == 0 && live_handles.load() == 0);
@@ -487,11 +493,24 @@ int main() {
   });
   Await("another thread owns endpoint admission", [&] { return held.load(); });
   const int old_queries = queries.load();
-  Check("contended nonblocking write returns EAGAIN", gesher::TransferPipe(w, &byte, 1, true) == -1 && errno == EAGAIN);
+  std::atomic<bool> contending{false}, finished{false};
+  int transferred;
+  std::thread peer([&] {
+    contending.store(true);
+    transferred = gesher::TransferPipe(w, &byte, 1, true);
+    finished.store(true);
+  });
+  Await("the nonblocking writer entered the contended call", [&] { return contending.load(); });
+  Sleep(20);
+  Check("nonblocking writer does not confuse admission with backpressure", !finished.load());
   ready = -1;
   Check("contended control fails without ready or invalid bits", gesher::PollPipeHandle(w, POLLOUT, &ready) == -1 && errno == EOPNOTSUPP && ready == 0);
+  Check("a known capacity is answered while the endpoint is busy",
+        gesher::PipeCapacity(w) == capacity);
   Check("busy endpoint was never queried", queries.load() == old_queries);
-  release.store(true); holder.join();
+  release.store(true); holder.join(); peer.join();
+  Check("admitted nonblocking writer transfers a byte", transferred == 1 &&
+        gesher::TransferPipe(r, &byte, 1, false) == 1);
 
   Check("blocking mode restored for cancellation", Mode(r, false) == 0);
   {

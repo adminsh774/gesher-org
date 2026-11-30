@@ -4,12 +4,19 @@
 // ARM64, the latter run by the translator). Every check that a handler ran on
 // the supplied stack reads the address of a local in that handler.
 //
-// Cases: contract, deliver, nested, longjmp, autodisarm, load, overflow.
-// `overflow` needs fault delivery to the program's handler (a real stack
-// overflow raising SIGSEGV): Linux and the Windows POSIX layer only.
+// Cases: contract, deliver, nested, longjmp, autodisarm, load, overflow,
+// refault. `overflow` and `refault` need fault delivery to the program's
+// handler (a real stack overflow or access raising SIGSEGV): Linux and the
+// Windows POSIX layer only.
 // Not _GNU_SOURCE: glibc then makes MINSIGSTKSZ a sysconf value above the
 // kernel's own minimum, which this contract checks.
 #define _DEFAULT_SOURCE 1
+// glibc's fortified longjmp (__longjmp_chk, with the _FORTIFY_SOURCE that
+// distribution compilers enable at -O2) aborts a jump to a frame below the
+// current stack pointer unless sigaltstack reports SS_ONSTACK. `refault` makes
+// such a valid jump from a handler on an SS_AUTODISARM stack, which reports
+// SS_DISABLE inside the handler: "longjmp causes uninitialized stack frame".
+#undef _FORTIFY_SOURCE
 #include <errno.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -412,7 +419,10 @@ __attribute__((noinline)) static void load_case(void) {
 }
 
 // --- overflow: a real stack overflow, SIGSEGV on the alternate stack -------
-enum { kOverflowThreads = 4, kOverflowRounds = 2 };
+// Each thread overflows more than twice: a handler left by siglongjmp never
+// returns, and a layer that counted it as still running would stop
+// delivering the thread's faults after the first few.
+enum { kOverflowThreads = 4, kOverflowRounds = 4 };
 static atomic_int overflow_taken, overflow_on, overflow_reported;
 static _Thread_local Jump overflow_jump;
 static void overflow_handler(int sig, siginfo_t* info, void* context) {
@@ -438,7 +448,8 @@ __attribute__((noinline)) static void* overflow_thread(void* arg) {
   char* stack = malloc(kAltSize);
   memset(&rec, 0, sizeof(rec));
   if (stack == NULL || set_stack(stack, kAltSize, 0) != 0) return NULL;
-  // Twice: after recovering, the thread's next overflow is delivered too.
+  // Again and again: after recovering, the thread's next overflow is
+  // delivered too.
   volatile int landed = 0;
   for (volatile int round = 0; round < kOverflowRounds; ++round) {
     JUMP_SAVE(&overflow_jump);
@@ -472,13 +483,87 @@ __attribute__((noinline)) static void overflow_case(void) {
   pthread_attr_destroy(&attr);
   check(started == kOverflowThreads, "start the overflowing threads");
   check(atomic_load(&overflow_taken) == kOverflowThreads * kOverflowRounds,
-        "each thread's two stack overflows raised SIGSEGV for its handler");
+        "each thread's repeated stack overflows raised SIGSEGV for its handler");
   check(atomic_load(&overflow_on) == kOverflowThreads * kOverflowRounds,
         "each overflow handler ran on that thread's supplied stack");
   check(atomic_load(&overflow_reported) == kOverflowThreads * kOverflowRounds,
         "sigaltstack reported SS_ONSTACK in each overflow handler");
   check(landed == kOverflowThreads * kOverflowRounds,
-        "each overflowing thread recovered by siglongjmp, twice");
+        "each overflowing thread recovered by siglongjmp, every time");
+  sigaction(SIGSEGV, &saved, NULL);
+}
+
+// --- refault: faults recovered by siglongjmp, again and again -------------
+// The supplied stack is an array in the frame the handler jumps back to, so
+// the code that faults next runs below the frame the jump left, on the same
+// thread stack. With `nest` the handler faults once more inside itself
+// (SA_NODEFER) and the nested handler jumps out of both; with SS_AUTODISARM
+// that nested handler runs on the disarmed stack, unswitched. A layer that
+// counted a handler left by a jump as still running would stop delivering
+// the thread's faults after the first few.
+enum { kRefaultRounds = 6 };
+static _Thread_local Jump refault_jump;
+static _Thread_local int refault_nest;
+static int refault_taken, refault_on;
+static volatile int* volatile refault_null;
+static volatile int refault_sink;
+static void refault_handler(int sig, siginfo_t* info, void* context) {
+  (void)info;
+  (void)context;
+  volatile char local = 0;
+  if (sig == SIGSEGV) refault_taken += 1;
+  if (within((uintptr_t)&local)) refault_on += 1;
+  if (refault_nest) {
+    refault_nest = 0;
+    refault_sink = *refault_null;
+  }
+  JUMP_TO(&refault_jump);
+}
+// The rounds, in the frame that holds the stack and takes the jumps: only
+// volatile locals are read after a jump. Returns how many rounds landed.
+static int refault_armed;
+__attribute__((noinline)) static int refault_loop(int flags, int nest) {
+  char stack[kAltSize] __attribute__((aligned(16)));
+  volatile int stack_flags = flags, nested = nest, landed = 0, armed = 1;
+  for (volatile int round = 0; round < kRefaultRounds; ++round) {
+    // A jump out of an SS_AUTODISARM handler leaves the stack disarmed.
+    armed = armed && set_stack(stack, sizeof(stack), stack_flags) == 0;
+    refault_nest = nested;
+    JUMP_SAVE(&refault_jump);
+    if (JUMP_SET(&refault_jump) == 0) {
+      refault_sink = *refault_null;
+    } else {
+      landed = landed + 1;
+    }
+  }
+  set_stack(NULL, 0, SS_DISABLE);
+  refault_armed = armed;
+  return landed;
+}
+__attribute__((noinline)) static void refault_rounds(int flags, int nest, const char* what) {
+  refault_taken = refault_on = 0;
+  const int landed = refault_loop(flags, nest);
+  char label[160];
+  snprintf(label, sizeof(label), "%s: register the stack in the jumping frame each round", what);
+  check(refault_armed, label);
+  snprintf(label, sizeof(label), "%s: every fault raised SIGSEGV for the handler", what);
+  check(refault_taken == kRefaultRounds * (1 + nest), label);
+  snprintf(label, sizeof(label), "%s: every handler ran on the supplied stack", what);
+  check(refault_on == kRefaultRounds * (1 + nest), label);
+  snprintf(label, sizeof(label), "%s: every round recovered by siglongjmp", what);
+  check(landed == kRefaultRounds, label);
+}
+__attribute__((noinline)) static void refault_case(void) {
+  struct sigaction action, saved;
+  memset(&action, 0, sizeof(action));
+  action.sa_sigaction = refault_handler;
+  action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+  sigemptyset(&action.sa_mask);
+  check(sigaction(SIGSEGV, &action, &saved) == 0, "install the SA_ONSTACK SIGSEGV handler");
+  memset(&rec, 0, sizeof(rec));
+  refault_rounds(0, 0, "a fault per round");
+  refault_rounds(0, 1, "a nested fault per round");
+  refault_rounds((int)SS_AUTODISARM, 1, "a nested fault per round with SS_AUTODISARM");
   sigaction(SIGSEGV, &saved, NULL);
 }
 
@@ -493,6 +578,7 @@ int main(int argc, char** argv) {
   else if (strcmp(argv[1], "autodisarm") == 0) autodisarm_case();
   else if (strcmp(argv[1], "load") == 0) load_case();
   else if (strcmp(argv[1], "overflow") == 0) overflow_case();
+  else if (strcmp(argv[1], "refault") == 0) refault_case();
   else return 2;
   printf("altstack contract: %d failures\n", atomic_load(&failures));
   fflush(stdout);

@@ -32,11 +32,43 @@ backs; `NATIVE_WINDOW_MAX_BUFFER_COUNT` reports those backed buffers (three,
 counting the latest frame). Reducing the count below current ownership, or a count no BufferQueue
 accepts, returns `EINVAL`. A CPU lock counts as a dequeued slot. A foreign or
 double buffer return also returns `EINVAL`. A further dequeue returns
-`WOULD_BLOCK` (`EAGAIN`) when both initial slots are occupied, or
-`INVALID_OPERATION` (`ENOSYS`) at the negotiated limit after publication.
+`INVALID_OPERATION` (`ENOSYS`) at the negotiated limit after publication, at
+once, as BufferQueue refuses it. When no slot is free otherwise (both initial
+slots occupied, or a single-buffer SurfaceTexture's buffer still held by its
+consumer), the dequeue, or CPU lock, follows BufferQueue's blocking mode: a
+queue whose consumer the app controls (an ImageReader's, a SurfaceTexture's)
+returns `WOULD_BLOCK` (`EAGAIN`) at once, as Android does for an app's
+producer there; a SurfaceView's queue (its consumer is the window composer)
+waits until another producer queues or cancels a slot; once a producer sets a
+dequeue timeout that is not negative (`NATIVE_WINDOW_SET_DEQUEUE_TIMEOUT`, as
+hwui does) the queue waits, at most that long each time, and then returns
+`TIMED_OUT` (`ETIMEDOUT`); a negative timeout means no limit where the queue
+waits and keeps `WOULD_BLOCK` where it does not; swap interval 0 (async mode)
+never waits. Abandonment wakes a waiting producer with `NO_INIT`;
+`NATIVE_WINDOW_API_DISCONNECT` frees the producer's slots and wakes it, and a
+buffer it dequeued before disconnecting is refused with `NO_INIT` when
+returned (not published). A CPU lock whose release fence fails cancels its
+buffer and returns an error. Since a queued frame is
+copied when it is queued, a slot returns as soon as its frame is queued and
+the consumer's frames never hold producer slots: a producer never writes a
+buffer a consumer reads (no tearing), and only a single buffer can make a
+producer wait for the consumer. Fence descriptors follow Android's ownership:
+`queueBuffer` waits for its acquire fence before the copy (the consumer's
+read) and closes it; `cancelBuffer`'s fence stays with the slot's storage and
+the next `dequeueBuffer` of that storage returns it to its producer, while a
+CPU lock (and a dequeue that takes no fence, as hwui's CPU pipeline) waits for
+it and closes it; a refused return, abandonment or the queue's destruction
+closes it. Gesher's fence descriptors are native fences
+(`eglDupNativeFenceFDANDROID`), which complete before they are exported.
 CPU locks share the limit and keep their own pixel storage. Cancellation preserves the published
 frame and invalidates cancelled pixels for partial CPU redraw. Single-buffer
 SurfaceTexture still admits one producer until its consumer releases the frame.
+`tests/media/surface_buffer_queue_contract_test.cc` checks these on Windows,
+with concurrent producers whose every frame must be one producer's pattern,
+and `tests/dex-graphics/gesher/ImageReaderSlotsTest.java` checks an
+ImageReader's `maxImages` (`IllegalStateException` past it), slot return on
+`Image.close`, concurrent Canvas frames without tearing and a producer of a
+closed reader.
 
 RGBA images (RGBA readers, PRIVATE readers, and what is drawn into either's
 Surface) live in a per-reader pool of `AHardwareBuffer`s that repeat across
