@@ -903,6 +903,12 @@ int64_t DoSyscall(uint64_t nr, const int64_t a[6]) {
       return reinterpret_cast<int64_t(GESHER_SYSV*)(int64_t, int64_t, int64_t, int64_t, int64_t,
                                                      int64_t, int64_t)>(g_host_syscall)(
           nr == 98 ? 202 : 186, a[0], a[1], a[2], a[3], a[4], a[5]);
+    case 99:   // set_robust_list -> SYS_set_robust_list = 273
+    case 100:  // get_robust_list -> SYS_get_robust_list = 274
+      if (g_host_syscall == nullptr) break;
+      return reinterpret_cast<int64_t(GESHER_SYSV*)(int64_t, int64_t, int64_t, int64_t, int64_t,
+                                                     int64_t, int64_t)>(g_host_syscall)(
+          nr == 99 ? 273 : 274, a[0], a[1], a[2], a[3], a[4], a[5]);
     case 80:  // fstat
       return GuestFstat(static_cast<int>(a[0]), reinterpret_cast<A64Stat*>(a[1]));
     case 79:  // newfstatat

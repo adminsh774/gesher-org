@@ -411,6 +411,13 @@ add_executable(futex_test tests/native/futex_test.cc)
 target_compile_options(futex_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(futex_test PRIVATE gesher_posix)
 
+# Separate processes on one MAP_SHARED file: requeue, both clocks, interrupt,
+# PI hand-off and owner death, robust lists (futex_process_contract_test.inc;
+# the same source runs on the Linux kernel in tools/test_futex_contracts.py).
+add_executable(futex_process_test tests/native/futex_process_test.cc)
+target_compile_options(futex_process_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(futex_process_test PRIVATE gesher_posix)
+
 add_executable(realtime_signals_test tests/native/realtime_signals_test.cc)
 target_compile_options(realtime_signals_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(realtime_signals_test PRIVATE gesher_posix)

@@ -19,6 +19,6 @@ src="$root/compat/posix/src"
   -municode -static -ffunction-sections -Wl,--gc-sections \
   "$root/tests/native/shared_futex_windows_component_test.cc" \
   "$root/compat/bionic/pthread_bionic.cc" \
-  "$src/mman.cc" "$src/syscall.cc" "$src/shared_futex.cc" \
+  "$src/mman.cc" "$src/syscall.cc" "$src/shared_futex.cc" "$src/robust_list.cc" \
   "$src/record_lock_liveness.cc" "$src/internal.cc" \
   -lbcrypt -lpsapi -lsynchronization -lpthread -lkernel32 -lmincore -o "$output"

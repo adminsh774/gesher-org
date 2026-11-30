@@ -22,6 +22,7 @@
 #include <atomic>
 #ifdef _WIN32
 #include <optional>
+#include "futex_internal.h"
 #include "shared_futex.h"
 #endif
 
@@ -31,6 +32,10 @@ struct Waiter {
   volatile int* address;
   uint32_t mask;
   bool private_key;
+  // A FUTEX_LOCK_PI waiter: an unlock gives it the word (its TID), never a
+  // FUTEX_WAKE or requeue.
+  bool pi = false;
+  int32_t tid = 0;
   Waiter* next = nullptr;
   Waiter* previous = nullptr;
   // 0 waiting; 1 woken (FUTEX_WAKE/requeue removed it); 2 interrupted
@@ -40,7 +45,7 @@ struct Waiter {
   // acquire the current bucket before removing it on timeout or returning.
   std::atomic<Bucket*> bucket{nullptr};
 #ifdef _WIN32
-  HANDLE event = nullptr;  // the interrupt target for a shared file wait
+  HANDLE event = nullptr;  // the interrupt target for a shared file or PI wait
 #endif
 };
 static_assert(sizeof(std::atomic<int>) == sizeof(int) && std::atomic<int>::is_always_lock_free);
@@ -267,6 +272,7 @@ long WakeOrRequeueLocked(volatile int* address, int command, int count, uint32_t
   for (Waiter* node = source.first; node;) {
     Waiter* next = node->next;
     if (node->address == address && node->private_key == private_key && (node->mask & mask)) {
+      if (node->pi) return errno = EINVAL, -1;
       if (woken < wake_limit) {
         Remove(node);
         node->ready.store(1, std::memory_order_release);
@@ -360,6 +366,358 @@ long WakeOp(volatile int* address, volatile int* target, int count, int count2, 
   if (other < 0) return errno = static_cast<int>(-other), -1;
   return woken + other;
 }
+
+// --- priority inheritance (FUTEX_LOCK_PI, FUTEX_LOCK_PI2, FUTEX_TRYLOCK_PI,
+// FUTEX_UNLOCK_PI). The word holds the owner's Linux TID, FUTEX_WAITERS and
+// FUTEX_OWNER_DIED, as the kernel's futex_lock_pi_atomic and wake_futex_pi
+// keep it. An unlock gives the word to the first waiter in arrival order
+// (its TID | FUTEX_WAITERS) and wakes it owning the lock. A waiter also
+// watches the owner thread: when it ends without a robust list releasing the
+// word, the lock passes on as Linux's exit_pi_state_list passes it. Windows
+// gives its threads no priority inheritance: the owner's priority is not
+// raised while a higher-priority thread waits.
+constexpr int kTidMask = FUTEX_TID_MASK;
+constexpr int kWaiters = static_cast<int>(FUTEX_WAITERS);
+constexpr int kOwnerDied = FUTEX_OWNER_DIED;
+
+// The PI operations store to the word: a missing or read-only page is EFAULT.
+int CheckWritable(const volatile int* address) {
+  MEMORY_BASIC_INFORMATION info;
+  if (VirtualQuery(const_cast<const int*>(address), &info, sizeof(info)) == 0 ||
+      info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return EFAULT;
+  constexpr DWORD kWrite = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE |
+      PAGE_EXECUTE_WRITECOPY;
+  return (info.Protect & kWrite) != 0 ? 0 : EFAULT;
+}
+
+bool CasWord(volatile int* address, int expected, int desired) {
+  return __atomic_compare_exchange_n(address, &expected, desired, false, __ATOMIC_SEQ_CST,
+                                     __ATOMIC_SEQ_CST);
+}
+
+// A PI word in a local bucket (private memory, or a non-private key on it).
+class LocalPi {
+ public:
+  LocalPi(volatile int* address, bool private_key)
+      : node_{address, UINT32_MAX, private_key}, bucket_(BucketFor(address)) {
+    node_.pi = true;
+  }
+  ~LocalPi() { if (node_.event != nullptr) CloseHandle(node_.event); }
+  LocalPi(const LocalPi&) = delete;
+  LocalPi& operator=(const LocalPi&) = delete;
+
+  int Prepare() {
+    node_.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    return node_.event == nullptr ? EAGAIN : 0;
+  }
+  class Lock {
+   public:
+    explicit Lock(Bucket& bucket) : bucket_(bucket) { AcquireSRWLockExclusive(&bucket_.lock); }
+    ~Lock() { ReleaseSRWLockExclusive(&bucket_.lock); }
+    Lock(const Lock&) = delete;
+    Lock& operator=(const Lock&) = delete;
+    int Error() const { return 0; }
+
+   private:
+    Bucket& bucket_;
+  };
+  Bucket& Queue() { return bucket_; }
+  int Load(int* value) {
+    if (int error = CheckWritable(node_.address)) return error;
+    *value = __atomic_load_n(node_.address, __ATOMIC_SEQ_CST);
+    return 0;
+  }
+  bool Cas(int expected, int desired) { return CasWord(node_.address, expected, desired); }
+  bool Queued() const { return queued_; }
+  bool HasWaitersLocked() { return First(false) != nullptr; }
+  int EnqueueLocked(int32_t tid) {
+    node_.tid = tid;
+    node_.ready.store(0, std::memory_order_relaxed);
+    Append(&node_);
+    queued_ = true;
+    return 0;
+  }
+  // 1 if an unlock gave this waiter the word (it is then off the queue).
+  int CompleteLocked(bool retire) {
+    if (!queued_) return 0;
+    if (node_.ready.load(std::memory_order_acquire) == 1) {
+      queued_ = false;
+      return 1;
+    }
+    if (retire) {
+      Remove(&node_);
+      queued_ = false;
+    }
+    return 0;
+  }
+  // Gives the word to the first waiter: 1 done, 0 no waiter, -1 the word
+  // changed (the caller reads it again).
+  int HandOffLocked(int observed, int owner_died, bool any_key = false) {
+    Waiter* first = First(any_key);
+    if (first == nullptr) return 0;
+    if (!Cas(observed, first->tid | kWaiters | owner_died)) return -1;
+    Remove(first);
+    first->ready.store(1, std::memory_order_release);
+    SetEvent(first->event);
+    return 1;
+  }
+  HANDLE Event() const { return node_.event; }
+  Waiter* Node() { return &node_; }
+
+ private:
+  Waiter* First(bool any_key) {
+    for (Waiter* node = bucket_.first; node != nullptr; node = node->next) {
+      if (node->pi && node->address == node_.address &&
+          (any_key || node->private_key == node_.private_key)) return node;
+    }
+    return nullptr;
+  }
+  Waiter node_;
+  Bucket& bucket_;
+  bool queued_ = false;
+};
+
+// A PI word in a shared file mapping: the queue shared between processes.
+class SharedPi {
+ public:
+  SharedPi(volatile int* address, const gesher::SharedFutexMapping& mapping)
+      : address_(address), queue_(mapping) {}
+  SharedPi(const SharedPi&) = delete;
+  SharedPi& operator=(const SharedPi&) = delete;
+
+  int Open(bool create) { return queue_.Open(create); }
+  int Prepare() { return queue_.PrepareEvent(&event_); }
+  using Lock = gesher::SharedFutexLock;
+  gesher::SharedFutexQueue& Queue() { return queue_; }
+  int Load(int* value) {
+    if (int error = gesher::ReadSharedFutexWord(address_, queue_.key(), value)) return error;
+    return CheckWritable(address_);
+  }
+  bool Cas(int expected, int desired) { return CasWord(address_, expected, desired); }
+  bool Queued() const { return queued_; }
+  bool HasWaitersLocked() {
+    gesher::SharedFutexPiWaiter first;
+    return queue_.FirstPiLocked(&first);
+  }
+  int EnqueueLocked(int32_t tid) {
+    if (int error = queue_.EnqueuePiLocked(tid, event_, &slot_)) return error;
+    queued_ = true;
+    return 0;
+  }
+  int CompleteLocked(bool retire) {
+    if (!queued_) return 0;
+    const int granted = queue_.CompletePiLocked(slot_, retire);
+    if (granted || retire) queued_ = false;
+    return granted;
+  }
+  int HandOffLocked(int observed, int owner_died, bool = false) {
+    gesher::SharedFutexPiWaiter first;
+    if (!queue_.FirstPiLocked(&first)) return 0;
+    if (!Cas(observed, first.tid | kWaiters | owner_died)) return -1;
+    (void)queue_.GrantPiLocked(first);
+    return 1;
+  }
+  HANDLE Event() const { return event_.event; }
+  Waiter* Node() { return nullptr; }
+
+ private:
+  volatile int* address_;
+  gesher::SharedFutexQueue queue_;
+  gesher::SharedFutexWaiter event_;
+  gesher::SharedFutexPiWaiter slot_;
+  bool queued_ = false;
+};
+
+// FUTEX_LOCK_PI/LOCK_PI2 (FUTEX_TRYLOCK_PI with `trylock`). EINTR only when
+// a directed signal interrupts the wait (futex_interrupt.h): the bionic shim
+// then runs the handler and restarts the operation, as Linux restarts it.
+template <typename Backend>
+long PiLock(Backend& backend, const Deadline& deadline, bool trylock) {
+  const int32_t self = static_cast<int32_t>(gettid());
+  gesher_futex_interrupt* cell = trylock ? nullptr : t_interrupt;
+  if (TakeInterrupt(cell)) return errno = EINTR, -1;
+  if (!trylock) {
+    if (int error = backend.Prepare()) return errno = error, -1;
+  }
+  HANDLE owner = nullptr;
+  int32_t owner_tid = 0;
+  bool owner_exists = false;
+  bool published = false;
+  Waiter interrupt{nullptr, UINT32_MAX, false};
+  interrupt.event = backend.Event();
+  Waiter* node = backend.Node() != nullptr ? backend.Node() : &interrupt;
+  const auto finish = [&](long result, int error) {
+    if (published) {
+      AcquireSRWLockExclusive(&cell->lock);
+      cell->waiter = nullptr;
+      ReleaseSRWLockExclusive(&cell->lock);
+    }
+    if (owner != nullptr) CloseHandle(owner);
+    if (result != 0) errno = error;
+    return result;
+  };
+  int error = 0;
+  bool slot_wait = false;
+  for (;;) {
+    {
+      typename Backend::Lock lock(backend.Queue());
+      if (lock.Error() != 0) return finish(-1, lock.Error());
+      // A grant wins over a timeout or interrupt that raced with it.
+      if (backend.CompleteLocked(error != 0) == 1) return finish(0, 0);
+      if (error != 0) return finish(-1, error);
+      int value;
+      if (const int load = backend.Load(&value)) {
+        backend.CompleteLocked(true);
+        return finish(-1, load);
+      }
+      const int32_t holder = value & kTidMask;
+      if (holder == 0) {
+        // Free (perhaps marked FUTEX_OWNER_DIED by a robust list, which the
+        // new owner sees): take it, keeping FUTEX_WAITERS while others wait.
+        backend.CompleteLocked(true);
+        const int desired = self | (value & kOwnerDied) | (backend.HasWaitersLocked() ? kWaiters : 0);
+        if (backend.Cas(value, desired)) return finish(0, 0);
+        continue;
+      }
+      if (holder == self) {
+        backend.CompleteLocked(true);
+        return finish(-1, EDEADLK);
+      }
+      if (holder != owner_tid) {
+        if (owner != nullptr) CloseHandle(owner);
+        owner = gesher::OpenLinuxThread(holder, &owner_exists);
+        owner_tid = holder;
+      } else if (owner != nullptr && WaitForSingleObject(owner, 0) == WAIT_OBJECT_0) {
+        owner_exists = false;
+      }
+      if (!owner_exists) {
+        // The owner ended holding the word and no robust list released it.
+        // With waiters the first one takes it, marked FUTEX_OWNER_DIED as
+        // Linux's exit_pi_state_list and fixup_pi_state_owner leave it;
+        // without, Linux reports the dead owner.
+        if (!backend.HasWaitersLocked()) return finish(-1, ESRCH);
+        if (backend.HandOffLocked(value, kOwnerDied) == 0) return finish(-1, ESRCH);
+        continue;
+      }
+      // Linux's FUTEX_TRYLOCK_PI fails with EWOULDBLOCK (EAGAIN) here.
+      if (trylock) return finish(-1, EAGAIN);
+      if ((value & kWaiters) == 0 && !backend.Cas(value, value | kWaiters)) continue;
+      if (!backend.Queued()) {
+        const int enqueue = backend.EnqueueLocked(self);
+        // Every slot of a shared queue belongs to a live waiter. Linux has
+        // no such limit: wait for a slot, as a FUTEX_WAIT does.
+        if (enqueue == ENOMEM) slot_wait = true;
+        else if (enqueue != 0) return finish(-1, enqueue);
+      }
+    }
+    if (slot_wait) {
+      slot_wait = false;
+      if (TakeInterrupt(cell)) error = EINTR;
+      else if (Remaining(deadline) == 0) error = ETIMEDOUT;
+      else Sleep(1);
+      continue;
+    }
+    if (cell != nullptr && !published) {
+      AcquireSRWLockExclusive(&cell->lock);
+      cell->waiter = node;
+      ReleaseSRWLockExclusive(&cell->lock);
+      published = true;
+    }
+    if (TakeInterrupt(cell)) { error = EINTR; continue; }
+    DWORD millis = Remaining(deadline);
+    if (millis == 0) { error = ETIMEDOUT; continue; }
+    // An owner that exists but cannot be opened is polled.
+    if (owner == nullptr && millis > 100) millis = 100;
+    HANDLE handles[2] = {backend.Event(), owner};
+    const DWORD status = WaitForMultipleObjects(owner != nullptr ? 2 : 1, handles, FALSE, millis);
+    if (status == WAIT_FAILED) error = EIO;
+    else if (TakeInterrupt(cell)) error = EINTR;
+    else if (status == WAIT_TIMEOUT && Remaining(deadline) == 0) error = ETIMEDOUT;
+  }
+}
+
+template <typename Backend>
+long PiUnlockLocked(Backend& backend, int32_t self) {
+  for (;;) {
+    int value;
+    if (int error = backend.Load(&value)) return errno = error, -1;
+    if ((value & kTidMask) != self) return errno = EPERM, -1;
+    const int handed = backend.HandOffLocked(value, 0);
+    if (handed > 0) return 0;
+    if (handed < 0) continue;
+    // No waiter: the word becomes free, FUTEX_OWNER_DIED included (Linux).
+    if (backend.Cas(value, 0)) return 0;
+  }
+}
+
+long PiUnlock(volatile int* address, bool private_key, const gesher::SharedFutexMapping* mapping) {
+  const int32_t self = static_cast<int32_t>(gettid());
+  if (mapping == nullptr) {
+    LocalPi backend(address, private_key);
+    LocalPi::Lock lock(backend.Queue());
+    return PiUnlockLocked(backend, self);
+  }
+  for (;;) {
+    SharedPi backend(address, *mapping);
+    const int opened = backend.Open(false);
+    if (opened < 0) return errno = -opened, -1;
+    if (opened > 0) {
+      SharedPi::Lock lock(backend.Queue());
+      if (lock.Error() != 0) return errno = lock.Error(), -1;
+      return PiUnlockLocked(backend, self);
+    }
+    // No queue: no waiter in any process. One creating the queue now sets
+    // FUTEX_WAITERS under it first, which fails this exchange; look again.
+    int value;
+    if (int error = backend.Load(&value)) return errno = error, -1;
+    if ((value & kTidMask) != self) return errno = EPERM, -1;
+    if (backend.Cas(value, 0)) return 0;
+  }
+}
+
+long PiOperation(volatile int* address, int command, bool private_key, const Deadline& deadline) {
+  if (!private_key) {
+    gesher::SharedFutexMapping mapping;
+    const int shared = gesher::GetSharedFutexMapping(address, &mapping);
+    if (shared < 0) return errno = -shared, -1;
+    if (shared > 0) {
+      if (command == FUTEX_UNLOCK_PI) return PiUnlock(address, false, &mapping);
+      SharedPi backend(address, mapping);
+      const int opened = backend.Open(true);
+      if (opened < 0) return errno = -opened, -1;
+      return PiLock(backend, deadline, command == FUTEX_TRYLOCK_PI);
+    }
+  }
+  if (command == FUTEX_UNLOCK_PI) return PiUnlock(address, private_key, nullptr);
+  LocalPi backend(address, private_key);
+  return PiLock(backend, deadline, command == FUTEX_TRYLOCK_PI);
+}
+
+// FUTEX_REQUEUE/CMP_REQUEUE with a file-backed word on both sides. Waiters,
+// in any process, move to the target word's queue and stay asleep.
+long SharedRequeue(volatile int* address, const gesher::SharedFutexMapping& source,
+                   const gesher::SharedFutexMapping& target, bool compare_value, int compare,
+                   int count, int requeue_count) {
+  gesher::SharedFutexQueue from(source), to(target);
+  const int opened = from.Open(true);
+  if (opened < 0) return errno = -opened, -1;
+  const bool same = source.key == target.key;
+  if (!same) {
+    if (const int error = to.Open(true); error < 0) return errno = -error, -1;
+  }
+  gesher::SharedFutexPairLock queues(&from, same ? nullptr : &to);
+  if (queues.Error() != 0) return errno = queues.Error(), -1;
+  if (compare_value) {
+    int value;
+    if (int error = gesher::ReadSharedFutexWord(address, source.key, &value)) return errno = error, -1;
+    if (value != compare) return errno = EAGAIN, -1;
+  }
+  const long woken = from.WakeLocked(count, UINT32_MAX, false);
+  if (woken < 0) return errno = static_cast<int>(-woken), -1;
+  const long moved = same ? from.CountLocked(requeue_count) : from.MoveLocked(to, requeue_count);
+  if (moved < 0) return errno = static_cast<int>(-moved), -1;
+  return woken + moved;
+}
 #endif
 long FutexOwned(volatile int* address, int op, int value, const timespec* time,
                 volatile int* target, int value3) {
@@ -367,10 +725,21 @@ long FutexOwned(volatile int* address, int op, int value, const timespec* time,
   bool realtime = (op & FUTEX_CLOCK_REALTIME) != 0;
   bool private_key = (op & FUTEX_PRIVATE_FLAG) != 0;
   bool wait = command == FUTEX_WAIT || command == FUTEX_WAIT_BITSET;
+  // FUTEX_LOCK_PI's absolute timeout is on CLOCK_REALTIME; FUTEX_LOCK_PI2's
+  // on CLOCK_MONOTONIC unless FUTEX_CLOCK_REALTIME selects that clock.
+  const bool pi_lock = command == FUTEX_LOCK_PI || command == FUTEX_LOCK_PI2;
   Deadline deadline;
   if (wait && !SetDeadline(time, command, realtime, &deadline)) return -1;
-  if (realtime && command != FUTEX_WAIT_BITSET) return errno = ENOSYS, -1;
+  if (pi_lock && !SetDeadline(time, command, realtime || command == FUTEX_LOCK_PI, &deadline))
+    return -1;
+  if (realtime && command != FUTEX_WAIT_BITSET && command != FUTEX_LOCK_PI2)
+    return errno = ENOSYS, -1;
 #ifdef _WIN32
+  if (pi_lock || command == FUTEX_TRYLOCK_PI || command == FUTEX_UNLOCK_PI) {
+    if (!Aligned(address)) return errno = EINVAL, -1;
+    if (!address) return errno = EFAULT, -1;
+    return PiOperation(address, command, private_key, deadline);
+  }
   if (command == FUTEX_WAKE_OP) {
     if (!Aligned(address)) return errno = EINVAL, -1;
     return WakeOp(address, target, value, static_cast<int>(reinterpret_cast<intptr_t>(time)),
@@ -400,6 +769,11 @@ long FutexOwned(volatile int* address, int op, int value, const timespec* time,
       gesher::SharedFutexMapping destination;
       const int to_shared = gesher::GetSharedFutexMapping(target, &destination);
       if (to_shared < 0) return errno = -to_shared, -1;
+      if (shared && to_shared) {
+        return SharedRequeue(address, mapping, destination, command == FUTEX_CMP_REQUEUE, value3,
+                             value, requeue_count);
+      }
+      // One file-backed word and one private word: not supported.
       if (shared || to_shared) return errno = ENOSYS, -1;
     }
     if (shared) {
@@ -440,11 +814,85 @@ long Futex(volatile int* address, int op, int value, const timespec* time,
   if (!owner) return errno = ENOSYS, -1;
   return owner(address, op, value, time, target, value3);
 }
+#ifdef _WIN32
+// set_robust_list/get_robust_list: the executable's registry (robust_list.cc),
+// whose exits walk the lists, whichever module makes the call.
+long RobustListCall(long number, intptr_t first, intptr_t second, intptr_t third) {
+  using RobustOwner = long (*)(long, intptr_t, intptr_t, intptr_t);
+  static auto owner = reinterpret_cast<RobustOwner>(reinterpret_cast<void*>(
+      GetProcAddress(GetModuleHandleW(nullptr), "gesher_robust_list_syscall_v1")));
+  if (!owner) return errno = ENOSYS, -1;
+  return owner(number, first, second, third);
+}
+#endif
 }  // namespace
+
+#ifdef _WIN32
+namespace gesher::futex {
+
+void HandleDeath(volatile int* address, int32_t tid, bool pi, bool pending) {
+  if (address == nullptr || !Aligned(address) || CheckWritable(address) != 0) return;
+  if (pi) {
+    // Linux marks the word FUTEX_OWNER_DIED with no owner, then hands the
+    // lock to the first PI waiter (exit_pi_state_list), which keeps the mark.
+    const auto died = [tid](auto& backend) {
+      for (;;) {
+        int value;
+        if (backend.Load(&value) != 0 || (value & kTidMask) != tid) return;
+        const int handed = backend.HandOffLocked(value, kOwnerDied, true);
+        if (handed > 0) return;
+        if (handed < 0) continue;
+        if (backend.Cas(value, (value & kWaiters) | kOwnerDied)) return;
+      }
+    };
+    gesher::SharedFutexMapping mapping;
+    const int shared = gesher::GetSharedFutexMapping(address, &mapping);
+    if (shared < 0) return;
+    if (shared > 0) {
+      SharedPi backend(address, mapping);
+      const int opened = backend.Open(false);
+      if (opened < 0) return;
+      if (opened == 0) {
+        died(backend);  // no queue: no waiter to hand on to
+        return;
+      }
+      SharedPi::Lock lock(backend.Queue());
+      if (lock.Error() == 0) died(backend);
+      return;
+    }
+    LocalPi backend(address, false);
+    LocalPi::Lock lock(backend.Queue());
+    died(backend);
+    return;
+  }
+  for (;;) {
+    int value = __atomic_load_n(address, __ATOMIC_SEQ_CST);
+    // An operation the thread had pending on a free word (list_op_pending):
+    // a waiter may depend on its wake.
+    if (pending && value == 0) {
+      FutexOwned(address, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+      return;
+    }
+    if ((value & kTidMask) != tid) return;
+    if (!CasWord(address, value, (value & kWaiters) | kOwnerDied)) continue;
+    // Linux wakes with the non-private key, as glibc's robust mutexes wait.
+    if ((value & kWaiters) != 0) FutexOwned(address, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+    return;
+  }
+}
+
+}  // namespace gesher::futex
+#endif
 
 // Link the private anchor, not the public export: an import library can satisfy
 // -u on the public name without extracting the executable's archive member.
+#ifdef _WIN32
+// The robust list registry and its exports come with the futex owner.
+extern "C" void gesher_robust_list_anchor_v1();
+extern "C" void gesher_futex_owner_anchor_v1() { gesher_robust_list_anchor_v1(); }
+#else
 extern "C" void gesher_futex_owner_anchor_v1() {}
+#endif
 extern "C" __declspec(dllexport) long gesher_futex_owner_v1(
     volatile int* address, int op, int value, const timespec* time, volatile int* target, int value3) {
   return FutexOwned(address, op, value, time, target, value3);
@@ -456,9 +904,11 @@ extern "C" __declspec(dllexport) long gesher_futex_wake_syscall_waiters_v1(volat
                                                                            int count) {
   if (address == nullptr || !Aligned(address) || count <= 0) return 0;
   long woken = WakeOrRequeue(address, FUTEX_WAKE, count, UINT32_MAX, true, nullptr, 0, 0);
+  if (woken < 0) woken = 0;  // a PI word: no FUTEX_WAKE waiter to wake
   if (woken < count) {
-    woken += WakeOrRequeue(address, FUTEX_WAKE, count - static_cast<int>(woken), UINT32_MAX,
-                           false, nullptr, 0, 0);
+    const long shared = WakeOrRequeue(address, FUTEX_WAKE, count - static_cast<int>(woken),
+                                      UINT32_MAX, false, nullptr, 0, 0);
+    if (shared > 0) woken += shared;
   }
   return woken;
 }
@@ -518,6 +968,17 @@ extern "C" long syscall(long number, ...) {
       result = memfd_create(name, flags);
       break;
     }
+#ifdef _WIN32
+    case SYS_set_robust_list:
+    case SYS_get_robust_list: {
+      // Pointers and sizes: full 64-bit arguments (long is 32-bit here).
+      const intptr_t first = va_arg(args, intptr_t);
+      const intptr_t second = va_arg(args, intptr_t);
+      const intptr_t third = va_arg(args, intptr_t);
+      result = RobustListCall(number, first, second, third);
+      break;
+    }
+#endif
     case SYS_futex: {
       auto addr = va_arg(args, volatile int*);
       int op = va_arg(args, int);

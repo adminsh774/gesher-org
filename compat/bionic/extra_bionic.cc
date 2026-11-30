@@ -48,6 +48,7 @@
 // The fork set (gesher/fork.h); absent where a host test compiles this file alone.
 #if __has_include(<gesher/fork.h>)
 #include <gesher/fork.h>
+#include <gesher/robust_futex.h>
 #endif
 
 namespace gesher::bionic {
@@ -706,6 +707,7 @@ int BIONIC_SYSV AtQuickExit(void (BIONIC_SYSV* fn)()) {
   for (auto it = fns.rbegin(); it != fns.rend(); ++it) (*it)();
   std::fflush(nullptr);
 #ifdef GESHER_FORK_LOCK
+  gesher::RobustListProcessExit();  // as exit_group walks the robust lists
   // A forked child runs no DLL detach routines (ADR 0092).
   if (gesher::InForkedChild()) TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code) & 0xff);
 #endif

@@ -26,7 +26,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='gesher-futex-') as d:
         d = Path(d)
         if a.linux_reference:
-            generated = '#include <sys/syscall.h>\n#include "futex_contract_test.inc"\nstatic long invoke(volatile int* a,int op,int n,const timespec* t,volatile int* b,int m) { return syscall(SYS_futex,a,op,n,t,b,m); }\nint main() { return futex_run(invoke,invoke,1); }\n'
+            generated = '#include <sys/syscall.h>\n#include "futex_contract_test.inc"\n#include "futex_pi_contract_test.inc"\nstatic long invoke(volatile int* a,int op,int n,const timespec* t,volatile int* b,int m) { return syscall(SYS_futex,a,op,n,t,b,m); }\nint main() { futex_extra_run = futex_pi_robust_run; return futex_run(invoke,invoke,1); }\n'
         else:
             source = a.source.read_text()
             shim = a.shim_source.read_text()
@@ -104,7 +104,18 @@ int main(int argc,char** argv) {
                '-fno-exceptions','-pthread','-I',str(d),'-I',str(ROOT/'tests/native'),str(d/'test.cc'),'-o',str(d/'test')]
         if a.sanitize: cmd += ['-fsanitize=address,undefined','-fno-omit-frame-pointer']
         subprocess.run(cmd,check=True,timeout=120)
-        if a.linux_reference: return subprocess.run([str(d/'test')],cwd=d,timeout=60).returncode
+        if a.linux_reference:
+            failure = subprocess.run([str(d/'test')],cwd=d,timeout=60).returncode != 0
+            # Separate processes on one MAP_SHARED file: requeue, both clocks,
+            # interrupt, PI hand-off and owner death, robust lists. Windows CI
+            # runs the same source as futex_process_test.exe.
+            process = d / 'process'
+            subprocess.run(shlex.split(a.cxx)+['-std=c++20','-O1','-g','-Wall','-Wextra','-Werror',
+                           '-pthread','-I',str(ROOT/'tests/native'),
+                           str(ROOT/'tests/native/futex_process_linux_reference.cc'),'-o',str(process)],
+                           check=True,timeout=120)
+            failure |= subprocess.run([str(process)],cwd=d,timeout=180).returncode != 0
+            return int(failure)
         failure = 0
         for group in groups:
             result = subprocess.run([str(d/'test'),group],cwd=d,timeout=90)

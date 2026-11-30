@@ -606,7 +606,113 @@ void MutexTaken(bionic_pthread_mutex_t* m) {
   MutexOwner(m)->store(SelfTid(), std::memory_order_relaxed);
 }
 
+// --- priority-inheritance mutexes (PTHREAD_PRIO_INHERIT) ---------------------
+// Bionic's LP64 layout (pthread_mutex.cpp): word 0 is PI_MUTEX_STATE (type 3
+// in bits 14-15); then the PIMutex: the type and process-shared bytes, a
+// 16-bit recursion counter, and the owner word at byte 8 that the kernel's
+// PI futex operations own: the owner's TID, FUTEX_WAITERS, FUTEX_OWNER_DIED.
+constexpr int32_t kPiMutexState = 3 << 14;
+constexpr int64_t kMutexAttrProtocolInherit = 1 << 5;  // MUTEXATTR_PROTOCOL_MASK
+struct PiMutex {
+  uint8_t type;
+  bool shared;
+  uint16_t counter;
+  Word owner;
+};
+static_assert(sizeof(PiMutex) == 8 && alignof(PiMutex) == 4);
+
+bool IsPiMutex(bionic_pthread_mutex_t* m) {
+  return MutexState(m)->load(std::memory_order_relaxed) == kPiMutexState;
+}
+PiMutex& AsPiMutex(bionic_pthread_mutex_t* m) {
+  return *reinterpret_cast<PiMutex*>(reinterpret_cast<char*>(m) + 4);
+}
+
+int PiMutexTryLock(PiMutex& mutex) {
+  const int32_t tid = SelfTid();
+  int32_t old_owner = 0;
+  if (mutex.owner.compare_exchange_strong(old_owner, tid, std::memory_order_acquire,
+                                          std::memory_order_relaxed)) {
+    return 0;
+  }
+  if (tid != (old_owner & FUTEX_TID_MASK)) return kEBUSY;
+  if (mutex.type == kMutexNormal) return kEBUSY;
+  if (mutex.type != kMutexRecursive) return kEDEADLK;
+  if (mutex.counter == 0xffff) return kEAGAIN;
+  ++mutex.counter;
+  return 0;
+}
+
+// Bionic's __futex_pi_lock_ex: FUTEX_LOCK_PI2 on the monotonic clock, a
+// realtime deadline converted to it once. The kernel restarts FUTEX_LOCK_PI
+// after a signal handler; so does this, after the handler runs.
+int PiMutexTimedLock(PiMutex& mutex, const LinuxTimespec* abstime, bool monotonic) {
+  int result = PiMutexTryLock(mutex);
+  if (result != kEBUSY) return result;
+  timespec deadline{};
+  if (abstime != nullptr) {
+    if (abstime->tv_nsec < 0 || abstime->tv_nsec >= 1000000000) return kEINVAL;
+    __int128 nanos = static_cast<__int128>(abstime->tv_sec) * 1000000000 + abstime->tv_nsec;
+    if (!monotonic) {
+      timespec realtime{};
+      clock_gettime(CLOCK_REALTIME, &realtime);
+      nanos += static_cast<__int128>(gesher::MonotonicNanos()) -
+               (static_cast<__int128>(realtime.tv_sec) * 1000000000 + realtime.tv_nsec);
+    }
+    if (nanos < 0) return kETIMEDOUT;
+    deadline.tv_sec = static_cast<time_t>(nanos / 1000000000);
+    deadline.tv_nsec = static_cast<long>(nanos % 1000000000);
+  }
+  const int operation = FUTEX_LOCK_PI2 | (mutex.shared ? 0 : FUTEX_PRIVATE_FLAG);
+  const int saved_errno = errno;
+  for (;;) {
+    auto* interrupt = AttachSignalInterrupt();
+    const long locked = ::syscall(SYS_futex, reinterpret_cast<volatile int*>(&mutex.owner),
+                                  operation, 0, abstime == nullptr ? nullptr : &deadline, nullptr, 0);
+    const int error = locked < 0 ? errno : 0;
+    if (interrupt != nullptr) {
+      DetachSignalInterrupt();
+      DeliverAfterInterrupt();
+    }
+    if (error == kEINTR) continue;
+    errno = saved_errno;
+    return error;
+  }
+}
+
+int PiMutexUnlock(PiMutex& mutex) {
+  const int32_t tid = SelfTid();
+  int32_t old_owner = tid;
+  if (mutex.type == kMutexNormal) {
+    if (mutex.owner.compare_exchange_strong(old_owner, 0, std::memory_order_release,
+                                            std::memory_order_relaxed)) {
+      return 0;
+    }
+  } else {
+    old_owner = mutex.owner.load(std::memory_order_relaxed);
+  }
+  if (tid != (old_owner & FUTEX_TID_MASK)) return kEPERM;
+  if (mutex.type == kMutexRecursive && mutex.counter != 0) {
+    --mutex.counter;
+    return 0;
+  }
+  if (old_owner == tid &&
+      mutex.owner.compare_exchange_strong(old_owner, 0, std::memory_order_release,
+                                          std::memory_order_relaxed)) {
+    return 0;
+  }
+  // Waiters (FUTEX_WAITERS) or FUTEX_OWNER_DIED: the kernel hands it on.
+  const int saved_errno = errno;
+  const long unlocked = ::syscall(SYS_futex, reinterpret_cast<volatile int*>(&mutex.owner),
+                                  FUTEX_UNLOCK_PI | (mutex.shared ? 0 : FUTEX_PRIVATE_FLAG), 0,
+                                  nullptr, nullptr, 0);
+  const int error = unlocked < 0 ? errno : 0;
+  errno = saved_errno;
+  return error;
+}
+
 int MutexTimedLock(bionic_pthread_mutex_t* m, const LinuxTimespec* abstime, bool monotonic) {
+  if (IsPiMutex(m)) return PiMutexTimedLock(AsPiMutex(m), abstime, monotonic);
   int result = MutexPreLock(m, false);
   if (result >= 0) return result;
   result = AcquireMutexState(MutexState(m), abstime, monotonic);
@@ -858,6 +964,19 @@ int BIONIC_SYSV gesher_bionic_pthread_mutexattr_getpshared(const bionic_pthread_
   *value = (*a & kMutexAttrShared) != 0;
   return 0;
 }
+// Only PTHREAD_PRIO_NONE (0) and PTHREAD_PRIO_INHERIT (1), as bionic; an
+// inheriting mutex is a PI mutex (pthread_mutex_init).
+int BIONIC_SYSV gesher_bionic_pthread_mutexattr_setprotocol(bionic_pthread_mutexattr_t* a,
+                                                             int protocol) {
+  if (protocol != 0 && protocol != 1) return kEINVAL;
+  *a = (*a & ~kMutexAttrProtocolInherit) | (protocol == 1 ? kMutexAttrProtocolInherit : 0);
+  return 0;
+}
+int BIONIC_SYSV gesher_bionic_pthread_mutexattr_getprotocol(const bionic_pthread_mutexattr_t* a,
+                                                             int* protocol) {
+  *protocol = (*a & kMutexAttrProtocolInherit) != 0;
+  return 0;
+}
 
 // Mutexes.
 
@@ -867,16 +986,35 @@ int BIONIC_SYSV gesher_bionic_pthread_mutex_init(bionic_pthread_mutex_t* m,
   // bionic's mutexattr: the type in bits 0-3, process-shared in bit 4.
   int type = attr != nullptr ? static_cast<int>(*attr & 3) : 0;
   int32_t shared = attr != nullptr && (*attr & kMutexAttrShared) != 0 ? kMutexSharedMask : 0;
+  // PTHREAD_PRIO_INHERIT (the protocol in bit 5): bionic's PI mutex.
+  if (attr != nullptr && (*attr & kMutexAttrProtocolInherit) != 0) {
+    MutexState(m)->store(kPiMutexState);
+    PiMutex& pi = AsPiMutex(m);
+    pi.type = static_cast<uint8_t>(type);
+    pi.shared = shared != 0;
+    return 0;
+  }
   MutexState(m)->store((type << 14) | shared);
   return 0;
 }
-int BIONIC_SYSV gesher_bionic_pthread_mutex_destroy(bionic_pthread_mutex_t*) { return 0; }
+int BIONIC_SYSV gesher_bionic_pthread_mutex_destroy(bionic_pthread_mutex_t* m) {
+  if (!IsPiMutex(m)) return 0;
+  // Bionic's PIMutexDestroy: only an unlocked PI mutex, made unusable.
+  int32_t unlocked = 0;
+  if (!AsPiMutex(m).owner.compare_exchange_strong(unlocked, static_cast<int32_t>(0xffffffff),
+                                                  std::memory_order_relaxed)) {
+    return kEBUSY;
+  }
+  MutexState(m)->store(0xffff);
+  return 0;
+}
 
 int BIONIC_SYSV gesher_bionic_pthread_mutex_lock(bionic_pthread_mutex_t* m) {
   return MutexTimedLock(m, nullptr, false);
 }
 
 int BIONIC_SYSV gesher_bionic_pthread_mutex_trylock(bionic_pthread_mutex_t* m) {
+  if (IsPiMutex(m)) return PiMutexTryLock(AsPiMutex(m));
   int r = MutexPreLock(m, true);
   if (r >= 0) return r;
   Word* s = MutexState(m);
@@ -903,6 +1041,7 @@ int BIONIC_SYSV gesher_bionic_pthread_mutex_clocklock(
 }
 
 int BIONIC_SYSV gesher_bionic_pthread_mutex_unlock(bionic_pthread_mutex_t* m) {
+  if (IsPiMutex(m)) return PiMutexUnlock(AsPiMutex(m));
   int type = MutexType(m);
   Word* s = MutexState(m);
   if (type != kMutexNormal) {
@@ -1544,6 +1683,8 @@ void RegisterPthread(SymbolTable& t) {
   P(pthread_mutexattr_gettype);
   P(pthread_mutexattr_setpshared);
   P(pthread_mutexattr_getpshared);
+  P(pthread_mutexattr_setprotocol);
+  P(pthread_mutexattr_getprotocol);
   P(pthread_mutex_init);
   P(pthread_mutex_destroy);
   P(pthread_mutex_lock);

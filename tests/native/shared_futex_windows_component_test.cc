@@ -65,6 +65,22 @@ bool InterruptibleAddressWait(volatile void*, const void*, size_t, unsigned long
 }
 extern "C" int gesher_pthread_key_create(pthread_key_t*, void (*)(void*)) { abort(); }
 extern "C" int memfd_create(const char*, unsigned) { errno = ENOSYS; return -1; }
+// unistd.cc's Linux TID mapping (gesher/tid.h): the initial thread's TID is
+// the process ID, any other thread's is its Windows ID.
+namespace {
+const DWORD g_main_win_tid = GetCurrentThreadId();
+}
+namespace gesher {
+DWORD WinTidFromLinuxTid(pid_t tid) {
+  if (tid <= 0) return 0;
+  if (static_cast<DWORD>(tid) == GetCurrentProcessId()) return g_main_win_tid;
+  return static_cast<DWORD>(tid) == g_main_win_tid ? 0 : static_cast<DWORD>(tid);
+}
+}
+extern "C" pid_t gettid(void) {
+  const DWORD self = GetCurrentThreadId();
+  return static_cast<pid_t>(self == g_main_win_tid ? GetCurrentProcessId() : self);
+}
 extern "C" int getrlimit(int, struct rlimit*) { errno = ENOSYS; return -1; }
 
 namespace {
@@ -81,6 +97,7 @@ struct Shared {
   bionic_pthread_cond_t condition;
   bionic_pthread_rwlock_t rwlock;
   bionic_pthread_barrier_t barrier;
+  bionic_pthread_mutex_t pi_mutex;
   int barrier_payload[2];
   LONG barrier_serial;
 };
@@ -155,6 +172,25 @@ void PthreadChild(Shared* view) {
   puts("N29 Bionic pshared mutex, condition, and rwlock waiter PASS");
 }
 
+// Bionic's PI mutex keeps its owner word (TID | FUTEX_WAITERS) at byte 8.
+volatile int* PiOwnerWord(bionic_pthread_mutex_t* mutex) {
+  return reinterpret_cast<volatile int*>(reinterpret_cast<char*>(mutex) + 8);
+}
+
+void PiChild(Shared* view) {
+  InterlockedExchange(reinterpret_cast<LONG*>(&view->stage), 1);
+  const auto deadline = MonotonicDeadline();
+  Require(Pthread("pthread_mutex_clocklock", &view->pi_mutex, 1, &deadline) == 0,
+          "wait for the other process to release the PI mutex");
+  const int owner = *PiOwnerWord(&view->pi_mutex);
+  Require((owner & FUTEX_TID_MASK) == static_cast<int>(syscall(SYS_gettid)),
+          "the PI owner word names this thread", owner);
+  InterlockedExchange(reinterpret_cast<LONG*>(&view->stage), 2);
+  Require(Pthread("pthread_mutex_unlock", &view->pi_mutex) == 0, "release the PI mutex");
+  Require(*PiOwnerWord(&view->pi_mutex) == 0, "PI owner word free after unlock");
+  puts("N29 Bionic PTHREAD_PRIO_INHERIT pshared mutex waiter PASS");
+}
+
 constexpr int kBarrierRounds = 64;
 
 void BarrierRounds(Shared* view, int role) {
@@ -175,6 +211,11 @@ void Child(const wchar_t* path, int mask, int mode) {
   if (mode == 2) {
     PthreadChild(view);
     Require(munmap(base, kBytes) == 0, "unmap shared pthread objects");
+    return;
+  }
+  if (mode == 6) {
+    PiChild(view);
+    Require(munmap(base, kBytes) == 0, "unmap shared PI mutex");
     return;
   }
   if (mode == 3) {
@@ -295,6 +336,46 @@ void TestPshared(Shared* view, const wchar_t* child_path) {
   Require(Pthread("pthread_rwlock_unlock", &view->rwlock) == 0, "wake reader");
   Reap(child, 0);
   puts("N29 Bionic pshared synchronization across processes PASS");
+}
+
+void TestPiPshared(Shared* view, const wchar_t* child_path) {
+  bionic_pthread_mutexattr_t attr;
+  const auto* const_attr = static_cast<const bionic_pthread_mutexattr_t*>(&attr);
+  int value = -1;
+  Require(Pthread("pthread_mutexattr_init", &attr) == 0, "init PI mutex attr");
+  Require(Pthread("pthread_mutexattr_getprotocol", const_attr, &value) == 0 && value == 0,
+          "protocol defaults to PTHREAD_PRIO_NONE");
+  Require(Pthread("pthread_mutexattr_setprotocol", &attr, 2) == EINVAL,
+          "PTHREAD_PRIO_PROTECT is not Android's");
+  Require(Pthread("pthread_mutexattr_setprotocol", &attr, 1) == 0 &&
+          Pthread("pthread_mutexattr_getprotocol", const_attr, &value) == 0 && value == 1,
+          "PTHREAD_PRIO_INHERIT is kept");
+  Require(Pthread("pthread_mutexattr_settype", &attr, 2) == 0 &&
+          Pthread("pthread_mutexattr_setpshared", &attr, 1) == 0 &&
+          Pthread("pthread_mutexattr_getprotocol", const_attr, &value) == 0 && value == 1,
+          "type and pshared keep the protocol");
+  Require(Pthread("pthread_mutex_init", &view->pi_mutex, const_attr) == 0, "init shared PI mutex");
+  Require(Pthread("pthread_mutex_lock", &view->pi_mutex) == 0, "take the PI mutex");
+  Require(*PiOwnerWord(&view->pi_mutex) == static_cast<int>(syscall(SYS_gettid)), "PI owner word is the TID",
+          *PiOwnerWord(&view->pi_mutex));
+  Require(Pthread("pthread_mutex_lock", &view->pi_mutex) == EDEADLK, "error-check PI relock");
+  Require(Pthread("pthread_mutex_trylock", &view->pi_mutex) == EDEADLK, "error-check PI trylock");
+  view->stage = 0;
+  HANDLE child = Spawn(child_path, 0, 6);
+  AwaitStage(view, 1);
+  const ULONGLONG until = GetTickCount64() + 3500;
+  while ((*PiOwnerWord(&view->pi_mutex) & FUTEX_WAITERS) == 0) {
+    Require(GetTickCount64() < until, "the other process waits in FUTEX_LOCK_PI");
+    Sleep(1);
+  }
+  Require(Pthread("pthread_mutex_destroy", &view->pi_mutex) == EBUSY, "a held PI mutex stays");
+  Require(Pthread("pthread_mutex_unlock", &view->pi_mutex) == 0, "hand the PI mutex over");
+  AwaitStage(view, 2);
+  Reap(child, 0);
+  Require(Pthread("pthread_mutex_lock", &view->pi_mutex) == 0 &&
+          Pthread("pthread_mutex_unlock", &view->pi_mutex) == 0, "PI mutex usable after hand-off");
+  Require(Pthread("pthread_mutex_destroy", &view->pi_mutex) == 0, "destroy the free PI mutex");
+  puts("N29 Bionic PTHREAD_PRIO_INHERIT pshared mutex across processes PASS");
 }
 
 constexpr int kBarrierContenders = 8;
@@ -483,6 +564,7 @@ int wmain(int argc, wchar_t** argv) {
   Require(Futex(&view->word, FUTEX_WAKE, 1) == 0, "no remaining dead waiter");
 
   TestPshared(view, hardlink);
+  TestPiPshared(view, hardlink);
   TestBarrier(view, hardlink);
   Require(munmap(read_only, kPage) == 0 && munmap(view, kPage) == 0, "unmap aliases");
   Require(DeleteFileW(hardlink) && DeleteFileW(path), "delete backing file");

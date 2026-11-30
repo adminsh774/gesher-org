@@ -1,0 +1,125 @@
+diff --git a/compat/bionic/extra_bionic.cc b/compat/bionic/extra_bionic.cc
+index 23f1feeb94dbedf2a0acd7f136921615a370573a..ce2e53713dda2609f186585357fb37745a3a0109 100644
+--- a/compat/bionic/extra_bionic.cc
++++ b/compat/bionic/extra_bionic.cc
+@@ -48,6 +48,7 @@
+ // The fork set (gesher/fork.h); absent where a host test compiles this file alone.
+ #if __has_include(<gesher/fork.h>)
+ #include <gesher/fork.h>
++#include <gesher/robust_futex.h>
+ #endif
+ 
+ namespace gesher::bionic {
+@@ -706,6 +707,7 @@ int BIONIC_SYSV AtQuickExit(void (BIONIC_SYSV* fn)()) {
+   for (auto it = fns.rbegin(); it != fns.rend(); ++it) (*it)();
+   std::fflush(nullptr);
+ #ifdef GESHER_FORK_LOCK
++  gesher::RobustListProcessExit();  // as exit_group walks the robust lists
+   // A forked child runs no DLL detach routines (ADR 0092).
+   if (gesher::InForkedChild()) TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code) & 0xff);
+ #endif
+diff --git a/compat/bionic/process_bionic.cc b/compat/bionic/process_bionic.cc
+index af732ffe96df6702a2f9c825925d5f43933d02da..84da39cd81339715e1855665b9a9970338a93ee3 100644
+--- a/compat/bionic/process_bionic.cc
++++ b/compat/bionic/process_bionic.cc
+@@ -24,6 +24,7 @@
+ #include <gesher/elf_loader.h>
+ #include <gesher/environment.h>
+ #include <gesher/fork.h>
++#include <gesher/robust_futex.h>
+ #include <gesher/environment_utf16.h>
+ #include <gesher/logging.h>
+ #include <gesher/resource_limits.h>
+@@ -310,6 +311,8 @@ void ExecReplace(const std::string& program, const std::vector<std::string>& arg
+     return;
+   }
+   if (job != nullptr) gesher::SetExecForward(static_cast<DWORD>(pid));
++  // Linux releases the robust futex lists when exec replaces the program.
++  gesher::RobustListExecRelease();
+   HANDLE h = nullptr;
+   {
+     std::lock_guard<std::mutex> lock(g_children_mutex);
+@@ -1110,9 +1113,11 @@ unsigned BIONIC_SYSV SignalExitCodeForTranslator(int sig) { return gesher::Signa
+   // ThreadAmILastThread (12).
+   if (query != nullptr) query(GetCurrentThread(), 12, &last, sizeof(last), nullptr);
+   if (last != 0 || ((gesher::InForkedChild() || SignalsAuthoritative()) && OnlyProgramThread())) {
++    gesher::RobustListProcessExit();
+     if (gesher::InForkedChild()) TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code) & 0xff);
+     ExitProcess(static_cast<UINT>(code) & 0xff);
+   }
++  gesher::RobustListThreadExit();
+   ExitThread(static_cast<DWORD>(code) & 0xff);
+ }
+ 
+diff --git a/compat/bionic/shim.cc b/compat/bionic/shim.cc
+index 73fbee18c34500e9cca74a79f7371b853faa3c1b..ca88e2bd381ff7b4d7c0d72c340786839d66b6c2 100644
+--- a/compat/bionic/shim.cc
++++ b/compat/bionic/shim.cc
+@@ -21,6 +21,7 @@
+ #include <gesher/clocks.h>
+ #include <gesher/environment.h>
+ #include <gesher/fork.h>
++#include <gesher/robust_futex.h>
+ 
+ #include <windows.h>
+ // bcrypt.h needs windows.h first.
+@@ -577,6 +578,8 @@ void BIONIC_SYSV CxaFinalize(void* dso);
+     CxaFinalize(nullptr);
+     std::fflush(nullptr);
+   }
++  // Linux's exit_group walks every thread's robust futex list.
++  gesher::RobustListProcessExit();
+   TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code) & 0xff);
+   for (;;) Sleep(INFINITE);
+ }
+@@ -589,6 +592,7 @@ void BIONIC_SYSV CxaFinalize(void* dso);
+   if (gesher::InForkedChild()) EndForkedChild(code, false);
+   std::fflush(stdout);
+   std::fflush(stderr);
++  gesher::RobustListProcessExit();
+   ExitProcess(static_cast<UINT>(code));
+ }
+ 
+@@ -1381,9 +1385,12 @@ int64_t BIONIC_SYSV Syscall(int64_t nr, int64_t a1, int64_t a2, int64_t a3, int6
+   }
+   int op = static_cast<int>(a2);
+   int command = op & FUTEX_CMD_MASK;
++  // FUTEX_LOCK_PI/LOCK_PI2 block like a wait (absolute timeout) and Linux
++  // restarts them after any signal handler.
++  const bool pi_lock = command == FUTEX_LOCK_PI || command == FUTEX_LOCK_PI2;
+   const timespec* host_timeout = reinterpret_cast<const timespec*>(a4);
+   timespec converted{};
+-  if ((command == FUTEX_WAIT || command == FUTEX_WAIT_BITSET) && a4 != 0) {
++  if ((command == FUTEX_WAIT || command == FUTEX_WAIT_BITSET || pi_lock) && a4 != 0) {
+     auto* guest = reinterpret_cast<const LinuxTimespec*>(a4);
+     // Validate while nanoseconds are still 64-bit; narrowing first accepts
+     // values such as 2^32 and changes Android's error/expected-value ordering.
+@@ -1393,7 +1400,7 @@ int64_t BIONIC_SYSV Syscall(int64_t nr, int64_t a1, int64_t a2, int64_t a3, int6
+     converted.tv_nsec = static_cast<long>(guest->tv_nsec);
+     host_timeout = &converted;
+   }
+-  if (command != FUTEX_WAIT && command != FUTEX_WAIT_BITSET) {
++  if (command != FUTEX_WAIT && command != FUTEX_WAIT_BITSET && !pi_lock) {
+     return ::syscall(SYS_futex, reinterpret_cast<volatile int*>(a1), op,
+                      static_cast<int>(a3), host_timeout,
+                      reinterpret_cast<volatile int*>(a5), static_cast<int>(a6));
+@@ -1424,6 +1431,7 @@ int64_t BIONIC_SYSV Syscall(int64_t nr, int64_t a1, int64_t a2, int64_t a3, int6
+       errno = error;
+       return r;
+     }
++    if (pi_lock) continue;
+     if (ran == kHandlersWithoutRestart || (ran != kNoHandler && host_timeout != nullptr)) {
+       return errno = kEINTR, -1;
+     }
+diff --git a/compat/posix/posix.cmake b/compat/posix/posix.cmake
+index 7080397b9ada449ddecc94279a412840f0080d93..4f2d1d43c03080a8ab9583124c90564b7a8154e0 100644
+--- a/compat/posix/posix.cmake
++++ b/compat/posix/posix.cmake
+@@ -55,6 +55,7 @@ add_library(gesher_posix STATIC
+   ${CMAKE_CURRENT_LIST_DIR}/src/stat.cc
+   ${CMAKE_CURRENT_LIST_DIR}/src/stdio_output.cc
+   ${CMAKE_CURRENT_LIST_DIR}/src/storage_policy.cc
++  ${CMAKE_CURRENT_LIST_DIR}/src/robust_list.cc
+   ${CMAKE_CURRENT_LIST_DIR}/src/shared_futex.cc
+   ${CMAKE_CURRENT_LIST_DIR}/src/syscall.cc
+   ${CMAKE_CURRENT_LIST_DIR}/src/sysv_shims.cc
