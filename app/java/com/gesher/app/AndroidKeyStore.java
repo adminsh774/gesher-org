@@ -250,7 +250,11 @@ public final class AndroidKeyStore extends Provider {
             return new Snapshot(null, new LinkedHashMap<>(), -1, -1, true);
         }
 
+        /** Test seam: the data directory's store once "the Application exists". */
+        private static File sAttachedForTesting;
+
         private static File file() {
+            if (sAttachedForTesting != null) return sAttachedForTesting;
             android.app.Application app = android.app.ActivityThread.currentApplication();
             return app == null ? null : new File(app.getDataDir().getAbsoluteFile(), FILE);
         }
@@ -264,7 +268,12 @@ public final class AndroidKeyStore extends Provider {
                 } else {
                     Map<String, Entry> early = sSnapshot.entries();
                     sSnapshot = update(file, entries -> {
-                        entries.putAll(early);
+                        for (Map.Entry<String, Entry> item : early.entrySet()) {
+                            // A key made before the Application existed may take the alias
+                            // of a hidden entry: keep the hidden entry's bytes first.
+                            preserveAsideIfHidden(file, item.getKey(), entries.get(item.getKey()));
+                            entries.put(item.getKey(), item.getValue());
+                        }
                         return true;
                     });
                 }
@@ -301,6 +310,12 @@ public final class AndroidKeyStore extends Provider {
             } catch (IOException failure) {
                 throw new KeyStoreException("Cannot read AndroidKeyStore", failure);
             }
+            if (read.revision() == null && read.entries().isEmpty() && !file.exists()
+                    && new File(file.getAbsoluteFile().getParentFile(), FILE + ".tmp").exists()) {
+                // No store, but format GKS1's temporary: its writer died between deleting the
+                // store and renaming the new version in. The sweep under the lock adopts it.
+                return update(file, entries -> false);
+            }
             if (read.current()) return read;
             try {
                 return update(file, entries -> true);
@@ -315,7 +330,22 @@ public final class AndroidKeyStore extends Provider {
         /** Test seam: use {@code file} as the store, as an app's data directory provides. */
         static synchronized void useFileForTesting(File file) {
             sFile = file;
+            sAttachedForTesting = null;
             sSnapshot = empty();
+        }
+
+        /**
+         * Test seam: keys stay in memory, as before the app's Application exists, until
+         * {@link #attachForTesting} names its data directory's store.
+         */
+        static synchronized void startInMemoryForTesting() {
+            sFile = null;
+            sAttachedForTesting = null;
+            sSnapshot = empty();
+        }
+
+        static synchronized void attachForTesting(File file) {
+            sAttachedForTesting = file;
         }
 
         static synchronized Entry get(String alias) {
@@ -427,11 +457,33 @@ public final class AndroidKeyStore extends Provider {
                     + "; continuing with an empty key store", reason);
         }
 
-        /** Called with the lock held. */
+        /**
+         * Called with the lock held. This code's temporaries are only ever renamed over the
+         * store, so one left behind is removed. Format GKS1's writer deleted the store before
+         * renaming its temporary: a store missing next to that temporary means the
+         * temporary is the newest version, which is adopted; otherwise it is kept under an
+         * abandoned name. Its bytes are never deleted.
+         */
         private static void sweepAbandonedTemporaries(File file) {
+            File legacy = new File(file.getAbsoluteFile().getParentFile(), FILE + ".tmp");
+            if (legacy.exists()) {
+                try {
+                    if (!file.exists()) {
+                        Files.move(legacy.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
+                        android.util.Log.w("AndroidKeyStore", "Adopted " + legacy
+                                + ", left by a format GKS1 writer before it renamed it");
+                    } else {
+                        Path kept = legacy.toPath().resolveSibling(FILE + ".abandoned-"
+                                + System.currentTimeMillis() + "-" + UUID.randomUUID());
+                        Files.move(legacy.toPath(), kept, StandardCopyOption.ATOMIC_MOVE);
+                        android.util.Log.w("AndroidKeyStore", "Kept " + legacy + " as " + kept);
+                    }
+                } catch (IOException failure) {
+                    android.util.Log.w("AndroidKeyStore", "Cannot move " + legacy, failure);
+                }
+            }
             File[] abandoned = file.getAbsoluteFile().getParentFile().listFiles(
-                    (dir, name) -> name.startsWith(FILE + "-") && name.endsWith(".tmp")
-                            || name.equals(FILE + ".tmp"));  // the temporary name of format GKS1
+                    (dir, name) -> name.startsWith(FILE + "-") && name.endsWith(".tmp"));
             if (abandoned == null) return;
             for (File temporary : abandoned) {
                 try {

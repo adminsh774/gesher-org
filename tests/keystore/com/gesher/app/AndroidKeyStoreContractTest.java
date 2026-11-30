@@ -432,7 +432,10 @@ public final class AndroidKeyStoreContractTest {
         check(magic(file) == 0x474b5334 && contains(Files.readAllBytes(file.toPath()), dsa)
                         && siblings(file, ".gesher-keystore.unreadable-").length == 0,
                 "The unsupported key stays byte for byte in the rewritten store");
-        check(!oldTemporary.exists(), "The GKS1 temporary name is swept under the lock");
+        File[] keptTemporary = siblings(file, ".gesher-keystore.abandoned-");
+        check(!oldTemporary.exists() && keptTemporary.length == 1
+                        && Arrays.equals(new byte[] {1, 2, 3}, Files.readAllBytes(keptTemporary[0].toPath())),
+                "The GKS1 temporary next to a store is kept under an abandoned name, not deleted");
 
         // An app that cannot see the hidden key creates one under the same alias: the hidden
         // key's bytes move to a side store first instead of being lost.
@@ -454,6 +457,52 @@ public final class AndroidKeyStoreContractTest {
         check(keptAfterDelete.length == 1 && contains(Files.readAllBytes(keptAfterDelete[0].toPath()), dsa)
                         && keyStore().containsAlias("kept-aes"),
                 "Deleting a hidden entry kept its key bytes in a side store");
+    }
+
+    /** A GKS1 writer that died between deleting the store and renaming its temporary. */
+    private static void adoptedLegacyTemporary(File dir, File pkcs12) throws Exception {
+        File file = new File(dir, "gks1-temporary/.gesher-keystore");
+        Files.createDirectories(file.getParentFile().toPath());
+        KeyStore source = KeyStore.getInstance("PKCS12");
+        try (FileInputStream in = new FileInputStream(pkcs12)) {
+            source.load(in, "android".toCharArray());
+        }
+        byte[] dsa = ((PrivateKey) source.getKey("dsa", "android".toCharArray())).getEncoded();
+        byte[] aes = new byte[16];
+        new SecureRandom().nextBytes(aes);
+        File temporary = new File(file.getParentFile(), ".gesher-keystore.tmp");
+        Files.write(temporary.toPath(), legacyStoreWithDsa(aes, dsa, source.getCertificate("dsa")));
+        AndroidKeyStore.Store.useFileForTesting(file);
+        check(keyStore().containsAlias("kept-aes") && !temporary.exists() && magic(file) == 0x474b5334,
+                "A GKS1 temporary without its store is adopted as the store");
+    }
+
+    /** Keys made before the Application exists do not replace hidden entries' bytes. */
+    private static void earlyKeysKeepHiddenEntries(File dir, File pkcs12) throws Exception {
+        File file = new File(dir, "early/.gesher-keystore");
+        Files.createDirectories(file.getParentFile().toPath());
+        KeyStore source = KeyStore.getInstance("PKCS12");
+        try (FileInputStream in = new FileInputStream(pkcs12)) {
+            source.load(in, "android".toCharArray());
+        }
+        byte[] dsa = ((PrivateKey) source.getKey("dsa", "android".toCharArray())).getEncoded();
+        byte[] aes = new byte[16];
+        new SecureRandom().nextBytes(aes);
+        Files.write(file.toPath(), legacyStoreWithDsa(aes, dsa, source.getCertificate("dsa")));
+        AndroidKeyStore.Store.startInMemoryForTesting();
+        KeyGenerator generator = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+        generator.init(new KeyGenParameterSpec.Builder("legacy-dsa", PURPOSE_ENCRYPT)
+                .setBlockModes(BLOCK_MODE_GCM).setEncryptionPaddings(ENCRYPTION_PADDING_NONE).build());
+        generator.generateKey();
+        AndroidKeyStore.Store.attachForTesting(file);
+        KeyStore store = keyStore();
+        // KeyStore.load does not read the store; the first access merges the early keys.
+        check(store.containsAlias("legacy-dsa") && store.containsAlias("kept-aes"),
+                "Early keys merge into the store once the Application exists, keeping its other keys");
+        File[] kept = siblings(file, ".gesher-keystore.preserved-");
+        check(kept.length == 1 && contains(Files.readAllBytes(kept[0].toPath()), dsa),
+                "An early key under a hidden entry's alias kept the hidden key's bytes in a side store: "
+                        + Arrays.toString(file.getParentFile().list()));
     }
 
     /** An app-inserted provider never receives raw key bytes. */
@@ -690,6 +739,8 @@ public final class AndroidKeyStoreContractTest {
                 appProviders(pkcs12);
                 legacyUpgrade(dir, pkcs12);
                 unsupportedLegacyKey(dir, pkcs12);
+                adoptedLegacyTemporary(dir, pkcs12);
+                earlyKeysKeepHiddenEntries(dir, pkcs12);
                 abandonedTemporaries(dir);
                 System.out.println("AndroidKeyStoreContractTest passed: " + checks + " checks");
             }

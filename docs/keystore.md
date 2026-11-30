@@ -86,7 +86,13 @@ the current format when first read, under the store lock:
   (`.gesher-keystore.lock`), reload the file, and publish a new version by writing
   a temporary file and renaming it over the store. A temporary file present while
   the lock is held was left by a writer that died before publishing; the next
-  writer removes it.
+  writer removes it. Format GKS1's writer deleted the store before renaming its
+  temporary (`.gesher-keystore.tmp`): with no store next to it, that temporary is
+  the newest version and is adopted as the store; next to a store it is kept as
+  `.gesher-keystore.abandoned-<time>-<id>`. It is never deleted.
+- Keys made before the app's Application exists are kept in memory and merged
+  into the store once it does; one under a hidden entry's alias first moves the
+  hidden entry's bytes to a side store, as any replacement does.
 - Readers compare the file's modification time and size with the version they read
   and do not open an unchanged file.
 - A stored private key of another algorithm (DSA, which older versions accepted)
