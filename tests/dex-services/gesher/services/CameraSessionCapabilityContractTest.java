@@ -142,41 +142,59 @@ public final class CameraSessionCapabilityContractTest {
                 check(map.getOutputMinFrameDuration(format, s) == duration(d, s),
                         "format " + format + " " + s + ": the device's own frame duration");
                 long stall = map.getOutputStallDuration(format, s);
-                check(format == ImageFormat.JPEG ? stall == duration(d, s) : stall == 0,
+                long bound = Math.max(duration(d, s),
+                        ((long) s.getWidth() * s.getHeight() * 25_000_000L + 999_999L) / 1_000_000L);
+                check(format == ImageFormat.JPEG ? stall == bound : stall == 0,
                         "format " + format + " " + s + ": stall " + stall);
             }
         }
         Range<Integer>[] ranges = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
-        check(Arrays.asList(ranges).equals(List.of(Range.create(30, 60))),
-                "the AE target FPS range is [F/2, F] at the fastest real rate (AOSP's external"
-                        + " cameras): " + Arrays.toString(ranges));
+        check(new HashSet<>(Arrays.asList(ranges)).equals(Set.of(Range.create(30, 60),
+                        Range.create(60, 60), Range.create(5, 5), Range.create(30, 30))),
+                "[F/2, F] and [F, F] at the fastest real rate, and [x, x] for each"
+                        + " CamcorderProfile rate (1080p's 5, 720p's 30): "
+                        + Arrays.toString(ranges));
         for (Range<Integer> r : ranges) {
             check(r.getUpper() * duration(d, new Size(640, 480)) <= 1_000_000_000L + r.getUpper(),
                     "no range asks for more than the device's fastest size delivers");
         }
         CameraMetadataNative request = (CameraMetadataNative) invoke(defaultRequest, null, d,
                 ICameraDeviceUser.TEMPLATE_PREVIEW);
-        check(Arrays.asList(ranges).contains(request.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE)),
-                "the default request's range is an advertised one");
+        check(Range.create(30, 60).equals(request.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE)),
+                "the preview template asks for [F/2, F]");
+        request = (CameraMetadataNative) invoke(defaultRequest, null, d,
+                ICameraDeviceUser.TEMPLATE_RECORD);
+        check(Range.create(60, 60).equals(request.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE)),
+                "the record template asks for the fixed [F, F]");
+
+        Object uhd = device("uhd\t4K\t3840x2160@33333334,640x480@33333334\t");
+        StreamConfigurationMap uhdMap = characteristicsOf(uhd)
+                .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+        long uhdStall = uhdMap.getOutputStallDuration(ImageFormat.JPEG, new Size(3840, 2160));
+        check(uhdStall == 207_360_000L,
+                "a 4K JPEG stalls for its encode bound (25 ms per megapixel), not one frame: "
+                        + uhdStall);
+        check(uhdMap.getOutputStallDuration(ImageFormat.JPEG, new Size(640, 480)) == 33_333_334L,
+                "a VGA JPEG's encode fits within its frame");
 
         Object slow = device("slow\tSlow fixture\t800x600@100000000,640x480@100000000\t");
         Range<Integer>[] slowRanges = characteristicsOf(slow)
                 .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
-        check(Arrays.asList(slowRanges).equals(List.of(Range.create(5, 10))),
+        check(Arrays.asList(slowRanges).equals(List.of(Range.create(5, 10), Range.create(10, 10))),
                 "a 10 fps camera claims no 15 or 30 fps range: " + Arrays.toString(slowRanges));
         Range<Integer>[] r75 = characteristicsOf(device("r75\t7.5 fps\t640x480@133333334\t"))
                 .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
-        check(Arrays.asList(r75).equals(List.of(Range.create(3, 7))),
+        check(Arrays.asList(r75).equals(List.of(Range.create(3, 7), Range.create(7, 7))),
                 "7.5 fps is rounded down, never up to 8: " + Arrays.toString(r75));
         Range<Integer>[] ntsc = characteristicsOf(device("ntsc\t29.97 fps\t1280x720@33366667\t"))
                 .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
-        check(Arrays.asList(ntsc).equals(List.of(Range.create(15, 30))),
+        check(Arrays.asList(ntsc).equals(List.of(Range.create(15, 30), Range.create(30, 30))),
                 "29.97 fps counts as 30: " + Arrays.toString(ntsc));
         CameraMetadataNative slowRequest = (CameraMetadataNative) invoke(defaultRequest, null,
                 slow, ICameraDeviceUser.TEMPLATE_RECORD);
-        check(Range.create(5, 10).equals(
+        check(Range.create(10, 10).equals(
                         slowRequest.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE)),
-                "a 10 fps camera's templates ask for its own range");
+                "a 10 fps camera's record template asks for its own 10 fps");
 
         check(c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
                         == CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL,

@@ -213,15 +213,22 @@ Tests: `tools/test_captioning_contracts.py`, `tests/captioning/caption_windows_t
   the device line's `WxH@ns`, `NativeModes` in camera_mf.cc), and opening a
   size selects that native type, so a webcam that offers 1080p only at 5 fps
   says so (and CameraX's RECORD size becomes the largest size that really runs
-  at 30 fps). The AE target FPS range is `[F/2, F]` for the device's fastest
-  rate F (rounded down, 29.97 and 59.94 counting as 30 and 60), as AOSP's
-  external camera HAL reports a webcam's rates; the templates default to it.
+  at 30 fps). The AE target FPS ranges are `[F/2, F]` and `[F, F]` for the
+  device's fastest rate F (rounded down, 29.97 and 59.94 counting as 30 and
+  60), and `[x, x]` for each CamcorderProfile frame rate x, as Android requires
+  of LEGACY and better cameras. CamcorderProfile's videoFrameRate is the
+  camera's real rate at the profile's size (`camcorderProfileFrameRates`), so a
+  webcam whose 1080p runs at 5 fps has a 5 fps 1080p profile. The preview and
+  still templates default to `[F/2, F]`, the record and video-snapshot ones to
+  `[F, F]`.
   Like AOSP's external camera HAL, a session runs at the mode of its largest
   configured stream (JPEG included) and that mode's rate: `endConfigure` opens
   it once, and the other streams get its frames scaled. Results report that
   mode's frame duration as SENSOR_FRAME_DURATION and no SENSOR_EXPOSURE_TIME
-  (Windows reports none). A JPEG's stall duration is its size's frame duration:
-  it is encoded within that frame. Only uncompressed and MJPG progressive types
+  (Windows reports none). A JPEG's stall duration is the larger of its size's
+  frame duration and an encode bound of 25 ms per megapixel (an assumed upper
+  bound, not a measurement): the capture thread encodes it with YuvImage before
+  the next frame, so a 4K JPEG holds the stream for about 207 ms. Only uncompressed and MJPG progressive types
   are used (no H.264 or interlaced ones); for equal rates an uncompressed type
   is preferred.
   REQUEST_MAX_NUM_OUTPUT_STREAMS is 3 processed and 1 JPEG output, which covers

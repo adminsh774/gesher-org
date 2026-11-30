@@ -53,6 +53,9 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.LinkedHashSet;
+import java.util.Set;
+import java.util.TreeSet;
 
 /**
  * {@code media.camera}: cameraserver's ICameraService on Windows (docs/devices.md, ADR
@@ -186,6 +189,50 @@ public final class CameraService extends ICameraService.Default {
         return out;
     }
 
+    /**
+     * For each of {@link #camcorderProfileSizes}' sizes, the whole frame rate the camera
+     * really delivers at it ({@link #wholeFps}): CamcorderProfile's videoFrameRate for a
+     * profile at that size (compat/media/camcorder_profile.cc). {@code null} as
+     * {@link #camcorderProfileSizes}.
+     */
+    public static int[] camcorderProfileFrameRates(int cameraId) {
+        if (cameraId < 0) return null;
+        List<WindowsCamera.Device> devices = get().devices();
+        if (cameraId >= devices.size()) return null;
+        WindowsCamera.Device device = devices.get(cameraId);
+        if (CameraImageSource.DEVICE_ID.equals(device.id)) return null;
+        int[] out = new int[device.sizes.size()];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = wholeFps(device.minFrameDurationNs(device.sizes.get(i)));
+        }
+        return out;
+    }
+
+    /**
+     * The sizes CamcorderProfile can resolve a quality to (camcorder_profile.cc): the
+     * largest (HIGH), the smallest (LOW) and the named qualities' sizes the camera offers.
+     */
+    static List<Size> camcorderProfileSizeList(WindowsCamera.Device d) {
+        List<Size> out = new ArrayList<>();
+        Size largest = null, smallest = null;
+        for (Size s : d.sizes) {
+            long a = (long) s.getWidth() * s.getHeight();
+            if (largest == null || a > (long) largest.getWidth() * largest.getHeight()) largest = s;
+            if (smallest == null || a < (long) smallest.getWidth() * smallest.getHeight()) smallest = s;
+            if (NAMED_PROFILE_SIZES.contains(s)) out.add(s);
+        }
+        if (largest != null && !out.contains(largest)) out.add(largest);
+        if (smallest != null && !out.contains(smallest)) out.add(smallest);
+        return out;
+    }
+
+    /** The sizes of CamcorderProfile's named qualities (QCIF ... 8KUHD, 480p's three). */
+    private static final List<Size> NAMED_PROFILE_SIZES = List.of(new Size(176, 144),
+            new Size(352, 288), new Size(720, 480), new Size(704, 480), new Size(640, 480),
+            new Size(1280, 720), new Size(1920, 1080), new Size(320, 240), new Size(3840, 2160),
+            new Size(4096, 2160), new Size(2560, 1440), new Size(2048, 1080),
+            new Size(7680, 4320));
+
     // --- the device list -------------------------------------------------------------------
 
     @Override
@@ -310,13 +357,13 @@ public final class CameraService extends ICameraService.Default {
         for (int format : OUTPUT_FORMATS) {
             for (Size s : d.sizes) {
                 // Every format is made from the same NV12 frames, which arrive at the
-                // fastest rate Windows offers at this size; a JPEG is encoded within a frame.
+                // fastest rate Windows offers at this size.
                 long frame = d.minFrameDurationNs(s);
                 configs.add(new StreamConfiguration(format, s.getWidth(), s.getHeight(), false));
                 durations.add(new StreamConfigurationDuration(format, s.getWidth(),
                         s.getHeight(), frame));
                 stalls.add(new StreamConfigurationDuration(format, s.getWidth(), s.getHeight(),
-                        format == HAL_BLOB ? frame : 0));
+                        format == HAL_BLOB ? jpegStallNs(s, frame) : 0));
             }
         }
         m.set(CameraCharacteristics.SCALER_AVAILABLE_STREAM_CONFIGURATIONS,
@@ -413,25 +460,57 @@ public final class CameraService extends ICameraService.Default {
     static int maxFps(WindowsCamera.Device d) {
         long shortest = Long.MAX_VALUE;
         for (Size s : d.sizes) shortest = Math.min(shortest, d.minFrameDurationNs(s));
-        return (int) Math.max(1, Math.floor(1e9 / shortest + FPS_TOLERANCE));
+        return wholeFps(shortest);
     }
 
     /** How far below a whole rate (frames a second) still counts as it. */
     static final double FPS_TOLERANCE = 0.05;
 
+    /** {@code durationNs} as a whole rate: rounded down, within FPS_TOLERANCE up. */
+    static int wholeFps(long durationNs) {
+        return (int) Math.max(1, Math.floor(1e9 / durationNs + FPS_TOLERANCE));
+    }
+
+    /**
+     * The assumed JPEG encode cost per megapixel, an upper bound rather than a measurement:
+     * the capture thread scales the NV12 frame to NV21 and encodes it with YuvImage
+     * (hwui's libjpeg-turbo) before the next frame, which on a current x86-64 core takes
+     * a few milliseconds per megapixel; 25 ms leaves room for slow PCs.
+     */
+    static final long JPEG_ENCODE_NS_PER_MEGAPIXEL = 25_000_000L;
+
+    /**
+     * A JPEG output's stall duration at {@code size}: the frame and its encode on the
+     * capture thread, at least the size's frame duration, else the per-megapixel bound.
+     */
+    static long jpegStallNs(Size size, long frameNs) {
+        long pixels = (long) size.getWidth() * size.getHeight();
+        long encode = (pixels * JPEG_ENCODE_NS_PER_MEGAPIXEL + 999_999L) / 1_000_000L;
+        return Math.max(frameNs, encode);
+    }
+
     /**
      * CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES from the device's real rates: {@code [F/2, F]}
-     * for its fastest rate F, as AOSP's external camera HAL reports a webcam's rates (a
-     * webcam's exposure may slow it, so no fixed range is claimed). Only the fastest rate:
-     * a session runs at its mode's fastest rate, which Gesher does not lower on request, so
-     * a range below it would not be honoured. Like AOSP's external camera HAL, a session
-     * runs at the mode of its largest configured stream and that mode's rate
-     * (CameraDeviceUser), so a session with a slower large stream runs slower than F.
+     * and {@code [F, F]} for its fastest rate F, and {@code [x, x]} for each CamcorderProfile
+     * videoFrameRate x (the camera's real rate at a profile's size), as Android requires of
+     * LEGACY and better cameras. A session runs at the mode of its largest configured
+     * stream and that mode's rate, as AOSP's external camera HAL configures a webcam
+     * (CameraDeviceUser), so recording at a profile's size runs at its x, and a session
+     * with a slower large stream runs slower than F. Gesher does not lower a mode's rate on
+     * request.
      */
     @SuppressWarnings("unchecked")
     static Range<Integer>[] aeTargetFpsRanges(WindowsCamera.Device d) {
         int max = maxFps(d);
-        return new Range[] {Range.create(Math.max(1, max / 2), max)};
+        Set<Range<Integer>> ranges = new LinkedHashSet<>();
+        ranges.add(Range.create(Math.max(1, max / 2), max));
+        ranges.add(Range.create(max, max));
+        Set<Integer> profileRates = new TreeSet<>();
+        for (Size s : camcorderProfileSizeList(d)) profileRates.add(wholeFps(d.minFrameDurationNs(s)));
+        for (int x : profileRates) {
+            if (x <= max) ranges.add(Range.create(x, x));
+        }
+        return ranges.toArray(new Range[0]);
     }
 
     /** The nominal nearest focus of a focusing PC camera (uncalibrated diopters). */
@@ -573,8 +652,11 @@ public final class CameraService extends ICameraService.Default {
                 CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO);
         m.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0);
         m.set(CaptureRequest.CONTROL_AE_LOCK, false);
-        // The offered range: up to the device's fastest rate.
-        m.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, aeTargetFpsRanges(d)[0]);
+        // [F/2, F] for preview and stills; the constant [F, F] for video, as Android's
+        // recording templates ask for a fixed rate.
+        boolean video = intent == CameraMetadata.CONTROL_CAPTURE_INTENT_VIDEO_RECORD
+                || intent == CameraMetadata.CONTROL_CAPTURE_INTENT_VIDEO_SNAPSHOT;
+        m.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, aeTargetFpsRanges(d)[video ? 1 : 0]);
         m.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
                 CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
         int afMode = CameraMetadata.CONTROL_AF_MODE_OFF;
