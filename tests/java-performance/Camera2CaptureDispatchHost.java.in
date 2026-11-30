@@ -6,11 +6,6 @@ import java.util.*;
 public final class Camera2CaptureDispatchHost {
     private static final boolean SCAN_GATE = @SCAN_GATE@;
     private static final boolean ADMITTED_TARGETS = @ADMITTED_TARGETS@;
-    /** A frame opens the device at the largest stream its request targets (#56 C01). */
-    private static final boolean REQUEST_SIZED = @REQUEST_SIZED@;
-    /** The open and read of the fixture's ordinary request (streams 0 and 2). */
-    private static final String OPEN = REQUEST_SIZED ? "open:640x480" : "open:1280x720",
-            READ = REQUEST_SIZED ? "read:460800" : "read:1382400";
     private static final List<String> EVENTS = new ArrayList<>();
     private static int checks;
     private static boolean record = true, openFails, readFails, deliverFails, closeFails;
@@ -96,15 +91,10 @@ public final class Camera2CaptureDispatchHost {
     private static final class Request {
         final int requestId = 7;
         final CameraMetadataNative settings = new CameraMetadataNative();
-        final int[] streamIds, surfaceIds = {1, 99};
+        final int[] streamIds = {0, 2, 99}, surfaceIds = {1, 99};
         final List<Target> targets = new ArrayList<>();
 
         Request(Map<Integer, Stream> streams) {
-            this(streams, 0, 2, 99);
-        }
-
-        Request(Map<Integer, Stream> streams, int... ids) {
-            streamIds = ids;
             // Admission is outside this extraction. Supply the resolved outputs
             // the current owner stores, or the legacy indexes above for replay.
             if (ADMITTED_TARGETS) {
@@ -259,70 +249,43 @@ public final class Camera2CaptureDispatchHost {
     private void enqueue(long number) {
         frames.add(new Frame(new Request(mStreams), number));
     }
-    private void enqueue(long number, int... streamIds) {
-        frames.add(new Frame(new Request(mStreams, streamIds), number));
-    }
-
-    /**
-     * A request runs at the mode of the streams it targets (#56 C01): a preview is not
-     * slowed to a larger still's mode; the still reopens the device at its size and the
-     * next preview frame restores the preview's. Results carry the opened mode's rate.
-     */
-    private static void requestSizedModes() {
-        if (!REQUEST_SIZED) return;
-        Camera2CaptureDispatchHost f = fixture();
-        f.mStreams.remove(1);
-        f.mStreams.put(3, new Stream(1920, 1080, CameraService.HAL_BLOB, 3));
-        f.openForConfiguration();
-        check(opens == 1 && openWidth == 640 && openHeight == 480,
-                "configuration opens at the largest non-JPEG stream, not the 1080p JPEG");
-        f.enqueue(0, 0); f.enqueue(1, 0, 3); f.enqueue(2, 0); f.captureFrames();
-        check(opens == 3, "a still at 1080p reopens once and the preview restores once");
-        events("open:640x480", "read:460800", "started:0", "deliver:10:raw", "result:0",
-                "close:640x480", "open:1920x1080", "read:3110400", "started:1", "deliver:10:raw",
-                "jpeg:1920x1080:81", "deliver:3:3", "result:1",
-                // The frame buffer of the larger mode is kept for reuse.
-                "close:1920x1080", "open:640x480", "read:3110400", "started:2", "deliver:10:raw",
-                "result:2");
-        check(resultFrameDuration == 640L * 480, "the result carries the open mode's frame duration");
-    }
 
     private static void behavior() {
         Camera2CaptureDispatchHost f = fixture(); f.captureFrames();
         check(opens == 0, "idle loop does not open camera"); events();
         f.enqueue(0); f.enqueue(1); f.captureFrames();
-        check(opens == 1 && openWidth == (REQUEST_SIZED ? 640 : 1280)
-                && openHeight == (REQUEST_SIZED ? 480 : 720), "the capture size chosen once");
-        events(OPEN, READ, "started:0", "deliver:10:raw", "jpeg:320x240:81",
-                "deliver:2:3", "result:0", READ, "started:1", "deliver:10:raw",
+        check(opens == 1 && openWidth == 1280 && openHeight == 720, "largest configured stream chosen once");
+        check(resultFrameDuration == 1280L * 720, "results carry the session mode's frame duration");
+        events("open:1280x720", "read:1382400", "started:0", "deliver:10:raw", "jpeg:320x240:81",
+                "deliver:2:3", "result:0", "read:1382400", "started:1", "deliver:10:raw",
                 "jpeg:320x240:81", "deliver:2:3", "result:1");
 
         f = fixture(); f.enqueue(0); f.mCallbacks.removeJpeg = true; f.captureFrames();
         if (ADMITTED_TARGETS) {
-            events(OPEN, READ, "started:0", "deliver:10:raw",
+            events("open:1280x720", "read:1382400", "started:0", "deliver:10:raw",
                     "jpeg:320x240:81", "deliver:2:3", "result:0");
         } else {
-            events(OPEN, READ, "started:0", "deliver:10:raw", "result:0");
+            events("open:1280x720", "read:1382400", "started:0", "deliver:10:raw", "result:0");
         }
 
         f = fixture(); f.enqueue(0); f.enqueue(1); openFails = true; f.captureFrames();
         check(opens == 2, "failed open retries subsequent admitted frame");
-        events(OPEN, "fail:0:1", OPEN, READ, "started:1",
+        events("open:1280x720", "fail:0:1", "open:1280x720", "read:1382400", "started:1",
                 "deliver:10:raw", "jpeg:320x240:81", "deliver:2:3", "result:1");
 
         f = fixture(); f.enqueue(0); f.enqueue(1); readFails = true; f.captureFrames();
-        events(OPEN, READ, "fail:0:1", READ, "started:1",
+        events("open:1280x720", "read:1382400", "fail:0:1", "read:1382400", "started:1",
                 "deliver:10:raw", "jpeg:320x240:81", "deliver:2:3", "result:1");
 
         f = fixture(); f.enqueue(0); deliverFails = true; f.captureFrames();
-        events(OPEN, READ, "started:0", "deliver:10:raw", "error:0:0:5",
+        events("open:1280x720", "read:1382400", "started:0", "deliver:10:raw", "error:0:0:5",
                 "jpeg:320x240:81", "deliver:2:3", "error:0:2:5", "result:0");
 
         f = fixture(); f.enqueue(0); f.enqueue(1); f.mCallbacks.throwOnce = true; f.captureFrames();
-        events(OPEN, READ, "started:0", "error:0:-1:@POST_CAPTURE_ERROR@", READ, "started:1",
+        events("open:1280x720", "read:1382400", "started:0", "error:0:-1:@POST_CAPTURE_ERROR@", "read:1382400", "started:1",
                 "deliver:10:raw", "jpeg:320x240:81", "deliver:2:3", "result:1");
 
-        // endConfigure's open: at the largest configured (non-JPEG) size, before any request;
+        // endConfigure's open: at the largest configured size, before any request;
         // kept for the same size, reopened for another; frames then need no open.
         f = fixture(); f.openForConfiguration();
         check(opens == 1 && openWidth == 1280 && openHeight == 720, "configuration opens at the largest stream");
@@ -339,7 +302,7 @@ public final class Camera2CaptureDispatchHost {
         f = fixture(); openFails = true; f.openForConfiguration();
         check(opens == 1 && f.mCapture == null, "failed configuration open leaves no device");
         f.enqueue(0); f.captureFrames();
-        events("open:1280x720", OPEN, READ, "started:0", "deliver:10:raw",
+        events("open:1280x720", "open:1280x720", "read:1382400", "started:0", "deliver:10:raw",
                 "jpeg:320x240:81", "deliver:2:3", "result:0");
 
         f = fixture(); f.mStreams.clear(); f.enqueue(0); f.captureFrames();
@@ -421,7 +384,7 @@ public final class Camera2CaptureDispatchHost {
     }
 
     public static void main(String[] args) throws Exception {
-        behavior(); requestSizedModes(); measurement(); openWait(); failedCloseEndsOpen();
+        behavior(); measurement(); openWait(); failedCloseEndsOpen();
         System.out.println("Camera2 capture dispatch checks passed: " + checks);
     }
 }

@@ -66,7 +66,7 @@ import java.util.Map;
  * ({@link WindowsCamera.Device#autofocus}) the AF modes {@link CameraAutoFocus} runs; auto
  * exposure and white balance only, outputs YUV_420_888, JPEG and PRIVATE at the
  * device's sizes, each at the fastest frame rate Windows offers at that size (its minimum
- * frame duration), and AE target FPS ranges up to the device's fastest rate. Sessions
+ * frame duration), and the AE target FPS range up to the device's fastest rate. Sessions
  * admit at most {@link #MAX_PROCESSED_STREAMS} processed outputs and
  * {@link #MAX_STALLING_STREAMS} JPEG output (REQUEST_MAX_NUM_OUTPUT_STREAMS), which covers
  * every mandatory stream combination of an EXTERNAL camera; frames are scaled for a
@@ -86,8 +86,6 @@ public final class CameraService extends ICameraService.Default {
     static final long FRAME_DURATION_NS = 33_333_333L;
     /** REQUEST_MAX_NUM_OUTPUT_STREAMS: raw, processed (non-stalling) and stalling (JPEG). */
     static final int MAX_PROCESSED_STREAMS = 3, MAX_STALLING_STREAMS = 1;
-    /** The lower bound of the variable AE target FPS range, as Android's cameras offer. */
-    static final int MIN_VARIABLE_FPS = 15;
 
     private static volatile CameraService sInstance;
 
@@ -422,19 +420,18 @@ public final class CameraService extends ICameraService.Default {
     static final double FPS_TOLERANCE = 0.05;
 
     /**
-     * CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES from the device's real rates: the fixed range
-     * at its fastest rate and, when that is above {@link #MIN_VARIABLE_FPS}, the variable
-     * range from {@link #MIN_VARIABLE_FPS} up to it. Neither asks for more than the device
-     * delivers. A request runs at the rate of the largest stream it targets (the capture
-     * opens that size, CameraDeviceUser), so a request whose streams are slower runs at
-     * their minimum frame duration, as Android bounds a request's frame duration by the
-     * streams it targets.
+     * CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES from the device's real rates: {@code [F/2, F]}
+     * for its fastest rate F, as AOSP's external camera HAL reports a webcam's rates (a
+     * webcam's exposure may slow it, so no fixed range is claimed). Only the fastest rate:
+     * a session runs at its mode's fastest rate, which Gesher does not lower on request, so
+     * a range below it would not be honoured. Like AOSP's external camera HAL, a session
+     * runs at the mode of its largest configured stream and that mode's rate
+     * (CameraDeviceUser), so a session with a slower large stream runs slower than F.
      */
     @SuppressWarnings("unchecked")
     static Range<Integer>[] aeTargetFpsRanges(WindowsCamera.Device d) {
         int max = maxFps(d);
-        if (max <= MIN_VARIABLE_FPS) return new Range[] {Range.create(max, max)};
-        return new Range[] {Range.create(MIN_VARIABLE_FPS, max), Range.create(max, max)};
+        return new Range[] {Range.create(Math.max(1, max / 2), max)};
     }
 
     /** The nominal nearest focus of a focusing PC camera (uncalibrated diopters). */
@@ -576,7 +573,7 @@ public final class CameraService extends ICameraService.Default {
                 CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO);
         m.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0);
         m.set(CaptureRequest.CONTROL_AE_LOCK, false);
-        // The first offered range: variable up to the device's fastest rate when it has one.
+        // The offered range: up to the device's fastest rate.
         m.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, aeTargetFpsRanges(d)[0]);
         m.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
                 CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);

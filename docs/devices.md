@@ -213,19 +213,17 @@ Tests: `tools/test_captioning_contracts.py`, `tests/captioning/caption_windows_t
   the device line's `WxH@ns`, `NativeModes` in camera_mf.cc), and opening a
   size selects that native type, so a webcam that offers 1080p only at 5 fps
   says so (and CameraX's RECORD size becomes the largest size that really runs
-  at 30 fps). The AE target FPS ranges are the fixed range at the device's
-  fastest rate and, above 15 fps, the variable range from 15 up to it (rounded
-  down, 29.97 and 59.94 counting as 30 and 60); the templates default to the
-  first. Each request runs at the mode of the largest stream it targets, as
-  Android bounds a request's frame duration by the streams it targets:
-  `endConfigure` opens the largest non-JPEG stream's mode, a still capture
-  targeting a larger JPEG reopens the device at the JPEG's size for that frame,
-  and the next preview frame reopens the preview's mode (a webcam's reopen takes
-  from tens of milliseconds to seconds, and its exposure starts over). Results
-  report the opened mode's frame duration as SENSOR_FRAME_DURATION, and
-  SENSOR_EXPOSURE_TIME as that bound (Windows reports no exposure time). Only
-  uncompressed and MJPG progressive types are used (no H.264 or interlaced
-  ones); for equal rates an uncompressed type is preferred.
+  at 30 fps). The AE target FPS range is `[F/2, F]` for the device's fastest
+  rate F (rounded down, 29.97 and 59.94 counting as 30 and 60), as AOSP's
+  external camera HAL reports a webcam's rates; the templates default to it.
+  Like AOSP's external camera HAL, a session runs at the mode of its largest
+  configured stream (JPEG included) and that mode's rate: `endConfigure` opens
+  it once, and the other streams get its frames scaled. Results report that
+  mode's frame duration as SENSOR_FRAME_DURATION and no SENSOR_EXPOSURE_TIME
+  (Windows reports none). A JPEG's stall duration is its size's frame duration:
+  it is encoded within that frame. Only uncompressed and MJPG progressive types
+  are used (no H.264 or interlaced ones); for equal rates an uncompressed type
+  is preferred.
   REQUEST_MAX_NUM_OUTPUT_STREAMS is 3 processed and 1 JPEG output, which covers
   every mandatory stream combination of an EXTERNAL camera; the support query
   and `endConfigure` refuse more (onConfigureFailed). An output in any format

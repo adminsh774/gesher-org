@@ -47,7 +47,7 @@ jobs:
             # checks, the CamcorderProfile camera-profile checks (#647) and the camera
             # session-capability checks (#56 C01). Its geocoder implementation and the
             # other nine source pins are unchanged.
-            'tests/windows/tracks/58-devices.ps1' = 'e60c92485e04ae3c63a0ba637aae509eec32b6fa'
+            'tests/windows/tracks/58-devices.ps1' = '678f48178495a4c87de20da8f42afa2404592e73'
           }
           foreach ($path in $expected.Keys) {
             $actual = git hash-object $path

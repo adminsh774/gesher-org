@@ -147,8 +147,9 @@ public final class CameraSessionCapabilityContractTest {
             }
         }
         Range<Integer>[] ranges = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
-        check(Arrays.asList(ranges).equals(List.of(Range.create(15, 60), Range.create(60, 60))),
-                "AE target FPS ranges up to the fastest real rate: " + Arrays.toString(ranges));
+        check(Arrays.asList(ranges).equals(List.of(Range.create(30, 60))),
+                "the AE target FPS range is [F/2, F] at the fastest real rate (AOSP's external"
+                        + " cameras): " + Arrays.toString(ranges));
         for (Range<Integer> r : ranges) {
             check(r.getUpper() * duration(d, new Size(640, 480)) <= 1_000_000_000L + r.getUpper(),
                     "no range asks for more than the device's fastest size delivers");
@@ -161,21 +162,21 @@ public final class CameraSessionCapabilityContractTest {
         Object slow = device("slow\tSlow fixture\t800x600@100000000,640x480@100000000\t");
         Range<Integer>[] slowRanges = characteristicsOf(slow)
                 .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
-        check(Arrays.asList(slowRanges).equals(List.of(Range.create(10, 10))),
+        check(Arrays.asList(slowRanges).equals(List.of(Range.create(5, 10))),
                 "a 10 fps camera claims no 15 or 30 fps range: " + Arrays.toString(slowRanges));
         Range<Integer>[] r75 = characteristicsOf(device("r75\t7.5 fps\t640x480@133333334\t"))
                 .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
-        check(Arrays.asList(r75).equals(List.of(Range.create(7, 7))),
+        check(Arrays.asList(r75).equals(List.of(Range.create(3, 7))),
                 "7.5 fps is rounded down, never up to 8: " + Arrays.toString(r75));
         Range<Integer>[] ntsc = characteristicsOf(device("ntsc\t29.97 fps\t1280x720@33366667\t"))
                 .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
-        check(Arrays.asList(ntsc).equals(List.of(Range.create(15, 30), Range.create(30, 30))),
+        check(Arrays.asList(ntsc).equals(List.of(Range.create(15, 30))),
                 "29.97 fps counts as 30: " + Arrays.toString(ntsc));
         CameraMetadataNative slowRequest = (CameraMetadataNative) invoke(defaultRequest, null,
                 slow, ICameraDeviceUser.TEMPLATE_RECORD);
-        check(Range.create(10, 10).equals(
+        check(Range.create(5, 10).equals(
                         slowRequest.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE)),
-                "a 10 fps camera's templates ask for 10 fps");
+                "a 10 fps camera's templates ask for its own range");
 
         check(c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
                         == CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL,
@@ -184,6 +185,10 @@ public final class CameraSessionCapabilityContractTest {
                         new int[] {CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE}),
                 "BACKWARD_COMPATIBLE only (no logical multi-camera, burst, raw or reprocessing)");
         check(c.getPhysicalCameraIds().isEmpty(), "no physical camera ids");
+        check(c.getAvailableCaptureResultKeys().contains(CaptureResult.SENSOR_FRAME_DURATION)
+                        && !c.getAvailableCaptureResultKeys()
+                                .contains(CaptureResult.SENSOR_EXPOSURE_TIME),
+                "results list the frame duration and no unmeasured exposure time");
         check(c.get(CameraCharacteristics.REQUEST_MAX_NUM_OUTPUT_PROC) == 3
                         && c.get(CameraCharacteristics.REQUEST_MAX_NUM_OUTPUT_PROC_STALLING) == 1
                         && c.get(CameraCharacteristics.REQUEST_MAX_NUM_OUTPUT_RAW) == 0,
@@ -372,7 +377,7 @@ public final class CameraSessionCapabilityContractTest {
         }
     }
 
-    /** Results carry the frame duration of the mode the device was opened at. */
+    /** Results carry the frame duration of the session's mode, and no exposure time. */
     private static void results() throws Exception {
         Class<?> cameraClass = Class.forName("com.gesher.server.CameraDeviceUser");
         Method result = method(cameraClass, "result", CameraMetadataNative.class, long.class,
@@ -382,8 +387,8 @@ public final class CameraSessionCapabilityContractTest {
                 false, 200_000_000L);
         check(r.get(CaptureResult.SENSOR_FRAME_DURATION) == 200_000_000L,
                 "a 5 fps mode's results report its 200 ms frame duration");
-        check(r.get(CaptureResult.SENSOR_EXPOSURE_TIME) <= 200_000_000L,
-                "the exposure is within the frame duration");
+        check(r.get(CaptureResult.SENSOR_EXPOSURE_TIME) == null,
+                "no exposure time is reported: Windows does not measure one");
         r = (CameraMetadataNative) invoke(result, null, settings, 5L, 0, false, 16_666_667L);
         check(r.get(CaptureResult.SENSOR_FRAME_DURATION) == 16_666_667L,
                 "a 60 fps mode's results report 16.7 ms");

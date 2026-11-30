@@ -828,15 +828,9 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
         while ((f = next(timing)) != null) {
             try {
                 if (f.callbacks.terminal()) continue;
-                Size wanted = frameSize(f);
-                if (mCapture != null && !wanted.equals(mCaptureFor)) {
-                    // Another mode for this request (a still at a larger size, or back to
-                    // the preview's): the device is reopened at it.
-                    closeCapture();
-                }
                 if (mCapture == null) {
                     try {
-                        open(wanted);
+                        open(configuredSize());
                     } catch (WindowsCamera.OpenException e) {
                         CameraService.log(e.getMessage());
                         fail(f, ICameraDeviceCallbacks.ERROR_CAMERA_DEVICE);
@@ -933,51 +927,26 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
     }
 
     /**
-     * The size endConfigure opens the device at: the largest configured stream that is
-     * not JPEG (preview, video, analysis: what repeating requests target), else the largest
-     * stream, else 640x480. A request then runs at the size it needs ({@link #frameSize}).
+     * The largest configured stream size (640x480 with none), JPEG included: the session's
+     * mode. As AOSP's external camera HAL configures its device once per session at the
+     * mode covering the largest configured stream, every request of the session runs at
+     * that mode's rate; other streams get its frames scaled. Switching modes per request
+     * would reopen the device (seconds on a webcam, with exposure and focus starting over).
      */
     private Size configuredSize() {
-        Size largest = null, largestProcessed = null;
+        int w = 640, h = 480;
+        long area = 0;
         synchronized (mLock) {
             for (Stream s : mStreams.values()) {
-                if (larger(s.size, largest)) largest = s.size;
-                if (s.format != CameraService.HAL_BLOB && larger(s.size, largestProcessed)) {
-                    largestProcessed = s.size;
+                long a = (long) s.size.getWidth() * s.size.getHeight();
+                if (a > area) {
+                    area = a;
+                    w = s.size.getWidth();
+                    h = s.size.getHeight();
                 }
             }
         }
-        if (largestProcessed != null) return largestProcessed;
-        return largest != null ? largest : new Size(640, 480);
-    }
-
-    private static boolean larger(Size a, Size b) {
-        return b == null
-                || (long) a.getWidth() * a.getHeight() > (long) b.getWidth() * b.getHeight();
-    }
-
-    /**
-     * The size frame {@code f} is captured at: the largest stream its request targets, so a
-     * request runs at the minimum frame duration of its own streams, as on Android (a
-     * repeating preview is not slowed to a larger still's rate; the still gets the larger
-     * mode). A request without targets keeps the open size.
-     */
-    private Size frameSize(Frame f) {
-        Size wanted = null;
-        for (Target target : f.request.targets) {
-            if (larger(target.size, wanted)) wanted = target.size;
-        }
-        if (wanted != null) return wanted;
-        return mCaptureFor != null ? mCaptureFor : configuredSize();
-    }
-
-    /** Closes the open device (the capture thread's). */
-    private void closeCapture() {
-        WindowsCamera.Capture old = mCapture;
-        mCapture = null;
-        mCaptureFor = null;
-        stopAutoFocus();
-        if (old != null) old.close();
+        return new Size(w, h);
     }
 
     /**
@@ -989,7 +958,11 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
         Size size = configuredSize();
         if (mCapture != null) {
             if (size.equals(mCaptureFor)) return;
-            closeCapture();
+            WindowsCamera.Capture old = mCapture;
+            mCapture = null;
+            mCaptureFor = null;
+            stopAutoFocus();
+            old.close();
         }
         try {
             open(size);
@@ -1127,16 +1100,15 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
 
     /**
      * The result of a frame captured at {@code frameDurationNs} (the rate the device was
-     * configured at; 0 when Windows states none: the nominal 30 a second). The exposure is
-     * reported as that frame duration, its upper bound: Windows does not report a webcam's
-     * exposure time.
+     * configured at; 0 when Windows states none: the nominal 30 a second). No exposure
+     * time is reported: Windows does not report a webcam's (nor does AOSP's external
+     * camera HAL).
      */
     static CameraMetadataNative result(CameraMetadataNative settings, long timestamp,
             int afState, boolean lensMoving, long frameDurationNs) {
         long frame = frameDurationNs > 0 ? frameDurationNs : CameraService.FRAME_DURATION_NS;
         CameraMetadataNative m = new CameraMetadataNative(settings);
         m.set(CaptureResult.SENSOR_TIMESTAMP, timestamp);
-        m.set(CaptureResult.SENSOR_EXPOSURE_TIME, frame);
         m.set(CaptureResult.SENSOR_FRAME_DURATION, frame);
         m.set(CaptureResult.REQUEST_PIPELINE_DEPTH, (byte) 1);
         m.set(CaptureResult.CONTROL_AE_STATE, CameraMetadata.CONTROL_AE_STATE_CONVERGED);

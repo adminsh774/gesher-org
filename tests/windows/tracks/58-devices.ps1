@@ -180,7 +180,7 @@ function CameraTestCheck([string] $Mode, [string] $Out, [int] $Code) {
     ,@("${cm}1 cameras: 0",
       "${cm}camcorderProfile 0 hasHigh=true, hasLow=true, hasVga=true, has1080p=false, hasMissing=false, high=640x480, low=320x240, get1080p=RuntimeException, getAll=640x480 codec=2, getAll1080p=null",
       "${cm}0 facing 1, level 4, YUV_420_888 [640x480, 320x240], JPEG [640x480, 320x240]",
-      "${cm}0 min frame durations 640x480 33333334, 320x240 33333334, AE target FPS ranges [[15, 30], [30, 30]], physical camera ids []",
+      "${cm}0 min frame durations 640x480 33333334, 320x240 33333334, AE target FPS ranges [[15, 30]], physical camera ids []",
       "${cm}openCamera opened 0", "${cm}mandatory stream combinations all supported: true (",
       "four YUV outputs supported: false", "${cm}createCaptureSession configured",
       "${cm}repeating preview: first frame preview 640x480 format 35, 3 planes, Y(10,100)=110, timestamp>0 true",
