@@ -27,6 +27,7 @@ import android.view.Surface;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -242,6 +243,14 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
             long startTimeMs) {
         checkConnected();
         checkSessionMode(operatingMode);
+        synchronized (mLock) {
+            if (!withinStreamLimits(mStreams.values())) {
+                // As a camera HAL refuses a configuration beyond its advertised
+                // REQUEST_MAX_NUM_OUTPUT_STREAMS: the session's onConfigureFailed.
+                throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
+                        "the session's outputs exceed REQUEST_MAX_NUM_OUTPUT_STREAMS");
+            }
+        }
         // cameraserver configures the device's streams here, before the session reports
         // onConfigured; requests then start at the stream rate. Open the Windows device at
         // the session's size now, on the capture thread that owns it, instead of on the
@@ -281,10 +290,28 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
         checkSessionMode(sessionConfiguration.getSessionType());
         List<OutputConfiguration> outputs = sessionConfiguration.getOutputConfigurations();
         if (sessionConfiguration.getInputConfiguration() != null || outputs.isEmpty()) return false;
+        List<Stream> streams = new ArrayList<>();
         for (OutputConfiguration output : outputs) {
-            if (configuredStream(output) == null) return false;
+            Stream stream = configuredStream(output, mDevice);
+            if (stream == null) return false;
+            streams.add(stream);
         }
-        return true;
+        return withinStreamLimits(streams);
+    }
+
+    /**
+     * Whether the outputs fit REQUEST_MAX_NUM_OUTPUT_STREAMS: at most
+     * {@link CameraService#MAX_PROCESSED_STREAMS} processed outputs and
+     * {@link CameraService#MAX_STALLING_STREAMS} JPEG output (a shared output is one).
+     */
+    private static boolean withinStreamLimits(Collection<Stream> streams) {
+        int processed = 0, stalling = 0;
+        for (Stream s : streams) {
+            if (s.format == CameraService.HAL_BLOB) ++stalling;
+            else ++processed;
+        }
+        return processed <= CameraService.MAX_PROCESSED_STREAMS
+                && stalling <= CameraService.MAX_STALLING_STREAMS;
     }
 
     private static void checkSessionMode(int operatingMode) {
@@ -294,8 +321,16 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
         }
     }
 
-    /** Resolve only outputs the capture loop can deliver, without opening the source. */
-    private static Stream configuredStream(OutputConfiguration config) {
+    /**
+     * Resolve only outputs the capture loop can deliver, without opening the source. A
+     * YUV_420_888 or JPEG output whose consumer is not flexible (SurfaceUtils'
+     * isFlexibleConsumer: no CPU-read, GPU-sampled or composer use, or a video encoder's)
+     * must have one of {@code device}'s sizes: cameraserver rounds only a flexible
+     * consumer's size, and the camera refuses any other. A flexible consumer of another
+     * size gets the device's frames scaled to its own size.
+     */
+    private static Stream configuredStream(OutputConfiguration config,
+            WindowsCamera.Device device) {
         if (config == null || config.isForPhysicalCamera()
                 || config.getDynamicRangeProfile() != DynamicRangeProfiles.STANDARD
                 || config.getRotation() != OutputConfiguration.ROTATION_0) return null;
@@ -309,11 +344,13 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
                     || !CameraService.supportsOutputFormat(format)) return null;
             if (format == CameraService.HAL_BLOB
                     && ((size.getWidth() & 1) != 0 || (size.getHeight() & 1) != 0)) return null;
+            if (!admitsSize(first, format, size, device)) return null;
             for (int i = 1; i < surfaces.size(); ++i) {
                 Surface surface = surfaces.get(i);
                 Size target = SurfaceUtils.getSurfaceSize(surface);
                 if (target.getWidth() <= 0 || target.getHeight() <= 0
-                        || SurfaceUtils.getSurfaceFormat(surface) != format) return null;
+                        || SurfaceUtils.getSurfaceFormat(surface) != format
+                        || !admitsSize(surface, format, target, device)) return null;
                 // The capture loop encodes the JPEG once per stream at its configured size.
                 if (format == CameraService.HAL_BLOB && !target.equals(size)) return null;
             }
@@ -324,8 +361,17 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
         }
     }
 
-    private static Stream requireStream(OutputConfiguration config) {
-        Stream stream = configuredStream(config);
+    /** {@link #configuredStream}'s size rule for one surface. */
+    private static boolean admitsSize(Surface surface, int format, Size size,
+            WindowsCamera.Device device) {
+        boolean publicFormat = format == CameraService.HAL_YCBCR_420_888
+                || format == CameraService.HAL_BLOB;
+        if (!publicFormat || SurfaceUtils.isFlexibleConsumer(surface)) return true;
+        return device != null && device.offers(size);
+    }
+
+    private Stream requireStream(OutputConfiguration config) {
+        Stream stream = configuredStream(config, mDevice);
         if (stream == null) {
             throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
                     "unsupported camera output configuration");
@@ -964,8 +1010,9 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
         mCaptureFor = size;
         startAutoFocus(capture);
         CameraService.log("camera " + mCameraId + " (" + mDevice.name + ") capturing at "
-                + capture.width + "x" + capture.height + " (opened in "
-                + (SystemClock.elapsedRealtime() - start) + " ms)");
+                + capture.width + "x" + capture.height + ", frame duration "
+                + (capture.frameDurationNs > 0 ? capture.frameDurationNs + " ns" : "unknown")
+                + " (opened in " + (SystemClock.elapsedRealtime() - start) + " ms)");
     }
 
     private static int captureFailure(Frame frame) {

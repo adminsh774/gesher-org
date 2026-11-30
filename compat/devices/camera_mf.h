@@ -27,6 +27,9 @@ struct Device {
   // test camera has fixed focus.
   bool autofocus = false;
   std::vector<std::pair<int, int>> sizes;  // frame sizes it offers, largest first
+  // For each of `sizes`: the shortest frame duration (ns) of the fastest rate any of
+  // its native types offers at that size (MF_MT_FRAME_RATE), 0 when none states one.
+  std::vector<int64_t> min_frame_durations_ns;
 };
 
 // What Capture::Focus does.
@@ -56,6 +59,8 @@ class Capture {
     return E_NOTIMPL;
   }
   int width = 0, height = 0;
+  // The frame duration (ns) of the rate the device was configured at, 0 when unknown.
+  int64_t frame_duration_ns = 0;
   const char* via = "";  // how frames are read, for the logs
   // nativeRead keeps one scratch frame for this capture. Its mutex also keeps
   // a second caller from changing bytes before the first has published them.

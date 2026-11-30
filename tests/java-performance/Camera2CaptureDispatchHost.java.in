@@ -150,6 +150,7 @@ public final class Camera2CaptureDispatchHost {
         static final class OpenException extends Exception {}
         static final class Capture {
             int width, height;
+            long frameDurationNs;
             int read(byte[] output) {
                 event("read:" + output.length);
                 if (readFails) { readFails = false; return -1; }

@@ -186,7 +186,7 @@ Tests: `tools/test_captioning_contracts.py`, `tests/captioning/caption_windows_t
 - The test camera (`GESHER_CAMERA_TEST=1`) comes last. It is a Media Foundation
   media source of Gesher's own (`TestSource` in camera_mf.cc: a live
   IMFMediaSource with one stream offering YUY2 at 640x480 and 320x240, 30
-  frames a second; Y = x + y with a moving bright square in rows 0-31, gray
+  frames a second (`MF_MT_FRAME_RATE` 30/1, so 33333334 ns minimum frame durations); Y = x + y with a moving bright square in rows 0-31, gray
   chroma), read through the same path as a PC's camera: the same
   `IMFSourceReader` with video processing (YUY2 converted to NV12 by Windows),
   `ReadSample`, the same sample copying, the same Camera2 service above. Only
@@ -207,6 +207,26 @@ Tests: `tools/test_captioning_contracts.py`, `tests/captioning/caption_windows_t
   device's sizes, LENS_FACING_FRONT unless configured as the rear camera
   (`GESHER_CAMERA_REAR_ID`; the test camera: BACK), one partial
   result, the available request/result/characteristics keys.
+- Rates and session capabilities (#56 C01): each size's minimum frame duration
+  (and a JPEG's stall duration) is the fastest rate any of the device's native
+  media types offers at that size (`MF_MT_FRAME_RATE` over YUY2, NV12, MJPG...;
+  the device line's `WxH@ns`, `NativeModes` in camera_mf.cc), and opening a
+  size selects that native type, so a webcam that offers 1080p only at 5 fps
+  says so (and CameraX's RECORD size becomes the largest size that really runs
+  at 30 fps). The AE target FPS ranges are the fixed range at the device's
+  fastest rate and, above 15 fps, the variable range from 15 up to it; the
+  templates default to the first. A session whose largest stream is slower runs
+  at that stream's rate, as Android bounds frame durations by the streams'.
+  REQUEST_MAX_NUM_OUTPUT_STREAMS is 3 processed and 1 JPEG output, which covers
+  every mandatory stream combination of an EXTERNAL camera; the support query
+  and `endConfigure` refuse more (onConfigureFailed). A YUV_420_888 or JPEG
+  output whose consumer is not flexible (SurfaceUtils' `isFlexibleConsumer`,
+  e.g. a video encoder's) must have one of the device's sizes; a flexible
+  consumer (CPU-read ImageReader, GPU-sampled or window surface) of another size
+  is admitted, as cameraserver admits it, and gets the frames scaled to its own
+  size. No physical camera ids (not a logical multi-camera), so physical-camera
+  routing is refused. Results' SENSOR_FRAME_DURATION and EXPOSURE_TIME are
+  still the nominal 33 ms (measured timing is C02).
 - Autofocus: a camera has it when its driver's focus control
   (`IAMCameraControl`, which Media Foundation's capture source answers to
   `QueryInterface`; UVC's Focus (Absolute) and Focus, Auto controls) reports

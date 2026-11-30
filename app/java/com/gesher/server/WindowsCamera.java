@@ -19,13 +19,27 @@ import java.util.List;
  */
 public final class WindowsCamera {
     /**
-     * One capture device: its Windows id, name, the frame sizes it offers and whether its
-     * focus really runs automatically ({@link #autofocus}).
+     * One capture device: its Windows id, name, the frame sizes it offers (with the fastest
+     * frame rate it offers at each, {@link #minFrameDurationNs}) and whether its focus
+     * really runs automatically ({@link #autofocus}).
      */
     public static final class Device {
+        /**
+         * The frame duration assumed for a size whose native types state no rate (Media
+         * Foundation's capture types carry MF_MT_FRAME_RATE), and of the selected-image
+         * camera, whose frames are paced at 30 a second ({@link Capture#ofFrame}).
+         */
+        public static final long DEFAULT_FRAME_DURATION_NS = 33_333_334L;
+
         public final String id;
         public final String name;
         public final List<Size> sizes;
+        /**
+         * For each of {@link #sizes}: the shortest frame duration in nanoseconds of the
+         * fastest rate the device's native media types offer at that size, which is the
+         * rate {@link #open} configures (compat/devices/camera_mf.cc's NativeModes).
+         */
+        private final long[] mMinFrameDurationsNs;
         public final boolean test;
         /**
          * The driver's focus control offers automatic focus and a manual lens position
@@ -40,9 +54,21 @@ public final class WindowsCamera {
         }
 
         Device(String id, String name, List<Size> sizes, boolean rear, boolean autofocus) {
+            this(id, name, sizes, null, rear, autofocus);
+        }
+
+        /** {@code minFrameDurationsNs}: per size, as {@link #minFrameDurationNs}; null: default. */
+        Device(String id, String name, List<Size> sizes, long[] minFrameDurationsNs,
+                boolean rear, boolean autofocus) {
             this.id = id;
             this.name = name;
-            this.sizes = Collections.unmodifiableList(sizes);
+            this.sizes = Collections.unmodifiableList(new ArrayList<>(sizes));
+            mMinFrameDurationsNs = new long[sizes.size()];
+            for (int i = 0; i < mMinFrameDurationsNs.length; i++) {
+                long d = minFrameDurationsNs != null && i < minFrameDurationsNs.length
+                        ? minFrameDurationsNs[i] : 0;
+                mMinFrameDurationsNs[i] = d > 0 ? d : DEFAULT_FRAME_DURATION_NS;
+            }
             this.test = "gesher-test".equals(id);
             this.rear = rear;
             this.autofocus = autofocus && !test;
@@ -50,6 +76,20 @@ public final class WindowsCamera {
 
         public boolean isRearFacing() {
             return test || rear;
+        }
+
+        /** Whether the device offers frames of exactly {@code size}. */
+        public boolean offers(Size size) {
+            return sizes.contains(size);
+        }
+
+        /**
+         * The shortest frame duration (ns) the device delivers {@code size} at, or 0 when it
+         * does not offer that size.
+         */
+        public long minFrameDurationNs(Size size) {
+            int i = sizes.indexOf(size);
+            return i < 0 ? 0 : mMinFrameDurationsNs[i];
         }
     }
 
@@ -79,8 +119,9 @@ public final class WindowsCamera {
 
     /**
      * Parses real devices with an explicit rear-mounting choice; enumeration implies no facing.
-     * A line is the id, the name, {@code WxH,WxH,...} and the flags, separated by tabs
-     * (devices_jni.cc); the flag {@code af}
+     * A line is the id, the name, {@code WxH@D,WxH@D,...} (D: the size's shortest frame
+     * duration in ns, left out when Windows states no rate) and the flags, separated by
+     * tabs (devices_jni.cc); the flag {@code af}
      * marks real autofocus. A line without flags (older natives) has fixed focus, and the
      * test camera has fixed focus whatever its line says.
      */
@@ -92,14 +133,20 @@ public final class WindowsCamera {
             String[] f = line.split("\t", -1);
             if (f.length < 3) continue;
             List<Size> sizes = new ArrayList<>();
+            List<Long> durations = new ArrayList<>();
             for (String s : f[2].split(",")) {
                 int x = s.indexOf('x');
-                if (x > 0) {
-                    sizes.add(new Size(Integer.parseInt(s.substring(0, x)),
-                            Integer.parseInt(s.substring(x + 1))));
-                }
+                if (x <= 0) continue;
+                int at = s.indexOf('@', x);
+                Size size = new Size(Integer.parseInt(s.substring(0, x)),
+                        Integer.parseInt(s.substring(x + 1, at < 0 ? s.length() : at)));
+                if (sizes.contains(size)) continue;
+                sizes.add(size);
+                durations.add(at < 0 ? 0L : Long.parseLong(s.substring(at + 1)));
             }
             if (sizes.isEmpty()) continue;
+            long[] minFrameDurations = new long[durations.size()];
+            for (int i = 0; i < minFrameDurations.length; i++) minFrameDurations[i] = durations.get(i);
             boolean isTest = "gesher-test".equals(f[0]);
             if (isTest && !testCameraEnabled) continue;
             boolean rear = false;
@@ -114,7 +161,7 @@ public final class WindowsCamera {
                     if ("af".equals(flag)) autofocus = true;
                 }
             }
-            found.add(new Device(f[0], f[1], sizes, rear, autofocus));
+            found.add(new Device(f[0], f[1], sizes, minFrameDurations, rear, autofocus));
         }
         return found;
     }
@@ -145,18 +192,29 @@ public final class WindowsCamera {
         private volatile boolean mFrameClosed;
         public final int width;
         public final int height;
+        /**
+         * The frame duration (ns) of the rate the device was configured at, as Media
+         * Foundation reports it after configuring; 0 when it states none.
+         */
+        public final long frameDurationNs;
 
         private Capture(long handle, int width, int height) {
+            this(handle, width, height, 0);
+        }
+
+        private Capture(long handle, int width, int height, long frameDurationNs) {
             mHandle = handle;
             mFrame = null;
             this.width = width;
             this.height = height;
+            this.frameDurationNs = frameDurationNs;
         }
 
         private Capture(byte[] frame, int width, int height) {
             mFrame = frame;
             this.width = width;
             this.height = height;
+            this.frameDurationNs = Device.DEFAULT_FRAME_DURATION_NS;
         }
 
         /**
@@ -278,7 +336,7 @@ public final class WindowsCamera {
 
     /** Opens {@code id} at its offered size nearest to {@code width} x {@code height}. */
     public static Capture open(String id, int width, int height) throws OpenException {
-        int[] out = new int[3];
+        int[] out = new int[4];
         long handle;
         try {
             handle = nativeOpen(id, width, height, out);
@@ -286,7 +344,7 @@ public final class WindowsCamera {
             throw new OpenException(id, 0x80004001);
         }
         if (handle == 0) throw new OpenException(id, out[2]);
-        return new Capture(handle, out[0], out[1]);
+        return new Capture(handle, out[0], out[1], out[3] & 0xffffffffL);
     }
 
     private static native String[] nativeList();

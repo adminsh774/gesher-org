@@ -65,8 +65,14 @@ import java.util.Map;
  * focus, or for a camera whose driver really focuses automatically
  * ({@link WindowsCamera.Device#autofocus}) the AF modes {@link CameraAutoFocus} runs; auto
  * exposure and white balance only, outputs YUV_420_888, JPEG and PRIVATE at the
- * device's sizes (frames are scaled for other sizes). Opening needs a current CAMERA grant
- * for the actual application UID. No torch, no reprocessing, no offline sessions, no extensions.
+ * device's sizes, each at the fastest frame rate Windows offers at that size (its minimum
+ * frame duration), and AE target FPS ranges up to the device's fastest rate. Sessions
+ * admit at most {@link #MAX_PROCESSED_STREAMS} processed outputs and
+ * {@link #MAX_STALLING_STREAMS} JPEG output (REQUEST_MAX_NUM_OUTPUT_STREAMS), which covers
+ * every mandatory stream combination of an EXTERNAL camera; frames are scaled for a
+ * flexible consumer of another size. No physical cameras (not a logical multi-camera).
+ * Opening needs a current CAMERA grant for the actual application UID. No torch, no
+ * reprocessing, no offline sessions, no extensions.
  */
 public final class CameraService extends ICameraService.Default {
     static final String TAG = "camera";
@@ -78,6 +84,10 @@ public final class CameraService extends ICameraService.Default {
     static final int HAL_YCBCR_420_888 = 0x23;
     private static final int[] OUTPUT_FORMATS = {HAL_YCBCR_420_888, HAL_PRIVATE, HAL_BLOB};
     static final long FRAME_DURATION_NS = 33_333_333L;
+    /** REQUEST_MAX_NUM_OUTPUT_STREAMS: raw, processed (non-stalling) and stalling (JPEG). */
+    static final int MAX_PROCESSED_STREAMS = 3, MAX_STALLING_STREAMS = 1;
+    /** The lower bound of the variable AE target FPS range, as Android's cameras offer. */
+    static final int MIN_VARIABLE_FPS = 15;
 
     private static volatile CameraService sInstance;
 
@@ -301,11 +311,14 @@ public final class CameraService extends ICameraService.Default {
         List<StreamConfigurationDuration> stalls = new ArrayList<>();
         for (int format : OUTPUT_FORMATS) {
             for (Size s : d.sizes) {
+                // Every format is made from the same NV12 frames, which arrive at the
+                // fastest rate Windows offers at this size; a JPEG is encoded within a frame.
+                long frame = d.minFrameDurationNs(s);
                 configs.add(new StreamConfiguration(format, s.getWidth(), s.getHeight(), false));
                 durations.add(new StreamConfigurationDuration(format, s.getWidth(),
-                        s.getHeight(), FRAME_DURATION_NS));
+                        s.getHeight(), frame));
                 stalls.add(new StreamConfigurationDuration(format, s.getWidth(), s.getHeight(),
-                        format == HAL_BLOB ? FRAME_DURATION_NS : 0));
+                        format == HAL_BLOB ? frame : 0));
             }
         }
         m.set(CameraCharacteristics.SCALER_AVAILABLE_STREAM_CONFIGURATIONS,
@@ -326,7 +339,8 @@ public final class CameraService extends ICameraService.Default {
                 new int[] {CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE});
         m.set(CameraCharacteristics.REQUEST_PARTIAL_RESULT_COUNT, 1);
         m.set(CameraCharacteristics.REQUEST_PIPELINE_MAX_DEPTH, (byte) 4);
-        m.set(CameraCharacteristics.REQUEST_MAX_NUM_OUTPUT_STREAMS, new int[] {0, 3, 1});
+        m.set(CameraCharacteristics.REQUEST_MAX_NUM_OUTPUT_STREAMS,
+                new int[] {0, MAX_PROCESSED_STREAMS, MAX_STALLING_STREAMS});
         m.set(CameraCharacteristics.REQUEST_MAX_NUM_INPUT_STREAMS, 0);
         m.set(CameraCharacteristics.SYNC_MAX_LATENCY, CameraMetadata.SYNC_MAX_LATENCY_UNKNOWN);
         m.set(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE,
@@ -338,7 +352,7 @@ public final class CameraService extends ICameraService.Default {
         m.set(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE,
                 CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME);
         m.set(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES,
-                new Range[] {Range.create(15, 30), Range.create(30, 30)});
+                aeTargetFpsRanges(d));
         m.set(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES,
                 new int[] {CameraMetadata.CONTROL_AE_MODE_ON});
         m.set(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES,
@@ -390,6 +404,30 @@ public final class CameraService extends ICameraService.Default {
                         0)));
         m.set(CameraCharacteristics.REQUEST_AVAILABLE_SESSION_KEYS, new int[0]);
         return m;
+    }
+
+    /**
+     * The fastest frame rate (frames a second, rounded) the device offers at any size: the
+     * shortest of its minimum frame durations.
+     */
+    static int maxFps(WindowsCamera.Device d) {
+        long shortest = Long.MAX_VALUE;
+        for (Size s : d.sizes) shortest = Math.min(shortest, d.minFrameDurationNs(s));
+        return (int) Math.max(1, Math.round(1e9 / shortest));
+    }
+
+    /**
+     * CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES from the device's real rates: the fixed range
+     * at its fastest rate and, when that is above {@link #MIN_VARIABLE_FPS}, the variable
+     * range from {@link #MIN_VARIABLE_FPS} up to it. Neither asks for more than the device
+     * delivers; a session whose largest stream is slower runs at that stream's minimum
+     * frame duration, as Android bounds a request's frame duration by its streams'.
+     */
+    @SuppressWarnings("unchecked")
+    static Range<Integer>[] aeTargetFpsRanges(WindowsCamera.Device d) {
+        int max = maxFps(d);
+        if (max <= MIN_VARIABLE_FPS) return new Range[] {Range.create(max, max)};
+        return new Range[] {Range.create(MIN_VARIABLE_FPS, max), Range.create(max, max)};
     }
 
     /** The nominal nearest focus of a focusing PC camera (uncalibrated diopters). */
@@ -531,7 +569,8 @@ public final class CameraService extends ICameraService.Default {
                 CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO);
         m.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0);
         m.set(CaptureRequest.CONTROL_AE_LOCK, false);
-        m.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range.create(15, 30));
+        // The first offered range: variable up to the device's fastest rate when it has one.
+        m.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, aeTargetFpsRanges(d)[0]);
         m.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
                 CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
         int afMode = CameraMetadata.CONTROL_AF_MODE_OFF;
