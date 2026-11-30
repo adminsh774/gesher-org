@@ -31,9 +31,10 @@ on a device. Work happens on branch `wip/input`; ADR 0027 has the decisions.
   no evdev). Not built: MotionPredictor (TFLite), InputFlags, the cxx bridge.
 - **InputChannel over gesher-base**: `openInputChannelPair` makes a
   `socketpair(AF_UNIX, SOCK_SEQPACKET)`, which gesher-base
-  (`compat/posix/src/socket.cc`) makes a connected loopback UDP pair:
-  message boundaries and order are kept; a full buffer drops instead of
-  blocking, and a closed peer is no hangup (the connection bounds what is
+  (`compat/posix/src/socket.cc`) makes a loopback TCP connection carrying
+  framed records (roadmap N44): records keep their boundaries and order, a
+  full peer blocks the publisher or fails it with `EAGAIN`, and a closed
+  peer is end of file and a hangup (the connection still bounds what is
   unfinished, below).
 - **The framework's natives** (`input_jni`): core/jni's
   `android_view_InputChannel`, `_InputEventReceiver`, `_InputEventSender`,
@@ -391,8 +392,6 @@ holds no state of the window session's, so it is usable from there as is.
   cannot type still reach the focused view as `ACTION_MULTIPLE` KeyEvents.
 - One process: an InputChannel's fd cannot cross processes yet (gesher-base
   does not duplicate sockets into another process).
-- SOCK_SEQPACKET as UDP: no hangup on close; a full buffer drops (bounded by
-  `max_in_flight`).
 - Not built: MotionPredictor, InputFlags, the Rust InputVerifier,
   InputQueue (NativeActivity's input), InputDevice natives
   (`android_view_InputDevice` is not registered), non-pinch touchpad gestures,

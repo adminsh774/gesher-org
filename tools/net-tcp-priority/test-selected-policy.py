@@ -8,6 +8,7 @@ ROOT=Path(__file__).resolve().parents[2]
 # is reversed first). Each step verifies the current bytes, the reverse and
 # forward reconstruction and the predecessor at the transition's baseline on
 # main. A transition grants no runtime or supplier authorization.
+# - #671 makes AF_UNIX SOCK_SEQPACKET pairs framed records over loopback TCP.
 # - #695 opens libraries stored in an APK ("base.apk!/<entry>") from dlopen.
 # - #683 maps only the main thread's Linux TID to the process ID.
 # - #692 counts and lists this process's threads without a system-wide snapshot.
@@ -15,6 +16,7 @@ ROOT=Path(__file__).resolve().parents[2]
 # - #683 (#725) makes mprotect of an unaligned start EINVAL before the
 #   zero-length success, as Linux's do_mprotect_pkey does.
 SOURCE_TRANSITIONS=(
+ ('tools/net-tcp-priority/qualified/seqpacket-source','adbd1d27a67dc69dff7c4888d31ae65cc1a251b6438110860e166ea526eb8d9f'),
  ('tools/net-tcp-priority/qualified/mprotect-alignment-source','0a207dec5295a27a0bfd90178c997702cff1e4d37129895efa1406d50a94b45f'),
  ('tools/net-tcp-priority/qualified/apk-zip-dlopen-source','151e46faad01a5397e8cf5c6295855898cb0bb2f1cd5cd4b3f28dd3ddd69b054'),
  ('tools/net-tcp-priority/qualified/procfs-perf-source','dbdf5cd8c33df76348a2bbc3428d8079c39f5d3f33b0b23dd032f6bfd088f932'),

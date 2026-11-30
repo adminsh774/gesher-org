@@ -110,6 +110,8 @@ namespace gesher::ws {
 // Completion transport is unchanged and is tested by the full TCP contracts.
 struct ConnectOperation {};
 void RefreshConnect(const std::shared_ptr<SocketDescription>&) {}
+// No fixture socket is an AF_UNIX SOCK_SEQPACKET end (N44): never reached.
+short SeqpacketPollAdjust(Socket, SocketDescription&, short, int, bool*) { std::abort(); }
 struct FixtureApi {
   decltype(&::getsockopt) getsockopt = ::getsockopt;
   decltype(&::getpeername) getpeername = ::getpeername;

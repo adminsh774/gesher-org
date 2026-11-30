@@ -818,7 +818,8 @@ static int PollFdsImpl(pollfd* fds, nfds_t nfds, int timeout, HANDLE interrupt, 
     } else if (LookupSocket(p->fd, &state)) {
       int events = ((p->events & kIn) != 0 ? ws::kPollIn : 0) |
                    ((p->events & kOut) != 0 ? ws::kPollOut : 0) |
-                   ((p->events & POLLPRI) != 0 ? ws::kPollPri : 0);
+                   ((p->events & POLLPRI) != 0 ? ws::kPollPri : 0) |
+                   ((p->events & POLLRDHUP) != 0 ? ws::kPollRdHup : 0);
       sockets.push_back({state.socket, events, 0, state.description});
       socket_index.push_back(i);
     } else {
@@ -894,6 +895,7 @@ static int PollFdsImpl(pollfd* fds, nfds_t nfds, int timeout, HANDLE interrupt, 
         if (r & ws::kPollErr) out |= POLLERR;
         if (r & ws::kPollHup) out |= POLLHUP;
         if (r & ws::kPollNval) out |= POLLNVAL;
+        if (r & ws::kPollRdHup) out |= p->events & POLLRDHUP;
         p->revents = out;
       }
     } else if (wait_ms != 0) {

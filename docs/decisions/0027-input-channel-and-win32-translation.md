@@ -33,6 +33,11 @@ flags.
   drops a message instead of blocking the sender (`WOULD_BLOCK`), and a
   closed peer is not reported as a hangup. The publisher side therefore
   bounds what it sends without a finished signal (below).
+  *Superseded (roadmap N44):* a SOCK_SEQPACKET pair is now a loopback TCP
+  connection carrying framed records (`compat/posix/src/winsock.cc`,
+  `UnixRecordHeader`): a full peer blocks the sender or fails it with
+  `EAGAIN` (`WOULD_BLOCK`), and a closed peer is end of file, `POLLHUP` and
+  `EPIPE`. The publisher's bound stays as a limit of its own.
 - **Translation in C++, on a thread per connection** (`compat/input`).
   `Translator` maps WindowEvents to Android events with InputReader's and
   InputDispatcher's conventions: the mouse is `SOURCE_MOUSE` with

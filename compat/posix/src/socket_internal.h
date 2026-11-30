@@ -69,6 +69,7 @@ inline constexpr int kPollOut = 4;
 inline constexpr int kPollErr = 8;
 inline constexpr int kPollHup = 16;
 inline constexpr int kPollNval = 32;
+inline constexpr int kPollRdHup = 64;  // POLLRDHUP (reported for AF_UNIX SOCK_SEQPACKET ends)
 
 enum class ConnectState { kInitial, kConnecting, kConnected, kFailed };
 enum class Provider { kOther, kNativeIpv4Tcp, kNativeIpv4Udp };
@@ -107,6 +108,28 @@ struct SocketDescription {
   bool has_peer_credentials = false;  // SO_PEERCRED: the pair's creator, as on Linux
   int32_t peer_pid = 0;
   uint32_t peer_uid = 0, peer_gid = 0;
+  // AF_UNIX SOCK_SEQPACKET socketpair (N44): a loopback TCP connection, kept
+  // natively nonblocking (native_nonblocking_datagram), that carries framed
+  // records (winsock.cc's UnixRecordHeader). unix_datagram_pair is also set:
+  // credentials and SCM_RIGHTS travel in each record's header as in a datagram.
+  std::atomic<bool> unix_seqpacket_pair{false};
+  // shutdown(SHUT_WR) sent the end-of-records marker; SHUT_RD stops reads.
+  std::atomic<bool> seqpacket_write_shutdown{false}, seqpacket_read_shutdown{false};
+  // The peer reset the connection (closed with records unread): 1 until a
+  // read reports ECONNRESET once, then 2 (reads return 0, writes EPIPE).
+  std::atomic<int> seqpacket_reset{0};
+  // A read took the peer's end marker (its SHUT_WR): reads return 0 from now on.
+  std::atomic<bool> seqpacket_peer_write_shutdown{false};
+  // What Windows did not take of the last record sent (send mutex): it goes
+  // out before anything else, and the end is not writable meanwhile.
+  std::vector<char> seqpacket_tail;
+  size_t seqpacket_tail_at = 0;
+  std::atomic<bool> seqpacket_tail_pending{false};
+  // SO_RCVBUF as the application set it; the native buffer stays large enough
+  // for a whole record (winsock.cc's kSeqpacketNativeReceive).
+  std::atomic<int> seqpacket_rcvbuf{212992};
+  // A record is read (peeked header, then whole) and written as one unit.
+  std::mutex seqpacket_send_mutex, seqpacket_recv_mutex;
 };
 
 // A group of descriptors deposited with binderd's broker (SCM_RIGHTS, ADR 0088
@@ -194,6 +217,22 @@ ptrdiff_t RecvOwned(Socket s, Buffer* buffers, size_t count, int flags, Address*
                     RightsToken* rights = nullptr, std::vector<int>* stream_rights = nullptr);
 // Bytes of the next datagram's payload on an AF_UNIX datagram pair (FIONREAD).
 int UnixDatagramPayload(int available);
+// AF_UNIX SOCK_SEQPACKET pairs (N44, SocketDescription::unix_seqpacket_pair).
+// Configures a new loopback TCP socket of a pair before it connects: native
+// buffers that hold a whole record; nonblocking is set by the caller.
+int ConfigureUnixSeqpacket(Socket s);
+// FIONREAD: the payload bytes of every complete record queued, as Linux's
+// SIOCINQ counts a SOCK_SEQPACKET queue.
+int UnixSeqpacketAvailable(Socket s, SocketDescription& description, int* bytes);
+// shutdown(2): SHUT_WR queues an end-of-records marker after the records
+// already sent (the peer reads them, then 0, and may still write); SHUT_RDWR
+// also ends the connection's sending side, so the peer's writes fail (EPIPE).
+int UnixSeqpacketShutdown(Socket s, SocketDescription& description, bool read, bool write);
+// Poll's result for a seqpacket end (the description's error mutex held):
+// adjusts native revents `r` (whole records only, no writable while a tail
+// is pending, kSeqpacketPollRdHup for POLLRDHUP, POLLERR until a reset is read).
+inline constexpr short kSeqpacketPollRdHup = 0x4000;  // a bit no WSAPOLLFD event uses
+short SeqpacketPollAdjust(Socket s, SocketDescription& description, short r, int events, bool* suppressed);
 // A stream pair end's loopback ports (SocketDescription::stream_ports, cached
 // there); false with errno if they cannot be known.
 bool StreamPorts(Socket s, SocketDescription& description, uint16_t* local, uint16_t* peer);

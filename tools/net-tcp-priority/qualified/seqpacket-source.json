@@ -1,0 +1,18 @@
+{
+  "baseline": "a514035aa68cf563b83af90e5ab3ba13748d213a",
+  "before_sha256": {
+    "compat/posix/src/fd.cc": "4806f3211c2304d26aaf35aeb30331db00059bd21fe18021538b1aaaab7c6a29",
+    "compat/posix/src/socket.cc": "da35ed62c3daeb9172c9e3c213946a9f36fa87b0edc4adc373bc5c290856073e",
+    "compat/posix/src/socket_internal.h": "c700107e5b0db67da879ce51d43514de79f9bc73950cd82e581bf178210a74bf",
+    "compat/posix/src/system.cc": "6f505487d401de5c1214dee02f7093d5751d65a3d79d94794f87ed7ef778743e",
+    "compat/posix/src/winsock.cc": "0af582cd4c7970f9fccdbfba5081d7f94a632dae68554c82e5e13886fbe73efa"
+  },
+  "after_sha256": {
+    "compat/posix/src/fd.cc": "2544953d28bc435e15520da607e23a14211edf391575267a3d2952f1502d0c07",
+    "compat/posix/src/socket.cc": "ad28f2c223b840142ee241679b1a6789d3c52a63f5e928f39934f4c483c4a8a2",
+    "compat/posix/src/socket_internal.h": "7016c05a9f752ecda30f8a2f5341a08122778d8096a372938d441c69accbd438",
+    "compat/posix/src/system.cc": "f053488c4574bf7a3958ed26d7c15f76273077a7fa93d599db2809c22a7c44cc",
+    "compat/posix/src/winsock.cc": "817e0073394717bf88dca2e6cf1946ba85098ad7a312c0056fa71a08bd1bdcbc"
+  },
+  "patch_sha256": "913a3c48016f15b1f11de4c8e461cc3add8d9f167a04c0b437e8c2d4f1ba28ba"
+}
