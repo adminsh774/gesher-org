@@ -1,0 +1,144 @@
+// Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
+// The production JNI entry-stub cache (jni_bridge.cc) over a declared boundary:
+// the stub page is ordinary memory that is never executed, and the translator
+// answers what this file tells it. The stub bytes themselves are production's.
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+using DWORD = uint32_t;
+using HANDLE = void*;
+constexpr DWORD MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, PAGE_EXECUTE_READWRITE = 0x40;
+// Stub pages live for the process, as in production; keep them reachable.
+static std::vector<void*> stub_pages;  // under the cache's own lock
+static void* VirtualAlloc(void*, size_t size, DWORD, DWORD) {
+  stub_pages.push_back(std::calloc(1, size));
+  return stub_pages.back();
+}
+static HANDLE GetCurrentProcess() { return nullptr; }
+static void FlushInstructionCache(HANDLE, const void*, size_t) {}
+
+// The translator: which addresses are guest code, and the host entry it
+// currently has for a guest function. RemoveCode recycles entries, so a
+// reloaded library gets a different one for the same guest address.
+static std::atomic<bool> guest_code{false};
+static std::atomic<uintptr_t> entry_generation{0x1000};
+namespace gesher::arm64 {
+static bool IsGuestCode(const void*) { return guest_code.load(); }
+static void* HostEntry(const void* function) {
+  return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(function) + entry_generation.load());
+}
+}
+static void gesher_jni_native_entry() {}
+static void gesher_jni_native_entry_guest() {}
+static void gesher_jni_onload_bridge() {}
+static void gesher_jni_onload_bridge_guest() {}
+
+namespace {
+@STUB_CACHE@
+}
+
+static int checks, failures;
+static void Check(const char* name, bool ok) {
+  ++checks;
+  if (!ok) { ++failures; std::printf("FAIL %s\n", name); }
+}
+// `mov <reg>, imm64(ctx); mov rax, imm64(entry); jmp rax`.
+static void* Context(void* stub) { void* value; std::memcpy(&value, static_cast<uint8_t*>(stub) + 2, 8); return value; }
+static void* Target(void* stub) { void* value; std::memcpy(&value, static_cast<uint8_t*>(stub) + 12, 8); return value; }
+template <typename Function>
+static void* Address(Function* function) { return reinterpret_cast<void*>(function); }
+
+int main() {
+  static uint8_t image[0x4000];  // one library's mapping
+  static uint8_t neighbour[0x1000];
+  void* fn = image + 0x1230;
+  void* onload = image + 0x2000;
+  void* first = image;
+  void* last = image + sizeof(image) - 4;
+  void* outside = neighbour + 0x10;
+
+  guest_code = true;
+  void* native1 = NativeEntry(fn);
+  void* onload1 = OnLoadEntry(onload);
+  Check("a guest native enters through its translated host entry",
+        native1 != nullptr && Context(native1) == gesher::arm64::HostEntry(fn) &&
+        Target(native1) == Address(&gesher_jni_native_entry_guest));
+  Check("a guest JNI_OnLoad enters through its translated host entry",
+        onload1 != nullptr && Context(onload1) == gesher::arm64::HostEntry(onload) &&
+        Target(onload1) == Address(&gesher_jni_onload_bridge_guest));
+  Check("a loaded function keeps one stub", NativeEntry(fn) == native1 && OnLoadEntry(onload) == onload1);
+  void* first1 = NativeEntry(first);
+  void* last1 = NativeEntry(last);
+  void* outside1 = NativeEntry(outside);
+
+  ForgetCodeStubs(neighbour + 0x1000, 0x1000);
+  ForgetCodeStubs(image, 0);
+  Check("another range and an empty range forget nothing",
+        NativeEntry(fn) == native1 && OnLoadEntry(onload) == onload1 && NativeEntry(outside) == outside1);
+
+  // The library is unloaded: the translator recycles its entries. The same
+  // library, or another arm64 one, is then mapped at the same address.
+  ForgetCodeStubs(image, sizeof(image));
+  entry_generation = 0x9000;
+  void* native2 = NativeEntry(fn);
+  void* onload2 = OnLoadEntry(onload);
+  Check("a reloaded guest native gets a stub for its new host entry",
+        native2 != native1 && Context(native2) == gesher::arm64::HostEntry(fn) &&
+        Context(native2) != Context(native1));
+  Check("a reloaded guest JNI_OnLoad gets a stub for its new host entry",
+        onload2 != onload1 && Context(onload2) == gesher::arm64::HostEntry(onload) &&
+        Context(onload2) != Context(onload1));
+  Check("the first and last addresses of the range were forgotten",
+        NativeEntry(first) != first1 && NativeEntry(last) != last1);
+  Check("an address outside the range kept its stub", NativeEntry(outside) == outside1);
+  Check("the retired stubs' bytes are untouched",
+        Target(native1) == Address(&gesher_jni_native_entry_guest) &&
+        Target(onload1) == Address(&gesher_jni_onload_bridge_guest));
+
+  // An x86-64 library replaces the arm64 one at the same address, then back.
+  ForgetCodeStubs(image, sizeof(image));
+  guest_code = false;
+  void* native3 = NativeEntry(fn);
+  void* onload3 = OnLoadEntry(onload);
+  Check("x86-64 code at a former guest address is entered directly",
+        native3 != native2 && Context(native3) == fn &&
+        Target(native3) == Address(&gesher_jni_native_entry));
+  Check("an x86-64 JNI_OnLoad at a former guest address is entered directly",
+        onload3 != onload2 && Context(onload3) == onload &&
+        Target(onload3) == Address(&gesher_jni_onload_bridge));
+  ForgetCodeStubs(image, sizeof(image));
+  guest_code = true;
+  void* native4 = NativeEntry(fn);
+  Check("guest code at a former x86-64 address is entered through the translator",
+        native4 != native3 && Context(native4) == gesher::arm64::HostEntry(fn) &&
+        Target(native4) == Address(&gesher_jni_native_entry_guest));
+
+  // Lookups on other threads while libraries come and go.
+  std::atomic<bool> stop{false};
+  std::atomic<int> wrong{0};
+  std::vector<std::thread> readers;
+  for (int thread = 0; thread != 4; ++thread) {
+    readers.emplace_back([&, thread] {
+      void* function = image + 0x100 * (thread + 1);
+      while (!stop.load()) {
+        void* stub = NativeEntry(function);
+        if (stub == nullptr || Context(stub) != gesher::arm64::HostEntry(function)) ++wrong;
+      }
+    });
+  }
+  for (int round = 0; round != 2000; ++round) ForgetCodeStubs(image, sizeof(image));
+  stop = true;
+  for (auto& reader : readers) reader.join();
+  Check("concurrent lookups always get a stub for the current entry", wrong.load() == 0);
+
+  std::printf("JNI stub retirement: %d checks, %d failures\n", checks, failures);
+  return failures ? 1 : 0;
+}

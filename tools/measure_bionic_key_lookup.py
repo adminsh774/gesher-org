@@ -59,6 +59,13 @@ def build(args, measurement_source="tests/native/pthread_key_measurement.cc", me
 #include <mutex>
 #include <pthread.h>
 #include <vector>
+// The ELF loader's lifetime pins (gesher/elf_loader.h): no library is loaded,
+// so no thread_local destructor holds a pin.
+namespace gesher::elf {
+struct Library;
+inline Library* RetainForAddress(const void*) { return nullptr; }
+inline void ReleaseLifetimePin(Library*) {}
+}  // namespace gesher::elf
 namespace gesher::bionic {
 namespace {
 uint64_t g_measure_locks = 0;

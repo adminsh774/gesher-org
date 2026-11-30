@@ -646,6 +646,7 @@ jobs:
           python3 tools/test_statvfs_contracts.py --sanitize
           python3 tools/test_sendfile_contracts.py --sanitize
           python3 tools/test_elf_finalizers.py --sanitize
+          python3 tools/test_jni_stub_retirement.py --sanitize
           python3 tools/test_elf_lookup_contracts.py --sanitize
           python3 tools/test_elf_lookup_contracts.py --linux-reference
           python3 tools/test_elf_lookup_performance.py --sanitize
