@@ -46,18 +46,18 @@ $script:Checksums = New-ChecksumBytes
 function New-ReleaseMetadata([string] $Version = '0.2.0') {
     [PSCustomObject]@{
         tag_name = "v$Version"
-        html_url = "https://github.com/gesher-runtime/gesher/releases/tag/v$Version"
+        html_url = "https://github.com/adminsh774/gesher-org/releases/tag/v$Version"
         draft = $false
         prerelease = $false
         assets = @([PSCustomObject]@{
             name = "gesher-setup-$Version.exe"
-            browser_download_url = "https://github.com/gesher-runtime/gesher/releases/download/v$Version/gesher-setup-$Version.exe"
+            browser_download_url = "https://github.com/adminsh774/gesher-org/releases/download/v$Version/gesher-setup-$Version.exe"
             size = $script:Payload.Length
             state = 'uploaded'
             digest = "sha256:$script:PayloadHash"
         }, [PSCustomObject]@{
             name = 'SHA256SUMS.txt'
-            browser_download_url = "https://github.com/gesher-runtime/gesher/releases/download/v$Version/SHA256SUMS.txt"
+            browser_download_url = "https://github.com/adminsh774/gesher-org/releases/download/v$Version/SHA256SUMS.txt"
             size = $script:Checksums.Length
             state = 'uploaded'
             digest = "sha256:$(Get-FixtureSha256 $script:Checksums)"
@@ -201,16 +201,16 @@ public static class GesherInstallerVersionFixture {}
             Assert-InvalidRelease $bad "Invalid release flag accepted: $flag=$value"
         }
     }
-    foreach ($url in 'http://github.com/gesher-runtime/gesher/releases/tag/v0.2.0',
+    foreach ($url in 'http://github.com/adminsh774/gesher-org/releases/tag/v0.2.0',
         'https://github.com/another/repo/releases/tag/v0.2.0',
-        'https://github.com/gesher-runtime/gesher/releases/tag/v0.2.0?other=1') {
+        'https://github.com/adminsh774/gesher-org/releases/tag/v0.2.0?other=1') {
         $bad = New-ReleaseMetadata; $bad.html_url = $url
         Assert-InvalidRelease $bad 'Unexpected release page URL accepted'
     }
-    foreach ($url in 'http://github.com/gesher-runtime/gesher/releases/download/v0.2.0/gesher-setup-0.2.0.exe',
+    foreach ($url in 'http://github.com/adminsh774/gesher-org/releases/download/v0.2.0/gesher-setup-0.2.0.exe',
         'https://github.com/another/repo/releases/download/v0.2.0/gesher-setup-0.2.0.exe',
-        'https://github.com/gesher-runtime/gesher/releases/download/v0.3.0/gesher-setup-0.2.0.exe',
-        'https://github.com/gesher-runtime/gesher/releases/download/v0.2.0/gesher-setup-0.2.0.exe?other=1') {
+        'https://github.com/adminsh774/gesher-org/releases/download/v0.3.0/gesher-setup-0.2.0.exe',
+        'https://github.com/adminsh774/gesher-org/releases/download/v0.2.0/gesher-setup-0.2.0.exe?other=1') {
         $bad = New-ReleaseMetadata; $bad.assets[0].browser_download_url = $url
         Assert-InvalidRelease $bad 'Unexpected asset download URL accepted'
     }
@@ -229,7 +229,7 @@ public static class GesherInstallerVersionFixture {}
     $bad = New-ReleaseMetadata; $bad.assets[0].name = 'gesher-setup-0.2.0-arm64.exe'
     Assert-InvalidRelease $bad 'An incompatible installer name was used as a fallback'
     # The published checksum list is required release metadata as well.
-    Assert-Update ($release.ChecksumsUrl -ceq 'https://github.com/gesher-runtime/gesher/releases/download/v0.2.0/SHA256SUMS.txt' -and
+    Assert-Update ($release.ChecksumsUrl -ceq 'https://github.com/adminsh774/gesher-org/releases/download/v0.2.0/SHA256SUMS.txt' -and
         $release.ChecksumsSize -eq $script:Checksums.Length -and $release.ChecksumsSha256 -ceq (Get-FixtureSha256 $script:Checksums)) 'Checksum list metadata was not retained'
     $bad = New-ReleaseMetadata; $bad.assets = @($bad.assets[0])
     Assert-InvalidRelease $bad 'Release without a published checksum list accepted'

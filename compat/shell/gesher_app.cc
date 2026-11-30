@@ -33,6 +33,17 @@ constexpr wchar_t kProfileEnv[] = L"GESHER_PROFILE";
 constexpr wchar_t kPortableEnv[] = L"GESHER_PORTABLE";
 constexpr wchar_t kSandboxEnv[] = L"GESHER_SANDBOX";
 
+// The boot classpath jars, loaded from the install directory
+// (gesher_app.cc builds -Xbootclasspath from here, and gesher-app.ps1 does
+// the same). ART's read-only dynamic-code rule (patches/art/0810, #769)
+// refuses a writable DEX at target SDK 34+, and apps open these jars through
+// DexFile when they build a PathClassLoader over them — on a phone they live
+// under /system/framework, which is read-only, so a writable copy kills the
+// app at startup. They are shipped read-only and a device start repairs an
+// existing writable install (MarkBootJarsReadOnly, below).
+const wchar_t* kBootJars[] = {L"core-oj", L"core-libart", L"core-icu4j", L"framework",
+                              L"gesher-app"};
+
 std::wstring Lower(const std::wstring& s) {
   std::wstring out = s;
   for (wchar_t& ch : out) ch = static_cast<wchar_t>(towlower(ch));
@@ -606,6 +617,32 @@ void CompleteRuntimeSync(const RuntimeSyncState& state) {
   DeleteFileW(tmp.c_str());
 }
 
+// Marks the boot classpath jars in the install directory read-only, so an app
+// that builds a PathClassLoader over one of them (Aurora Store, #769) is not
+// refused by ART's read-only dynamic-code rule. Mirrors the read-only tail of
+// SyncRuntimeFile (the #760 fix): a jar that is already read-only is left
+// alone, and a failure names the jar instead of failing silently. Setting an
+// attribute is not blocked by a reader holding the file open, so unlike the
+// sync copy there is no held-file case to restore from.
+bool MarkBootJarsReadOnly(const std::wstring& here, std::wstring* error) {
+  for (const wchar_t* jar : kBootJars) {
+    std::wstring path = JoinPath(here, std::wstring(jar) + L".jar");
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+      *error = L"Failed to read attributes for boot jar " + path + L" (error " +
+               std::to_wstring(GetLastError()) + L")";
+      return false;
+    }
+    if ((attrs & FILE_ATTRIBUTE_READONLY) == 0 &&
+        !SetFileAttributesW(path.c_str(), attrs | FILE_ATTRIBUTE_READONLY)) {
+      *error = L"Failed to mark boot jar read-only " + path + L" (error " +
+               std::to_wstring(GetLastError()) + L")";
+      return false;
+    }
+  }
+  return true;
+}
+
 bool SyncAllRuntimeFiles(const std::wstring& here, const std::wstring& root,
                          std::wstring* error) {
   for (const wchar_t* d : {L"system\\framework", L"art", L"data", L"i18n\\etc\\icu", L"tzdata"}) {
@@ -927,6 +964,16 @@ int wmain(int argc, wchar_t* argv[]) {
     return 1;
   }
 
+  // The boot jars are loaded from here and apps open them through DexFile
+  // (#769): a writable one kills any app that builds a PathClassLoader over
+  // it. The installer ships them read-only; a device start repairs an
+  // existing writable install.
+  std::wstring boot_error;
+  if (!MarkBootJarsReadOnly(here, &boot_error)) {
+    PrintErrorLine(L"gesher-app: " + boot_error);
+    return 1;
+  }
+
   SetEnvironmentVariableW(L"ANDROID_ROOT", no_drive(JoinPath(root, L"system")).c_str());
   SetEnvironmentVariableW(L"ANDROID_ART_ROOT", no_drive(JoinPath(root, L"art")).c_str());
   SetEnvironmentVariableW(L"ANDROID_DATA", no_drive(JoinPath(root, L"data")).c_str());
@@ -934,7 +981,7 @@ int wmain(int argc, wchar_t* argv[]) {
   SetEnvironmentVariableW(L"ANDROID_TZDATA_ROOT", no_drive(JoinPath(here, L"tzdata")).c_str());
 
   std::wstring bcp;
-  for (const wchar_t* jar : {L"core-oj", L"core-libart", L"core-icu4j", L"framework", L"gesher-app"}) {
+  for (const wchar_t* jar : kBootJars) {
     if (!bcp.empty()) bcp.push_back(L':');
     bcp += no_drive(JoinPath(here, std::wstring(jar) + L".jar"));
   }

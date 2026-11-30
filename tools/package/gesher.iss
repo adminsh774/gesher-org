@@ -72,15 +72,20 @@ Source: "{#BuildDir}\libgesher_install_pipe.so"; DestDir: "{app}"; Flags: ignore
 Source: "{#BuildDir}\libgesher_webview_bridge.so"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\webview-auth-extension\manifest.json"; DestDir: "{app}\webview-auth-extension"; Flags: ignoreversion
 Source: "{#BuildDir}\webview-auth-extension\worker.js"; DestDir: "{app}\webview-auth-extension"; Flags: ignoreversion
-Source: "{#BuildDir}\core-oj.jar"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\core-libart.jar"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\core-icu4j.jar"; DestDir: "{app}"; Flags: ignoreversion
+; The boot classpath jars are installed read-only (ART's dynamic-code rule,
+; patches/art/0810, #769): apps open them through DexFile, so a writable one
+; kills any app that builds a PathClassLoader over it. PrepareToInstall clears
+; the attribute before an upgrade overwrites them; the uninstaller clears
+; {app} the same way.
+Source: "{#BuildDir}\core-oj.jar"; DestDir: "{app}"; Flags: ignoreversion; Attribs: readonly
+Source: "{#BuildDir}\core-libart.jar"; DestDir: "{app}"; Flags: ignoreversion; Attribs: readonly
+Source: "{#BuildDir}\core-icu4j.jar"; DestDir: "{app}"; Flags: ignoreversion; Attribs: readonly
 Source: "{#BuildDir}\icudt*l.dat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\hello.dex"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\framework.jar"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\framework.jar"; DestDir: "{app}"; Flags: ignoreversion; Attribs: readonly
 Source: "{#BuildDir}\framework-res.apk"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\build.prop"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\gesher-app.jar"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\gesher-app.jar"; DestDir: "{app}"; Flags: ignoreversion; Attribs: readonly
 ; The org.apache.http.legacy shared library (not on the boot class path), and
 ; its declaration: gesher-app.ps1 installs both under $ANDROID_ROOT.
 Source: "{#BuildDir}\org.apache.http.legacy.jar"; DestDir: "{app}"; Flags: ignoreversion
@@ -636,6 +641,41 @@ begin
   end;
 end;
 
+function SetFileAttributesW(FileName: String; Attributes: Cardinal): Integer;
+  external 'SetFileAttributesW@kernel32.dll stdcall';
+
+// The boot classpath jars are installed read-only (#769). An upgrade overwrites
+// them, so their attribute is cleared first; the new files are installed
+// read-only again by their [Files] entries. A fresh install has no jars yet,
+// so a missing file is simply skipped.
+procedure ClearBootJarReadOnly();
+var
+  Jars: array[0..4] of String;
+  I: Integer;
+  Path: String;
+  Find: TFindRec;
+begin
+  Jars[0] := 'core-oj.jar';
+  Jars[1] := 'core-libart.jar';
+  Jars[2] := 'core-icu4j.jar';
+  Jars[3] := 'framework.jar';
+  Jars[4] := 'gesher-app.jar';
+  for I := 0 to 4 do
+  begin
+    Path := ExpandConstant('{app}\' + Jars[I]);
+    if FindFirst(Path, Find) then
+    begin
+      try
+        if (Find.Attributes and FILE_ATTRIBUTE_READONLY) <> 0 then
+          if SetFileAttributesW(Path, Find.Attributes - FILE_ATTRIBUTE_READONLY) = 0 then
+            Log('Could not clear the read-only attribute of ' + Path);
+      finally
+        FindClose(Find);
+      end;
+    end;
+  end;
+end;
+
 // An update replaces files a running Gesher device uses: it is stopped first.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
@@ -658,6 +698,7 @@ begin
     Exec(ExpandConstant('{cmd}'), '/d /c ""' + Launcher + '" shutdown"', '', SW_HIDE,
       ewWaitUntilTerminated, Code);
   MoveShellExtAside();
+  ClearBootJarReadOnly();
   Result := '';
 end;
 
@@ -877,9 +918,6 @@ begin
   end;
 end;
 
-function SetFileAttributesW(FileName: String; Attributes: Cardinal): Integer;
-  external 'SetFileAttributesW@kernel32.dll stdcall';
-
 // Installed and staged application code is published read-only (the dynamic-code rule
 // of Android 14, patches/art/0810). [UninstallDelete] does not rely on its deleting
 // read-only files: the attribute is cleared first, without following reparse points.
@@ -919,6 +957,7 @@ begin
     ClearReadOnlyTree(ExpandConstant('{localappdata}\Gesher\system'));
     ClearReadOnlyTree(ExpandConstant('{localappdata}\Gesher\data\app'));
     ClearReadOnlyTree(ExpandConstant('{localappdata}\Gesher\data\standalone-code'));
+    ClearReadOnlyTree(ExpandConstant('{app}'));
   end;
   if CurUninstallStep = usPostUninstall then
   begin

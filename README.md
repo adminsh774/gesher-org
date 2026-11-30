@@ -148,6 +148,23 @@ three retries per run (`GESHER_CHECK_RETRIES`; `0` turns retrying off); a check
 that passes only on its retry is reported as intermittent (a `RETRY` line, a
 workflow warning and a list at the end of the run), never as an ordinary pass.
 
+## About CI
+
+The `ci` workflow runs the full build, packaging and test matrix on every push
+to main. Three jobs are provenance gates for the canonical repository
+(`compile`, `linux-reference`, `native2`): they assert the workflow runs in
+`gesher-runtime/gesher` under the maintainer's account, which a fork cannot
+satisfy. Those jobs are scoped to the canonical repository with
+`if: github.repository == 'gesher-runtime/gesher'`, so on this fork they report
+skipped instead of failed. The Windows test shards run anyway: they no longer
+need the gates (`supplier-correlation` attests coherence but produces no
+artifact the shards consume, and the `native2` artifact is unavailable on a
+fork, so the native2 and DNS-wire tracks skip when it is absent). The
+installer (`package` job) and the other product build jobs are unaffected.
+Releases publish automatically from a push to a `v*` branch or tag (see
+`publish-release.yml`), and installer versions build on this fork's own
+published releases (see `tools/ci/release_version.py`).
+
 ## Updates
 
 The Gesher Control Center checks GitHub Releases for stable updates and can

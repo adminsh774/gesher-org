@@ -56,7 +56,11 @@ jobs:
     outputs:
       runner: ${{ steps.route.outputs.runner }}
     steps:
-      - uses: gesher-runtime/gesher/.github/actions/runner-route@5d76cae649c2257c376aaf87a5283099c99f111c
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: ./.github/actions/runner-route
         id: route
         with:
           requested: ${{ inputs.local-runner }}
@@ -77,7 +81,7 @@ jobs:
           persist-credentials: false
       - name: Initialize local build inputs
         if: runner.environment == 'self-hosted'
-        uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
+        uses: ./.github/actions/local-build-cache
         with:
           phase: initialize
 
@@ -109,7 +113,7 @@ jobs:
 
       - name: Cache AOSP sources
         if: steps.reuse.outputs.build == 'true'
-        uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
+        uses: ./.github/actions/local-build-cache
         with:
           phase: restore
           path: third_party/aosp
@@ -122,7 +126,7 @@ jobs:
 
       - name: Save fetched AOSP inputs
         if: steps.reuse.outputs.build == 'true'
-        uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
+        uses: ./.github/actions/local-build-cache
         with:
           phase: save
           path: third_party/aosp
@@ -160,7 +164,7 @@ jobs:
       # Restored and saved separately, so a failed build keeps its objects.
       - name: Restore compiler output
         if: steps.reuse.outputs.build == 'true' && steps.host-generators.outputs.hit != 'true' && runner.environment != 'self-hosted'
-        uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
+        uses: ./.github/actions/local-build-cache
         with:
           phase: restore
           path: ~/.cache/ccache
@@ -193,7 +197,7 @@ jobs:
 
       - name: Save compiler output
         if: always() && steps.reuse.outputs.build == 'true' && steps.host-generators.outputs.hit != 'true' && runner.environment != 'self-hosted'
-        uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
+        uses: ./.github/actions/local-build-cache
         with:
           phase: save
           path: ~/.cache/ccache
@@ -235,7 +239,7 @@ jobs:
           persist-credentials: false
       - name: Initialize local build inputs
         if: runner.environment == 'self-hosted'
-        uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
+        uses: ./.github/actions/local-build-cache
         with:
           phase: initialize
 
@@ -275,7 +279,7 @@ jobs:
 
       - name: Restore AOSP sources
         id: aosp
-        uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
+        uses: ./.github/actions/local-build-cache
         with:
           phase: restore
           path: third_party/aosp
@@ -304,7 +308,7 @@ jobs:
       # after it is built.
       - name: Restore the framework's JVM tools (kotlinc, JavaPoet, Guava)
         id: jvm
-        uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
+        uses: ./.github/actions/local-build-cache
         with:
           phase: restore
           path: out/framework/jvm-tools
@@ -312,7 +316,7 @@ jobs:
 
       - name: Restore the coremod
         id: coremod
-        uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
+        uses: ./.github/actions/local-build-cache
         with:
           phase: restore
           path: out/coremod
@@ -326,7 +330,7 @@ jobs:
 
       - name: Save the coremod
         if: steps.coremod.outputs.cache-hit != 'true'
-        uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
+        uses: ./.github/actions/local-build-cache
         with:
           phase: save
           path: out/coremod
@@ -334,7 +338,7 @@ jobs:
 
       - name: Restore framework-res
         id: res
-        uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
+        uses: ./.github/actions/local-build-cache
         with:
           phase: restore
           path: out/framework-res
@@ -345,7 +349,7 @@ jobs:
       # with retries, as dl.google.com fails now and then.
       - name: Restore build-tools
         id: bt
-        uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
+        uses: ./.github/actions/local-build-cache
         with:
           phase: restore
           path: work/build-tools-36.1
@@ -366,7 +370,7 @@ jobs:
 
       - name: Save build-tools
         if: steps.bt.outputs.cache-hit != 'true'
-        uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
+        uses: ./.github/actions/local-build-cache
         with:
           phase: save
           path: work/build-tools-36.1
@@ -378,7 +382,7 @@ jobs:
 
       - name: Save framework-res
         if: steps.res.outputs.cache-hit != 'true'
-        uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
+        uses: ./.github/actions/local-build-cache
         with:
           phase: save
           path: out/framework-res
@@ -714,7 +718,7 @@ jobs:
 
       - name: Cache public SDK 36 API reference
         id: sdk-contract-reference
-        uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
+        uses: ./.github/actions/local-build-cache
         with:
           phase: restore
           path: work/sdk-36/android.jar
@@ -733,7 +737,7 @@ jobs:
 
       - name: Save public SDK 36 API reference
         if: steps.sdk-contract-reference.outputs.cache-hit != 'true'
-        uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
+        uses: ./.github/actions/local-build-cache
         with:
           phase: save
           path: work/sdk-36/android.jar
@@ -1074,7 +1078,7 @@ jobs:
 
       - name: Save the framework's JVM tools
         if: always() && steps.jvm.outputs.cache-hit != 'true' && hashFiles('out/framework/jvm-tools/kotlinc/bin/kotlinc') != ''
-        uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
+        uses: ./.github/actions/local-build-cache
         with:
           phase: save
           path: out/framework/jvm-tools
@@ -1089,7 +1093,7 @@ jobs:
 
       - name: Save AOSP sources
         if: always() && !cancelled() && steps.after.outputs.sparse != '' && (steps.aosp.outputs.cache-matched-key != format('{0}-{1}', env.AOSP_KEY, steps.after.outputs.sparse))
-        uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
+        uses: ./.github/actions/local-build-cache
         with:
           phase: save
           path: third_party/aosp

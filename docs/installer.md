@@ -286,7 +286,7 @@ of the app's process (ADR 0029; see `app/README.md` and
 [0026](decisions/0026-services-persistent-device.md)). The first launch starts
 the device (binderd, servicemanager, the system server) in the background; it
 outlives gesher-launch and serves later launches until `gesher-app shutdown` or
-10 minutes without an app. The APK must be on the same drive as Gesher.
+10 minutes without an app.
 
 ## Installed apps in the Start menu
 

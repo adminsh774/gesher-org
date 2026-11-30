@@ -77,7 +77,7 @@ class SupplierBundle(unittest.TestCase):
         self.reads_before = len(self.h.json_reads), len(self.h.redirects)
 
     def test_one_batch_serves_every_consumer_with_seven_requests_each(self):
-        self.assertEqual(self.producer_reads, 20)
+        self.assertEqual(self.producer_reads, 19)
         self.assertEqual(len(self.ledger['files']), len(self.h.specs))
         self.consume()
         json_reads, redirects = self.reads()
@@ -97,7 +97,7 @@ class SupplierBundle(unittest.TestCase):
         self.assertIn('CI_ARTIFACT_RECEIPT name=core-suppliers id=5000 ', logs)
         self.assertIn(f'CI_ARTIFACT_BUNDLE version=1 count={len(self.h.specs)} ', logs)
         # A shard batch costs as much as the producer batch: the bundle saves
-        # 20 - 7 requests in every shard after the first.
+        # 19 - 7 requests in every shard after the first.
         self.assertEqual(len(json_reads) + len(redirects), 7)
 
     def test_ledger_records_every_verified_supplier_and_byte(self):
@@ -109,7 +109,7 @@ class SupplierBundle(unittest.TestCase):
             self.assertEqual(entry['producer_job']['name'], entry['producer'])
         self.assertEqual((self.ledger['run_id'], self.ledger['attempt'], self.ledger['source'], self.ledger['checkout']),
                          ('7', '2', self.h.head, self.h.checkout))
-        self.assertIn('CI_ARTIFACT_LEDGER version=1 count=14 files=14 ', self.h.logs.getvalue())
+        self.assertIn('CI_ARTIFACT_LEDGER version=1 count=13 files=13 ', self.h.logs.getvalue())
 
     def test_bundle_producer_must_be_the_exact_successful_job(self):
         bundle_job = self.h.jobs[-1]

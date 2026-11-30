@@ -250,3 +250,32 @@ Check 'dalvikvm: android.os.FileObserver over inotify (framework.jar)' {
     -Xint '-Xusejit:false' -cp (NoDrive "$Dir/posix-tests.dex") gesher.FileObserverTest (NoDrive "$watchDir/fo")
 } @('FileObserverTest all passed')
 Remove-Item -Recurse -Force $watchDir -ErrorAction SilentlyContinue
+
+# An APK install from another drive (docs/installer.md): the same-drive
+# limitation says the APK must sit on Gesher's drive. Install surfacegl.apk
+# from TEMP's drive through the Launcher, then uninstall it again so the
+# package registry is left as it was. The Launcher class lives in
+# gesher-app.jar, so this runs on $bcpApp (run-tests.ps1), not the core-only
+# $bcp or $bcpFramework.
+if ($tempDrive -ine $here) {
+  if (Test-Path "$Dir/surfacegl.apk") {
+    $otherApk = Join-Path ([IO.Path]::GetTempPath()) "gesher-surfacegl-$PID.apk"
+    Copy-Item "$Dir/surfacegl.apk" $otherApk
+    $mntApk = "/mnt/$($tempDrive.ToLower())" + (($otherApk.Substring(2)) -replace '\\', '/')
+    $dvmPosix = @("-Xbootclasspath:$bcpApp", "-Ximage:$(NoDrive "$root/system")/framework/boot.art", '-Xint', '-Xusejit:false')
+    Check "gesher-app: install surfacegl.apk from another drive ($mntApk)" {
+      & "$Dir/dalvikvm.exe" @($dvmPosix + 'com.gesher.app.Launcher', 'install', $mntApk)
+    } @('gesher-app: installed com.gesher.surfacegl')
+    $cleanup = & "$Dir/dalvikvm.exe" @($dvmPosix + 'com.gesher.app.Launcher', 'uninstall', 'com.gesher.surfacegl') 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0 -or $cleanup -notmatch 'gesher-app: uninstalled com\.gesher\.surfacegl') {
+      Write-Host "INFO  posix: cross-drive surfacegl.apk cleanup failed (exit $LASTEXITCODE)"
+      $failed++
+    }
+    $null = & "$Dir/dalvikvm.exe" @($dvmPosix + 'com.gesher.app.Launcher', 'shutdown') 2>&1 | Out-String
+    Remove-Item $otherApk -ErrorAction SilentlyContinue
+  } else {
+    Write-Host 'INFO  posix: surfacegl.apk not in dist, cross-drive install not checked'
+  }
+} else {
+  Write-Host 'INFO  no second drive: the cross-drive APK install is not checked'
+}

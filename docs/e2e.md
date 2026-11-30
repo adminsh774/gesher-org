@@ -308,9 +308,13 @@ In the order the apps hit them; each with the run that showed it fixed.
   process, so the game view stays empty (native-libs: ELF executables).
 - **Alarms** are accepted and never delivered; **PendingIntents** have no
   cancel listeners and `startActivities` keeps only the top activity.
-- **No network state**: ConnectivityManager always says "no network", though
-  the app's own sockets work (Windows' network).
-- **Clipboard** is the device's own, not Windows'.
+- **Network state**: the real ConnectivityService exists (ADR 0037, since
+  24 Oct 2026) and reports Windows' networks to apps; the "no network"
+  symptom on a real PC is undetermined — a probe app printing
+  getActiveNetwork, capabilities, the raw snapshot, internetAllowed, a DNS
+  lookup and plain-HTTP/HTTPS GETs is what separates the candidates. The
+  earlier "ConnectivityManager always says 'no network'" line described the
+  placeholder era, before the service landed.
 - Stand-in calls the apps make that answer only a default (from the job's
   INFO line): `IActivityClientController.navigateUpTo`,
   `setRequestedOrientation`, `IAlarmManager.remove`,

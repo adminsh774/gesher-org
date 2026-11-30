@@ -6,8 +6,8 @@ import re
 from github_read import get_json
 
 
-REPOSITORY = 'gesher-runtime/gesher'
-REPOSITORY_ID = 1426153186
+REPOSITORY = 'adminsh774/gesher-org'
+REPOSITORY_ID = 1477996115
 API = f'repos/{REPOSITORY}'
 DIGEST = re.compile(r'sha256:[0-9a-fA-F]{64}')
 MAX_INSTALLER_SIZE = 2147483648
@@ -106,10 +106,11 @@ def build_version(environ, read):
 
 
 def read_public(endpoint):
-    # Forks use the same public upstream catalog as installed clients. Reuse
-    # the job's existing authenticated, bounded GET transport; no repository
-    # permission or version acceptance rule changes. The absolute API origin
-    # prevents CLI host configuration from redirecting this canonical read.
+    # The release feed is this fork's own: installed Gesher clients check
+    # this repository's releases for updates. Reuse the job's existing
+    # authenticated, bounded GET transport; no repository permission or
+    # version acceptance rule changes. The absolute API origin prevents CLI
+    # host configuration from redirecting this read.
     return get_json(f'https://api.github.com/{endpoint}')
 
 

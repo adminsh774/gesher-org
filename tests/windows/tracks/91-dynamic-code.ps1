@@ -17,14 +17,14 @@ New-Item -ItemType Directory -Force $dynamicRoot | Out-Null
 # code load at both.
 foreach ($dynamicTarget in 33, 34, 36) {
   $dynamicOut = RunTimed "$Dir/dalvikvm.exe" ($dvmDynamic + @('gesher.services.DynamicCodeAdmissionTest', "$dynamicTarget",
-    (NoDrive "$Dir/services-tests.dex"), (NoDrive (Join-Path $dynamicRoot 'admission')))) 120
+    (NoDrive "$Dir/services-tests.dex"), (NoDrive (Join-Path $dynamicRoot 'admission')), (NoDrive $Dir))) 120
   $dynamicCode = $LASTEXITCODE
   $dynamicExpect = if ($dynamicTarget -ge 34) { "target $dynamicTarget rejected: Writable dex file '" } else { "target $dynamicTarget loaded the writable file" }
-  Check "dynamic code: target $dynamicTarget writable/read-only/in-memory DEX on the real ART rule" {
+  Check "dynamic code: target $dynamicTarget writable/read-only/in-memory DEX and a boot jar in a PathClassLoader on the real ART rule" {
     if ($dynamicCode -ne 0) { throw "Dynamic-code admission failed: $dynamicOut" }
     $global:LASTEXITCODE = 0
     $dynamicOut
-  } @($dynamicExpect, "DynamicCodeAdmissionTest all passed: target $dynamicTarget")
+  } @($dynamicExpect, "DynamicCodeAdmissionTest boot jar passed: target $dynamicTarget", "DynamicCodeAdmissionTest all passed: target $dynamicTarget")
 }
 
 # The standalone launch's code selection on real files in a scratch profile.
