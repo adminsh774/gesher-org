@@ -165,7 +165,7 @@ the stub itself, with no Parcel round trip.
 | `activity_task` | `IActivityTaskManager` (`ActivityTaskManagerService`) | `startActivity`, `startActivityAndWait`, `removeTask`, `getTasks` (below); `getActivityClientController` → `ActivityClientController` (the app's reports; `getDisplayId` → 0, `getTaskForActivity` → the task, 1 for the single-process driver's token) |
 | `package` | `IPackageManager` | the parsed packages: `getPackageInfo`, `getApplicationInfo`, `getActivityInfo`, `resolveIntent`, `queryIntentActivities` (intent filters matched with `IntentFilter.match`), `getInstalledPackages`/`Applications`, `isPackageAvailable`, `getTargetSdkVersion`; `hasSystemFeature` → false; `getNameForUid`, `getPackagesForUid` → the packages (all share one uid) |
 | `window` | `IWindowManager` | `openSession` → `StandInWindowSession` (windows added headless: ADD_OKAY, the display's frames, no surface) or what `WindowManagerService.setSessionFactory` makes; display sizes; no navigation bar; animator scales 1 |
-| `display` | `IDisplayManager` | one display (`DeviceProfile`: 1080×2400, 420 dpi, 60 Hz, on); callbacks accepted and never called; sRGB, default overlay properties |
+| `display` | `IDisplayManager` | one display (`DeviceProfile`: 1080×2400, 420 dpi, the refresh rate Windows reports for the window's monitor, on); callbacks accepted and never called; sRGB, default overlay properties |
 | `user` | `IUserManager` | user 0, the system user, running and unlocked |
 | `input_method` | `IInputMethodManager` | `InputMethodManagerService`: one input method, Windows text input (docs/input.md "Text input") |
 

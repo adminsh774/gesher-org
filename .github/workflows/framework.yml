@@ -917,6 +917,7 @@ jobs:
           python3 tools/test_network_stats_bucket.py --sdk-jar work/sdk-36/android.jar --java-home "$JAVA_HOME"
           python3 tools/test_nsd_peer_scope.py
           python3 tools/test_nsd_value_contracts.py "${args[@]}" --sdk-jar work/sdk-36/android.jar
+          python3 tools/test_display_timing_contracts.py
           python3 tools/test_nsd_browse_contracts.py "${args[@]}"
           python3 tools/test_network_request_clear.py "${args[@]}"
           python3 tools/test_shortcut_updates.py "${args[@]}"

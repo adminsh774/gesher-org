@@ -25,3 +25,11 @@ target_compile_options(gesher_native_activity PRIVATE -Wall -Wextra -Werror -Wno
   "SHELL:-include new -include cmath"
   "SHELL:-include ${CMAKE_SOURCE_DIR}/compat/input/libinput/chrono_literals.h")
 target_link_libraries(dalvikvm PRIVATE gesher_native_activity)
+
+# The display's vsync and refresh rate for choreographer.cc (display_timing.h):
+# a translation unit of its own, the only one here that needs GDI declarations.
+add_library(gesher_display_timing OBJECT ${CMAKE_CURRENT_LIST_DIR}/display_timing.cc
+  ${CMAKE_CURRENT_LIST_DIR}/display_timing_core.cc)
+target_compile_options(gesher_display_timing PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(gesher_display_timing PUBLIC nativehelper user32)
+target_link_libraries(dalvikvm PRIVATE gesher_display_timing)

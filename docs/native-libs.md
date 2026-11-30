@@ -508,8 +508,9 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
   - `choreographer.cc`: `AChoreographer_getInstance` (per thread, on its
     Looper), `postFrameCallback`/`64`/`Delayed`/`Delayed64`,
     `postVsyncCallback` and `AChoreographerFrameCallbackData_*`, the refresh
-    rate callbacks; a 60 Hz vsync clock, callbacks run from the thread's
-    Looper when it is polled.
+    rate callbacks; the vsync of the monitor showing the app's window
+    (`display_timing.cc`: the DXGI output's vertical blank at the rate
+    Windows reports), callbacks run from the thread's Looper when it is polled.
 
 - **Unresolved data imports** no longer fail a load: the loader binds each to
   its own slot in a reserved, inaccessible region and prints "data '...' is
@@ -852,8 +853,9 @@ see "After that" for what is left._
   GAINED_FOCUS, and on the main thread onContentRectChanged (0, 0, 400, 800)
   and onNativeWindowRedrawNeeded; EGL 1.5 on ANGLE, a 400x800 window surface,
   glReadPixels 40,000 green / 280,000 blue / 0 other, `eglSwapBuffers`; the
-  refresh rate callback (16,666,667 ns), a vsync callback with one frame
-  timeline, 30 `postFrameCallback64` frames with increasing times; the window
+  refresh rate callback (the period of the monitor Windows reports), a vsync
+  callback with three consistent frame timelines, 30 `postFrameCallback64`
+  frames with increasing times no closer than a refresh period; the window
   read back with `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)` (40,000
   green, 280,000 blue, the triangle centred); a posted WM_LBUTTONDOWN/UP at
   (100, 150) reaches the library as AMotionEvent DOWN/UP at (100, 150)
@@ -950,7 +952,7 @@ see "After that" for what is left._
 - **libandroid stand-ins**: sensors (none), tracing (off), performance hints
   (unsupported; `APerformanceHint_getManager` returns `nullptr`, sessions
   fail cleanly), OBB mounting (unsupported; scanning works),
-  AChoreographer's vsync (a 60 Hz clock, not the display's). Not provided at
+  (AChoreographer follows the real display: see `choreographer.cc` above). Not provided at
   all (they bind to the aborting stubs):
   `ASurfaceTexture_*`, `AHardwareBuffer_toHardwareBuffer`, `ASurfaceTransaction_fromJava`,
   `ASurfaceTransaction_setLuts`, `AThermal_*`,

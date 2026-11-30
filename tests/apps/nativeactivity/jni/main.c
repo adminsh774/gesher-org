@@ -280,14 +280,63 @@ static void on_vsync(const AChoreographerFrameCallbackData* d, void* data) {
   int64_t frame = AChoreographerFrameCallbackData_getFrameTimeNanos(d);
   int64_t present = AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos(d, i);
   int64_t deadline = AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos(d, i);
+  // Every timeline: a later vsync id, deadline after the frame time and before
+  // its presentation, deadlines evenly one refresh period apart.
+  int consistent = n >= 1 && i < n;
+  int64_t step = 0;
+  for (size_t t = 0; consistent && t < n; t++) {
+    int64_t id = AChoreographerFrameCallbackData_getFrameTimelineVsyncId(d, t);
+    int64_t p = AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos(d, t);
+    int64_t dl = AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos(d, t);
+    if (!(dl > frame && p > dl)) consistent = 0;
+    if (t > 0) {
+      int64_t prev_dl = AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos(d, t - 1);
+      int64_t prev_id = AChoreographerFrameCallbackData_getFrameTimelineVsyncId(d, t - 1);
+      if (id <= prev_id || dl <= prev_dl) consistent = 0;
+      if (t == 1) step = dl - prev_dl;
+      else if (dl - prev_dl != step) consistent = 0;
+    }
+  }
   LOG("choreographer: vsync callback, %zu frame timeline(s), presentation %s the frame time, "
-      "deadline %s",
-      n, present > frame ? "after" : "NOT after", deadline > frame ? "after it" : "NOT after it");
+      "deadline %s, timelines %s (%lld ns apart)",
+      n, present > frame ? "after" : "NOT after", deadline > frame ? "after it" : "NOT after it",
+      consistent ? "consistent" : "NOT consistent", (long long)step);
+}
+
+// Java's Display.getRefreshRate() for this Activity's window, through JNI.
+static float java_refresh_rate(struct engine* e) {
+  JavaVM* vm = e->app->activity->vm;
+  JNIEnv* env = NULL;
+  float rate = -1;
+  if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return rate;
+  jobject activity = e->app->activity->clazz;
+  jclass cls = (*env)->GetObjectClass(env, activity);
+  jmethodID wm = (*env)->GetMethodID(env, cls, "getWindowManager", "()Landroid/view/WindowManager;");
+  jobject manager = wm != NULL ? (*env)->CallObjectMethod(env, activity, wm) : NULL;
+  if (manager != NULL) {
+    jclass wmc = (*env)->GetObjectClass(env, manager);
+    jmethodID dd = (*env)->GetMethodID(env, wmc, "getDefaultDisplay", "()Landroid/view/Display;");
+    jobject display = dd != NULL ? (*env)->CallObjectMethod(env, manager, dd) : NULL;
+    if (display != NULL) {
+      jclass dc = (*env)->GetObjectClass(env, display);
+      jmethodID rr = (*env)->GetMethodID(env, dc, "getRefreshRate", "()F");
+      if (rr != NULL) rate = (*env)->CallFloatMethod(env, display, rr);
+    }
+  }
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+    rate = -1;
+  }
+  (*vm)->DetachCurrentThread(vm);
+  return rate;
 }
 
 static void on_refresh_rate(int64_t period, void* data) {
-  (void)data;
+  struct engine* e = data;
   LOG("choreographer: refresh rate callback, vsync period %lld ns", (long long)period);
+  // The same window's Java Display must report the same monitor's rate.
+  float rate = java_refresh_rate(e);
+  LOG("display: Java Display.getRefreshRate %.4f Hz, NDK period %.4f Hz", rate, 1e9 / (double)period);
 }
 
 // --- ANativeWindow_lock --------------------------------------------------------------------------

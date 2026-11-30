@@ -3,6 +3,7 @@
 // the build's NOGDI; no SDK structs or WINAPI declarations are reproduced here.
 #undef NOGDI
 #include "display_refresh.h"
+#include "display_refresh_hook.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -26,6 +27,13 @@ std::chrono::nanoseconds DisplayRefresh::Period(HWND helper,
     queried_at_ = now;
     queried_ = true;
     period_ = std::chrono::nanoseconds(16666667);
+    // The one display timing source (exact rational rate) when it is linked in;
+    // the integer-rate query below only serves executables without it.
+    const int64_t shared = RefreshPeriodFor(nullptr);
+    if (shared > 0) {
+      period_ = std::chrono::nanoseconds(shared);
+      return period_;
+    }
     MONITORINFOEXW info = {};
     info.cbSize = sizeof(info);
     DEVMODEW mode = {};

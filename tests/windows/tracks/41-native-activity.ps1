@@ -152,6 +152,55 @@ function NativeActivityKey([IntPtr] $Hwnd, [int] $Vk, [int] $Scan) {
     [IntPtr]([long]1 -bor ([long]$Scan -shl 16) -bor ([long]1 -shl 30) -bor ([long]1 -shl 31)))
 }
 
+# AChoreographer's vsync is the display's (#56 G07): its refresh period is the
+# rate Windows reports for the monitor (the hidden window is off the desktop, so
+# the primary one), and frames are never closer than that period.
+if (-not ('GesherDisplayTiming' -as [type])) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class GesherDisplayTiming {
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  static extern bool EnumDisplaySettingsW(string device, int mode, byte[] devmode);
+  // DEVMODEW: dmSize at byte 68, dmDisplayFrequency at byte 184, 220 bytes.
+  public static int PrimaryFrequency() {
+    byte[] devmode = new byte[220];
+    BitConverter.GetBytes((ushort)220).CopyTo(devmode, 68);
+    if (!EnumDisplaySettingsW(null, -1, devmode)) return 0;
+    return BitConverter.ToInt32(devmode, 184);
+  }
+}
+'@
+}
+function NativeActivityDisplayTiming([string] $Text) {
+  $refresh = [regex]::Match($Text, 'choreographer: refresh rate callback, vsync period (\d+) ns')
+  if (-not $refresh.Success) { return 'no refresh period reported' }
+  $period = [double]$refresh.Groups[1].Value
+  $hz = [GesherDisplayTiming]::PrimaryFrequency()
+  Write-Host "INFO  AChoreographer refresh period $period ns; Windows reports $hz Hz for the primary display"
+  if ($hz -gt 1) {
+    # QueryDisplayConfig's exact rate (59.94) against EnumDisplaySettings' integer one.
+    if ([Math]::Abs(1e9 / $period - $hz) -gt 1.0) { "refresh period $period ns is not the display's $hz Hz" }
+  } elseif ($period -ne 16666667) {
+    "refresh period $period ns although Windows reports no rate (documented default 16666667)"
+  }
+  $average = [regex]::Match($Text, 'frame times increasing, ([\d.]+) ms apart on average')
+  if ($average.Success -and [double]$average.Groups[1].Value -lt 0.9 * $period / 1e6) {
+    "choreographer frames $($average.Groups[1].Value) ms apart, faster than the display's period"
+  }
+  # Java's Display for the same window (in device mode answered by the system server
+  # for this app process) reports the same monitor's rate as the NDK callback.
+  $java = [regex]::Match($Text, 'display: Java Display.getRefreshRate ([\d.-]+) Hz, NDK period ([\d.]+) Hz')
+  if (-not $java.Success) { 'no Java Display refresh rate reported' }
+  elseif ([Math]::Abs([double]$java.Groups[1].Value - [double]$java.Groups[2].Value) -gt 0.01 * [double]$java.Groups[2].Value) {
+    "Java Display.getRefreshRate $($java.Groups[1].Value) Hz differs from the NDK's $($java.Groups[2].Value) Hz"
+  }
+  $timelines = [regex]::Match($Text, 'timelines consistent \((\d+) ns apart\)')
+  if ($timelines.Success -and [Math]::Abs([double]$timelines.Groups[1].Value - $period) -gt 1) {
+    "frame timelines $($timelines.Groups[1].Value) ns apart, not one refresh period"
+  }
+}
+
 function NativeActivityCheck([string] $Name, [string[]] $Arguments, [string] $Finish, [string[]] $Expect,
                              [int] $Seconds = 400) {
   if (-not (Test-Path "$Dir/nativeactivity.apk")) {
@@ -163,6 +212,7 @@ function NativeActivityCheck([string] $Name, [string[]] $Arguments, [string] $Fi
   $quoted = (@($dvmNativeActivity) + $Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_ + '"' } else { $_ } }) -join ' '
   $psi = [Diagnostics.ProcessStartInfo]::new('cmd.exe', "/d /s /c `"`"$Dir/dalvikvm.exe`" $quoted > `"$log`" 2>&1`"")
   $psi.Environment['GESHER_TRACE_FAULTS'] = '1'
+  $psi.Environment['GESHER_TRACE_DISPLAY'] = '1'
   $psi.UseShellExecute = $false
   $p = [Diagnostics.Process]::Start($psi)
   $problems = @()
@@ -222,10 +272,11 @@ function NativeActivityCheck([string] $Name, [string[]] $Arguments, [string] $Fi
   foreach ($want in $Expect) {
     if (-not "$text".Contains($want)) { $problems += "missing '$want'" }
   }
+  $problems += @(NativeActivityDisplayTiming "$text")
   if ($hwnd -ne [IntPtr]::Zero -and [GesherWin32]::IsWindow($hwnd)) { $problems += 'the window is still there' }
   if (-not $problems) {
     Write-Host "PASS  native libs: $Name"
-    ("$text" -split "`n" | Select-String -Pattern '(NativeActivityApp|gesher NativeActivity|gesher-app: window)') | Out-Host
+    ("$text" -split "`n" | Select-String -Pattern '(NativeActivityApp|gesher NativeActivity|gesher-app: window|gesher display timing)') | Out-Host
   } else {
     Write-Host "FAIL  native libs: $Name ($($problems -join '; '))"
     if (Test-Path "$Dir/dalvikvm.map") {
@@ -245,8 +296,8 @@ $nativeActivityLines = @(
   'android_main: asset "Hello from a NativeActivity asset", package com.gesher.nativeactivity through AttachCurrentThread',
   'lifecycle: START', 'lifecycle: RESUME', 'lifecycle: INPUT_CHANGED', 'lifecycle: INIT_WINDOW', 'lifecycle: GAINED_FOCUS',
   'window: 400x800', 'gl: EGL 1.5', 'window surface 400x800', 'readpixels=ok', 'gl frame: swap=ok',
-  'choreographer: refresh rate callback, vsync period 16666667 ns',
-  'choreographer: vsync callback, 1 frame timeline(s), presentation after the frame time, deadline after it',
+  'choreographer: refresh rate callback, vsync period ',
+  'choreographer: vsync callback, 3 frame timeline(s), presentation after the frame time, deadline after it, timelines consistent',
   'choreographer: 30 frames drawn from postFrameCallback64, frame times increasing',
   'input: motion down at (100, 150)', 'input: motion up at (100, 150)',
   'cpu frame: 400x800 stride 400 format 1, white square at (100, 150): lock=ok, post=ok',

@@ -12,6 +12,8 @@
 #include <system/window.h>
 
 #include "gesher_window.h"
+// The display timing (compat/bionic/display_timing.cc); absent (null) in host fixtures.
+extern "C" __attribute__((weak)) int64_t gesher_refresh_period_for_window(void* window);
 
 namespace gesher {
 
@@ -477,7 +479,12 @@ int Win32Surface::perform(int operation, va_list args) {
       return 0;
     }
     case NATIVE_WINDOW_GET_REFRESH_CYCLE_DURATION:
-      *va_arg(args, int64_t*) = 16666667;  // 60 Hz
+      {
+        // The monitor showing this app's window, from the one display timing source.
+        int64_t period = gesher_refresh_period_for_window != nullptr
+            ? gesher_refresh_period_for_window(nullptr) : 0;  // this process's (its one app) window
+        *va_arg(args, int64_t*) = period > 0 ? period : 16666667;
+      }
       return 0;
     case NATIVE_WINDOW_GET_NEXT_FRAME_ID:
       *va_arg(args, uint64_t*) = frames_ + 1;

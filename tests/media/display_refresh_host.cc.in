@@ -57,6 +57,9 @@ int TestMode(const wchar_t* device, DWORD setting, DEVMODEW* mode) {
 #define MonitorFromWindow TestMonitor
 #define GetMonitorInfoW TestInfo
 #define EnumDisplaySettingsW TestMode
+// No display timing in this fixture (compat/bionic/display_refresh_hook.h answers
+// 0): the declared Win32 boundary below is what Period consults.
+namespace gesher { inline int64_t RefreshPeriodFor(void*) { return 0; } }
 @PRODUCTION@
 #undef GetForegroundWindow
 #undef GetCurrentProcessId
