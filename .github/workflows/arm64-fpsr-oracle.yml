@@ -12,7 +12,7 @@ permissions:
 jobs:
   reference:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       NDK_DIR: android-ndk-r27c
       NDK_VERSION: "27.2.12479018"

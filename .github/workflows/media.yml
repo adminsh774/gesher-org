@@ -78,7 +78,7 @@ jobs:
       # Cached per runner image; on a miss, the regional mirror, then
       # Canonical's archive (.github/actions/install-ffmpeg).
       - name: Install FFmpeg from signed Ubuntu repositories
-        timeout-minutes: 25
+        timeout-minutes: 30
         uses: ./.github/actions/install-ffmpeg
 
       # The test media: a tone per format (tests/apps/mediaapp/gen-media.sh).

@@ -1193,8 +1193,10 @@ be swapped into mediaapp.apk's classes.dex (javac against small stubs, d8).
 - CI runners have no audio endpoint (`0x80070490`); MF is present.
 - Every Linux job that needs FFmpeg uses `.github/actions/install-ffmpeg`.
   Main keeps the downloaded .deb set in the Actions cache per runner image
-  (`ffmpeg-debs-v1-<ImageOS>-<ImageVersion>`), and branches restore it, so
-  most runs never touch an apt mirror. On a miss only Ubuntu's own sources
+  (exact key `ffmpeg-debs-v1-<ImageOS>-<ImageVersion>`, so a new image
+  refreshes it), and branches restore it, so most runs never touch an apt
+  mirror. Restored .deb files are trusted as main's cache entries; APT
+  verifies only the downloads. On a miss only Ubuntu's own sources
   are updated, first through the runner's regional mirror and then through
   Canonical's archive, each attempt with its own bounds: forcing
   archive.ubuntu.com alone timed out `apt-get update` in about one media job

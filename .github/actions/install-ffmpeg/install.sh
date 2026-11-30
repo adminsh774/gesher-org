@@ -4,8 +4,10 @@
 #   install.sh <package-dir>
 #
 # 1. <package-dir> holds .deb files restored from the Actions cache: install
-#    them without a mirror. A stale or incomplete set fails safely (apt
-#    refuses downgrades and unmet dependencies) and falls through.
+#    them without a mirror. Only main saves that cache (from a verified
+#    download), so the set is trusted as main's cache entry; it is not
+#    re-verified against Ubuntu's Release files. An incomplete set fails
+#    safely (unmet dependencies) and falls through.
 # 2. Otherwise update only Ubuntu's sources and download ffmpeg's missing
 #    packages into <package-dir> (signature and hash checked by apt), first
 #    through the runner's configured mirror list, then through Canonical's
@@ -65,6 +67,8 @@ for attempt in regional canonical; do
   if [ "$attempt" = canonical ]; then
     use_canonical
   fi
+  # A bound may have stopped dpkg mid-install; finish it so apt can run.
+  sudo dpkg --configure -a || true
   [ -f "$mirror_list" ] && cat "$mirror_list"
   sudo rm -rf "$debs"
   mkdir -p "$debs/partial"

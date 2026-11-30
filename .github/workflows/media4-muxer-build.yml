@@ -97,7 +97,7 @@ jobs:
             mv work/build-tools.tmp/* work/build-tools-36.1
           fi
       - name: Install FFmpeg from signed Ubuntu repositories
-        timeout-minutes: 25
+        timeout-minutes: 30
         uses: ./.github/actions/install-ffmpeg
       - name: Generate independent encoded fixtures on CI only
         timeout-minutes: 10

@@ -1,9 +1,10 @@
 name: Install FFmpeg
 description: >
   Installs Ubuntu's ffmpeg for the media fixture generators and contract
-  tests. Packages come from Ubuntu's signed repositories; main keeps the
-  downloaded .deb set in the Actions cache per runner image, so most runs do
-  not touch an apt mirror. On a cache miss only Ubuntu's own sources are updated,
+  tests. Packages come from Ubuntu's signed repositories (APT verifies each
+  download); main keeps the downloaded .deb set in the Actions cache per
+  runner image, and restored sets are trusted as main's cache entries, so
+  most runs do not touch an apt mirror. On a cache miss only Ubuntu's own sources are updated,
   first through the runner's regional mirror and then through Canonical's
   archive, each attempt with its own time budget.
 
@@ -20,8 +21,9 @@ runs:
         else
           echo "present=false" >> "$GITHUB_OUTPUT"
         fi
-        # The cached set is the packages this image lacks, so it follows the image.
-        echo "prefix=ffmpeg-debs-v1-${ImageOS:-unknown}-" >> "$GITHUB_OUTPUT"
+        # The cached set is the packages this image lacks, so it follows the
+        # image exactly: no prefix fallback, or main would keep restoring the
+        # first image's set and never refresh it.
         echo "key=ffmpeg-debs-v1-${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
 
     - name: Restore FFmpeg packages
@@ -31,7 +33,6 @@ runs:
       with:
         path: ~/.cache/gesher-ffmpeg-debs
         key: ${{ steps.key.outputs.key }}
-        restore-keys: ${{ steps.key.outputs.prefix }}
 
     - name: Install FFmpeg from the cache or signed Ubuntu repositories
       id: install

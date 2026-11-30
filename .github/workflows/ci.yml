@@ -522,7 +522,7 @@ jobs:
           fetch-depth: 0
       # FFmpeg comes from Ubuntu (cached per image; regional, then Canonical mirror).
       - name: Install media contract encoder and decoder tools
-        timeout-minutes: 25
+        timeout-minutes: 30
         uses: ./.github/actions/install-ffmpeg
 
       - name: Windows test shard coverage, dependencies and failure controls
@@ -1013,7 +1013,7 @@ jobs:
 
       # FFmpeg comes from Ubuntu (cached per image; regional, then Canonical mirror).
       - name: Install FFmpeg from signed Ubuntu repositories
-        timeout-minutes: 25
+        timeout-minutes: 30
         uses: ./.github/actions/install-ffmpeg
 
       - name: Recorder lifecycle and complete-container size budgets
