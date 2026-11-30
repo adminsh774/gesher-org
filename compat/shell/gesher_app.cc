@@ -507,7 +507,8 @@ bool FileBytesEqual(const std::wstring& src, const std::wstring& dst,
 }
 
 bool SyncRuntimeFile(const std::wstring& src, const std::wstring& dst,
-                     const RuntimeSyncState& state, std::wstring* error) {
+                     const RuntimeSyncState& state, std::wstring* error,
+                     bool read_only = false) {
   WIN32_FILE_ATTRIBUTE_DATA s_attr = {};
   if (!GetFileAttributesExW(src.c_str(), GetFileExInfoStandard, &s_attr) ||
       (s_attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
@@ -516,12 +517,16 @@ bool SyncRuntimeFile(const std::wstring& src, const std::wstring& dst,
   }
   unsigned long long s_size = (static_cast<unsigned long long>(s_attr.nFileSizeHigh) << 32) |
                               s_attr.nFileSizeLow;
+  bool dst_exists = false;
+  bool dst_read_only = false;
   bool need_copy = false;
   WIN32_FILE_ATTRIBUTE_DATA d_attr = {};
   if (!GetFileAttributesExW(dst.c_str(), GetFileExInfoStandard, &d_attr) ||
       (d_attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
     need_copy = true;
   } else {
+    dst_exists = true;
+    dst_read_only = (d_attr.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0;
     unsigned long long d_size = (static_cast<unsigned long long>(d_attr.nFileSizeHigh) << 32) |
                                 d_attr.nFileSizeLow;
     bool same_mtime =
@@ -532,6 +537,10 @@ bool SyncRuntimeFile(const std::wstring& src, const std::wstring& dst,
     } else if (state.force_refresh || state.generation.empty() || !same_mtime) {
       need_copy = !FileBytesEqual(src, dst, s_size);
       if (!need_copy && !same_mtime) {
+        // Tolerate attribute/time write failures if an existing reader denies them.
+        bool cleared =
+            dst_read_only &&
+            SetFileAttributesW(dst.c_str(), d_attr.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY) != 0;
         HANDLE h = CreateFileW(dst.c_str(), FILE_WRITE_ATTRIBUTES,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -539,14 +548,39 @@ bool SyncRuntimeFile(const std::wstring& src, const std::wstring& dst,
           SetFileTime(h, nullptr, nullptr, &s_attr.ftLastWriteTime);
           CloseHandle(h);
         }
+        if (cleared) {
+          SetFileAttributesW(dst.c_str(), d_attr.dwFileAttributes);
+        }
       }
     }
   }
   if (need_copy) {
+    bool cleared =
+        dst_exists && dst_read_only &&
+        SetFileAttributesW(dst.c_str(), d_attr.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY) != 0;
     if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
+      DWORD copy_error = GetLastError();
+      // A running app can hold the old file open: it stays code that a
+      // later process of the running device loads, so it stays read-only.
+      if (cleared) SetFileAttributesW(dst.c_str(), d_attr.dwFileAttributes);
       *error = L"Failed to copy runtime file " + src + L" -> " + dst + L" (error " +
+               std::to_wstring(copy_error) + L")";
+      return false;
+    }
+  }
+  if (read_only) {
+    DWORD attrs = GetFileAttributesW(dst.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+      *error = L"Failed to read attributes for runtime file " + dst + L" (error " +
                std::to_wstring(GetLastError()) + L")";
       return false;
+    }
+    if ((attrs & FILE_ATTRIBUTE_READONLY) == 0) {
+      if (!SetFileAttributesW(dst.c_str(), attrs | FILE_ATTRIBUTE_READONLY)) {
+        *error = L"Failed to mark runtime file read-only " + dst + L" (error " +
+                 std::to_wstring(GetLastError()) + L")";
+        return false;
+      }
     }
   }
   return true;
@@ -602,8 +636,9 @@ bool SyncAllRuntimeFiles(const std::wstring& here, const std::wstring& root,
     if (!FileExists(JoinPath(here, jar))) return true;
     CreateDirRecursive(JoinPath(root, L"system\\etc\\permissions"));
     return SyncRuntimeFile(JoinPath(here, jar), JoinPath(root, L"system\\framework\\" + jar),
-                           state, error) &&
-           SyncRuntimeFile(JoinPath(here, xml), JoinPath(root, L"system\\" + xml), state, error);
+                           state, error, /*read_only=*/true) &&
+           SyncRuntimeFile(JoinPath(here, xml), JoinPath(root, L"system\\" + xml), state, error,
+                           /*read_only=*/false);
   };
   if (!sync_optional_lib(L"org.apache.http.legacy.jar",
                          L"etc\\permissions\\org.apache.http.legacy.xml"))

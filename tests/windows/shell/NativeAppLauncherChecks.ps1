@@ -168,6 +168,54 @@ try {
     $r = Invoke-NativeApp $exe @('list')
     Assert-NativeApp ([IO.File]::ReadAllText((Join-Path $profileDir 'system\build.prop')) -eq "ro.build.version.sdk=37`n") 'an upgrade refreshes an equal-size runtime file'
 
+    # Optional shared library JARs are synced read-only (ART enforces this for API 34+), while their XMLs stay writable.
+    $srcJar = Join-Path $install 'org.apache.http.legacy.jar'
+    $srcXml = Join-Path $install 'etc\permissions\org.apache.http.legacy.xml'
+    $dstJar = Join-Path $profileDir 'system\framework\org.apache.http.legacy.jar'
+    $dstXml = Join-Path $profileDir 'system\etc\permissions\org.apache.http.legacy.xml'
+    New-Item -ItemType Directory -Force (Split-Path -Parent $srcXml) | Out-Null
+    [IO.File]::WriteAllText($srcJar, 'jar-v1')
+    [IO.File]::WriteAllText($srcXml, '<permissions/>')
+    $r = Invoke-NativeApp $exe @('list')
+    Assert-NativeApp ($r.Code -eq 0) "fresh sync of optional library exits 0: $($r.Code) $($r.Output)"
+    Assert-NativeApp (Test-Path -LiteralPath $dstJar -PathType Leaf) 'optional library jar reached profile'
+    Assert-NativeApp (Test-Path -LiteralPath $dstXml -PathType Leaf) 'optional library xml reached profile'
+    Assert-NativeApp ((Get-Item -LiteralPath $dstJar).IsReadOnly) 'freshly synced optional library jar is ReadOnly'
+    Assert-NativeApp (-not (Get-Item -LiteralPath $dstXml).IsReadOnly) 'freshly synced optional library xml is not ReadOnly'
+
+    # Repairing an existing writable JAR (matching size, mtime, and generation stamp) marks it ReadOnly.
+    (Get-Item -LiteralPath $dstJar).IsReadOnly = $false
+    $r = Invoke-NativeApp $exe @('list')
+    Assert-NativeApp ($r.Code -eq 0) "repairing writable optional library exits 0: $($r.Code) $($r.Output)"
+    Assert-NativeApp ((Get-Item -LiteralPath $dstJar).IsReadOnly) 'existing writable optional library jar is marked ReadOnly'
+
+    # Overwriting an existing ReadOnly JAR when content changes succeeds and preserves ReadOnly.
+    [IO.File]::WriteAllText($srcJar, 'jar-v2-longer')
+    $r = Invoke-NativeApp $exe @('list')
+    Assert-NativeApp ($r.Code -eq 0) "overwriting ReadOnly optional library exits 0: $($r.Code) $($r.Output)"
+    Assert-NativeApp ([IO.File]::ReadAllText($dstJar) -eq 'jar-v2-longer') 'changed optional library jar content was copied over ReadOnly destination'
+    Assert-NativeApp ((Get-Item -LiteralPath $dstJar).IsReadOnly) 'overwritten optional library jar preserves ReadOnly'
+
+    # Repairing mtime on an existing ReadOnly JAR with identical bytes updates mtime and preserves ReadOnly.
+    $targetMtime = (Get-Item -LiteralPath $srcJar).LastWriteTimeUtc.AddMinutes(-5)
+    (Get-Item -LiteralPath $srcJar).LastWriteTimeUtc = $targetMtime
+    $r = Invoke-NativeApp $exe @('list')
+    Assert-NativeApp ($r.Code -eq 0) "repairing mtime on ReadOnly optional library exits 0: $($r.Code) $($r.Output)"
+    Assert-NativeApp ((Get-Item -LiteralPath $dstJar).LastWriteTimeUtc -eq $targetMtime) 'mtime was updated on ReadOnly optional library jar'
+    Assert-NativeApp ((Get-Item -LiteralPath $dstJar).IsReadOnly) 'mtime-repaired optional library jar preserves ReadOnly'
+
+    # A copy that fails because a running app holds the old JAR leaves it ReadOnly, and the next launch refreshes it.
+    [IO.File]::WriteAllText($srcJar, 'jar-v3-held-by-a-reader')
+    $holder = [IO.File]::Open($dstJar, 'Open', 'Read', 'Read')
+    try {
+        $r = Invoke-NativeApp $exe @('list')
+        Assert-NativeApp ($r.Code -ne 0 -and $r.Output -match 'Failed to copy runtime file') "a held optional library jar fails the sync: $($r.Code) $($r.Output)"
+        Assert-NativeApp ((Get-Item -LiteralPath $dstJar).IsReadOnly) 'a failed copy leaves the held optional library jar ReadOnly'
+    } finally { $holder.Dispose() }
+    $r = Invoke-NativeApp $exe @('list')
+    Assert-NativeApp ($r.Code -eq 0 -and [IO.File]::ReadAllText($dstJar) -eq 'jar-v3-held-by-a-reader') "the released optional library jar is refreshed: $($r.Code) $($r.Output)"
+    Assert-NativeApp ((Get-Item -LiteralPath $dstJar).IsReadOnly) 'the refreshed optional library jar is ReadOnly'
+
     # The caller's launch error file goes to the Launcher as an argument, not the environment.
     $env:GESHER_LAUNCH_ERROR_FILE = Join-Path $work 'launch error.txt'
     $r = Invoke-NativeApp $exe @($apk, '--detach')
