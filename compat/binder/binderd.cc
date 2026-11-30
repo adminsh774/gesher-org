@@ -1834,7 +1834,8 @@ void SweepDeadQueues() {
   std::set<uint32_t> alive;  // receiving port << 16 | peer port
   for (DWORD i = 0; i < rows; ++i) {
     BrokerTcpRow row;
-    memcpy(&row, table.data() + sizeof(DWORD) + i * sizeof(BrokerTcpRow), sizeof(row));
+    const size_t offset = sizeof(DWORD) + static_cast<size_t>(i) * sizeof(BrokerTcpRow);
+    memcpy(&row, &table[offset], sizeof(row));
     constexpr DWORD kClosed = 1, kTimeWait = 11;
     if (row.state == kClosed || row.state == kTimeWait) continue;
     const uint16_t local = static_cast<uint16_t>((row.local_port & 0xff) << 8 | (row.local_port >> 8 & 0xff));

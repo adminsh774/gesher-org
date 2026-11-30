@@ -10,7 +10,7 @@
     "compat/posix/src/winsock.cc": "11a62b1509a2d8ccecd71afac87936fd81144e3ffc693ffbd51bf5b3c6fc7049"
   },
   "after_sha256": {
-    "compat/binder/binderd.cc": "6c7e61730e918da9401cd69998622f816b62a6936523ae73151801d73566a44c",
+    "compat/binder/binderd.cc": "c2fd0a0740c4e127ee5633c29f0efb774fec7df660c10bc4e4831b20bb2bffdf",
     "compat/posix/src/binder_wire.h": "d4f41f641a2c444834cf140071914a4b5ea898ebe466597629548e2ee8344121",
     "compat/posix/src/internal.h": "34481662c6abce82280b08e36c17130b260a37c8a746e2977bf6b0147d32b5bf",
     "compat/posix/src/socket.cc": "ae239a7a86537f08ce3ce0f1a55f90a063ef09e9274359e0428fa01a658f4a12",
@@ -18,6 +18,6 @@
     "compat/posix/src/unix_rights.cc": "b56cb0d3052d237cb85f62cf17479a7a3ef26d000c4be8f20bbff75dbf339ce4",
     "compat/posix/src/winsock.cc": "10b67ee444ca822f46c91cbc717197d7a67c49922d4eb1f200ee84a298c5a9e4"
   },
-  "patch_sha256": "c421973ea557645f8f73db42db93f051d54b522eb3d9f752673678356d3567ac",
+  "patch_sha256": "82307382076dc6dab97b347ba29cc02922c39ffa0fe789973954c9d8660deeb3",
   "native_runtime_approval": false
 }
