@@ -431,7 +431,7 @@ static const Elf64_Sym* libc_symbol(const struct link_map* m, const char* name) 
   return NULL;
 }
 
-static pid_t hooked_getpid(void) { return 4242; }
+static pid_t hooked_getpid(void) { return -4242; }  // no process has it
 
 static void test_libc_image(void) {
   const Elf64_Phdr* phdr = (const Elf64_Phdr*)(uintptr_t)auxv_value(AT_PHDR);
@@ -481,6 +481,8 @@ static void test_libc_image(void) {
   check("libc.so's hash finds getpid; dlsym and this library's import give the same entry",
         entry != NULL && dlsym(RTLD_DEFAULT, "getpid") == entry && (void*)&getpid == entry);
   if (entry == NULL) return;
+  check("libc.so exports functions only: __fe_dfl_env is data",
+        libc_symbol(libc, "__fe_dfl_env") == NULL && libc_symbol(libc, "__gesher_fork") == NULL);
   check("dladdr names libc.so's getpid",
         dladdr(entry, &info) && info.dli_sname != NULL && strcmp(info.dli_sname, "getpid") == 0 &&
             strcmp(info.dli_fname, "/apex/com.android.runtime/lib64/bionic/libc.so") == 0);
@@ -515,13 +517,13 @@ static void test_libc_image(void) {
   }
   pid_t (*by_dlsym)(void) = (pid_t(*)(void))dlsym(RTLD_DEFAULT, "getpid");
   check("an inline hook on libc.so's getpid takes calls and dlsym's pointer",
-        ok && getpid() == 4242 && by_dlsym() == 4242);
+        ok && getpid() == -4242 && by_dlsym() == -4242);
   if (ok) {
     memcpy(entry, saved, sizeof(saved));
     __builtin___clear_cache((char*)entry, (char*)entry + 16);
     ok = mprotect((void*)first, page, PROT_READ | PROT_EXEC) == 0;
   }
-  check("the restored getpid is the real one again", ok && getpid() == pid && pid != 4242);
+  check("the restored getpid is the real one again", ok && getpid() == pid && pid > 0);
 }
 
 #include "raw_descriptor_syscall_contract.inc"
@@ -1057,16 +1059,12 @@ static long positioned_svc6(long nr, long a0, long a1, long a2, long a3, long a4
 
 // --- a host function pointer called directly ---------------------------------------------------
 static void test_host_pointer(void) {
-  // A libc function's pointer is its libc.so entry (test_libc_image); another
-  // platform library's is the host function itself.
-  void* android = dlopen("libandroid.so", RTLD_NOW);
-  void* (*config_new)(void) = android != NULL ? (void* (*)(void))dlsym(android, "AConfiguration_new") : NULL;
-  void (*config_delete)(void*) =
-      android != NULL ? (void (*)(void*))dlsym(android, "AConfiguration_delete") : NULL;
-  check("dlsym(libandroid.so, \"AConfiguration_new\")", config_new != NULL && config_delete != NULL);
-  void* config = config_new != NULL ? config_new() : NULL;
-  check("calling the host pointer from guest code", config != NULL);
-  if (config != NULL && config_delete != NULL) config_delete(config);
+  // A libc function's pointer is its libc.so entry (test_libc_image); a host
+  // function outside libc (here arm64_elf_test's fixture, registered as the
+  // GL and NDK libraries register theirs) is the host function itself.
+  size_t (*host)(const char*) = (size_t(*)(const char*))dlsym(RTLD_DEFAULT, "gesher_test_host_strlen");
+  check("dlsym(RTLD_DEFAULT, \"gesher_test_host_strlen\")", host != NULL);
+  check("calling the host pointer from guest code", host != NULL && host("hello, host") == 11);
   size_t (*fn)(const char*) = (size_t(*)(const char*))dlsym(RTLD_DEFAULT, "strlen");
   check("dlsym(RTLD_DEFAULT, \"strlen\")", fn != NULL && fn("hello, host") == 11);
   int (*st)(const char*, struct stat*) = (int (*)(const char*, struct stat*))dlsym(RTLD_DEFAULT, "stat");

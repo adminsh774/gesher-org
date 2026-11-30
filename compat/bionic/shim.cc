@@ -1742,6 +1742,7 @@ void InstallBionicShim() {
     return LookupBionicSymbol(name);
   });
   gesher::elf::SetBionicSymbolLister([](const std::function<void(const char*, void*)>& fn) {
+    Table();  // builds g_core_symbols
     // Each name's current definition: a host program may replace one at
     // startup (the ELF runner's _exit and getauxval).
     for (const auto& entry : *g_core_symbols) {

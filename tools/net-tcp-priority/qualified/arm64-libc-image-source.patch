@@ -1,5 +1,5 @@
 diff --git a/compat/bionic/shim.cc b/compat/bionic/shim.cc
-index ca88e2bd381ff7b4d7c0d72c340786839d66b6c2..d85ac9265328ba7762a71348a9f14290e5dab2b2 100644
+index ca88e2bd381ff7b4d7c0d72c340786839d66b6c2..b21163f1049eb67e3af766b368e5b69c545b15f1 100644
 --- a/compat/bionic/shim.cc
 +++ b/compat/bionic/shim.cc
 @@ -1697,6 +1697,11 @@ void RegisterLibc(SymbolTable& t) {
@@ -22,11 +22,12 @@ index ca88e2bd381ff7b4d7c0d72c340786839d66b6c2..d85ac9265328ba7762a71348a9f14290
      return table;
    }();
    return *t;
-@@ -1735,6 +1741,13 @@ void InstallBionicShim() {
+@@ -1735,6 +1741,14 @@ void InstallBionicShim() {
      if (void* p = ResolveArtShimImport(name)) return p;
      return LookupBionicSymbol(name);
    });
 +  gesher::elf::SetBionicSymbolLister([](const std::function<void(const char*, void*)>& fn) {
++    Table();  // builds g_core_symbols
 +    // Each name's current definition: a host program may replace one at
 +    // startup (the ELF runner's _exit and getauxval).
 +    for (const auto& entry : *g_core_symbols) {

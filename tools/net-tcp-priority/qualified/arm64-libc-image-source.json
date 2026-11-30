@@ -5,9 +5,9 @@
     "compat/posix/src/procfs.cc": "0f7a31e6a54335b981522a1f2998a285b134b15012c54aa3b316d8dcfcddf46e"
   },
   "after_sha256": {
-    "compat/bionic/shim.cc": "953f523a3310e1a5be072653c47424dfe3aaf2bd6ac9bfcc4d520ca3d44a59ce",
+    "compat/bionic/shim.cc": "a5433bfbc367603bad439a14fc91f0330b77e7a4be9df1fa779f1ca9beedef17",
     "compat/posix/src/procfs.cc": "7223dda550ebbe48de26dec6ef693f62e14e414cdeb4999cbc1dc6bf453ebb5f"
   },
-  "patch_sha256": "a631c439cdab70ad7400861a1a69568ef6ead1a07a7607cb4cd20fd0ed859930",
+  "patch_sha256": "1f493e24f922607539832525e85c3f1f490d0830b1e0b8fffa5ac6af8cb1589f",
   "native_runtime_approval": false
 }

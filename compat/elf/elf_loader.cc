@@ -656,6 +656,15 @@ const void* DynamicSection(const Library* lib) {
   return nullptr;
 }
 
+// Allocates what listing `lib` takes (an entry and its name), so that
+// DebugMapAddLocked itself does not allocate: it runs where a load has no
+// recoverable step left.
+void DebugMapReserveLocked(const Library* lib) {
+  if (!lib->is_aarch64 || lib->phdr == nullptr) return;
+  g_debug_names.insert(lib->path);
+  g_debug_free.push_back(new struct link_map());
+}
+
 // Lists an arm64 object, at the head (`first`) or the tail.
 void DebugMapAddLocked(Library* lib, bool first) {
   if (!lib->is_aarch64 || lib->debug_entry != nullptr || lib->phdr == nullptr) return;
@@ -2223,6 +2232,7 @@ class LoadTransaction {
     // Reserve before publication: there is no remaining recoverable operation
     // after TLS images become available to existing/new threads.
     Loaded().reserve(Loaded().size() + nodes_.size());
+    for (const auto& node : nodes_) DebugMapReserveLocked(node->library.get());
     auto& global_group = RelocationGlobals();
     global_group.reserve(global_group.size() + pending_globals_.size());
     for (const auto& node : nodes_) {

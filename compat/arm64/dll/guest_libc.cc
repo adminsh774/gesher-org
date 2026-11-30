@@ -1047,8 +1047,10 @@ void* GESHER_SYSV GuestDlsym(void* handle, const char* name) {
                 ? reinterpret_cast<void*(GESHER_SYSV*)(void*, const char*)>(g_dlsym)(handle, name)
                 : nullptr;
   // The shim's own function (not one a loaded library defines): libc's entry.
-  if (p != nullptr && p == Host(name)) {
-    if (void* thunk = LibcThunk(name)) return thunk;
+  // A name libc has is the shim's, so Host() answers it without a search.
+  if (p != nullptr) {
+    void* thunk = LibcThunk(name);
+    if (thunk != nullptr && p == Host(name)) return thunk;
   }
   return p;
 }

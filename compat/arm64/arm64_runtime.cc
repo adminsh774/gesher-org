@@ -115,7 +115,9 @@ bool HostExecutable(const void* address) {
                           PAGE_EXECUTE_WRITECOPY)) != 0;
 }
 
-// Maps `size` bytes built by `build`, read-only to the host, or nullptr.
+// Maps `size` bytes built by `build`, or nullptr: read-only to the host,
+// which translates the code (as the loader maps arm64 code, LoadProt), or
+// executable where the host runs arm64 code itself.
 template <typename Build>
 uint8_t* MapImage(size_t size, Build build) {
   auto* page = static_cast<uint8_t*>(
@@ -123,7 +125,12 @@ uint8_t* MapImage(size_t size, Build build) {
   if (page == nullptr) return nullptr;
   build(page);
   DWORD old_protect = 0;
-  if (!VirtualProtect(page, size, PAGE_READONLY, &old_protect)) {
+#if defined(__aarch64__)
+  constexpr DWORD kProtect = PAGE_EXECUTE_READ;
+#else
+  constexpr DWORD kProtect = PAGE_READONLY;
+#endif
+  if (!VirtualProtect(page, size, kProtect, &old_protect)) {
     VirtualFree(page, 0, MEM_RELEASE);
     return nullptr;
   }
@@ -143,21 +150,24 @@ void InstallLibc() {
   std::vector<LibcFunction> functions;
   functions.reserve(symbols.size());
   for (const auto& [name, host] : symbols) {
+    // Functions only: data (environ, __fe_dfl_env, ...) keeps its address,
+    // as imports of it bind. Gesher's own entry points (__gesher_*) are not
+    // libc's.
+    if (host == nullptr || !HostExecutable(host) || name.rfind("__gesher_", 0) == 0) continue;
     // The translator's own definition where the host's does not fit arm64
     // (struct layouts, setjmp, syscall numbers), as an import would bind.
     void* target = g_api->guest_symbol(name.c_str());
-    if (target == nullptr) {
-      if (host == nullptr || !HostExecutable(host)) continue;  // data, not a function
-      target = g_bind(host);
-      if (target == nullptr) continue;
-    }
+    if (target == nullptr) target = g_bind(host);
+    if (target == nullptr) continue;
     LibcFunction f;
     f.name = name;
     // A translator trampoline (`SVC #n; RET`, n > 0) is copied; anything
     // else (guest code, or a host function an arm64 host runs directly) is
-    // branched to.
+    // branched to. A copy stays valid because the trampolines of these
+    // functions are never unbound (only unresolved-import stubs are), so
+    // their numbers are never reused.
     const auto* words = static_cast<const uint32_t*>(target);
-    if ((words[0] & 0xffe0001fu) == 0xd4000001u &&
+    if (!HostExecutable(target) && (words[0] & 0xffe0001fu) == 0xd4000001u &&
         words[0] != 0xd4000001u && words[1] == 0xd65f03c0u) {
       f.svc = words[0];
     } else {

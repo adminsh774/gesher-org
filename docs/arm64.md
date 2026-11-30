@@ -218,15 +218,21 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
     GL). Each symbol is a 32-byte thunk, long enough for an inline hook:
     - a copy of the translator's trampoline for the host function
       (`SVC #n; RET`; the translator dispatches by the number alone);
-    - or, for a function the translator defines as guest code (`struct stat`,
-      `setjmp`, ...), `LDR X16, #8; BR X16` to it.
+    - or, for a function the translator defines as guest code (`setjmp`,
+      `longjmp`, `mallinfo`), `LDR X16, #8; BR X16` to it.
+    Data symbols (`environ`, `__fe_dfl_env`, ...) and Gesher's own
+    `__gesher_*` entry points are not in it. libc.so also carries libm's,
+    libdl's, liblog's and libc++'s runtime functions, which the shim
+    implements together: `dladdr` names libc.so for them, and a hooker that
+    looks one up in `libm.so` by name does not find it there.
   - **Who gets the thunks:** arm64 objects' imports bind to them (the image
     is listed before every loaded arm64 object, and is searched after the
     importer's own dependencies, as before the shim was). arm64 `dlsym` of a
     libc function returns the thunk. A hook placed on a thunk therefore sees
     calls made through relocations, `dlsym` and the image's own symbol table.
-    x86_64 code never sees the image: `LookupGlobal`, name lookups and
-    x86_64 relocations skip it.
+    x86_64 code never binds to the image: `LookupGlobal`, name lookups and
+    x86_64 relocations skip it. `dl_iterate_phdr` and `dladdr` list it for
+    every caller, as they list arm64 libraries.
   - **Where it shows up:** `dl_iterate_phdr` and `dladdr` report it as
     `/apex/com.android.runtime/lib64/bionic/libc.so`, and `/proc/self/maps`
     names its pages by that path (with their offset in the image). The data
@@ -245,7 +251,8 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
     added when a library is published and removed when it is unloaded, under
     the loader lock. Readers walk the list without a lock, as on bionic. An
     unlinked entry is kept for reuse, never freed, so a reader still on it
-    reads valid memory. `r_brk` is a `RET` in the program page. No debugger
+    reads valid memory. Each entry is allocated before the load is
+    published. `r_brk` is a `RET` in the program page. No debugger
     attaches to it, so the loader does not call it.
   - **Limits:** the image has no symbol versions, GNU hash or section
     headers, and no file on disk at its path, so a reader that opens the
