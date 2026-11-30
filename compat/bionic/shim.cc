@@ -21,6 +21,7 @@
 #include <gesher/clocks.h>
 #include <gesher/environment.h>
 #include <gesher/fork.h>
+#include <gesher/robust_futex.h>
 
 #include <windows.h>
 // bcrypt.h needs windows.h first.
@@ -577,6 +578,8 @@ void BIONIC_SYSV CxaFinalize(void* dso);
     CxaFinalize(nullptr);
     std::fflush(nullptr);
   }
+  // Linux's exit_group walks every thread's robust futex list.
+  gesher::RobustListProcessExit();
   TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code) & 0xff);
   for (;;) Sleep(INFINITE);
 }
@@ -589,6 +592,7 @@ void BIONIC_SYSV CxaFinalize(void* dso);
   if (gesher::InForkedChild()) EndForkedChild(code, false);
   std::fflush(stdout);
   std::fflush(stderr);
+  gesher::RobustListProcessExit();
   ExitProcess(static_cast<UINT>(code));
 }
 
@@ -1034,7 +1038,6 @@ std::mutex g_atexit_mutex;
 std::vector<AtExitEntry> g_atexit;
 
 int BIONIC_SYSV CxaAtexit(void (BIONIC_SYSV* func)(void*), void* arg, void* dso) {
-  // Without a dso the entry runs only at exit: its library stays loaded.
   if (dso == nullptr) gesher::elf::KeepResidentForAddress(reinterpret_cast<void*>(func));
   std::lock_guard<std::mutex> lock(g_atexit_mutex);
   g_atexit.push_back({func, arg, dso, nullptr});
@@ -1083,9 +1086,8 @@ std::string DirOf(const std::string& path) {
   size_t slash = path.find_last_of('/');
   return slash == std::string::npos ? std::string() : path.substr(0, slash == 0 ? 1 : slash);
 }
-// GESHER_TRACE_DL: each dlopen with its flags and outcome, each dlsym that
-// finds nothing, and what each dlclose unloads or keeps and why (the ELF
-// loader), on stderr (an app's log): what a library looked for and lacked.
+// GESHER_TRACE_DL: each dlopen and its outcome, and each dlsym that finds
+// nothing, on stderr (an app's log): what a library looked for and lacked.
 bool TraceDl() {
   static const bool on = std::getenv("GESHER_TRACE_DL") != nullptr;
   return on;
@@ -1141,8 +1143,6 @@ void* DlOpenUnsupported(uint64_t flags) {
   return DlOpenFail(message);
 }
 
-// The <dlfcn.h> flags (gesher-base's, bionic's LP64 values) apply to guest
-// callers unchanged.
 void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags);
 void* BIONIC_SYSV DlOpen(const char* filename, int flags) {
   void* handle = DlOpenImpl(filename, nullptr, flags);
@@ -1172,7 +1172,14 @@ void* BIONIC_SYSV AndroidDlOpenExt(const char* filename, int flags,
   return handle;
 }
 void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
-  // bionic's do_dlopen checks the extended flags first (linker.cpp).
+  constexpr int kValidFlags = RTLD_NOW | RTLD_LAZY | RTLD_LOCAL | RTLD_GLOBAL |
+                              RTLD_NODELETE | RTLD_NOLOAD;
+  if ((flags & ~kValidFlags) != 0) {
+    char message[64];
+    std::snprintf(message, sizeof(message), "invalid flags to dlopen: %x",
+                  static_cast<unsigned>(flags));
+    return DlOpenFail(message);
+  }
   if (ext != nullptr) {
     char message[160];
     if ((ext->flags & ~kDlextValidFlags) != 0) {
@@ -1198,13 +1205,18 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
     }
   }
   if (filename == nullptr) return reinterpret_cast<void*>(-2);  // the "main program"
+  // FORCE_LOAD only skips bionic's match of an already-loaded library by its
+  // file (inode); a bare name is still found by soname first
+  // (find_loaded_library_by_soname ignores paths). The loader checks the
+  // identity of the opened file before rejecting an unsupported second copy.
+  const bool force_load = ext != nullptr && (ext->flags & kDlextForceLoad) != 0;
+  // Only RTLD_NODELETE (or the object's DF_1_NODELETE) keeps a library loaded
+  // past its last dlclose, as in bionic; RTLD_GLOBAL does not.
+  const bool keep_resident = (flags & RTLD_NODELETE) != 0;
   gesher::elf::LoadOptions options;
-  // Every handle returned below holds a reference that dlclose releases. Only
-  // RTLD_NODELETE (or the object's DF_1_NODELETE) keeps a library loaded past
-  // its last dlclose, as in bionic; RTLD_GLOBAL does not.
-  const bool no_load = (flags & RTLD_NOLOAD) != 0;
-  options.no_load = no_load;
-  options.keep_resident = (flags & RTLD_NODELETE) != 0;
+  options.reject_loaded_file = force_load;
+  options.no_load = (flags & RTLD_NOLOAD) != 0;
+  options.keep_resident = keep_resident;
   if (ext != nullptr && (ext->flags & (kDlextReservedAddress | kDlextReservedAddressHint)) != 0) {
     options.use_reserved = true;
     options.reserved_addr = ext->reserved_addr;
@@ -1220,10 +1232,9 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
   if (IsZipLibraryPath(filename)) {
     gesher::elf::LoadOptions zip_options = options;
     zip_options.search_paths = LibraryDirectories();
-    const bool force = ext != nullptr && (ext->flags & kDlextForceLoad) != 0;
-    ZipLibraryMode mode = force ? ZipLibraryMode::kForceLoad : ZipLibraryMode::kLoad;
-    if (no_load) {
-      mode = force ? ZipLibraryMode::kForceNoLoad : ZipLibraryMode::kNoLoad;
+    ZipLibraryMode mode = force_load ? ZipLibraryMode::kForceLoad : ZipLibraryMode::kLoad;
+    if (options.no_load) {
+      mode = force_load ? ZipLibraryMode::kForceNoLoad : ZipLibraryMode::kNoLoad;
     }
     gesher::elf::Library* lib = nullptr;
     std::string error;
@@ -1234,36 +1245,17 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
       case ZipLibraryResult::kAlreadyLoaded: return DlOpenUnsupported(kDlextForceLoad);
     }
   }
-  const char* slash = std::strrchr(filename, '/');
-  const char* base = slash ? slash + 1 : filename;
-  // FORCE_LOAD only skips bionic's match of an already-loaded library by its
-  // file (inode); a bare name is still found by soname first
-  // (find_loaded_library_by_soname ignores names with a '/'). So with a path,
-  // a library already loaded would be loaded a second time, which this loader
-  // cannot do (one object per name): that fails rather than returning the
-  // first copy. With a bare name the loaded library is returned, as bionic does.
-  const bool force_second_copy =
-      ext != nullptr && (ext->flags & kDlextForceLoad) != 0 && slash != nullptr;
+  const bool by_path = std::strpbrk(filename, "/\\") != nullptr;
   if (void* platform = PlatformLibraryHandle(filename)) {
-    if (force_second_copy) return DlOpenUnsupported(kDlextForceLoad);
+    if (force_load && by_path) return DlOpenUnsupported(kDlextForceLoad);
     return platform;
   }
-  // Already loaded: the same handle, with another reference, where it is,
-  // whatever reservation extinfo offers (bionic finds a loaded library before
-  // it maps anything).
-  if (force_second_copy) {
-    if (gesher::elf::Find(base) != nullptr) return DlOpenUnsupported(kDlextForceLoad);
-  } else if (gesher::elf::Library* existing =
-                 gesher::elf::OpenLoaded(base, options.keep_resident)) {
-    return existing;
-  }
-  if (no_load) {
-    return DlOpenFail(std::string("library \"") + filename +
-                      "\" wasn't loaded and RTLD_NOLOAD prevented it");
+  if (!by_path) {
+    if (auto* existing = gesher::elf::OpenLoaded(filename, keep_resident)) return existing;
   }
   std::string path = filename;
   std::vector<std::string> dirs = LibraryDirectories();
-  if (slash == nullptr) {
+  if (!by_path) {
     path.clear();
     for (const std::string& d : dirs) {
       if (Exists(d + "/" + filename)) {
@@ -1285,7 +1277,7 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
   if (lib == nullptr) {
     t_dlerror = "dlopen failed: " + error;
     t_has_dlerror = true;
-  } else if (!no_load && !dir.empty()) {
+  } else if (!options.no_load && !dir.empty()) {
     NoteLibraryDirectory(dir);
   }
   return lib;
@@ -1317,17 +1309,10 @@ void* BIONIC_SYSV DlSym(void* handle, const char* symbol) {
   }
   return p;
 }
-// dlclose: releases the handle's reference. At a library's last one (and its
-// dependents'), its finalizers run and it is unmapped, as bionic does; a later
-// dlopen loads it afresh. RTLD_NODELETE, DF_1_NODELETE, PT_TLS and a caller's
-// reservation (android_dlopen_ext) keep a library loaded: the caller may still
-// unmap that reservation after dlclose; the library then leaves every list
-// (gesher::elf::ForgetReservedMappings, from munmap). The platform libraries
-// the shim implements and dlopen(NULL) are never unloaded.
 int BIONIC_SYSV DlClose(void* handle) {
   if (handle == reinterpret_cast<void*>(-2) || IsPlatformLibraryHandle(handle)) return 0;
   if (gesher::elf::Close(static_cast<gesher::elf::Library*>(handle))) return 0;
-  t_dlerror = "dlclose failed: invalid or already closed handle";
+  t_dlerror = "dlclose: invalid or closed handle";
   t_has_dlerror = true;
   if (TraceDl()) {
     std::fprintf(stderr, "gesher dl: dlclose(%p) = -1: %s\n", handle, t_dlerror.c_str());
@@ -1409,9 +1394,12 @@ int64_t BIONIC_SYSV Syscall(int64_t nr, int64_t a1, int64_t a2, int64_t a3, int6
   }
   int op = static_cast<int>(a2);
   int command = op & FUTEX_CMD_MASK;
+  // FUTEX_LOCK_PI/LOCK_PI2 block like a wait (absolute timeout) and Linux
+  // restarts them after any signal handler.
+  const bool pi_lock = command == FUTEX_LOCK_PI || command == FUTEX_LOCK_PI2;
   const timespec* host_timeout = reinterpret_cast<const timespec*>(a4);
   timespec converted{};
-  if ((command == FUTEX_WAIT || command == FUTEX_WAIT_BITSET) && a4 != 0) {
+  if ((command == FUTEX_WAIT || command == FUTEX_WAIT_BITSET || pi_lock) && a4 != 0) {
     auto* guest = reinterpret_cast<const LinuxTimespec*>(a4);
     // Validate while nanoseconds are still 64-bit; narrowing first accepts
     // values such as 2^32 and changes Android's error/expected-value ordering.
@@ -1421,7 +1409,7 @@ int64_t BIONIC_SYSV Syscall(int64_t nr, int64_t a1, int64_t a2, int64_t a3, int6
     converted.tv_nsec = static_cast<long>(guest->tv_nsec);
     host_timeout = &converted;
   }
-  if (command != FUTEX_WAIT && command != FUTEX_WAIT_BITSET) {
+  if (command != FUTEX_WAIT && command != FUTEX_WAIT_BITSET && !pi_lock) {
     return ::syscall(SYS_futex, reinterpret_cast<volatile int*>(a1), op,
                      static_cast<int>(a3), host_timeout,
                      reinterpret_cast<volatile int*>(a5), static_cast<int>(a6));
@@ -1452,6 +1440,7 @@ int64_t BIONIC_SYSV Syscall(int64_t nr, int64_t a1, int64_t a2, int64_t a3, int6
       errno = error;
       return r;
     }
+    if (pi_lock) continue;
     if (ran == kHandlersWithoutRestart || (ran != kNoHandler && host_timeout != nullptr)) {
       return errno = kEINTR, -1;
     }

@@ -116,6 +116,10 @@ static std::vector<Library*>& Loaded() {
   static std::vector<Library*> loaded;
   return loaded;
 }
+static std::vector<Library*>& RelocationGlobals() {
+  static std::vector<Library*> globals;
+  return globals;
+}
 static uint64_t g_unload_count;
 using UnloadObserver = void (*)(const void* base, size_t size);
 static std::atomic<UnloadObserver> g_unload_observer{nullptr};

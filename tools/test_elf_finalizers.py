@@ -36,7 +36,7 @@ def main():
          "struct ResolvedSymbol {"),
         # The wait of an open for another thread's collection.
         ("@WAIT_FOR_COLLECTION_IMPLEMENTATION@", "void WaitForCollectionLocked() {",
-         "bool IsPending(const std::string& name)"),
+         "bool IsPending(const std::string& name,"),
         ("@LOOKUP_GLOBAL_IMPLEMENTATION@", "void* LookupGlobal(const char* name) {",
          "bool IsAarch64(Library* library)"),
     ]:

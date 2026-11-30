@@ -16,6 +16,14 @@ $n2Dir = (Resolve-Path $Dir).Path
 $arm64FpcrEvidence = [Collections.Generic.List[object]]::new()
 # test66 reuses these actual process logs for its six ABI/mode assertions.
 $n2WideEvidence = [Collections.Generic.List[object]]::new()
+# A check that runs again (run-tests.ps1 retries a failed check once) replaces
+# its first attempt's record: the later tracks take exactly one per ABI and mode.
+function Set-Native2Evidence([string] $Abi, [string] $Mode, $Exit, [string] $Report) {
+  foreach ($evidence in $arm64FpcrEvidence, $n2WideEvidence) {
+    foreach ($old in @($evidence | Where-Object { $_.Abi -eq $Abi -and $_.Mode -eq $Mode })) { [void] $evidence.Remove($old) }
+    $evidence.Add(@{ Abi = $Abi; Mode = $Mode; Exit = $Exit; Report = $Report })
+  }
+}
 
 # Runs a program with a time limit (a translated or broken run must never
 # hang the job), in $WorkDir (by default the current directory: $bcp's paths
@@ -181,6 +189,8 @@ foreach ($a in $abis) {
 
   Check "native2 ($tag): SQLite 3.46.1's shell: a WAL database, 20,000 rows, an index, a transaction, FTS5, the integrity check" {
     Copy-Item "$n2/sqlite_test.sql" $work
+    # A new database each time, also when the check runs again after a failure.
+    Remove-Item "$work/test.db*" -Force -ErrorAction SilentlyContinue
     Elf 'sqlite3' @('-batch', 'test.db', '.read sqlite_test.sql')
   } @('wal', '20000|100005000.0', '12345', '150010000.0', '1.4142', 'ok', 'sqlite_test: done')
 
@@ -244,8 +254,7 @@ $n2Lines = @('Native2Activity: native2 extras: ok', 'Native2Activity: native2 dl
 foreach ($a in $apks) {
   Check "native2 ($($a.Tag)): gesher-app runs $($a.Apk) (single process): System.loadLibrary from the APK, the library's checks pass" {
     $fpcrOut = N2Run "$n2Dir/dalvikvm.exe" ($dvmN2 + @('com.gesher.app.Main', (NoDrive "$n2/$($a.Apk)"))) (Get-Location).Path @{} 900 | Out-String
-    $arm64FpcrEvidence.Add(@{ Abi = $a.Tag; Mode = 'single'; Exit = $LASTEXITCODE; Report = $fpcrOut })
-    $n2WideEvidence.Add(@{ Abi = $a.Tag; Mode = 'single'; Exit = $LASTEXITCODE; Report = $fpcrOut })
+    Set-Native2Evidence $a.Tag 'single' $LASTEXITCODE $fpcrOut
     $fpcrOut
   } $n2Lines
 }
@@ -261,8 +270,7 @@ try {
     Check "native2 ($($a.Tag)): the Gesher device: $($a.Apk)'s process (started by the system server) loads its library and passes the checks" {
       $fpcrOut = N2Run "$n2Dir/dalvikvm.exe" ($dvmN2 + @('com.gesher.app.Launcher', 'launch', (NoDrive "$n2/$($a.Apk)"), '--headless')) `
         (Get-Location).Path @{} 900 | Out-String
-      $arm64FpcrEvidence.Add(@{ Abi = $a.Tag; Mode = 'device'; Exit = $LASTEXITCODE; Report = $fpcrOut })
-      $n2WideEvidence.Add(@{ Abi = $a.Tag; Mode = 'device'; Exit = $LASTEXITCODE; Report = $fpcrOut })
+      Set-Native2Evidence $a.Tag 'device' $LASTEXITCODE $fpcrOut
       $fpcrOut
     } ($n2Lines + @('gesher-app: app process for com.gesher.native2'))
   }

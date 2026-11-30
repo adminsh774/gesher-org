@@ -348,6 +348,91 @@ public final class IntentUriGrantContractTest {
         check(serviceOwners.isEmpty() && !(Boolean) canAccessMethod.invoke(
                 grants, targetPkg, childUri, read, 0), "Service teardown revokes the remaining URI access");
 
+        // Cross-app transfer and delegation: the provider's app grants TARGET under one
+        // owner; TARGET passes on only what it holds itself; each grant ends with its
+        // own owner (UriGrantsManagerService keeps a delegated grant independent).
+        Method revokeByOwner = grants.getClass().getDeclaredMethod("revokeByOwner", IBinder.class);
+        revokeByOwner.setAccessible(true);
+        Method clearTransient = grants.getClass().getDeclaredMethod("clearTransient", String.class);
+        clearTransient.setAccessible(true);
+        Uri shared = Uri.parse("content://" + AUTHORITY + "/shared/1");
+        Uri sharedChild = Uri.parse("content://" + AUTHORITY + "/shared/1/part");
+        Uri nestedUri = Uri.parse("content://" + AUTHORITY + "/shared/nested");
+        Intent transfer = new Intent().setData(shared).addFlags(read);
+        ClipData transferClip = ClipData.newRawUri("item", sharedChild);
+        transferClip.addItem(new ClipData.Item(new Intent().setData(nestedUri)));
+        transfer.setClipData(transferClip);
+        IBinder senderOwner = new Binder();
+        List<?> transferred = (List<?>) prepare.invoke(grants, SENDER_UID, TARGET, transfer);
+        check(transferred.size() == 3, "Data, ClipData URI and ClipData Intent URI are all granted");
+        publish.invoke(grants, senderOwner, transferred);
+        for (Uri uri : List.of(shared, sharedChild, nestedUri)) {
+            check((Boolean) canAccessMethod.invoke(grants, targetPkg, uri, read, 0)
+                    && !(Boolean) canAccessMethod.invoke(grants, targetPkg, uri, write, 0)
+                    && !(Boolean) canAccessMethod.invoke(grants, otherPkg, uri, read, 0),
+                    "Transfer granted exactly the requested read access to the recipient only: " + uri);
+        }
+        for (Intent widened : List.of(new Intent().setData(shared).addFlags(write),
+                new Intent().setData(shared).addFlags(read | prefix),
+                new Intent().setData(Uri.parse("content://" + AUTHORITY + "/shared/2")).addFlags(read))) {
+            try {
+                prepare.invoke(grants, TARGET_UID, OTHER, widened);
+                throw new AssertionError("A recipient delegated access it does not hold: " + widened);
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                check(e.getCause() instanceof SecurityException, "Widened delegation is a SecurityException");
+            }
+        }
+        check(!(Boolean) canAccessMethod.invoke(grants, otherPkg, shared, read, 0),
+                "A refused delegation published nothing");
+        IBinder delegateOwner = new Binder();
+        publish.invoke(grants, delegateOwner, prepare.invoke(grants, TARGET_UID, OTHER,
+                new Intent().setData(shared).addFlags(read)));
+        check((Boolean) canAccessMethod.invoke(grants, otherPkg, shared, read, 0)
+                && !(Boolean) canAccessMethod.invoke(grants, otherPkg, sharedChild, read, 0),
+                "A held grant is delegated for its own URI only");
+        revokeByOwner.invoke(grants, senderOwner);
+        check(!(Boolean) canAccessMethod.invoke(grants, targetPkg, shared, read, 0)
+                && !(Boolean) canAccessMethod.invoke(grants, targetPkg, nestedUri, read, 0),
+                "The end of the owner revokes the recipient's grants");
+        check((Boolean) canAccessMethod.invoke(grants, otherPkg, shared, read, 0),
+                "A grant delegated onward keeps its own owner");
+        try {
+            prepare.invoke(grants, TARGET_UID, OTHER, new Intent().setData(shared).addFlags(read));
+            throw new AssertionError("A recipient delegated a revoked grant");
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            check(e.getCause() instanceof SecurityException, "A revoked grant cannot be delegated");
+        }
+        // A batch prepared while the delegator held its grant is rechecked on publication.
+        IBinder staleOwner = new Binder();
+        publish.invoke(grants, staleOwner, prepare.invoke(grants, SENDER_UID, TARGET,
+                new Intent().setData(shared).addFlags(read)));
+        List<?> stale = (List<?>) prepare.invoke(grants, TARGET_UID, OTHER,
+                new Intent().setData(shared).addFlags(read));
+        revokeByOwner.invoke(grants, staleOwner);
+        try {
+            publish.invoke(grants, new Binder(), stale);
+            throw new AssertionError("A prepared delegation outlived the delegator's grant");
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            check(e.getCause() instanceof SecurityException, "Publication rechecks the delegator's grant");
+        }
+        // Force-stopping the recipient ends its transient grants, whatever their owner.
+        clearTransient.invoke(grants, OTHER);
+        check(!(Boolean) canAccessMethod.invoke(grants, otherPkg, shared, read, 0),
+                "Force stop of the recipient revokes its grants");
+        revokeByOwner.invoke(grants, delegateOwner);
+        // Force-stopping the provider's package ends the grants of its URIs.
+        IBinder providerOwner = new Binder();
+        publish.invoke(grants, providerOwner, prepare.invoke(grants, SENDER_UID, TARGET,
+                new Intent().setData(shared).addFlags(read)));
+        clearTransient.invoke(grants, SENDER);
+        check(!(Boolean) canAccessMethod.invoke(grants, targetPkg, shared, read, 0),
+                "Force stop of the provider's package revokes the grants of its URIs");
+        revokeByOwner.invoke(grants, providerOwner);
+        Map<?, ?> owned = (Map<?, ?>) get(grants, "mOwned");
+        check(!owned.containsKey(senderOwner) && !owned.containsKey(delegateOwner)
+                && !owned.containsKey(staleOwner) && !owned.containsKey(providerOwner),
+                "No owner keeps a revoked grant indexed");
+
         System.out.println("IntentUriGrantContractTest passed: " + checks + " checks");
     }
 }

@@ -8,7 +8,9 @@ public final class Camera2CaptureDispatchHost {
     private static final boolean ADMITTED_TARGETS = @ADMITTED_TARGETS@;
     private static final List<String> EVENTS = new ArrayList<>();
     private static int checks;
-    private static boolean record = true, openFails, readFails, deliverFails;
+    private static boolean record = true, openFails, readFails, deliverFails, closeFails;
+    /** Set by the fixture's device open: the client disconnects while the open is under way. */
+    private static Camera2CaptureDispatchHost disconnectDuringOpen;
     private static int openWidth, openHeight, opens;
 
     @PRODUCTION@
@@ -154,12 +156,18 @@ public final class Camera2CaptureDispatchHost {
                 output[0] = 42;
                 return 0;
             }
-            void close() { event("close:" + width + "x" + height); }
+            void close() {
+                event("close:" + width + "x" + height);
+                if (closeFails) throw new IllegalStateException("fixture close failure");
+            }
         }
         static Capture open(String device, int width, int height) throws OpenException {
             opens++; openWidth = width; openHeight = height;
             event("open:" + width + "x" + height);
             if (openFails) { openFails = false; throw new OpenException(); }
+            if (disconnectDuringOpen != null) {
+                synchronized (disconnectDuringOpen.mLock) { disconnectDuringOpen.mDisconnected = true; }
+            }
             Capture value = new Capture(); value.width = width; value.height = height; return value;
         }
     }
@@ -222,7 +230,8 @@ public final class Camera2CaptureDispatchHost {
 
     private static Camera2CaptureDispatchHost fixture() {
         EVENTS.clear(); openWidth = 0; openHeight = 0; opens = 0;
-        openFails = false; readFails = false; deliverFails = false; record = true;
+        openFails = false; readFails = false; deliverFails = false; closeFails = false; record = true;
+        disconnectDuringOpen = null;
         Camera2CaptureDispatchHost fixture = new Camera2CaptureDispatchHost();
         fixture.mStreams.put(0, new Stream(640, 480, 1, 0));
         fixture.mStreams.put(1, new Stream(1280, 720, 1, 1)); // not requested; sets native capture size
@@ -346,8 +355,27 @@ public final class Camera2CaptureDispatchHost {
         check(finished, "the capture thread does not wait for its own open");
     }
 
+    /** A disconnect during the open whose device close fails still ends the open. */
+    private static void failedCloseEndsOpen() {
+        Camera2CaptureDispatchHost f = fixture();
+        disconnectDuringOpen = f;
+        closeFails = true;
+        RuntimeException thrown = null;
+        try {
+            f.open(new Size(640, 480));
+        } catch (RuntimeException e) {
+            thrown = e;
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+        check(thrown instanceof IllegalStateException && !f.mOpening && f.mCapture == null,
+                "a failed device close during a disconnected open leaves no open in flight");
+        disconnectDuringOpen = null;
+        closeFails = false;
+    }
+
     public static void main(String[] args) throws Exception {
-        behavior(); measurement(); openWait();
+        behavior(); measurement(); openWait(); failedCloseEndsOpen();
         System.out.println("Camera2 capture dispatch checks passed: " + checks);
     }
 }

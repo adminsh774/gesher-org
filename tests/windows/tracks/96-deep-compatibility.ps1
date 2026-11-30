@@ -182,6 +182,13 @@ Check 'graphics: actual QueueSurface frame allocation and immutable-reader lifet
   $deepSurfaceFramesOut
 } @('native surface frame recycling:', 'checks, 0 failures')
 
+$deepBufferQueueOut = RunTimed "$Dir/media_surface_buffer_queue_test.exe" @() 90
+$deepBufferQueueCode = $LASTEXITCODE
+Check 'graphics: actual QueueSurface slots, dequeue wait/timeout, cancel, fences and producer churn' {
+  $global:LASTEXITCODE = $deepBufferQueueCode
+  $deepBufferQueueOut
+} @('buffer queue contracts:', 'checks, 0 failures')
+
 $deepAudioEnvironment = @{}
 foreach ($name in 'ANDROID_DATA', 'GESHER_AUDIO') {
   $deepAudioEnvironment[$name] = @{

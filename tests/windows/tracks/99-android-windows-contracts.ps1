@@ -26,6 +26,17 @@ Check 'services: device administrator real APK policy, identity, revocation and 
   $adminPolicyOut
 } @('DeviceAdminPolicyRuntimeTest: 36 checks passed; host lock not executed')
 
+# App Widgets (docs/app-widgets.md): the real service over real APKs and Binder marshalling.
+$widgetArgs = @("-Xbootclasspath:$adminPolicyBcp", "-Ximage:$(NoDrive "$root/system")/framework/boot.art", '-Xint', '-Xusejit:false',
+  'com.gesher.server.AppWidgetServiceRuntimeTest')
+foreach ($widgetApk in @('widgetapp', 'widgethost', 'gesher-widgets', 'lifecycle')) { $widgetArgs += NoDrive "$Dir/$widgetApk.apk" }
+$widgetRuntimeOut = FixesRun $widgetArgs 120
+$widgetRuntimeCode = $LASTEXITCODE
+Check 'services: App Widgets service: providers, bind consent, updates, options, configuration, pinning, previews, persistence, package changes' {
+  $global:LASTEXITCODE = $widgetRuntimeCode
+  $widgetRuntimeOut
+} @('AppWidgetServiceRuntimeTest: ', ' checks passed')
+
 # Native enrollment controls do not grant policy or submit a session lock.
 $deviceAdminDialogOut = RunTimed "$Dir/device_admin_dialog_test.exe" @() 90
 $deviceAdminDialogCode = $LASTEXITCODE

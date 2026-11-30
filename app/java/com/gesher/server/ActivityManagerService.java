@@ -187,12 +187,47 @@ public final class ActivityManagerService extends IActivityManager.Default {
         mProviders.unpublish(app);
     }
 
+    /** How long a bound widget provider's idle process stays after its last work. */
+    static final long WIDGET_PROVIDER_LINGER_MS = 15_000;
+    private volatile java.util.function.Predicate<String> mBoundWidgetPackages = name -> false;
+    private final java.util.concurrent.ScheduledExecutorService mLingerTimer =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(task -> {
+                Thread t = new Thread(task, "widget-provider-linger");
+                t.setDaemon(true);
+                return t;
+            });
+
+    /** Server-local: which packages provide widgets a host has bound (AppWidgetService). */
+    void setBoundWidgetPackages(java.util.function.Predicate<String> bound) {
+        mBoundWidgetPackages = java.util.Objects.requireNonNull(bound);
+    }
+
+    /**
+     * A bound widget provider's process stays {@link #WIDGET_PROVIDER_LINGER_MS} after its
+     * last work instead of exiting at once. On Android it stays cached after its broadcast,
+     * and AppWidgetManager converts the widget's collections (binding the provider's own
+     * RemoteViewsService) on a background thread after onUpdate or onReceive returned.
+     * Afterwards it is asked about again, without counting as new work.
+     */
+    private boolean lingers(ActivityTaskManagerService.ProcessRecord app) {
+        // Host fixtures may allocate this service without its field initializers.
+        java.util.function.Predicate<String> bound = mBoundWidgetPackages;
+        if (app == null || bound == null || mLingerTimer == null || !bound.test(app.packageName)) return false;
+        long left = app.lastActive + WIDGET_PROVIDER_LINGER_MS - android.os.SystemClock.uptimeMillis();
+        if (left <= 0) return false;
+        mLingerTimer.schedule(() -> { if (!app.dead) mAtm.exitIfUnused(app); }, left + 50,
+                java.util.concurrent.TimeUnit.MILLISECONDS);
+        return true;
+    }
+
     /**
      * Whether something keeps the process although it has no activity: a service of it,
-     * a manifest receiver waiting/executing, or a provider another package uses.
+     * a manifest receiver waiting/executing, a provider another package uses, or a bound
+     * widget provider's short linger ({@link #lingers}).
      */
     boolean keepsAlive(ActivityTaskManagerService.ProcessRecord app) {
         if (app != null && GmsPackageSupport.PACKAGE_GMS.equals(app.packageName)) return true;
+        if (lingers(app)) return true;
         return mServices.hasServices(app) || mBroadcasts.hasReceivers(app) || mProviders.hasClients(app);
     }
 

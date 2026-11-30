@@ -279,6 +279,18 @@ target_compile_options(media_surface_frame_recycling_test PRIVATE
 target_link_libraries(media_surface_frame_recycling_test PRIVATE hostgraphics)
 gesher_graphics_cxx(media_surface_frame_recycling_test)
 
+# BufferQueue slots, dequeue WOULD_BLOCK/wait/timeout, cancellation, fences and
+# concurrent producer churn on the complete QueueSurface, with Gesher's native
+# fence descriptors (gesher_posix) and actual hostgraphics dispatch.
+add_executable(media_surface_buffer_queue_test
+  "${CMAKE_SOURCE_DIR}/tests/media/surface_buffer_queue_contract_test.cc"
+  ${_media}/surface/queue_surface.cc)
+target_include_directories(media_surface_buffer_queue_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(media_surface_buffer_queue_test PRIVATE
+  -Wall -Wextra -Werror -Wno-unused-parameter)
+target_link_libraries(media_surface_buffer_queue_test PRIVATE hostgraphics gesher_posix pthread)
+gesher_graphics_cxx(media_surface_buffer_queue_test)
+
 # I420 rows to RGBA (compat/media/video/yuv_rgba.h): every Y, U, V against the
 # reference formula, generic and AVX2 (38-media.ps1).
 add_executable(media_yuv_rgba_test "${CMAKE_SOURCE_DIR}/tests/media/yuv_rgba_test.cc")

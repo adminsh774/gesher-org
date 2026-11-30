@@ -1,8 +1,8 @@
 # Signed AndroidKeyStore fixture
 
 `KeySpecActivity` runs `KeySpecCases`: AES and HMAC generation, imports and
-authorization checks, StrongBox refusal, and RSA and EC signing, OAEP decryption,
-key agreement and validity checks against the `AndroidKeyStore` provider. Each case
+authorization checks, usage counts, user-authentication refusals, StrongBox refusal,
+and RSA and EC signing, OAEP decryption, key agreement and validity checks against the `AndroidKeyStore` provider. Each case
 prints `S04 <case> PASS|FAIL`, then `S04 <passed>/<total> checks passed`.
 
 Build it with an Android SDK (`bash tests/apps/keystore/build.sh <output> --framework-res

@@ -111,7 +111,7 @@ if ($LASTEXITCODE -ne 0) { $failed++ }
 # SA_ONSTACK): each handler's local is on the supplied stack, through nesting,
 # siglongjmp, threads under load, and a real stack overflow raising SIGSEGV
 # (tests/exec/altstack_contract.c; the same fixture runs on Linux, exec.yml).
-foreach ($case in 'contract', 'deliver', 'nested', 'longjmp', 'autodisarm', 'load', 'overflow') {
+foreach ($case in 'contract', 'deliver', 'nested', 'longjmp', 'autodisarm', 'load', 'overflow', 'refault') {
   Check "altstack $($case): gesher_posix" { & "$Dir/altstack_contract_test.exe" $case }.GetNewClosure() @(
     "altstack contract: $case", 'altstack contract: 0 failures')
 }

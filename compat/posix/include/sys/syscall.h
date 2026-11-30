@@ -24,6 +24,8 @@ extern "C" {
 #define __NR_sched_setaffinity 203
 #define __NR_sched_getaffinity 204
 #define __NR_tgkill          234
+#define __NR_set_robust_list 273
+#define __NR_get_robust_list 274
 #define __NR_membarrier      324
 #define __NR_userfaultfd     323
 #define __NR_memfd_create    319
@@ -47,6 +49,8 @@ extern "C" {
 #define SYS_sched_setaffinity __NR_sched_setaffinity
 #define SYS_sched_getaffinity __NR_sched_getaffinity
 #define SYS_tgkill          __NR_tgkill
+#define SYS_set_robust_list __NR_set_robust_list
+#define SYS_get_robust_list __NR_get_robust_list
 #define SYS_membarrier      __NR_membarrier
 #define SYS_userfaultfd     __NR_userfaultfd
 #define SYS_memfd_create    __NR_memfd_create

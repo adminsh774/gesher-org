@@ -24,6 +24,7 @@
 #include <gesher/elf_loader.h>
 #include <gesher/environment.h>
 #include <gesher/fork.h>
+#include <gesher/robust_futex.h>
 #include <gesher/environment_utf16.h>
 #include <gesher/logging.h>
 #include <gesher/resource_limits.h>
@@ -310,6 +311,8 @@ void ExecReplace(const std::string& program, const std::vector<std::string>& arg
     return;
   }
   if (job != nullptr) gesher::SetExecForward(static_cast<DWORD>(pid));
+  // Linux releases the robust futex lists when exec replaces the program.
+  gesher::RobustListExecRelease();
   HANDLE h = nullptr;
   {
     std::lock_guard<std::mutex> lock(g_children_mutex);
@@ -1110,9 +1113,11 @@ unsigned BIONIC_SYSV SignalExitCodeForTranslator(int sig) { return gesher::Signa
   // ThreadAmILastThread (12).
   if (query != nullptr) query(GetCurrentThread(), 12, &last, sizeof(last), nullptr);
   if (last != 0 || ((gesher::InForkedChild() || SignalsAuthoritative()) && OnlyProgramThread())) {
+    gesher::RobustListProcessExit();
     if (gesher::InForkedChild()) TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code) & 0xff);
     ExitProcess(static_cast<UINT>(code) & 0xff);
   }
+  gesher::RobustListThreadExit();
   ExitThread(static_cast<DWORD>(code) & 0xff);
 }
 

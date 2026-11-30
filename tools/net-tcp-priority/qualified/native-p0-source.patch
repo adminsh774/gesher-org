@@ -1,0 +1,1064 @@
+diff --git a/compat/binder/binderd.cc b/compat/binder/binderd.cc
+index 889533e8972a595951128934e38467b15d41bf30..8f151e72d4deb7943435940a2d4666b13513a06d 100644
+--- a/compat/binder/binderd.cc
++++ b/compat/binder/binderd.cc
+@@ -1709,16 +1709,15 @@ void CloseRightsGroup(RightsGroup* group) {
+   group->entries.clear();
+ }
+ 
+-// Moves a group's handles into `to` (the caller's process); g_rights_lock held.
+-// Each handle the broker held is closed, delivered or not; one that cannot be
+-// delivered is reported as handle 0, which the receiver reports as a failure.
+-void DeliverRights(HANDLE to, RightsGroup* group, WireReply* reply) {
++// Delivers new handles in the caller's process; g_rights_lock held. Normal
++// receives consume the group even if delivery fails. MSG_PEEK keeps it queued.
++void DeliverRights(HANDLE to, RightsGroup* group, WireReply* reply, bool consume = true) {
++  const DWORD options = DUPLICATE_SAME_ACCESS | (consume ? DUPLICATE_CLOSE_SOURCE : 0);
+   for (const RightsEntry& e : group->entries) {
+     HANDLE out = nullptr, shared = nullptr;
+-    bool ok = DuplicateHandle(GetCurrentProcess(), e.handle, to, &out, 0, FALSE,
+-                               DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+-    if (e.shared && !DuplicateHandle(GetCurrentProcess(), e.shared, to, &shared, 0, FALSE,
+-                                    DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE)) ok = false;
++    bool ok = DuplicateHandle(GetCurrentProcess(), e.handle, to, &out, 0, FALSE, options);
++    if (e.shared && !DuplicateHandle(GetCurrentProcess(), e.shared, to, &shared, 0, FALSE, options))
++      ok = false;
+     if (!ok) {
+       Log("rights: DuplicateHandle into the receiver failed: %lu", GetLastError());
+       if (out) DuplicateHandle(to, out, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+@@ -1730,8 +1729,10 @@ void DeliverRights(HANDLE to, RightsGroup* group, WireReply* reply) {
+     reply->Put<uint64_t>(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(shared)));
+     reply->Put<uint32_t>(e.kind);
+   }
+-  g_rights_in_flight -= static_cast<uint32_t>(group->entries.size());
+-  group->entries.clear();
++  if (consume) {
++    g_rights_in_flight -= static_cast<uint32_t>(group->entries.size());
++    group->entries.clear();
++  }
+ }
+ 
+ void ServeRights(HANDLE pipe, In in) {
+@@ -1819,7 +1820,8 @@ void ServeRights(HANDLE pipe, In in) {
+       reply.Put<int32_t>(status);
+       reply.Put<uint64_t>(status == 0 ? group->token[0] : 0);
+       reply.Put<uint64_t>(status == 0 ? group->token[1] : 0);
+-    } else if (op == wire::kRightsClaim || op == wire::kRightsCancel) {
++    } else if (op == wire::kRightsClaim || op == wire::kRightsCancel || op == wire::kRightsPeek) {
++      const bool peek = op == wire::kRightsPeek;
+       uint64_t token[2];
+       if (!req.Get(&token[0]) || !req.Get(&token[1])) break;
+       std::lock_guard<std::mutex> lock(g_rights_lock);
+@@ -1842,18 +1844,18 @@ void ServeRights(HANDLE pipe, In in) {
+           }
+           if (!queued) group = nullptr;
+         }
+-        if (group != nullptr) g_rights_groups.erase(it);
++        if (group != nullptr && !peek) g_rights_groups.erase(it);
+       }
+       if (group == nullptr) {
+         reply.Put<int32_t>(-ENOENT);
+-        if (op == wire::kRightsClaim) reply.Put<uint32_t>(0);
++        if (op != wire::kRightsCancel) reply.Put<uint32_t>(0);
+       } else if (op == wire::kRightsCancel) {
+         CloseRightsGroup(group.get());
+         reply.Put<int32_t>(0);
+       } else {
+         reply.Put<int32_t>(0);
+         reply.Put<uint32_t>(static_cast<uint32_t>(group->entries.size()));
+-        DeliverRights(client, group.get(), &reply);
++        DeliverRights(client, group.get(), &reply, !peek);
+       }
+     } else if (op == wire::kRightsTake) {
+       uint64_t queue, limit;
+diff --git a/compat/bionic/extra_bionic.cc b/compat/bionic/extra_bionic.cc
+index 6582f77574edcdc4462fa4410d832e3ebe4b62c2..23f1feeb94dbedf2a0acd7f136921615a370573a 100644
+--- a/compat/bionic/extra_bionic.cc
++++ b/compat/bionic/extra_bionic.cc
+@@ -19,6 +19,7 @@
+ #include "unicode_bionic.h"
+ #include "search_bionic.h"
+ 
++#include <gesher/application_target_sdk.h>
+ #include <gesher/bionic_shim.h>
+ #include <gesher/stdio.h>
+ #include <gesher/system_properties.h>
+@@ -1437,9 +1438,8 @@ int BIONIC_SYSV GetDeviceApiLevel() {
+   return GetProp("ro.build.version.sdk", &value) ? std::atoi(value.c_str()) : -1;
+ }
+ // android_get_application_target_sdk_version and friends (libc, API 24).
+-int g_target_sdk = 36;
+-int BIONIC_SYSV GetTargetSdk() { return g_target_sdk; }
+-void BIONIC_SYSV SetTargetSdk(int v) { g_target_sdk = v; }
++int BIONIC_SYSV GetTargetSdk() { return static_cast<int>(ApplicationTargetSdkVersion()); }
++void BIONIC_SYSV SetTargetSdk(uint32_t version) { SetApplicationTargetSdkVersion(version); }
+ void BIONIC_SYSV GetLdLibraryPath(char* buf, size_t size) {
+   std::string all;
+   for (const std::string& d : LibraryDirectories()) all += (all.empty() ? "" : ":") + d;
+diff --git a/compat/bionic/shim.cc b/compat/bionic/shim.cc
+index c6b650992aaf59b950114fe809a5b09033a72b10..73fbee18c34500e9cca74a79f7371b853faa3c1b 100644
+--- a/compat/bionic/shim.cc
++++ b/compat/bionic/shim.cc
+@@ -26,6 +26,7 @@
+ // bcrypt.h needs windows.h first.
+ #include <bcrypt.h>
+ 
++#include <dlfcn.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <malloc.h>
+@@ -1033,6 +1034,7 @@ std::mutex g_atexit_mutex;
+ std::vector<AtExitEntry> g_atexit;
+ 
+ int BIONIC_SYSV CxaAtexit(void (BIONIC_SYSV* func)(void*), void* arg, void* dso) {
++  if (dso == nullptr) gesher::elf::KeepResidentForAddress(reinterpret_cast<void*>(func));
+   std::lock_guard<std::mutex> lock(g_atexit_mutex);
+   g_atexit.push_back({func, arg, dso, nullptr});
+   return 0;
+@@ -1053,6 +1055,7 @@ void BIONIC_SYSV CxaFinalize(void* dso) {
+   }
+ }
+ int BIONIC_SYSV Atexit(void (BIONIC_SYSV* func)(void)) {
++  gesher::elf::KeepResidentForAddress(reinterpret_cast<void*>(func));
+   std::lock_guard<std::mutex> lock(g_atexit_mutex);
+   g_atexit.push_back({nullptr, nullptr, nullptr, func});
+   return 0;
+@@ -1133,9 +1136,6 @@ void* DlOpenUnsupported(uint64_t flags) {
+   return DlOpenFail(message);
+ }
+ 
+-// bionic's RTLD_NOLOAD (<dlfcn.h>, LP64); honoured for libraries stored in an
+-// APK (zip_library.cc), not yet for other paths.
+-constexpr int kRtldNoload = 0x4;
+ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags);
+ void* BIONIC_SYSV DlOpen(const char* filename, int flags) {
+   void* handle = DlOpenImpl(filename, nullptr, flags);
+@@ -1164,7 +1164,14 @@ void* BIONIC_SYSV AndroidDlOpenExt(const char* filename, int flags,
+   return handle;
+ }
+ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
+-  // bionic's do_dlopen checks the extended flags first (linker.cpp).
++  constexpr int kValidFlags = RTLD_NOW | RTLD_LAZY | RTLD_LOCAL | RTLD_GLOBAL |
++                              RTLD_NODELETE | RTLD_NOLOAD;
++  if ((flags & ~kValidFlags) != 0) {
++    char message[64];
++    std::snprintf(message, sizeof(message), "invalid flags to dlopen: %x",
++                  static_cast<unsigned>(flags));
++    return DlOpenFail(message);
++  }
+   if (ext != nullptr) {
+     char message[160];
+     if ((ext->flags & ~kDlextValidFlags) != 0) {
+@@ -1190,7 +1197,16 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
+     }
+   }
+   if (filename == nullptr) return reinterpret_cast<void*>(-2);  // the "main program"
++  // FORCE_LOAD only skips bionic's match of an already-loaded library by its
++  // file (inode); a bare name is still found by soname first
++  // (find_loaded_library_by_soname ignores paths). The loader checks the
++  // identity of the opened file before rejecting an unsupported second copy.
++  const bool force_load = ext != nullptr && (ext->flags & kDlextForceLoad) != 0;
++  const bool keep_resident = (flags & (RTLD_NODELETE | RTLD_GLOBAL)) != 0;
+   gesher::elf::LoadOptions options;
++  options.reject_loaded_file = force_load;
++  options.no_load = (flags & RTLD_NOLOAD) != 0;
++  options.keep_resident = keep_resident;
+   if (ext != nullptr && (ext->flags & (kDlextReservedAddress | kDlextReservedAddressHint)) != 0) {
+     options.use_reserved = true;
+     options.reserved_addr = ext->reserved_addr;
+@@ -1206,10 +1222,9 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
+   if (IsZipLibraryPath(filename)) {
+     gesher::elf::LoadOptions zip_options = options;
+     zip_options.search_paths = LibraryDirectories();
+-    const bool force = ext != nullptr && (ext->flags & kDlextForceLoad) != 0;
+-    ZipLibraryMode mode = force ? ZipLibraryMode::kForceLoad : ZipLibraryMode::kLoad;
+-    if ((flags & kRtldNoload) != 0) {
+-      mode = force ? ZipLibraryMode::kForceNoLoad : ZipLibraryMode::kNoLoad;
++    ZipLibraryMode mode = force_load ? ZipLibraryMode::kForceLoad : ZipLibraryMode::kLoad;
++    if (options.no_load) {
++      mode = force_load ? ZipLibraryMode::kForceNoLoad : ZipLibraryMode::kNoLoad;
+     }
+     gesher::elf::Library* lib = nullptr;
+     std::string error;
+@@ -1220,29 +1235,17 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
+       case ZipLibraryResult::kAlreadyLoaded: return DlOpenUnsupported(kDlextForceLoad);
+     }
+   }
+-  const char* slash = std::strrchr(filename, '/');
+-  const char* base = slash ? slash + 1 : filename;
+-  // FORCE_LOAD only skips bionic's match of an already-loaded library by its
+-  // file (inode); a bare name is still found by soname first
+-  // (find_loaded_library_by_soname ignores names with a '/'). So with a path,
+-  // a library already loaded would be loaded a second time, which this loader
+-  // cannot do (one object per name): that fails rather than returning the
+-  // first copy. With a bare name the loaded library is returned, as bionic does.
+-  const bool force_second_copy =
+-      ext != nullptr && (ext->flags & kDlextForceLoad) != 0 && slash != nullptr;
++  const bool by_path = std::strpbrk(filename, "/\\") != nullptr;
+   if (void* platform = PlatformLibraryHandle(filename)) {
+-    if (force_second_copy) return DlOpenUnsupported(kDlextForceLoad);
++    if (force_load && by_path) return DlOpenUnsupported(kDlextForceLoad);
+     return platform;
+   }
+-  // Already loaded: the same handle, where it is, whatever reservation
+-  // extinfo offers (bionic finds a loaded library before it maps anything).
+-  if (gesher::elf::Library* existing = gesher::elf::Find(base)) {
+-    if (force_second_copy) return DlOpenUnsupported(kDlextForceLoad);
+-    return existing;
++  if (!by_path) {
++    if (auto* existing = gesher::elf::OpenLoaded(filename, keep_resident)) return existing;
+   }
+   std::string path = filename;
+   std::vector<std::string> dirs = LibraryDirectories();
+-  if (slash == nullptr) {
++  if (!by_path) {
+     path.clear();
+     for (const std::string& d : dirs) {
+       if (Exists(d + "/" + filename)) {
+@@ -1264,7 +1267,7 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
+   if (lib == nullptr) {
+     t_dlerror = "dlopen failed: " + error;
+     t_has_dlerror = true;
+-  } else if (!dir.empty()) {
++  } else if (!options.no_load && !dir.empty()) {
+     NoteLibraryDirectory(dir);
+   }
+   return lib;
+@@ -1296,11 +1299,13 @@ void* BIONIC_SYSV DlSym(void* handle, const char* symbol) {
+   }
+   return p;
+ }
+-// dlclose: libraries stay loaded for the life of the process, also one loaded
+-// into a caller's reservation (android_dlopen_ext). The caller may unmap that
+-// reservation after dlclose; the library then leaves every list
+-// (gesher::elf::ForgetReservedMappings, from munmap).
+-int BIONIC_SYSV DlClose(void*) { return 0; }
++int BIONIC_SYSV DlClose(void* handle) {
++  if (handle == reinterpret_cast<void*>(-2) || IsPlatformLibraryHandle(handle)) return 0;
++  if (gesher::elf::Close(static_cast<gesher::elf::Library*>(handle))) return 0;
++  t_dlerror = "dlclose: invalid or closed handle";
++  t_has_dlerror = true;
++  return -1;
++}
+ const char* BIONIC_SYSV DlError() {
+   if (!t_has_dlerror) return nullptr;
+   t_has_dlerror = false;
+@@ -1345,7 +1350,7 @@ int BIONIC_SYSV DlIteratePhdr(int (BIONIC_SYSV* cb)(BionicPhdrInfo*, size_t, voi
+     info.dlpi_phdr = in.phdr;
+     info.dlpi_phnum = in.phnum;
+     info.dlpi_adds = in.adds;
+-    info.dlpi_subs = 0;
++    info.dlpi_subs = in.subs;
+     info.dlpi_tls_modid = in.tls_modid;
+     info.dlpi_tls_data = nullptr;
+     return cb(&info, sizeof(info), data);
+diff --git a/compat/elf/exec/gesher_exec.cc b/compat/elf/exec/gesher_exec.cc
+index eded54300beec58590bdff58d5ab89bc45a9baa1..2c48b045d04b1dff1f2252a882adaebf492e6980 100644
+--- a/compat/elf/exec/gesher_exec.cc
++++ b/compat/elf/exec/gesher_exec.cc
+@@ -289,7 +289,9 @@ DWORD WINAPI ProgramThread(void*) {
+   elf::LoadOptions options;
+   options.main_executable = true;
+   for (const std::string& e : p.env) {
+-    if (e.rfind("LD_LIBRARY_PATH=", 0) == 0) options.search_paths = LibraryPath(e.substr(16));
++    if (e.rfind("LD_LIBRARY_PATH=", 0) == 0) {
++      options.environment_search_paths = LibraryPath(e.substr(16));
++    }
+   }
+   std::string program = ex::Narrow(p.path);
+   size_t slash = program.find_last_of("\\/");
+diff --git a/compat/posix/include/gesher/file_description.h b/compat/posix/include/gesher/file_description.h
+index b2d4c09ab6b900e6a54f3231a303648396255882..18a4d463d1c01f39d4b7eee27a5813b6293225ff 100644
+--- a/compat/posix/include/gesher/file_description.h
++++ b/compat/posix/include/gesher/file_description.h
+@@ -74,6 +74,8 @@ int ReadFileDescription(const DescriptorSnapshotPtr& snapshot, void* bytes, unsi
+ int ReadPipeDescriptionInterruptible(const DescriptorSnapshotPtr& snapshot, void* bytes,
+                                      unsigned count, HANDLE interrupted);
+ int WriteFileDescription(const DescriptorSnapshotPtr& snapshot, const void* bytes, unsigned count);
++// Validate an empty preadv/pwritev through the positioned I/O admission path.
++int CheckEmptyPositionedVector(int fd, int64_t offset, bool writing);
+ // Linux pwrite policy (including O_APPEND) while retaining the shared cursor.
+ int64_t WriteFileDescriptionAt(const DescriptorSnapshotPtr& snapshot, const void* bytes,
+                               unsigned count, int64_t offset);
+diff --git a/compat/posix/posix.cmake b/compat/posix/posix.cmake
+index 0f910493ea38b08e23fafc8f716a99e4156e456f..737d591cc3e5d0b301d894d4a69099d06d27cc6c 100644
+--- a/compat/posix/posix.cmake
++++ b/compat/posix/posix.cmake
+@@ -54,6 +54,7 @@ add_library(gesher_posix STATIC
+   ${CMAKE_CURRENT_LIST_DIR}/src/stat.cc
+   ${CMAKE_CURRENT_LIST_DIR}/src/stdio_output.cc
+   ${CMAKE_CURRENT_LIST_DIR}/src/storage_policy.cc
++  ${CMAKE_CURRENT_LIST_DIR}/src/shared_futex.cc
+   ${CMAKE_CURRENT_LIST_DIR}/src/syscall.cc
+   ${CMAKE_CURRENT_LIST_DIR}/src/sysv_shims.cc
+   ${CMAKE_CURRENT_LIST_DIR}/src/system.cc
+diff --git a/compat/posix/src/binder_wire.h b/compat/posix/src/binder_wire.h
+index 50a85fb801ec706ad7a4819e1186d7fe29505c53..7371cf2612465a5ffad14a72a1048e4152b12974 100644
+--- a/compat/posix/src/binder_wire.h
++++ b/compat/posix/src/binder_wire.h
+@@ -41,7 +41,7 @@ namespace binder_wire {
+ 
+ constexpr uint32_t kMagic = 0x47424452;  // "GBDR"
+ // Both endpoints must change together; an old endpoint rejects the hello.
+-constexpr uint32_t kVersion = 4;
++constexpr uint32_t kVersion = 5;  // includes SOCK_SEQPACKET transfer metadata
+ 
+ // One entry for every FD object, in object-offset order. The file HANDLE still
+ // occupies pad_binder on the wire; this side table carries the exact shared
+@@ -109,12 +109,15 @@ enum Op : uint32_t {
+   // Takes a group back out of its queue (its sendmsg failed) and closes it.
+   // -> {token}; <- {status}: -ENOENT if a receiver already took it.
+   kRightsCancel = 11,
++  // Duplicates a datagram's group for MSG_PEEK. The broker retains its handles.
++  // The request and reply have the kRightsClaim layout.
++  kRightsPeek = 12,
+ };
+ 
+ // The descriptor broker's protocol version (kHelloRights), apart from kVersion:
+ // binderd and the processes that send or receive descriptors must agree on it;
+ // other binder clients need not.
+-constexpr uint32_t kRightsVersion = 5;
++constexpr uint32_t kRightsVersion = 7;  // includes SOCK_SEQPACKET transfer metadata
+ 
+ // The broker's doorbell for stream queues: a shared section named
+ // kRightsDoorbellPrefix + device, of kRightsDoorbellSlots uint64 values, one
+diff --git a/compat/posix/src/mman.cc b/compat/posix/src/mman.cc
+index 4d0efc9281c16599461e3dbf424cfe730cf3ad22..df5d0457345bf97f312c6bd6cdee425908886a42 100644
+--- a/compat/posix/src/mman.cc
++++ b/compat/posix/src/mman.cc
+@@ -67,6 +67,11 @@
+ #include <gesher/fork.h>
+ #endif
+ #include "revocable_internal.h"
++#ifdef _WIN32
++#include <linux/futex.h>
++#include "record_lock_liveness.h"
++#include "shared_futex.h"
++#endif
+ 
+ // Dedicated failure object only; normal production route is fixed Win32.
+ #ifdef GESHER_FILE_MREMAP_FAILURE_TEST
+@@ -154,7 +159,11 @@ struct Region {
+   uintptr_t group = 0;
+   void* view = nullptr;       // views: what MapViewOfFile* returned
+   HANDLE mapping = nullptr;   // views: the mapping object (owned)
+-  uint64_t offset = 0;        // group views: the file offset of the region's start
++  uint64_t offset = 0;        // views: the file offset of the region's start
++#ifdef _WIN32
++  gesher::record_locks::File futex_file{};
++  int futex_file_error = 0;
++#endif
+   ULONG view_protection = 0;  // group views: the protection they were mapped with
+   // Slice A admission only: not the section maximum. Bounds certified by
+   // this successfully created, whole logical view; invalidated by splits,
+@@ -328,6 +337,10 @@ void* SharedAlias(State& s, uintptr_t begin, size_t old_size, size_t length, int
+   alias.write_lease = from.write_lease;  // another view of the same writable mapping
+   alias.shared_alias = true;
+   alias.offset = from.offset;
++#ifdef _WIN32
++  alias.futex_file = from.futex_file;
++  alias.futex_file_error = from.futex_file_error;
++#endif
+   alias.view_protection = protection;
+   alias.view_padding = padding;
+   alias.physical_extent = length + alias.view_padding;
+@@ -894,6 +907,9 @@ void* GroupFile(State& s, void* start, size_t len, int prot, int flags, HANDLE f
+     r.view = reinterpret_cast<void*>(result);
+     r.mapping = mapping;
+     r.offset = begin;
++#ifdef _WIN32
++    if (shared) r.futex_file_error = gesher::record_locks::FileIdentity(file, &r.futex_file);
++#endif
+     r.view_protection = view_protection;
+     r.shared = shared;
+     r.physical_extent = in_view;
+@@ -1142,6 +1158,9 @@ void* MapFile(State& s, void* start, size_t len, int prot, int flags, HANDLE fil
+   region.mapping = mapping;
+   region.shared = shared;
+   region.offset = static_cast<uint64_t>(offset);
++#ifdef _WIN32
++  if (shared) region.futex_file_error = gesher::record_locks::FileIdentity(file, &region.futex_file);
++#endif
+   region.view_protection = map_access;
+   region.view_padding = padding;
+   region.physical_extent = len + padding;
+@@ -1664,6 +1683,83 @@ void* mmap64(void* addr, size_t length, int prot, int flags, int fd, off_t offse
+ 
+ }  // extern "C"
+ 
++#ifdef _WIN32
++namespace {
++
++int SharedFutexRegion(State& s, const volatile int* address, gesher::SharedFutexKey* key,
++                      HANDLE* section, bool write = false) {
++  const auto at = reinterpret_cast<uintptr_t>(address);
++  MEMORY_BASIC_INFORMATION info;
++  if (VirtualQuery(const_cast<const int*>(address), &info, sizeof(info)) == 0 ||
++      info.State != MEM_COMMIT ||
++      (info.Protect & (PAGE_NOACCESS | PAGE_GUARD | PAGE_EXECUTE)) != 0) return -EFAULT;
++  constexpr DWORD kWrite = PAGE_READWRITE | PAGE_WRITECOPY |
++      PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
++  if (write && (info.Protect & kWrite) == 0) return -EFAULT;
++  if (key == nullptr) return 0;  // private key: observe protection without resolving a file key
++  auto region = FindRegion(s, at);
++  if (region == s.regions.end() || region->second.kind != Kind::kView ||
++      !region->second.shared) return 0;
++  const auto& view = region->second;
++  const uintptr_t within = at - region->first;
++  if (!view.live[within / s.page_size]) return -EFAULT;
++  if (view.futex_file_error != 0) return -view.futex_file_error;
++  *key = {view.futex_file, view.offset + within};
++  if (section != nullptr) *section = view.mapping;
++  return 1;
++}
++
++}  // namespace
++
++namespace gesher {
++
++int GetSharedFutexMapping(const volatile int* address, SharedFutexMapping* mapping) {
++  State& s = state();
++  std::lock_guard<std::mutex> guard(s.lock);
++  HANDLE section;
++  const int status = SharedFutexRegion(s, address, &mapping->key, &section);
++  if (status <= 0) return status;
++  if (int error = mapping->Pin(section)) return -error;
++  return 1;
++}
++
++int ReadSharedFutexWord(const volatile int* address, const SharedFutexKey& key, int* value) {
++  State& s = state();
++  std::lock_guard<std::mutex> guard(s.lock);
++  SharedFutexKey current;
++  const int status = SharedFutexRegion(s, address, &current, nullptr);
++  if (status < 0) return -status;
++  if (status == 0 || !(current.file == key.file) || current.offset != key.offset) return EFAULT;
++  // Compare an aligned 32-bit word while its mapping and protection are
++  // locked against replacement by mmap, munmap and mprotect.
++  *value = __atomic_load_n(address, __ATOMIC_SEQ_CST);
++  return 0;
++}
++
++int UpdateFutexWord(volatile int* address, const SharedFutexKey* key, bool private_key,
++                    int operation, int operand, int* previous) {
++  State& s = state();
++  std::lock_guard<std::mutex> guard(s.lock);
++  SharedFutexKey current;
++  const int status = SharedFutexRegion(s, address, private_key ? nullptr : &current, nullptr, true);
++  if (status < 0) return -status;
++  if ((key == nullptr && status != 0) || (key != nullptr && (status == 0 || current != *key))) {
++    return EFAULT;
++  }
++  switch (operation) {
++    case FUTEX_OP_SET: *previous = __atomic_exchange_n(address, operand, __ATOMIC_SEQ_CST); break;
++    case FUTEX_OP_ADD: *previous = __atomic_fetch_add(address, operand, __ATOMIC_SEQ_CST); break;
++    case FUTEX_OP_OR: *previous = __atomic_fetch_or(address, operand, __ATOMIC_SEQ_CST); break;
++    case FUTEX_OP_ANDN: *previous = __atomic_fetch_and(address, ~operand, __ATOMIC_SEQ_CST); break;
++    case FUTEX_OP_XOR: *previous = __atomic_fetch_xor(address, operand, __ATOMIC_SEQ_CST); break;
++    default: return ENOSYS;
++  }
++  return 0;
++}
++
++}  // namespace gesher
++#endif
++
+ namespace gesher {
+ 
+ bool MappedFileWritable(const void* address) {
+diff --git a/compat/posix/src/ofd.cc b/compat/posix/src/ofd.cc
+index c1495ced56217f9f42564fad8ef1e3823b89f04d..03b4e65282beaebf76c0d664020da36849502440 100644
+--- a/compat/posix/src/ofd.cc
++++ b/compat/posix/src/ofd.cc
+@@ -376,6 +376,18 @@ bool LookupLocal(int fd, std::shared_ptr<OpenFileDescription>* out) {
+   return true;
+ }
+ 
++int FindPipeAliasLocal(int fd) {
++  if (!ValidSlot(fd) || InitializeLocal() < 0) return -1;
++  std::lock_guard<std::mutex> lock(table->mutex);
++  const auto& description = table->entries[fd];
++  if (!description) return -1;
++  for (unsigned alias = 0; alias < table->entries.size(); ++alias) {
++    if (alias != static_cast<unsigned>(fd) && table->entries[alias] == description &&
++        HandleFromFd(static_cast<int>(alias)) != INVALID_HANDLE_VALUE) return static_cast<int>(alias);
++  }
++  return -1;
++}
++
+ int GetFlagsLocal(int fd) {
+   auto snapshot = CaptureDescriptor(fd);
+   return snapshot ? FileDescriptionFlags(snapshot) : -1;
+@@ -571,6 +583,23 @@ extern "C" __declspec(dllexport) const OwnerApi* gesher_ofd_owner_v1() {
+   return &api;
+ }
+ 
++extern "C" __declspec(dllexport) int gesher_find_pipe_alias_v1(int fd) {
++  return FindPipeAliasLocal(fd);
++}
++
++std::shared_ptr<OpenFileDescription> LookupPipeDescription(int fd) {
++  std::shared_ptr<OpenFileDescription> description;
++  if (!LookupOfd(fd, &description)) return nullptr;
++  return description->OwnedPipe() || description->kind == DescriptorKind::kFifo ? description : nullptr;
++}
++
++int FindPipeAlias(int fd) {
++  using FindAlias = int (*)(int);
++  static auto find = reinterpret_cast<FindAlias>(reinterpret_cast<void*>(
++      GetProcAddress(GetModuleHandleW(nullptr), "gesher_find_pipe_alias_v1")));
++  return find ? find(fd) : -1;
++}
++
+ int InitializeInheritedFileDescriptions() {
+   const auto* owner = Owner();
+   return owner ? owner->initialize() : -1;
+diff --git a/compat/posix/src/ofd_internal.h b/compat/posix/src/ofd_internal.h
+index 11cdeb5b6fc599397dfe2533820a1817ffa32b40..d25b0c15c47f749a9ed112db650d32ce61d2f30a 100644
+--- a/compat/posix/src/ofd_internal.h
++++ b/compat/posix/src/ofd_internal.h
+@@ -39,6 +39,9 @@ struct OpenFileDescription {
+   std::atomic<Shared*> shared{nullptr};
+   HANDLE mapping = nullptr;
+   HANDLE pipe_mutex = nullptr;
++  // F_GETPIPE_SZ (pipe_io.cc): the pipe's allocation as the kernel reported
++  // it, 0 until first read. It never changes; later queries need no admission.
++  std::atomic<int> pipe_capacity{0};
+   std::mutex mutex;
+   std::shared_ptr<RevocableFileGroup> revocation;
+   // A FIFO description's process-local view of its ring (fifo.cc), created
+diff --git a/compat/posix/src/pipe_io.cc b/compat/posix/src/pipe_io.cc
+index 2c5158fbd5577830cda53b87779812b0d47c9783..5d13cbeec054aa567e73994a11c6ae3dd400c64c 100644
+--- a/compat/posix/src/pipe_io.cc
++++ b/compat/posix/src/pipe_io.cc
+@@ -11,6 +11,7 @@
+ #include <bcrypt.h>
+ #include <fcntl.h>
+ #include <io.h>
++#include <limits.h>
+ #include <poll.h>
+ #include <pthread.h>
+ #include <winternl.h>
+@@ -41,16 +42,25 @@ class PipeAdmission {
+     auto& description = *snapshot->description;
+     if (!description.OwnedPipe() || (require_known && !description.KnownPipeStatus()))
+       return errno = EOPNOTSUPP, -1;
++    const bool transfer = waiting || nonblocking_io;
++    const auto still_nonblocking = [&description]() {
++      return description.KnownPipeStatus() && (description.Flags() & O_NONBLOCK) != 0;
++    };
+     for (;;) {
+       if (canceled && WaitForSingleObject(canceled, 0) == WAIT_OBJECT_0) return errno = EINTR, -1;
+       if (interrupted && WaitForSingleObject(interrupted, 0) == WAIT_OBJECT_0) return errno = EINTR, -1;
+-      DWORD wait = WaitForSingleObject(description.pipe_mutex, waiting ? 10 : 0);
++      // Admission serializes calls on the file object. Contention between
++      // immediate native transfers says nothing about pipe capacity.
++      const DWORD wait = WaitForSingleObject(description.pipe_mutex, transfer ? 10 : 0);
+       if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
+         mutex_ = description.pipe_mutex;
++        // An alias can set a new wait policy before we acquire the gate.
++        if (nonblocking_io && !still_nonblocking()) return errno = EAGAIN, -1;
+         return !require_known || description.KnownPipeStatus() ? 0 : (errno = EOPNOTSUPP, -1);
+       }
+       if (wait != WAIT_TIMEOUT) return FailWithLastError();
+-      if (!waiting) return errno = nonblocking_io ? EAGAIN : EOPNOTSUPP, -1;
++      if (!transfer) return errno = EOPNOTSUPP, -1;
++      if (nonblocking_io && !still_nonblocking()) return errno = EAGAIN, -1;
+     }
+   }
+  private:
+@@ -357,6 +367,9 @@ int SetPipeNonBlocking(HANDLE file, bool nonblocking) {
+   return GetLastError() == ERROR_PIPE_BUSY ? (errno = EOPNOTSUPP, -1) : FailWithLastError();
+ }
+ 
++// Every pipe this runtime creates has this allocation in each direction.
++constexpr DWORD kPipeBufferSize = 65536;
++
+ int CreatePipeDescriptors(int descriptors[2], int flags) {
+   if (!descriptors) return errno = EFAULT, -1;
+   unsigned char nonce[16];
+@@ -371,8 +384,17 @@ int CreatePipeDescriptors(int descriptors[2], int flags) {
+   }
+   name[prefix + 2 * sizeof(nonce)] = 0;
+   HANDLE server = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+-      PIPE_TYPE_MESSAGE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, nullptr);
++      PIPE_TYPE_MESSAGE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 1, kPipeBufferSize,
++      kPipeBufferSize, 0, nullptr);
+   if (server == INVALID_HANDLE_VALUE) return FailWithLastError();
++  // F_GETPIPE_SZ: the allocation is fixed now. Read it while nothing can be
++  // blocked on the pipe, so no later query has to wait for a transfer.
++  FILE_PIPE_LOCAL_INFORMATION created{};
++  int capacity = 0;
++  if (QueryPipe(server, &created, sizeof(created), FilePipeLocalInformation) == 0 &&
++      created.InboundQuota != 0 && created.InboundQuota <= INT_MAX) {
++    capacity = static_cast<int>(created.InboundQuota);
++  }
+   HANDLE client = CreateFileW(name, GENERIC_READ | GENERIC_WRITE | FILE_WRITE_ATTRIBUTES,
+       0, nullptr, OPEN_EXISTING, 0, nullptr);
+   int error = client == INVALID_HANDLE_VALUE ? ErrnoFromWin32(GetLastError()) : 0;
+@@ -400,8 +422,14 @@ int CreatePipeDescriptors(int descriptors[2], int flags) {
+     if (slots[i] < 0) { error = gesher_errno_from_crt(errno); break; }
+     handles[i] = nullptr;
+     if (RegisterOfd(slots[i], (i == 0 ? O_RDONLY : O_WRONLY) | (flags & O_NONBLOCK)) < 0) error = errno;
+-    if (!error && InitializePipeDescription(CaptureDescriptor(slots[i]),
+-          (i == 0 ? O_RDONLY : O_WRONLY) | (flags & O_NONBLOCK)) < 0) error = errno;
++    if (!error) {
++      const auto snapshot = CaptureDescriptor(slots[i]);
++      if (InitializePipeDescription(snapshot, (i == 0 ? O_RDONLY : O_WRONLY) | (flags & O_NONBLOCK)) < 0) {
++        error = errno;
++      } else if (capacity > 0) {
++        snapshot->description->pipe_capacity.store(capacity, std::memory_order_relaxed);
++      }
++    }
+   }
+   if (error) {
+     for (int i = 0; i != 2; ++i) {
+@@ -520,6 +548,37 @@ int PollPipeHandle(const DescriptorSnapshotPtr& snapshot, short events, short* r
+   return 0;
+ }
+ 
++int PipeCapacity(const DescriptorSnapshotPtr& snapshot) {
++  if (snapshot->kind == DescriptorKind::kFifo) return FifoCapacity(snapshot);
++  auto& description = *snapshot->description;
++  // The allocation is fixed when the pipe is created. One real query serves
++  // the description from then on, so a query never fails or waits because
++  // another thread is blocked in a read or write on it.
++  if (const int known = description.pipe_capacity.load(std::memory_order_relaxed); known > 0) {
++    return known;
++  }
++  // Not known yet (a description that came from another process): query the
++  // pipe only if no transfer holds it. A blocked read or write keeps the
++  // admission for its whole wait, and Linux answers at once, so a busy
++  // pipe reports the allocation every runtime-created pipe has.
++  PipeAdmission admission;
++  if (admission.Acquire(snapshot, false) < 0) {
++    if (errno == EOPNOTSUPP && description.OwnedPipe() && description.KnownPipeStatus()) {
++      return static_cast<int>(kPipeBufferSize);
++    }
++    return -1;
++  }
++  FILE_PIPE_LOCAL_INFORMATION info{};
++  if (QueryPipe(snapshot->handle, &info, sizeof(info), FilePipeLocalInformation) < 0) return -1;
++  // Created pipes send from client to server only. The inbound allocation
++  // is the capacity even when current write quota is reserved by a reader.
++  if (info.InboundQuota > INT_MAX) return errno = EOVERFLOW, -1;
++  if (info.InboundQuota != 0) {
++    description.pipe_capacity.store(static_cast<int>(info.InboundQuota), std::memory_order_relaxed);
++  }
++  return static_cast<int>(info.InboundQuota);
++}
++
+ int PipeBytesAvailable(const DescriptorSnapshotPtr& snapshot, int* bytes) {
+   if (!bytes) return errno = EFAULT, -1;
+   if (snapshot->kind == DescriptorKind::kFifo) return FifoBytesAvailable(snapshot, bytes);
+diff --git a/compat/posix/src/pipe_io.h b/compat/posix/src/pipe_io.h
+index 17291184d004cac887eed193000ec736ea101e92..04b62c661c9aa8b651a4ac5cd2076b3979c9ae17 100644
+--- a/compat/posix/src/pipe_io.h
++++ b/compat/posix/src/pipe_io.h
+@@ -7,5 +7,6 @@ int CreatePipeDescriptors(int descriptors[2], int flags);
+ int SetPipeNonBlocking(HANDLE file, bool nonblocking);
+ int TransferPipe(const DescriptorSnapshotPtr& snapshot, void* bytes, unsigned count, bool writing);
+ int PollPipeHandle(const DescriptorSnapshotPtr& snapshot, short events, short* ready);
++int PipeCapacity(const DescriptorSnapshotPtr& snapshot);
+ int PipeBytesAvailable(const DescriptorSnapshotPtr& snapshot, int* bytes);
+ }
+diff --git a/compat/posix/src/socket.cc b/compat/posix/src/socket.cc
+index 00b5f854a23574d990083d10bc5f5e8734087257..6de76f5d001d38df28da7efb9d0d891f0fecb3fa 100644
+--- a/compat/posix/src/socket.cc
++++ b/compat/posix/src/socket.cc
+@@ -150,6 +150,13 @@ bool MapUnixPath(ws::Address* address, bool binding) {
+   return true;
+ }
+ 
++// An end of an AF_UNIX socketpair (ADR 0088; a SOCK_SEQPACKET end, N44, is
++// also a datagram pair): unnamed, whatever its loopback transport is called.
++bool IsUnixPairEnd(const ws::SocketDescription& description) {
++  return description.unix_datagram_pair.load() || description.unix_stream_pair.load() ||
++         description.unix_seqpacket_pair.load();
++}
++
+ }  // namespace
+ 
+ // Android's INTERNET permission (<gesher/inet.h>): -1 until first asked, then 0 or 1.
+@@ -475,8 +482,8 @@ int getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
+   if (state.description->netlink) return NetlinkName(*state.description->netlink, addr, len, false);
+   ws::Address address;
+   if (ws::GetSockName(state.socket, &address) < 0) return -1;
+-  // An unnamed AF_UNIX SOCK_SEQPACKET end (N44), not its loopback transport.
+-  if (state.description->unix_seqpacket_pair.load()) address = {ws::Family::kUnix};
++  // An unnamed AF_UNIX socketpair end (ADR 0088, N44), not its loopback transport.
++  if (IsUnixPairEnd(*state.description)) address = {ws::Family::kUnix};
+   FromAddress(address, addr, len);
+   return 0;
+ }
+@@ -487,7 +494,7 @@ int getpeername(int fd, struct sockaddr* addr, socklen_t* len) {
+   if (state.description->netlink) return NetlinkName(*state.description->netlink, addr, len, true);
+   ws::Address address;
+   if (ws::GetPeerName(state.socket, &address) < 0) return -1;
+-  if (state.description->unix_seqpacket_pair.load()) address = {ws::Family::kUnix};
++  if (IsUnixPairEnd(*state.description)) address = {ws::Family::kUnix};
+   FromAddress(address, addr, len);
+   return 0;
+ }
+@@ -583,6 +590,10 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
+                         state.description->pass_credentials.load();
+   }
+   ws::Address from;
++  // An AF_UNIX socketpair end (ADR 0088): its peer is unnamed.
++  const bool unnamed_pair = state.description->unix_datagram_pair.load() ||
++                            state.description->unix_stream_pair.load() ||
++                            state.description->unix_seqpacket_pair.load();
+   ws::RightsToken token;
+   // SCM_RIGHTS (ADR 0088): a stream pair's groups come with the read that
+   // returns their first byte (RecvOwned), a datagram's with its token.
+@@ -591,18 +602,22 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
+   if (packet_info != nullptr) *packet_info = {};
+   if (want_packet_info) ws::SetReceivePacketInfo(packet_info);
+   ssize_t n = ws::RecvOwned(state.socket, buffers, count, ToMsgFlags(flags),
+-                       addr != nullptr ? &from : nullptr, state.description,
++                       addr != nullptr && !unnamed_pair ? &from : nullptr, state.description,
+                             (flags & MSG_DONTWAIT) != 0, result_flags, credentials,
+                             rights != nullptr ? &token : nullptr, rights);
+   if (want_packet_info) ws::SetReceivePacketInfo(nullptr);
+-  if (n >= 0 && rights != nullptr && token.count != 0)
+-    gesher::ClaimRights(token, rights, (flags & MSG_CMSG_CLOEXEC) != 0);
++  if (n >= 0 && rights != nullptr && token.count != 0) {
++    const bool received = (flags & MSG_PEEK) != 0
++        ? gesher::PeekRights(token, rights, (flags & MSG_CMSG_CLOEXEC) != 0)
++        : gesher::ClaimRights(token, rights, (flags & MSG_CMSG_CLOEXEC) != 0);
++    if (!received && result_flags != nullptr) *result_flags |= ws::kMsgControlTrunc;
++  }
+   if (n >= 0 && addr != nullptr) {
+     sockaddr_storage local = {};
+     socklen_t actual = sizeof(local), capacity = 0;
+-    // A SOCK_SEQPACKET pair's unnamed peer contributes no source address
+-    // (N44): a zero name length, the caller's bytes left untouched.
+-    if (state.description->unix_seqpacket_pair.load()) actual = 0;
++    // An AF_UNIX pair's unnamed peer contributes no source address (ADR 0088,
++    // N44): a zero name length, the caller's bytes left untouched.
++    if (unnamed_pair) actual = 0;
+     else FromAddress(from, reinterpret_cast<sockaddr*>(&local), &actual);
+     if (!ws::CopyFromUser(&capacity, addrlen, sizeof(capacity))) return errno = EFAULT, -1;
+     size_t copied = capacity < actual ? capacity : actual;
+@@ -778,8 +793,14 @@ ssize_t recvmsg(int fd, struct msghdr* msg, int flags) {
+                  local.msg_name != nullptr ? &local.msg_namelen : nullptr, &result_flags,
+                  &credentials, &pass_credentials, &rights, &packet_info);
+   pthread_cleanup_pop(0);
++  auto close_rights = [&]() {
++    for (int received : rights) {
++      if (received >= 0) close(received);
++    }
++  };
+   if (n >= 0) {
+     local.msg_flags = (result_flags & ws::kMsgTrunc) ? MSG_TRUNC : 0;
++    if (result_flags & ws::kMsgControlTrunc) local.msg_flags |= MSG_CTRUNC;
+     std::vector<unsigned char> control;
+     // Appends one control message, as much of it as fits, as Linux's put_cmsg:
+     // nothing if not even its header fits, else the header with cmsg_len
+@@ -826,15 +847,20 @@ ssize_t recvmsg(int fd, struct msghdr* msg, int flags) {
+       const size_t room = capacity - control.size();
+       if (room >= CMSG_LEN(sizeof(int))) fit = (room - CMSG_LEN(0)) / sizeof(int);
+       std::vector<int> delivered;
+-      for (int received : rights) {
++      for (int& received : rights) {
+         if (received < 0) continue;  // could not be adopted here
+-        if (delivered.size() < fit) delivered.push_back(received);
+-        else close(received);
++        if (delivered.size() < fit) {
++          delivered.push_back(received);
++        } else {
++          close(received);
++          received = -1;
++        }
+       }
+       if (delivered.size() < rights.size()) local.msg_flags |= MSG_CTRUNC;
+       if (!delivered.empty()) append(SCM_RIGHTS, delivered.data(), delivered.size() * sizeof(int));
+     }
+     if (!control.empty() && !ws::CopyToUser(local.msg_control, control.data(), control.size())) {
++      close_rights();
+       return errno = EFAULT, -1;
+     }
+     local.msg_controllen = control.size();
+@@ -844,7 +870,14 @@ ssize_t recvmsg(int fd, struct msghdr* msg, int flags) {
+         !ws::CopyToUser(reinterpret_cast<void*>(base + offsetof(msghdr, msg_controllen)),
+                         &local.msg_controllen, sizeof(local.msg_controllen)) ||
+         !ws::CopyToUser(reinterpret_cast<void*>(base + offsetof(msghdr, msg_flags)),
+-                        &local.msg_flags, sizeof(local.msg_flags))) return errno = EFAULT, -1;
++                        &local.msg_flags, sizeof(local.msg_flags))) {
++      close_rights();
++      return errno = EFAULT, -1;
++    }
++  } else {
++    const int saved = errno;
++    close_rights();
++    errno = saved;
+   }
+   return n;
+ }
+@@ -1231,13 +1264,13 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
+     return WriteInt(FromType(static_cast<ws::Type>(v)), value, len) ? 0 : -1;
+   }
+   if (level == SOL_SOCKET && name == SO_DOMAIN) {
+-    if (state.description->unix_seqpacket_pair.load()) return WriteInt(AF_UNIX, value, len) ? 0 : -1;
++    if (IsUnixPair(*state.description)) return WriteInt(AF_UNIX, value, len) ? 0 : -1;
+     ws::Address address;
+     if (ws::GetSockName(state.socket, &address) < 0) return -1;
+     return WriteInt(FromFamily(address.family), value, len) ? 0 : -1;
+   }
+   if (level == SOL_SOCKET && name == SO_PROTOCOL) {
+-    if (state.description->unix_seqpacket_pair.load()) return WriteInt(0, value, len) ? 0 : -1;
++    if (IsUnixPair(*state.description)) return WriteInt(0, value, len) ? 0 : -1;
+     if (ws::GetOption(state.socket, ws::Option::kType, &v) < 0) return -1;
+     ws::Type type = static_cast<ws::Type>(v);
+     int protocol = type == ws::Type::kStream ? IPPROTO_TCP
+diff --git a/compat/posix/src/socket_internal.h b/compat/posix/src/socket_internal.h
+index 576f7067ab97f48ede41b54070496ed64e98b299..dd4eee39274bed6c1020ea96235e81273104653b 100644
+--- a/compat/posix/src/socket_internal.h
++++ b/compat/posix/src/socket_internal.h
+@@ -46,6 +46,7 @@ inline constexpr int kMsgDontRoute = 4;
+ inline constexpr int kMsgWaitAll = 8;
+ inline constexpr int kMsgTrunc = 16;
+ inline constexpr int kMsgCmsgCloexec = 32;
++inline constexpr int kMsgControlTrunc = 64;
+ 
+ // Options with an int value. Timeouts are in milliseconds.
+ enum class Option {
+@@ -407,6 +408,8 @@ bool DepositRights(const std::vector<int>& fds, uint64_t queue, uint64_t positio
+ // adopted). With `fds` null, the descriptors are discarded. close_on_exec
+ // belongs to this receive, not to the sender's descriptor or the shared OFD.
+ bool ClaimRights(const ws::RightsToken& token, std::vector<int>* fds, bool close_on_exec = false);
++// A datagram peek installs independent descriptors and leaves its group queued.
++bool PeekRights(const ws::RightsToken& token, std::vector<int>* fds, bool close_on_exec);
+ // The groups of a stream connection's queue whose position is below `limit`.
+ bool TakeRights(uint64_t queue, uint64_t limit, std::vector<int>* fds, bool close_on_exec = false);
+ // A sender's deposit whose message was not sent: discarded, if still queued.
+diff --git a/compat/posix/src/system.cc b/compat/posix/src/system.cc
+index e9fcb0812f790d397694fd0eba3b2661164035f1..db25feccc647fc9b18251ef3a0461632c4140f90 100644
+--- a/compat/posix/src/system.cc
++++ b/compat/posix/src/system.cc
+@@ -484,6 +484,8 @@ int fcntl(int fd, int cmd, ...) {
+           return FD_CLOEXEC;  // sockets are never inherited (winsock.cc)
+         case F_SETFD:
+           return 0;
++        case F_GETPIPE_SZ:
++          return errno = EBADF, -1;  // Linux: not a pipe (a socket handle is a pipe to Win32)
+         default:
+           break;  // F_DUPFD and the rest below
+       }
+@@ -507,6 +509,9 @@ int fcntl(int fd, int cmd, ...) {
+           return gesher::FailWithLastError();
+         }
+         return 0;
++      case F_GETPIPE_SZ:
++        if (GetFileType(h) != FILE_TYPE_PIPE) return errno = EBADF, -1;
++        [[fallthrough]];
+       case F_GETFL:
+       case F_SETFL:
+         status_snapshot = gesher::CaptureDescriptor(fd);
+@@ -528,6 +533,7 @@ int fcntl(int fd, int cmd, ...) {
+   }
+   // The snapshot retains the selected object and description across concurrent
+   // close/dup2. Native mode operations must not hold the publication lock.
++  if (cmd == F_GETPIPE_SZ) return gesher::PipeCapacity(status_snapshot);
+   return cmd == F_GETFL ? gesher::FileDescriptionFlags(status_snapshot)
+                        : gesher::SetFileDescriptionFlags(status_snapshot, arg);
+ }
+@@ -786,6 +792,17 @@ bool FileWriteVector(int fd, const iovec* iov, int iovcnt, bool positioned,
+ 
+ ssize_t readv(int fd, const struct iovec* iov, int iovcnt) {
+   if (BadVector(fd, iovcnt)) return -1;
++  if (iovcnt == 0) {
++    // Linux still validates read access without issuing a receive. A
++    // zero-length Winsock receive can wait or consume a queued datagram.
++    pthread_testcancel();
++    auto snapshot = gesher::CaptureDescriptor(fd);
++    if (!snapshot) return -1;
++    const int flags = gesher::FileDescriptionIoFlags(snapshot);
++    if (flags < 0) return -1;
++    if ((flags & O_PATH) != 0 || (flags & O_ACCMODE) == O_WRONLY) return errno = EBADF, -1;
++    return 0;
++  }
+   ssize_t total = 0;
+   if (SocketIo(fd, iov, iovcnt, false, &total)) return total;
+   for (int i = 0; i < iovcnt; ++i) {
+@@ -839,19 +856,33 @@ ssize_t writev(int fd, const struct iovec* iov, int iovcnt) {
+ }
+ 
+ ssize_t preadv(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
++  if (offset < 0) return errno = EINVAL, -1;
+   if (BadVector(fd, iovcnt)) return -1;
+-  ssize_t total = 0;
++  if (iovcnt == 0) return gesher::CheckEmptyPositionedVector(fd, offset, false);
++  std::array<iovec, IOV_MAX> copied;
++  if (!gesher::ws::CopyFromUser(copied.data(), iov, static_cast<size_t>(iovcnt) * sizeof(iovec)))
++    return errno = EFAULT, -1;
++  constexpr size_t maximum = 0x7ffff000;  // Linux MAX_RW_COUNT for 4 KiB pages.
+   for (int i = 0; i < iovcnt; ++i) {
+-    ssize_t n = pread(fd, iov[i].iov_base, iov[i].iov_len, offset + total);
++    if (copied[i].iov_len > static_cast<size_t>(std::numeric_limits<ssize_t>::max()))
++      return errno = EINVAL, -1;
++  }
++  ssize_t total = 0;
++  for (int i = 0; i < iovcnt && static_cast<size_t>(total) < maximum; ++i) {
++    const size_t length = std::min(copied[i].iov_len, maximum - static_cast<size_t>(total));
++    if (offset > std::numeric_limits<off_t>::max() - total) break;
++    const ssize_t n = pread(fd, copied[i].iov_base, length, offset + total);
+     if (n < 0) return total > 0 ? total : -1;
+     total += n;
+-    if (static_cast<size_t>(n) < iov[i].iov_len) break;
++    if (static_cast<size_t>(n) < length) break;
+   }
+   return total;
+ }
+ 
+ ssize_t pwritev(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
++  if (offset < 0) return errno = EINVAL, -1;
+   if (BadVector(fd, iovcnt)) return -1;
++  if (iovcnt == 0) return gesher::CheckEmptyPositionedVector(fd, offset, true);
+   ssize_t total = 0;
+   if (FileWriteVector(fd, iov, iovcnt, true, offset, &total)) return total;
+   for (int i = 0; i < iovcnt; ++i) {
+diff --git a/compat/posix/src/unistd.cc b/compat/posix/src/unistd.cc
+index 807038849b334ace2d5b8beb5f715c06066ec720..28ea78ee7133ef33511e49b4f869235a5ed6e821 100644
+--- a/compat/posix/src/unistd.cc
++++ b/compat/posix/src/unistd.cc
+@@ -6,6 +6,7 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <io.h>
++#include <pthread.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/stat.h>
+@@ -666,7 +667,8 @@ static ssize_t PositionedNativeIo(HANDLE anchor, DWORD type, DWORD access, bool
+   return static_cast<ssize_t>(transferred);
+ }
+ 
+-static ssize_t PositionedIo(int fd, void* buf, size_t count, off_t offset, bool writing) {
++static ssize_t PositionedIo(int fd, void* buf, size_t count, off_t offset, bool writing,
++                            bool empty_vector = false) {
+   if (offset < 0) return errno = EINVAL, -1;
+   gesher::DescriptorSnapshotPtr snapshot;
+   gesher::Device device{};
+@@ -702,7 +704,7 @@ static ssize_t PositionedIo(int fd, void* buf, size_t count, off_t offset, bool
+   // Android uses Linux's pwrite behavior: O_APPEND overrides the explicit
+   // offset, but the caller's shared ordinary file position stays unchanged.
+   const bool append = writing && type == FILE_TYPE_DISK && (status_flags & O_APPEND) != 0;
+-  if (writing && gesher::FileDescriptionIsMemfd(snapshot)) {
++  if (!empty_vector && writing && gesher::FileDescriptionIsMemfd(snapshot)) {
+     if (int error = gesher::MemfdWriteHandleError(file, false, static_cast<uint64_t>(offset), count, append))
+       return errno = error, -1;
+   }
+@@ -713,6 +715,9 @@ static ssize_t PositionedIo(int fd, void* buf, size_t count, off_t offset, bool
+   // ReOpenFile can request more access than the original. Never use that to
+   // turn O_RDONLY/O_WRONLY/O_PATH descriptors into writable/readable ones.
+   if ((granted & access) == 0) return errno = EBADF, -1;
++  // The empty vector stops after descriptor admission, even for a directory
++  // or a character device whose scalar zero-byte I/O has different effects.
++  if (empty_vector) return 0;
+   if (count != 0 && buf == nullptr) {
+     // Linux access_ok checks the user address range before dispatch, even
+     // when a backend will not actually dereference the buffer.
+@@ -922,6 +927,11 @@ int unsetenv(const char* name) {
+ }  // extern "C"
+ 
+ namespace gesher {
++int CheckEmptyPositionedVector(int fd, int64_t offset, bool writing) {
++  pthread_testcancel();
++  return static_cast<int>(PositionedIo(fd, nullptr, 0, offset, writing, true));
++}
++
+ int64_t WriteFileDescriptionAt(const DescriptorSnapshotPtr& snapshot, const void* bytes,
+                               unsigned count, int64_t offset) {
+   if (offset < 0) return errno = EINVAL, -1;
+diff --git a/compat/posix/src/unix_rights.cc b/compat/posix/src/unix_rights.cc
+index c26e8900efad5520abb1d1cc5f08a70c7b30bc23..8b4482bc3747befc86f3226621888f26f32e0621 100644
+--- a/compat/posix/src/unix_rights.cc
++++ b/compat/posix/src/unix_rights.cc
+@@ -306,9 +306,10 @@ bool DepositRights(const std::vector<int>& fds, uint64_t queue, uint64_t positio
+   return true;
+ }
+ 
+-bool ClaimRights(const ws::RightsToken& token, std::vector<int>* fds, bool close_on_exec) {
++static bool ReceiveDatagramRights(const ws::RightsToken& token, uint32_t op, std::vector<int>* fds,
++                                  bool close_on_exec) {
+   Request request;
+-  request.Put<uint32_t>(wire::kRightsClaim);
++  request.Put<uint32_t>(op);
+   request.Put<uint64_t>(token.value[0]);
+   request.Put<uint64_t>(token.value[1]);
+   std::lock_guard<std::mutex> lock(g_mutex);
+@@ -316,6 +317,14 @@ bool ClaimRights(const ws::RightsToken& token, std::vector<int>* fds, bool close
+   return Call(request, &reply) && ReadDelivered(reply, fds, fds != nullptr, close_on_exec);
+ }
+ 
++bool ClaimRights(const ws::RightsToken& token, std::vector<int>* fds, bool close_on_exec) {
++  return ReceiveDatagramRights(token, wire::kRightsClaim, fds, close_on_exec);
++}
++
++bool PeekRights(const ws::RightsToken& token, std::vector<int>* fds, bool close_on_exec) {
++  return ReceiveDatagramRights(token, wire::kRightsPeek, fds, close_on_exec);
++}
++
+ bool TakeRights(uint64_t queue, uint64_t limit, std::vector<int>* fds, bool close_on_exec) {
+   Request request;
+   request.Put<uint32_t>(wire::kRightsTake);
+diff --git a/compat/posix/src/winsock.cc b/compat/posix/src/winsock.cc
+index 9a4e9bc6c0013d235be598d08c46acdbd06b477f..6ad8ae4caf579a63ad7ae190aff087ad5eb2a544 100644
+--- a/compat/posix/src/winsock.cc
++++ b/compat/posix/src/winsock.cc
+@@ -1353,20 +1353,17 @@ ptrdiff_t RecvUnixDatagram(Socket s, Buffer* buffers, size_t count, int flags, A
+       memcpy(carried.value, packet.get() + kUnixHeader, sizeof(carried.value));
+       carried.count = header.descriptors;
+     }
+-    // The descriptors leave the broker with their datagram: to the caller, or
+-    // discarded for a reader without control data, as Linux discards them. A
+-    // peek leaves the datagram, and them, in place.
+-    if ((flags & kMsgPeek) == 0) {
+-      if (rights != nullptr) *rights = carried;
+-      else if (carried.count != 0) gesher::ClaimRights(carried, nullptr);
+-    } else if (rights != nullptr) {
+-      *rights = {};
+-    }
++    // recvmsg can claim the group's descriptors or duplicate them for a peek.
++    // An ordinary read consumes the group without delivering descriptors.
++    const bool peek = (flags & kMsgPeek) != 0;
++    if (rights != nullptr) *rights = carried;
++    else if (!peek && carried.count != 0) gesher::ClaimRights(carried, nullptr);
+     const size_t payload = static_cast<size_t>(n) - header_size;
+     size_t copied = 0;
+     for (size_t i = 0; i < count && copied < payload; ++i) {
+       const size_t part = buffers[i].len < payload - copied ? buffers[i].len : payload - copied;
+       if (!CopyToUser(buffers[i].data, packet.get() + header_size + copied, part)) {
++        if (!peek && rights != nullptr && carried.count != 0) gesher::ClaimRights(carried, nullptr);
+         return errno = EFAULT, -1;
+       }
+       copied += part;
+@@ -1545,19 +1542,19 @@ ptrdiff_t TryRecvRecord(Socket s, Buffer* buffers, size_t count, int flags,
+   }
+   // The descriptors leave the broker with their record: to the caller, or
+   // discarded for a reader without control data, as Linux discards them. A
+-  // peek leaves the record, and them, in place.
+-  if (!peek) {
+-    if (rights != nullptr) *rights = carried;
+-    else *discard = carried;
+-  } else if (rights != nullptr) {
+-    *rights = {};
+-  }
++  // peek leaves the record, and them, in place: recvmsg delivers duplicates
++  // (PeekRights), as Linux's scm_fp_dup does for MSG_PEEK.
++  if (rights != nullptr) *rights = carried;
++  else if (!peek) *discard = carried;
+   const size_t payload = header.payload;
+   size_t copied = 0;
+   for (size_t i = 0; i < count && copied < payload; ++i) {
+     const size_t part = buffers[i].len < payload - copied ? buffers[i].len : payload - copied;
+     if (!CopyToUser(buffers[i].data, record.get() + header.size + copied, part)) {
+-      if (!peek && rights != nullptr) { *discard = carried; *rights = {}; }
++      if (rights != nullptr) {
++        if (!peek) *discard = carried;
++        *rights = {};
++      }
+       return errno = EFAULT, -1;
+     }
+     copied += part;

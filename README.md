@@ -143,7 +143,10 @@ Outputs include:
   produced separately by the CI `package` job after supplier verification.
 
 Tests: `tests/build-test-apps.sh out/test-apps` (needs a JDK), then
-`tests/windows/run-tests.ps1` on Windows.
+`tests/windows/run-tests.ps1` on Windows. A failed check runs once more, at most
+three retries per run (`GESHER_CHECK_RETRIES`; `0` turns retrying off); a check
+that passes only on its retry is reported as intermittent (a `RETRY` line, a
+workflow warning and a list at the end of the run), never as an ordinary pass.
 
 ## Updates
 

@@ -85,8 +85,7 @@ BuiltinLibrary* AsBuiltin(void* handle) {
 
 std::atomic<const gesher_elf_dlopen_ops*> elf_ops{nullptr};
 
-// The references to each ELF handle this dlfcn entry point returned, under
-// builtins_mutex: each dlopen adds one, each dlclose releases one.
+// Record one count per ELF handle returned through this dlfcn entry point.
 std::unordered_map<void*, size_t>& ElfHandles() {
   static std::unordered_map<void*, size_t> handles;
   return handles;
@@ -99,8 +98,8 @@ ElfHandleState FindElfHandle(void* handle, bool release) {
   auto entry = ElfHandles().find(handle);
   if (entry == ElfHandles().end()) return ElfHandleState::kUnknown;
   if (entry->second == 0) return ElfHandleState::kClosed;
-  // Claimed before the registry lock is dropped and the loader is called: a
-  // finalizer can re-enter dlopen or dlclose and must see it already released.
+  // Drop the registry lock before calling into the loader. A finalizer can
+  // re-enter dlopen or dlclose and must see this reference already claimed.
   if (release) --entry->second;
   return ElfHandleState::kLive;
 }

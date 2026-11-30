@@ -1,0 +1,256 @@
+diff --git a/compat/posix/posix.cmake b/compat/posix/posix.cmake
+index 737d591cc3e5d0b301d894d4a69099d06d27cc6c..7080397b9ada449ddecc94279a412840f0080d93 100644
+--- a/compat/posix/posix.cmake
++++ b/compat/posix/posix.cmake
+@@ -6,6 +6,7 @@ add_library(gesher_posix STATIC
+   ${CMAKE_CURRENT_LIST_DIR}/src/dirent.cc
+   ${CMAKE_CURRENT_LIST_DIR}/src/dlfcn.cc
+   ${CMAKE_CURRENT_LIST_DIR}/src/epoll.cc
++  ${CMAKE_CURRENT_LIST_DIR}/src/epoll_progress.cc
+   ${CMAKE_CURRENT_LIST_DIR}/src/environment.cc
+   ${CMAKE_CURRENT_LIST_DIR}/src/errno.cc
+   ${CMAKE_CURRENT_LIST_DIR}/src/fault_signals.cc
+diff --git a/compat/posix/src/fd.cc b/compat/posix/src/fd.cc
+index 3cd71054fad2c7553371107793ade6eb44545033..46770ce1ae3675e50d72fdc39406454adb982a18 100644
+--- a/compat/posix/src/fd.cc
++++ b/compat/posix/src/fd.cc
+@@ -196,6 +196,17 @@ bool LookupSocket(int fd, SocketFd* state) {
+   return true;
+ }
+ 
++int FindSocketAlias(const void* description, int except) {
++  if (description == nullptr || socket_count.load(std::memory_order_acquire) == 0) return -1;
++  std::lock_guard<std::mutex> lock(table_mutex);
++  int alias = -1;
++  for (const auto& [fd, state] : table) {
++    // The lowest live number, so the choice does not depend on hash order.
++    if (fd != except && state.description.get() == description && (alias < 0 || fd < alias)) alias = fd;
++  }
++  return alias;
++}
++
+ 
+ void RegisterDevice(int fd, Device device) {
+   // The OFD was allocated by FdFromHandle before this descriptor is published.
+@@ -456,6 +467,13 @@ int WriteFileDescription(const DescriptorSnapshotPtr& snapshot, const void* byte
+       ? TransferPipe(snapshot, const_cast<void*>(bytes), count, true)
+       : TransferFileHandle(snapshot->handle, const_cast<void*>(bytes), count, true, append);
+   if (result > 0 && HasPollWaiters() && GetFileType(snapshot->handle) == FILE_TYPE_PIPE) WakePollers();
++  // A write that found the pipe full: an edge-triggered epoll registration
++  // then waits for the room that follows (epoll.cc).
++  if (result < 0 && errno == EAGAIN && HasPollWaiters()) {
++    const int saved = errno;
++    WakeEdgeWaiters();
++    errno = saved;
++  }
+   return result;
+ }
+ }  // namespace gesher
+diff --git a/compat/posix/src/ofd_internal.h b/compat/posix/src/ofd_internal.h
+index d25b0c15c47f749a9ed112db650d32ce61d2f30a..a06b6896e65a8d830264eb8d4d0c5fb80d0ed6bf 100644
+--- a/compat/posix/src/ofd_internal.h
++++ b/compat/posix/src/ofd_internal.h
+@@ -42,6 +42,12 @@ struct OpenFileDescription {
+   // F_GETPIPE_SZ (pipe_io.cc): the pipe's allocation as the kernel reported
+   // it, 0 until first read. It never changes; later queries need no admission.
+   std::atomic<int> pipe_capacity{0};
++  // Edge-triggered and exclusive epoll registrations (epoll_progress.cc):
++  // bytes this process read through the description, and writes that came
++  // up short (EAGAIN or partial). Queued bytes plus consumed bytes only grow
++  // when new data arrives, so a partial read is no new event.
++  std::atomic<uint64_t> edge_consumed{0};
++  std::atomic<uint64_t> edge_short_writes{0};
+   std::mutex mutex;
+   std::shared_ptr<RevocableFileGroup> revocation;
+   // A FIFO description's process-local view of its ring (fifo.cc), created
+diff --git a/compat/posix/src/pipe_io.cc b/compat/posix/src/pipe_io.cc
+index 5d13cbeec054aa567e73994a11c6ae3dd400c64c..516eba16328b0eb72c69efdf3f53b230d9a70922 100644
+--- a/compat/posix/src/pipe_io.cc
++++ b/compat/posix/src/pipe_io.cc
+@@ -36,9 +36,15 @@ int QueryPipe(HANDLE file, void* value, ULONG size, FILE_INFORMATION_CLASS kind)
+ 
+ class PipeAdmission {
+  public:
++  // How long a readiness or FIONREAD query waits for a concurrent query.
++  static constexpr DWORD kQueryMs = 10;
+   ~PipeAdmission() { if (mutex_) ReleaseMutex(mutex_); }
++  // `query_ms`: how long a readiness or FIONREAD query waits for another
++  // query on the same pipe (several pollers or epolls), which holds the
++  // admission for one native call. A blocked transfer still fails it.
+   int Acquire(const DescriptorSnapshotPtr& snapshot, bool waiting, HANDLE canceled = nullptr,
+-              bool nonblocking_io = false, bool require_known = true, HANDLE interrupted = nullptr) {
++              bool nonblocking_io = false, bool require_known = true, HANDLE interrupted = nullptr,
++              DWORD query_ms = 0) {
+     auto& description = *snapshot->description;
+     if (!description.OwnedPipe() || (require_known && !description.KnownPipeStatus()))
+       return errno = EOPNOTSUPP, -1;
+@@ -51,7 +57,7 @@ class PipeAdmission {
+       if (interrupted && WaitForSingleObject(interrupted, 0) == WAIT_OBJECT_0) return errno = EINTR, -1;
+       // Admission serializes calls on the file object. Contention between
+       // immediate native transfers says nothing about pipe capacity.
+-      const DWORD wait = WaitForSingleObject(description.pipe_mutex, transfer ? 10 : 0);
++      const DWORD wait = WaitForSingleObject(description.pipe_mutex, transfer ? 10 : query_ms);
+       if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
+         mutex_ = description.pipe_mutex;
+         // An alias can set a new wait policy before we acquire the gate.
+@@ -505,6 +511,13 @@ static int TransferPipeWithInterrupt(const DescriptorSnapshotPtr& snapshot, void
+     result = TransferFifo(snapshot, bytes, count, writing, canceled, interrupted);
+   else result = TransferPipeBody(snapshot, bytes, count, writing, canceled, interrupted);
+   const int saved = errno;
++  // Progress for edge-triggered and exclusive epoll registrations.
++  if (!writing && result > 0) {
++    snapshot->description->edge_consumed.fetch_add(static_cast<uint64_t>(result),
++                                                    std::memory_order_relaxed);
++  } else if (writing && (result < 0 ? saved == EAGAIN : static_cast<unsigned>(result) < count)) {
++    snapshot->description->edge_short_writes.fetch_add(1, std::memory_order_relaxed);
++  }
+   pthread_setcancelstate(previous, nullptr);
+   pthread_testcancel();
+   errno = saved;
+@@ -530,7 +543,7 @@ int PollPipeHandle(const DescriptorSnapshotPtr& snapshot, short events, short* r
+   *ready = 0;
+   if (snapshot->kind == DescriptorKind::kFifo) return PollFifo(snapshot, events, ready);
+   PipeAdmission admission;
+-  if (admission.Acquire(snapshot, false) < 0) return -1;
++  if (admission.Acquire(snapshot, false, nullptr, false, true, nullptr, PipeAdmission::kQueryMs) < 0) return -1;
+   const int flags = snapshot->description->Flags();
+   FILE_PIPE_LOCAL_INFORMATION info{};
+   if (QueryPipe(snapshot->handle, &info, sizeof(info), FilePipeLocalInformation) < 0) return -1;
+@@ -583,7 +596,7 @@ int PipeBytesAvailable(const DescriptorSnapshotPtr& snapshot, int* bytes) {
+   if (!bytes) return errno = EFAULT, -1;
+   if (snapshot->kind == DescriptorKind::kFifo) return FifoBytesAvailable(snapshot, bytes);
+   PipeAdmission admission;
+-  if (admission.Acquire(snapshot, false) < 0) return -1;
++  if (admission.Acquire(snapshot, false, nullptr, false, true, nullptr, PipeAdmission::kQueryMs) < 0) return -1;
+   // The writer's quota is not the queue length, especially while a reader
+   // is pending or after its last peer closes. Do not manufacture FIONREAD.
+   if ((snapshot->description->Flags() & O_ACCMODE) == O_WRONLY) return errno = EOPNOTSUPP, -1;
+diff --git a/compat/posix/src/socket.cc b/compat/posix/src/socket.cc
+index 6de76f5d001d38df28da7efb9d0d891f0fecb3fa..59b4c2b886f6e7f21dfbab19ddc7061b91ce416c 100644
+--- a/compat/posix/src/socket.cc
++++ b/compat/posix/src/socket.cc
+@@ -460,6 +460,8 @@ int accept4(int fd, struct sockaddr* addr, socklen_t* len, int flags) {
+   ws::Address peer;
+   ws::Socket s = ws::Accept(state.socket, &peer);
+   if (s == ws::kInvalidSocket) return -1;
++  // A connection taken off the listener, for edge-triggered epoll (epoll_progress.cc).
++  state.description->edge_consumed.fetch_add(1, std::memory_order_relaxed);
+   FromAddress(peer, addr, len);
+   return RegisterNew(s, (flags & SOCK_NONBLOCK) != 0);
+ }
+diff --git a/compat/posix/src/socket_internal.h b/compat/posix/src/socket_internal.h
+index 0f3b32cf0f3fd423d7a7a783050f6f9bf5cb97cc..aabb7ff6a71ac87258ee4a4cad00a6418c76dc94 100644
+--- a/compat/posix/src/socket_internal.h
++++ b/compat/posix/src/socket_internal.h
+@@ -88,6 +88,10 @@ struct SocketDescription {
+   bool legacy_connect_active = false;  // non-owned connect/disconnect serialization
+   std::shared_ptr<ConnectOperation> connect_operation;  // cleared after drain
+   std::atomic<bool> nonblocking{false}, reuse_addr{false};
++  // Edge-triggered and exclusive epoll registrations (epoll_progress.cc):
++  // bytes received (connections accepted on a listener) through this
++  // description, and sends that came up short (EAGAIN or partial).
++  std::atomic<uint64_t> edge_consumed{0}, edge_short_writes{0};
+   std::mutex error_mutex;
+   std::mutex status_mutex;
+   std::mutex native_call_mutex;  // legacy control call vs physical close, never poll
+@@ -442,5 +446,11 @@ int RegisterSocket(const SocketFd& state);
+ int RegisterNetlinkSocket(bool nonblocking, int sock_type);
+ // False if fd is not a socket.
+ bool LookupSocket(int fd, SocketFd* state);
++// Another fd than `except` on the same socket description, or -1: an epoll
++// registration outlives the closed number while the socket stays open.
++int FindSocketAlias(const void* description, int except);
++// A send that came up short may end an edge-triggered epoll registration's
++// reported writability: wakes waits once such a registration exists (epoll.cc).
++void WakeEdgeWaiters();
+ 
+ }  // namespace gesher
+diff --git a/compat/posix/src/winsock.cc b/compat/posix/src/winsock.cc
+index cac72be0afbade1a91044f0ed77afb3c9f80f8d8..6ffd4cffb733d4fbb3f34b40b183b57158f58c2e 100644
+--- a/compat/posix/src/winsock.cc
++++ b/compat/posix/src/winsock.cc
+@@ -2052,9 +2052,9 @@ bool StreamPorts(Socket s, SocketDescription& description, uint16_t* local, uint
+   return true;
+ }
+ 
+-ptrdiff_t SendOwned(Socket s, const Buffer* buffers, size_t count, int flags, const Address* to,
+-                    std::shared_ptr<SocketDescription>& description, bool dont_wait,
+-                    const RightsToken* rights) {
++static ptrdiff_t SendOwnedBody(Socket s, const Buffer* buffers, size_t count, int flags, const Address* to,
++                               std::shared_ptr<SocketDescription>& description, bool dont_wait,
++                               const RightsToken* rights) {
+   if (description && description->netlink) {
+     if (rights != nullptr && rights->count != 0) return errno = EOPNOTSUPP, -1;
+     return gesher::NetlinkSend(*description->netlink, buffers, count, 0, nullptr, 0);
+@@ -2078,10 +2078,10 @@ ptrdiff_t SendOwned(Socket s, const Buffer* buffers, size_t count, int flags, co
+   return sent;
+ }
+ 
+-ptrdiff_t RecvOwned(Socket s, Buffer* buffers, size_t count, int flags, Address* from,
+-                    std::shared_ptr<SocketDescription>& description, bool dont_wait,
+-                    int* result_flags, UnixCredentials* credentials, RightsToken* rights,
+-                    std::vector<int>* stream_rights) {
++static ptrdiff_t RecvOwnedBody(Socket s, Buffer* buffers, size_t count, int flags, Address* from,
++                               std::shared_ptr<SocketDescription>& description, bool dont_wait,
++                               int* result_flags, UnixCredentials* credentials, RightsToken* rights,
++                               std::vector<int>* stream_rights) {
+   if (description && description->netlink) {
+     if (rights != nullptr) *rights = {};
+     if (credentials != nullptr) *credentials = {};
+@@ -2108,6 +2108,36 @@ ptrdiff_t RecvOwned(Socket s, Buffer* buffers, size_t count, int flags, Address*
+   return n;
+ }
+ 
++// Progress for edge-triggered and exclusive epoll registrations.
++ptrdiff_t SendOwned(Socket s, const Buffer* buffers, size_t count, int flags, const Address* to,
++                    std::shared_ptr<SocketDescription>& description, bool dont_wait,
++                    const RightsToken* rights) {
++  const ptrdiff_t sent = SendOwnedBody(s, buffers, count, flags, to, description, dont_wait, rights);
++  if (description) {
++    size_t total = 0;
++    for (size_t i = 0; i < count; ++i) total += buffers[i].len;
++    if (sent < 0 ? errno == EAGAIN : static_cast<size_t>(sent) < total) {
++      description->edge_short_writes.fetch_add(1, std::memory_order_relaxed);
++      const int saved = errno;
++      gesher::WakeEdgeWaiters();
++      errno = saved;
++    }
++  }
++  return sent;
++}
++
++ptrdiff_t RecvOwned(Socket s, Buffer* buffers, size_t count, int flags, Address* from,
++                    std::shared_ptr<SocketDescription>& description, bool dont_wait,
++                    int* result_flags, UnixCredentials* credentials, RightsToken* rights,
++                    std::vector<int>* stream_rights) {
++  const ptrdiff_t n = RecvOwnedBody(s, buffers, count, flags, from, description, dont_wait,
++                                    result_flags, credentials, rights, stream_rights);
++  if (n > 0 && (flags & kMsgPeek) == 0 && description) {
++    description->edge_consumed.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
++  }
++  return n;
++}
++
+ int UnixDatagramPayload(int available) {
+   return available >= static_cast<int>(kUnixHeader) ? available - static_cast<int>(kUnixHeader) : 0;
+ }
+diff --git a/tests/native/libc_test.c b/tests/native/libc_test.c
+index 7e800c920bf4f1cbe3ee063cf50116a581510c1e..565e73f6363b17d3d0ec66de7aa2a8799843769e 100644
+--- a/tests/native/libc_test.c
++++ b/tests/native/libc_test.c
+@@ -60,6 +60,7 @@ static void check_str(const char* what, const char* got, const char* want) {
+ #include "tgnet_event_loop_test.inc"
+ #include "epoll_nested_test.inc"
+ #include "event_loop_contract_test.inc"
++#include "epoll_readiness_contract_test.inc"
+ #include "allocation_test.inc"
+ #include "memmem_test.inc"
+ #include "memrchr_contract.inc"
+@@ -1031,6 +1032,7 @@ __attribute__((visibility("default"))) int gesher_selftest(void) {
+   test_tgnet_event_loop();
+   test_epoll_nested();
+   test_event_loop_contracts();
++  test_epoll_readiness_contracts();
+   test_dl();
+   if (failures == 0) {
+     printf("libc_test: all passed\n");

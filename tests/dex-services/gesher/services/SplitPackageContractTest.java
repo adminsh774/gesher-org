@@ -339,7 +339,105 @@ public final class SplitPackageContractTest {
         looseCompanionFiltering(data, inputs);
         codeRootBoundary(data, installerType);
         inheritedSplitSessions(data, inputs);
+        standaloneRelaunch(data, inputs);
         System.out.println("SplitPackageContractTest all passed: " + checks + " checks");
+    }
+
+    /**
+     * A split-less standalone APK launched twice through install(path). The second launch
+     * finds its recorded source (same path, size and time), so the APK's bytes are not
+     * compared, but the installed code is checked against its recorded digest first: intact
+     * code is launched (its read-only attribute restored), code that cannot be read now is
+     * launched unverified and left as it is, and code that differs from its digest falls
+     * through to the full byte comparison, which installs it again from what it compares.
+     */
+    @SuppressWarnings("unchecked")
+    private static void standaloneRelaunch(File parent, Map<String, byte[]> inputs) throws Exception {
+        File data = new File(parent, "standalone-device");
+        File sources = new File(data, "source");
+        require(sources.mkdirs(), "Could not create the standalone fixture");
+        android.system.Os.setenv("ANDROID_DATA", data.getPath(), true);
+        File apk = new File(sources, "standalone.apk");
+        Files.write(apk.toPath(), inputs.get("base"));
+        PackageManagerService pm = new PackageManagerService(Collections.emptyList());
+        field(PackageManagerService.class, "mPackageEventSender").set(pm,
+                (Consumer<android.content.Intent>) event -> {});
+        Class<?> atmType = Class.forName("com.gesher.server.ActivityTaskManagerService");
+        Object atm = construct(atmType, new Class<?>[]{PackageManagerService.class}, pm);
+        Class<?> installerType = Class.forName("com.gesher.server.Installer");
+        Object installer = construct(installerType, new Class<?>[]{PackageManagerService.class, atmType, Map.class},
+                pm, atm, new LinkedHashMap<>());
+        Method install = method(installerType, "install", String.class);
+        String[] result = (String[]) install.invoke(installer, apk.getPath());
+        require("installed".equals(result[1]) && pm.get(PACKAGE).applicationInfo(0).splitNames == null,
+                "The split-less APK was not installed on its own");
+        File code = new File(result[2]);
+        File base = new File(code, "base.apk");
+        require(base.isFile() && !base.canWrite(), "The installed standalone base is writable");
+        Map<String, String[]> digests = (Map<String, String[]>) field(installerType, "mCodeDigests").get(installer);
+        String[] recorded = digests.get(PACKAGE);
+        require(recorded != null && recorded[0].equals(code.getName()) && recorded[1].matches("base\\.apk=[0-9a-f]{64}"),
+                "The standalone install recorded no code digest");
+        Field failure = field(installerType, "sTestCodeManifestFailure");
+
+        // The APK's bytes change but keep their size and time: only the recorded source can
+        // answer the second launch, and it reads nothing but the installed code.
+        long length = apk.length();
+        long time = apk.lastModified();
+        byte[] unparsable = new byte[(int) length];
+        Arrays.fill(unparsable, (byte) 0x5a);
+        Files.write(apk.toPath(), unparsable);
+        require(apk.setLastModified(time) && apk.length() == length && apk.lastModified() == time,
+                "Could not keep the source's size and time");
+
+        // Intact code that lost its read-only attribute: verified against its digest, launched,
+        // made read-only again; the recorded digest stays.
+        require(base.setWritable(true), "Could not make the installed base writable");
+        result = (String[]) install.invoke(installer, apk.getPath());
+        require("unchanged".equals(result[1]) && code.getPath().equals(result[2]),
+                "The second launch did not use the recorded source");
+        require(!base.canWrite(), "Verified standalone code was not made read-only again");
+        require(digests.get(PACKAGE) == recorded, "A verified launch replaced the recorded digest");
+
+        // Code that cannot be read now (IOException): logged, launched unverified, not marked.
+        require(base.setWritable(true), "Could not make the installed base writable");
+        failure.set(null, new IOException("sharing violation"));
+        try {
+            result = (String[]) install.invoke(installer, apk.getPath());
+        } finally {
+            failure.set(null, null);
+        }
+        require("unchanged".equals(result[1]) && code.getPath().equals(result[2]),
+                "A launch over unreadable standalone code did not continue");
+        require(base.canWrite(), "Unverified standalone code was marked read-only");
+        require(digests.get(PACKAGE) == recorded, "An unverified launch changed the recorded digest");
+
+        // Code that differs from its digest (SecurityException): the launch falls through to
+        // the full comparison, which reads the APK itself; the unparsable bytes fail it.
+        String[] corrupt = {code.getName(), "base.apk=" + "0".repeat(64)};
+        digests.put(PACKAGE, corrupt);
+        try {
+            install.invoke(installer, apk.getPath());
+            throw new AssertionError("Corrupted standalone code was launched without the byte comparison");
+        } catch (InvocationTargetException compared) {
+            require(!(compared.getCause() instanceof SecurityException
+                    && String.valueOf(compared.getCause().getMessage()).contains("INSTALLED_CODE_CORRUPT")),
+                    "The digest mismatch did not fall through to the byte comparison: " + compared.getCause());
+        }
+        require(base.canWrite() && digests.get(PACKAGE) == corrupt,
+                "A failed comparison marked or re-baselined the corrupted code");
+
+        // With the real APK (same size and time) the full comparison finds the same package
+        // and makes the installed code the new baseline.
+        Files.write(apk.toPath(), inputs.get("base"));
+        require(apk.setLastModified(time), "Could not restore the source's time");
+        result = (String[]) install.invoke(installer, apk.getPath());
+        require("unchanged".equals(result[1]), "The byte comparison did not accept the same APK");
+        String[] rebaselined = digests.get(PACKAGE);
+        require(rebaselined != corrupt && rebaselined[1].equals(recorded[1])
+                && rebaselined[0].equals(new File(result[2]).getName()),
+                "The byte comparison did not record the installed code's digest");
+        require(!new File(result[2], "base.apk").canWrite(), "Byte-compared standalone code is writable");
     }
 
     /**

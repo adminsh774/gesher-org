@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +21,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <set>
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -29,6 +31,7 @@
 #include <unistd.h>
 #include <vector>
 #include "poll_scratch.h"
+#include "epoll_progress.h"
 #include "socket_internal.h"
 @HAS_SCRATCH@
 @VIRTUAL_OWNER@
@@ -196,6 +199,8 @@ class NativeFence;
 static std::shared_ptr<NativeFence> LookupNativeFence(int) { return {}; }
 static short PollNativeFence(const std::shared_ptr<NativeFence>&, short, HANDLE*) { std::abort(); }
 void WakePollers();
+// A pipe registration is keyed by its open description (defined below).
+struct OpenFileDescription;
 @EVENTFD_STATE@
 @EPOLL_STATE@
 @EPOLL_CONVERSION@
@@ -204,6 +209,10 @@ void WakePollers();
 // The complete-source owner gate separately executes virtual identity sampling.
 static int SampleVirtualEntries(EpollPollScratch&, bool) { return 0; }
 #endif
+// No generic edge (EPOLLET or EPOLLEXCLUSIVE pipe/socket) registration is made
+// here; epoll_readiness_contract_test.inc runs those on Windows and guests.
+[[maybe_unused]] static int LookAtEdges(const std::shared_ptr<Epoll>&, EpollPollScratch&) { return 0; }
+[[maybe_unused]] static void SampleEdgeArrivals(EpollPollScratch&) {}
 using PollObserver = void (*)(void*);
 static std::mutex registry_mutex;
 static std::map<int, std::shared_ptr<EventFd>> events;
@@ -240,6 +249,7 @@ struct OpenFileDescription {
   std::recursive_mutex mutex;
   NativeEvent native_mutex{-1, false, &mutex};
   HANDLE pipe_mutex = &native_mutex;
+  std::atomic<int> pipe_capacity{0};
   explicit OpenFileDescription(int descriptor) : fd(descriptor) {}
   bool OwnedPipe() const { struct stat info{}; return ::fstat(fd, &info) == 0 && S_ISFIFO(info.st_mode); }
   bool KnownPipeStatus() const { return ::fcntl(fd, F_GETFL) >= 0; }
@@ -271,7 +281,7 @@ static DescriptorSnapshotPtr CaptureDescriptor(int fd) {
 }
 using ULONG = uint32_t;
 enum FILE_INFORMATION_CLASS { FilePipeLocalInformation };
-struct FILE_PIPE_LOCAL_INFORMATION { ULONG NamedPipeState, ReadDataAvailable, WriteQuotaAvailable; };
+struct FILE_PIPE_LOCAL_INFORMATION { ULONG NamedPipeState, ReadDataAvailable, WriteQuotaAvailable, InboundQuota; };
 static int QueryPipe(HANDLE handle, void* output, ULONG size, FILE_INFORMATION_CLASS kind) {
   ++pipe_queries;
   query_outside_guard &= descriptor_depth == 0;
@@ -283,11 +293,14 @@ static int QueryPipe(HANDLE handle, void* output, ULONG size, FILE_INFORMATION_C
   if (capacity < 0 || ::ioctl(fd, FIONREAD, &bytes) < 0 || ::poll(&descriptor, 1, 0) < 0) return -1;
   *static_cast<FILE_PIPE_LOCAL_INFORMATION*>(output) = {
       (descriptor.revents & (POLLERR | POLLHUP)) ? 4u : 3u,
-      static_cast<ULONG>(bytes), static_cast<ULONG>(capacity - bytes)};
+      static_cast<ULONG>(bytes), static_cast<ULONG>(capacity - bytes), static_cast<ULONG>(capacity)};
   return 0;
 }
 // FIFO descriptors (fifo.cc) are outside this host pipe boundary.
 [[maybe_unused]] static int PollFifo(const DescriptorSnapshotPtr&, short, short*) { std::abort(); }
+[[maybe_unused]] static int FifoCapacity(const DescriptorSnapshotPtr&) { std::abort(); }
+// pipe_io.cc's allocation of every pipe it creates (CreatePipeDescriptors).
+[[maybe_unused]] constexpr DWORD kPipeBufferSize = 65536;
 @PIPE_ADMISSION@
 @PIPE_POLL@
 #endif

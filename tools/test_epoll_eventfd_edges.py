@@ -60,6 +60,8 @@ int main() {
         directory.mkdir(parents=True, exist_ok=True)
         if scratch_header is not None:
             (directory / 'poll_scratch.h').write_text(scratch_header)
+        if '#include "epoll_progress.h"' in source:
+            (directory / 'epoll_progress.h').write_text(read('compat/posix/src/epoll_progress.h'))
         for role, content in [('reference', reference), ('production-host', host)]:
             path = directory / (role + '.cc')
             path.write_text(content)

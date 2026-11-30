@@ -87,7 +87,8 @@ final class AndroidKeyStorePrivateKeys {
                 spec.getEncryptionPaddings(), spec.getSignaturePaddings(),
                 spec.isDigestsSpecified() ? spec.getDigests() : null,
                 spec.isRandomizedEncryptionRequired(), spec.getKeyValidityStart(),
-                spec.getKeyValidityForOriginationEnd(), spec.getKeyValidityForConsumptionEnd()));
+                spec.getKeyValidityForOriginationEnd(), spec.getKeyValidityForConsumptionEnd()))
+                .withUses(spec.getMaxUsageCount());
     }
 
     private static Authorization mgf1(java.util.Set<String> digests, Authorization authorization)
@@ -112,7 +113,8 @@ final class AndroidKeyStorePrivateKeys {
                 spec.getEncryptionPaddings(), spec.getSignaturePaddings(),
                 spec.isDigestsSpecified() ? spec.getDigests() : null,
                 spec.isRandomizedEncryptionRequired(), spec.getKeyValidityStart(),
-                spec.getKeyValidityForOriginationEnd(), spec.getKeyValidityForConsumptionEnd()));
+                spec.getKeyValidityForOriginationEnd(), spec.getKeyValidityForConsumptionEnd()))
+                .withUses(spec.getMaxUsageCount());
     }
 
     /**
@@ -315,6 +317,7 @@ final class AndroidKeyStorePrivateKeys {
         private Signature delegate;
         private Handle key;
         private boolean signed;
+        private boolean limited;
 
         KeystoreSignature(int index) {
             this.name = SIGNATURES[index][0];
@@ -355,6 +358,7 @@ final class AndroidKeyStorePrivateKeys {
             delegate = platform(entry.key, true);
             key = handle;
             signed = false;
+            limited = policy.limited();
         }
 
         @Override
@@ -392,6 +396,13 @@ final class AndroidKeyStorePrivateKeys {
         @Override protected byte[] engineSign() throws SignatureException {
             byte[] result = operation().sign();
             signed = true;
+            if (limited) {
+                try {
+                    AndroidKeyStore.consumeUse(key.alias, key.id);
+                } catch (InvalidKeyException e) {
+                    throw new SignatureException(e);
+                }
+            }
             return result;
         }
         @Override protected boolean engineVerify(byte[] sig) throws SignatureException {
@@ -490,12 +501,14 @@ final class AndroidKeyStorePrivateKeys {
         private Handle handle;
         private int purpose;
         private boolean finished;
+        private boolean limited;
 
         private void init(int opmode, Key key, AlgorithmParameterSpec spec, AlgorithmParameters params,
                 SecureRandom random) throws InvalidKeyException, InvalidAlgorithmParameterException {
             delegate = null;
             handle = null;
             finished = false;
+            limited = false;
             if (!(key instanceof Handle handle)) {
                 // Public-key encryption and wrapping are software operations, as on Android.
                 delegate = platform(opmode, key, spec, params, random);
@@ -518,6 +531,7 @@ final class AndroidKeyStorePrivateKeys {
                 delegate = platform(opmode, entry.key, spec, params, random);
                 this.handle = handle;
                 purpose = PURPOSE_SIGN;
+                limited = policy.limited();
                 return;
             }
             AndroidKeyStore.Entry entry = authorize(handle, KEY_ALGORITHM_RSA, PURPOSE_DECRYPT);
@@ -571,6 +585,7 @@ final class AndroidKeyStorePrivateKeys {
             delegate = platform(opmode, entry.key, null, null, random);
             this.handle = handle;
             purpose = PURPOSE_DECRYPT;
+            limited = policy.limited();
         }
 
         @Override protected void engineInit(int opmode, Key key, SecureRandom random) throws InvalidKeyException {
@@ -603,6 +618,17 @@ final class AndroidKeyStorePrivateKeys {
             return delegate;
         }
 
+        /** The operation finished: record the use of a key with a usage count. */
+        private void finish() {
+            finished = true;
+            if (!limited) return;
+            try {
+                AndroidKeyStore.consumeUse(handle.alias, handle.id);
+            } catch (InvalidKeyException e) {
+                throw new java.security.ProviderException(e);
+            }
+        }
+
         @Override protected int engineGetBlockSize() { return 0; }
         @Override protected int engineGetOutputSize(int len) { return operation().getOutputSize(len); }
         @Override protected byte[] engineGetIV() { return null; }
@@ -620,7 +646,7 @@ final class AndroidKeyStorePrivateKeys {
                 throws IllegalBlockSizeException, BadPaddingException {
             Cipher cipher = operation();
             byte[] result = input == null ? cipher.doFinal() : cipher.doFinal(input, offset, len);
-            finished = true;
+            finish();
             return result;
         }
         @Override protected int engineDoFinal(byte[] input, int offset, int len, byte[] output, int outOffset)
@@ -628,18 +654,18 @@ final class AndroidKeyStorePrivateKeys {
             Cipher cipher = operation();
             int written = input == null ? cipher.doFinal(output, outOffset)
                     : cipher.doFinal(input, offset, len, output, outOffset);
-            finished = true;
+            finish();
             return written;
         }
         @Override protected byte[] engineWrap(Key key) throws IllegalBlockSizeException, InvalidKeyException {
             byte[] result = operation().wrap(key);
-            finished = true;
+            finish();
             return result;
         }
         @Override protected Key engineUnwrap(byte[] wrapped, String algorithm, int type)
                 throws InvalidKeyException, NoSuchAlgorithmException {
             Key result = operation().unwrap(wrapped, algorithm, type);
-            finished = true;
+            finish();
             return result;
         }
     }
@@ -659,6 +685,7 @@ final class AndroidKeyStorePrivateKeys {
         private KeyAgreement delegate;
         private Handle handle;
         private boolean finished;
+        private boolean limited;
 
         @Override protected void engineInit(Key key, SecureRandom random) throws InvalidKeyException {
             delegate = null;
@@ -672,6 +699,7 @@ final class AndroidKeyStorePrivateKeys {
                     delegate = agreement;
                     this.handle = handle;
                     finished = false;
+                    limited = entry.authorization.limited();
                     return;
                 } catch (NoSuchAlgorithmException | InvalidKeyException e) {
                     // Try the next platform provider.
@@ -706,19 +734,30 @@ final class AndroidKeyStorePrivateKeys {
         }
         @Override protected byte[] engineGenerateSecret() {
             byte[] secret = operation().generateSecret();
-            finished = true;
+            finish();
             return secret;
         }
         @Override protected int engineGenerateSecret(byte[] secret, int offset) throws ShortBufferException {
             int written = operation().generateSecret(secret, offset);
-            finished = true;
+            finish();
             return written;
         }
         @Override protected SecretKey engineGenerateSecret(String algorithm)
                 throws NoSuchAlgorithmException, InvalidKeyException {
             SecretKey secret = operation().generateSecret(algorithm);
-            finished = true;
+            finish();
             return secret;
+        }
+
+        /** The agreement finished: record the use of a key with a usage count. */
+        private void finish() {
+            finished = true;
+            if (!limited) return;
+            try {
+                AndroidKeyStore.consumeUse(handle.alias, handle.id);
+            } catch (InvalidKeyException e) {
+                throw new IllegalStateException(e);
+            }
         }
     }
 

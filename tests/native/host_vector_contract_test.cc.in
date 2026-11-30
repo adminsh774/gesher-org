@@ -88,6 +88,8 @@ static int notified, woke;
 static void InotifyNoteWrite(int) { ++notified; }
 static bool HasPollWaiters() { return true; }
 static void WakePollers() { ++woke; }
+// No edge-triggered epoll registration exists in this fixture.
+[[maybe_unused]] static void WakeEdgeWaiters() {}
 struct DescriptorSnapshot {
   HANDLE handle;
   ~DescriptorSnapshot() { ::close(static_cast<int>(handle)); }
@@ -108,6 +110,11 @@ static int WriteFileDescription(const DescriptorSnapshotPtr& snapshot, const voi
     if (GetFileType(snapshot->handle) == FILE_TYPE_PIPE) WakePollers();
   }
   return result;
+}
+static int CheckEmptyPositionedVector(int fd, int64_t offset, bool writing) {
+  iovec empty{};
+  return static_cast<int>(writing ? ::pwritev(fd, &empty, 0, offset)
+                                  : ::preadv(fd, &empty, 0, offset));
 }
 static int64_t WriteFileDescriptionAt(const DescriptorSnapshotPtr& snapshot, const void* bytes, unsigned count, int64_t offset) {
   return ::pwrite(static_cast<int>(snapshot->handle), bytes, count, offset);

@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Gesher Widgets (docs/app-widgets.md, ADR 0098): the device's App Widget host. Its window
+     is where the user places widgets from installed apps and uses them; it also answers
+     AppWidgetManager.ACTION_APPWIDGET_BIND (the user's consent for another host app to
+     bind a widget) and LauncherApps.ACTION_CONFIRM_PIN_APPWIDGET (the user's confirmation
+     of an app's requestPinAppWidget). The device installs it at every start; the system
+     server gives that installation, and only it, a launcher's widget permissions. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.gesher.widgets"
+    android:versionCode="1"
+    android:versionName="1.0">
+    <!-- The picker lists every installed app's widget providers, as a launcher does. -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <application
+        android:supportsRtl="true"
+        android:label="@string/app_name"
+        android:theme="@android:style/Theme.DeviceDefault.DayNight">
+        <activity
+            android:name=".WidgetsActivity"
+            android:label="@string/app_name"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- AppWidgetManager.ACTION_APPWIDGET_BIND: another app asks to bind a widget. -->
+        <activity
+            android:name=".BindWidgetActivity"
+            android:label="@string/bind_title"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.DeviceDefault.Dialog.Alert"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_BIND" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+        <!-- LauncherApps.ACTION_CONFIRM_PIN_APPWIDGET, started by the system server only. -->
+        <activity
+            android:name=".ConfirmPinActivity"
+            android:label="@string/pin_title"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.DeviceDefault.Dialog.Alert"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.content.pm.action.CONFIRM_PIN_APPWIDGET" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

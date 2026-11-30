@@ -123,6 +123,8 @@ Source: "{#BuildDir}\gesher-camera.apk"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\gesher-tts.apk"; DestDir: "{app}"; Flags: ignoreversion
 ; Gesher Speech Recognition (docs/speech-recognition.md): the RecognitionService, installed by the Gesher device when Windows has speech recognizers.
 Source: "{#BuildDir}\gesher-stt.apk"; DestDir: "{app}"; Flags: ignoreversion
+; Gesher Widgets (docs/app-widgets.md): the device's App Widget host, installed by the Gesher device at every start.
+Source: "{#BuildDir}\gesher-widgets.apk"; DestDir: "{app}"; Flags: ignoreversion
 ; The boot image (docs/boot-image.md): the boot class path's classes, verified
 ; and linked by dex2oat, which dalvikvm maps instead of loading them one by one.
 Source: "{#BuildDir}\framework\x86_64\*"; DestDir: "{app}\framework\x86_64"; Flags: ignoreversion

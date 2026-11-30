@@ -6,9 +6,6 @@
 // Built by native-libs.yml as unix_seqpacket_test.so; elf_load_test calls
 // gesher_selftest().
 #define _GNU_SOURCE 1
-// Socket EPOLLET is an open epoll contract on Gesher (not seqpacket's): the
-// contract leaves its "no second report" assertion to the Linux reference.
-#define SEQPACKET_EPOLL_SOCKET_EDGES_OPEN 1
 #include <stdio.h>
 #include <stdlib.h>
 

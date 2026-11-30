@@ -1,0 +1,25 @@
+{
+  "baseline": "a56b40087067a90fcbba2733f88978b5a2fa28b8",
+  "before_sha256": {
+    "compat/posix/posix.cmake": "bdd4bb578d23cfe803d32ff7e87d4bdf7956fc90d10b9e886b988f0ca770abb0",
+    "compat/posix/src/fd.cc": "2544953d28bc435e15520da607e23a14211edf391575267a3d2952f1502d0c07",
+    "compat/posix/src/ofd_internal.h": "c6c235c0dc05054bbb7b59b0f8fdb2e3671cdddb1bd23d45cd7836d8a2f528e2",
+    "compat/posix/src/pipe_io.cc": "05b76f90e3ca19d8fe52e51076280a90742a1bec1fca85083b8f28c43c508a40",
+    "compat/posix/src/socket.cc": "d479a289e10a37bae1fdfca80ac9b68a353b0a023ce571996b366c559c3886ae",
+    "compat/posix/src/socket_internal.h": "96b1fc930c4b4831440632849995e5213d8b4e230d120f27f201bba7795295a0",
+    "compat/posix/src/winsock.cc": "2e15862b9210187df8e27e132ceb2064dc9390c63ce14d02b5b045592ea25521",
+    "tests/native/libc_test.c": "c4272d210f7a264774b1d72e358ded5095d6fbcde50d3c42397687ef1698f2a6"
+  },
+  "after_sha256": {
+    "compat/posix/posix.cmake": "40c01021ec2c3a462e5caaec8f58f9ad09da4f5862be0e70286fb1d19b5ad4fc",
+    "compat/posix/src/fd.cc": "f4e1c9bc93b5688fff425e005c88c3b5b0a259350577460157ef7f7a7a862128",
+    "compat/posix/src/ofd_internal.h": "d4c802a6d3fec69e613928a517fe7f880c90544cba63319a430507292ba4c176",
+    "compat/posix/src/pipe_io.cc": "8014468cb4d2312bf3030d44dc7979ba1ebcbb6d98d9dc3ebc33f6449f98778e",
+    "compat/posix/src/socket.cc": "aaa1cdc455ad922862fe9211b16971e8216852fd2af2d81029728ac3fb978fa8",
+    "compat/posix/src/socket_internal.h": "f57ba8f05b3ae2f6fb4fcdd6d1358f930ec5df43472561449142bf592a86a13e",
+    "compat/posix/src/winsock.cc": "11a62b1509a2d8ccecd71afac87936fd81144e3ffc693ffbd51bf5b3c6fc7049",
+    "tests/native/libc_test.c": "f47de151dc570e55cd92993d02aeaa73819188ff6b05fefccec123d852974711"
+  },
+  "patch_sha256": "1ee97c19272acebcf2e6a36ed4c89133189ac076a733416292ddd5b447331f3f",
+  "native_runtime_approval": false
+}

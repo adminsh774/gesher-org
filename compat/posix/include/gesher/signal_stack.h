@@ -132,4 +132,10 @@ struct SavedAltStack {
 // adapter keeps its own per thread.
 AltStack& ThreadAltStack();
 
+// gesher-base's (signal.cc): the calling thread's own stack,
+// [DeallocationStack, StackBase), also while gesher_call_on_stack has its TEB
+// limits spanning an alternate stack, or a handler left that by a jump before
+// gesher_signal_stack_fixup ran.
+void OwnStackRange(uintptr_t* low, uintptr_t* high);
+
 }  // namespace gesher::signals

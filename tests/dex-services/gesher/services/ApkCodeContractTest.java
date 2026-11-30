@@ -145,6 +145,39 @@ public final class ApkCodeContractTest {
             check(new File(root, staged.getName() + ".lock").exists(), "The lock of a published copy was removed");
             check(first.exists(), "A copy of earlier content was swept while this process leases it");
         }
+        lockIdentity(root);
         System.out.println("ApkCodeContractTest all passed: " + checks + " checks");
+    }
+
+    /**
+     * A lease is kept only on the lock file its path still names: the open descriptor's
+     * identity (fstat) is compared with the path's (lstat) after locking, so a lock file a
+     * sweep removed, and that a later open created again, is not mistaken for the one held.
+     */
+    private static void lockIdentity(File root) throws Exception {
+        File lock = new File(root, "5".repeat(64) + ".apk.lock");
+        try (java.io.RandomAccessFile opened = new java.io.RandomAccessFile(lock, "rw")) {
+            check(ApkCode.namesOpenedFile(opened.getFD(), lock.toPath()),
+                    "The path of an open lock file does not name it");
+            Files.delete(lock.toPath());
+            check(!ApkCode.namesOpenedFile(opened.getFD(), lock.toPath()),
+                    "A removed lock file was taken for the one its path no longer names");
+            Files.write(lock.toPath(), new byte[0]);
+            check(!ApkCode.namesOpenedFile(opened.getFD(), lock.toPath()),
+                    "A lock file created again at the path was taken for the removed one held open");
+        }
+        try (java.io.RandomAccessFile recreated = new java.io.RandomAccessFile(lock, "rw")) {
+            check(ApkCode.namesOpenedFile(recreated.getFD(), lock.toPath()),
+                    "The recreated lock file is not named by its path");
+        }
+        Files.delete(lock.toPath());
+        // The production lease accepts the lock file it created and holds (its path names it).
+        // Its retry on a mismatch is not driven here: the race (a sweep removing the lock and
+        // another open recreating it between lease()'s open and its lock) has no test hook;
+        // the check lease() applies is the namesOpenedFile comparison exercised above.
+        File source = apk(new File(root.getParentFile(), "sources"), "relocked.apk", "relocked launch code");
+        File staged = ApkCode.snapshot(source.getPath());
+        File stagedLock = new File(root, staged.getName() + ".lock");
+        check(staged.isFile() && stagedLock.isFile(), "A lease over a fresh lock file was not taken");
     }
 }

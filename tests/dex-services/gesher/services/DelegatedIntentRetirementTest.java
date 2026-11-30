@@ -331,9 +331,16 @@ public final class DelegatedIntentRetirementTest {
                         mode == 2 ? new Binder() : token, "fixture-result", 73,
                         Intent.FLAG_GRANT_READ_URI_PERMISSION, Intent.FLAG_GRANT_READ_URI_PERMISSION, null);
                 require(mode != 1 && mode != 2, "Forged IntentSender caller/result token was accepted");
-                if (mode >= 3) {
+                if (mode == 3) {
+                    // PendingIntentRecord.sendInner sends a broadcast capability given to
+                    // startActivityIntentSender (RemoteViews clicks); it never becomes an activity.
+                    require(result >= ActivityManager.START_SUCCESS && activities.size() == 1,
+                            "A broadcast capability was refused or published as an activity");
+                    return;
+                }
+                if (mode >= 4) {
                     require(result == ActivityManager.START_CANCELED && activities.size() == 1,
-                            "Wrong capability type or retired caller published an activity");
+                            "A retired caller published an activity");
                     return;
                 }
                 require(result >= ActivityManager.START_SUCCESS && activities.size() == 2,

@@ -60,6 +60,7 @@ static void check_str(const char* what, const char* got, const char* want) {
 #include "tgnet_event_loop_test.inc"
 #include "epoll_nested_test.inc"
 #include "event_loop_contract_test.inc"
+#include "epoll_readiness_contract_test.inc"
 #include "allocation_test.inc"
 #include "memmem_test.inc"
 #include "memrchr_contract.inc"
@@ -1031,6 +1032,7 @@ __attribute__((visibility("default"))) int gesher_selftest(void) {
   test_tgnet_event_loop();
   test_epoll_nested();
   test_event_loop_contracts();
+  test_epoll_readiness_contracts();
   test_dl();
   if (failures == 0) {
     printf("libc_test: all passed\n");
