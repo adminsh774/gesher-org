@@ -139,28 +139,27 @@ ZipLibraryResult LoadZipLibrary(const char* path, const gesher::elf::LoadOptions
   if (!IsZipLibraryPath(path)) return ZipLibraryResult::kNotHandled;
   ZipLibrary found;
   if (FindZipLibrary(path, &found)) {
+    // The library's DT_NEEDED are looked up along `options.search_paths`,
+    // never in the zip (whose "directory" is no directory). Whether it was
+    // loaded already is decided under the loader's lock with the load itself;
+    // a library returned holds a reference of its own (dlclose releases it).
+    gesher::elf::LoadOptions range_options = options;
+    range_options.no_load = mode == ZipLibraryMode::kNoLoad;
+    range_options.reject_loaded_file = mode == ZipLibraryMode::kForceLoad;
+    bool was_loaded = false;
+    if (mode != ZipLibraryMode::kForceNoLoad) {
+      *library = gesher::elf::LoadFileRange(found.reported_path.c_str(), found.fd, found.offset,
+                                            found.size, error, range_options, &was_loaded);
+    }
+    if (*library != nullptr) return ZipLibraryResult::kLoaded;
+    if (was_loaded && mode == ZipLibraryMode::kForceLoad) return ZipLibraryResult::kAlreadyLoaded;
     if (mode == ZipLibraryMode::kNoLoad || mode == ZipLibraryMode::kForceNoLoad) {
       // bionic's load_library: the file is found, but not loaded (with
       // FORCE_LOAD, bionic does not look for a loaded one at all).
-      gesher::elf::Library* loaded = mode == ZipLibraryMode::kNoLoad
-          ? gesher::elf::FindFileRange(found.reported_path.c_str()) : nullptr;
-      if (loaded == nullptr) {
-        *error = std::string("library \"") + path +
-                 "\" wasn't loaded and RTLD_NOLOAD prevented it";
-        return ZipLibraryResult::kFailed;
-      }
-      *library = loaded;
-      return ZipLibraryResult::kLoaded;
+      *error = std::string("library \"") + path +
+               "\" wasn't loaded and RTLD_NOLOAD prevented it";
     }
-    // The library's DT_NEEDED are looked up along `options.search_paths`,
-    // never in the zip (whose "directory" is no directory). Whether it was
-    // loaded already is decided under the loader's lock with the load itself.
-    bool was_loaded = false;
-    *library = gesher::elf::LoadFileRange(found.reported_path.c_str(), found.fd, found.offset,
-                                          found.size, error, options, &was_loaded);
-    if (*library == nullptr) return ZipLibraryResult::kFailed;
-    return was_loaded && mode == ZipLibraryMode::kForceLoad ? ZipLibraryResult::kAlreadyLoaded
-                                                            : ZipLibraryResult::kLoaded;
+    return ZipLibraryResult::kFailed;
   }
   // bionic then opens the path itself: a file whose directory's name ends
   // in '!' is an ordinary library.

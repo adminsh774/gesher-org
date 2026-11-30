@@ -39,6 +39,9 @@ struct OpenFileDescription {
   std::atomic<Shared*> shared{nullptr};
   HANDLE mapping = nullptr;
   HANDLE pipe_mutex = nullptr;
+  // F_GETPIPE_SZ (pipe_io.cc): the pipe's allocation as the kernel reported
+  // it, 0 until first read. It never changes; later queries need no admission.
+  std::atomic<int> pipe_capacity{0};
   std::mutex mutex;
   std::shared_ptr<RevocableFileGroup> revocation;
   // A FIFO description's process-local view of its ring (fifo.cc), created

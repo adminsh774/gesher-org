@@ -150,6 +150,13 @@ bool MapUnixPath(ws::Address* address, bool binding) {
   return true;
 }
 
+// An end of an AF_UNIX socketpair (ADR 0088; a SOCK_SEQPACKET end, N44, is
+// also a datagram pair): unnamed, whatever its loopback transport is called.
+bool IsUnixPairEnd(const ws::SocketDescription& description) {
+  return description.unix_datagram_pair.load() || description.unix_stream_pair.load() ||
+         description.unix_seqpacket_pair.load();
+}
+
 }  // namespace
 
 // Android's INTERNET permission (<gesher/inet.h>): -1 until first asked, then 0 or 1.
@@ -475,8 +482,8 @@ int getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
   if (state.description->netlink) return NetlinkName(*state.description->netlink, addr, len, false);
   ws::Address address;
   if (ws::GetSockName(state.socket, &address) < 0) return -1;
-  // An unnamed AF_UNIX SOCK_SEQPACKET end (N44), not its loopback transport.
-  if (state.description->unix_seqpacket_pair.load()) address = {ws::Family::kUnix};
+  // An unnamed AF_UNIX socketpair end (ADR 0088, N44), not its loopback transport.
+  if (IsUnixPairEnd(*state.description)) address = {ws::Family::kUnix};
   FromAddress(address, addr, len);
   return 0;
 }
@@ -487,7 +494,7 @@ int getpeername(int fd, struct sockaddr* addr, socklen_t* len) {
   if (state.description->netlink) return NetlinkName(*state.description->netlink, addr, len, true);
   ws::Address address;
   if (ws::GetPeerName(state.socket, &address) < 0) return -1;
-  if (state.description->unix_seqpacket_pair.load()) address = {ws::Family::kUnix};
+  if (IsUnixPairEnd(*state.description)) address = {ws::Family::kUnix};
   FromAddress(address, addr, len);
   return 0;
 }
@@ -583,6 +590,10 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
                         state.description->pass_credentials.load();
   }
   ws::Address from;
+  // An AF_UNIX socketpair end (ADR 0088): its peer is unnamed.
+  const bool unnamed_pair = state.description->unix_datagram_pair.load() ||
+                            state.description->unix_stream_pair.load() ||
+                            state.description->unix_seqpacket_pair.load();
   ws::RightsToken token;
   // SCM_RIGHTS (ADR 0088): a stream pair's groups come with the read that
   // returns their first byte (RecvOwned), a datagram's with its token.
@@ -591,18 +602,22 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
   if (packet_info != nullptr) *packet_info = {};
   if (want_packet_info) ws::SetReceivePacketInfo(packet_info);
   ssize_t n = ws::RecvOwned(state.socket, buffers, count, ToMsgFlags(flags),
-                       addr != nullptr ? &from : nullptr, state.description,
+                       addr != nullptr && !unnamed_pair ? &from : nullptr, state.description,
                             (flags & MSG_DONTWAIT) != 0, result_flags, credentials,
                             rights != nullptr ? &token : nullptr, rights);
   if (want_packet_info) ws::SetReceivePacketInfo(nullptr);
-  if (n >= 0 && rights != nullptr && token.count != 0)
-    gesher::ClaimRights(token, rights, (flags & MSG_CMSG_CLOEXEC) != 0);
+  if (n >= 0 && rights != nullptr && token.count != 0) {
+    const bool received = (flags & MSG_PEEK) != 0
+        ? gesher::PeekRights(token, rights, (flags & MSG_CMSG_CLOEXEC) != 0)
+        : gesher::ClaimRights(token, rights, (flags & MSG_CMSG_CLOEXEC) != 0);
+    if (!received && result_flags != nullptr) *result_flags |= ws::kMsgControlTrunc;
+  }
   if (n >= 0 && addr != nullptr) {
     sockaddr_storage local = {};
     socklen_t actual = sizeof(local), capacity = 0;
-    // A SOCK_SEQPACKET pair's unnamed peer contributes no source address
-    // (N44): a zero name length, the caller's bytes left untouched.
-    if (state.description->unix_seqpacket_pair.load()) actual = 0;
+    // An AF_UNIX pair's unnamed peer contributes no source address (ADR 0088,
+    // N44): a zero name length, the caller's bytes left untouched.
+    if (unnamed_pair) actual = 0;
     else FromAddress(from, reinterpret_cast<sockaddr*>(&local), &actual);
     if (!ws::CopyFromUser(&capacity, addrlen, sizeof(capacity))) return errno = EFAULT, -1;
     size_t copied = capacity < actual ? capacity : actual;
@@ -778,8 +793,14 @@ ssize_t recvmsg(int fd, struct msghdr* msg, int flags) {
                  local.msg_name != nullptr ? &local.msg_namelen : nullptr, &result_flags,
                  &credentials, &pass_credentials, &rights, &packet_info);
   pthread_cleanup_pop(0);
+  auto close_rights = [&]() {
+    for (int received : rights) {
+      if (received >= 0) close(received);
+    }
+  };
   if (n >= 0) {
     local.msg_flags = (result_flags & ws::kMsgTrunc) ? MSG_TRUNC : 0;
+    if (result_flags & ws::kMsgControlTrunc) local.msg_flags |= MSG_CTRUNC;
     std::vector<unsigned char> control;
     // Appends one control message, as much of it as fits, as Linux's put_cmsg:
     // nothing if not even its header fits, else the header with cmsg_len
@@ -826,15 +847,20 @@ ssize_t recvmsg(int fd, struct msghdr* msg, int flags) {
       const size_t room = capacity - control.size();
       if (room >= CMSG_LEN(sizeof(int))) fit = (room - CMSG_LEN(0)) / sizeof(int);
       std::vector<int> delivered;
-      for (int received : rights) {
+      for (int& received : rights) {
         if (received < 0) continue;  // could not be adopted here
-        if (delivered.size() < fit) delivered.push_back(received);
-        else close(received);
+        if (delivered.size() < fit) {
+          delivered.push_back(received);
+        } else {
+          close(received);
+          received = -1;
+        }
       }
       if (delivered.size() < rights.size()) local.msg_flags |= MSG_CTRUNC;
       if (!delivered.empty()) append(SCM_RIGHTS, delivered.data(), delivered.size() * sizeof(int));
     }
     if (!control.empty() && !ws::CopyToUser(local.msg_control, control.data(), control.size())) {
+      close_rights();
       return errno = EFAULT, -1;
     }
     local.msg_controllen = control.size();
@@ -844,7 +870,14 @@ ssize_t recvmsg(int fd, struct msghdr* msg, int flags) {
         !ws::CopyToUser(reinterpret_cast<void*>(base + offsetof(msghdr, msg_controllen)),
                         &local.msg_controllen, sizeof(local.msg_controllen)) ||
         !ws::CopyToUser(reinterpret_cast<void*>(base + offsetof(msghdr, msg_flags)),
-                        &local.msg_flags, sizeof(local.msg_flags))) return errno = EFAULT, -1;
+                        &local.msg_flags, sizeof(local.msg_flags))) {
+      close_rights();
+      return errno = EFAULT, -1;
+    }
+  } else {
+    const int saved = errno;
+    close_rights();
+    errno = saved;
   }
   return n;
 }
@@ -1231,13 +1264,13 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
     return WriteInt(FromType(static_cast<ws::Type>(v)), value, len) ? 0 : -1;
   }
   if (level == SOL_SOCKET && name == SO_DOMAIN) {
-    if (state.description->unix_seqpacket_pair.load()) return WriteInt(AF_UNIX, value, len) ? 0 : -1;
+    if (IsUnixPair(*state.description)) return WriteInt(AF_UNIX, value, len) ? 0 : -1;
     ws::Address address;
     if (ws::GetSockName(state.socket, &address) < 0) return -1;
     return WriteInt(FromFamily(address.family), value, len) ? 0 : -1;
   }
   if (level == SOL_SOCKET && name == SO_PROTOCOL) {
-    if (state.description->unix_seqpacket_pair.load()) return WriteInt(0, value, len) ? 0 : -1;
+    if (IsUnixPair(*state.description)) return WriteInt(0, value, len) ? 0 : -1;
     if (ws::GetOption(state.socket, ws::Option::kType, &v) < 0) return -1;
     ws::Type type = static_cast<ws::Type>(v);
     int protocol = type == ws::Type::kStream ? IPPROTO_TCP

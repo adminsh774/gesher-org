@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <vector>
@@ -41,15 +42,33 @@
 
 namespace gesher {
 
+struct EpollWakeChannel {
+  HANDLE event;
+  std::atomic<bool> available;
+};
+
 // A producer only takes this channel lock, never the epoll state lock.
 // Registration and retirement protect the Win32 handle lifetime here too.
 struct EpollWakeChannels {
   std::mutex mutex;
-  std::vector<HANDLE> waiters;
+  std::vector<EpollWakeChannel*> waiters;
 
   void Notify() {
     std::lock_guard<std::mutex> lock(mutex);
-    for (HANDLE waiter : waiters) SetEvent(waiter);
+    for (auto* waiter : waiters) {
+      waiter->available.store(false, std::memory_order_relaxed);
+      SetEvent(waiter->event);
+    }
+  }
+
+  bool NotifyOne() {
+    std::lock_guard<std::mutex> lock(mutex);
+    for (auto* waiter : waiters) {
+      if (!waiter->available.exchange(false, std::memory_order_relaxed)) continue;
+      SetEvent(waiter->event);
+      return true;
+    }
+    return false;
   }
 };
 
@@ -58,6 +77,8 @@ struct EventFdEdgeWatch {
   // Level-triggered entries only need a wake when the source becomes ready;
   // repeated writes to an already readable counter do not change the level.
   bool level = false;
+  bool exclusive = false;
+  bool pending = false;  // per-exclusive-registration producer notification
   std::shared_ptr<EpollWakeChannels> wake;
 };
 
@@ -114,9 +135,23 @@ struct EventFd {
     const uint32_t wake_notification = notification | became_ready;
     if (wake_notification != 0) {
       size_t kept = 0;
+      bool exclusive_woken = false;
+      const uint32_t ready = (r ? uint32_t{EPOLLIN} : 0) | (w ? uint32_t{EPOLLOUT} : 0);
       for (auto& weak : edge_watches) {
         if (auto watch = weak.lock()) {
           edge_watches[kept++] = weak;
+          if (watch->exclusive) {
+            if ((watch->events & ready) == 0) watch->pending = false;
+            if (!exclusive_woken && (watch->events & notification) != 0 &&
+                (watch->events & ready) != 0) {
+              // Before a blocking epoll takes the wake, eligible idle epolls
+              // can retain the notification. Regular watches always get it.
+              watch->pending = true;
+              exclusive_woken = watch->wake->NotifyOne();
+              edge_notified = true;
+            }
+            continue;
+          }
           const uint32_t match = watch->level ? became_ready : wake_notification;
           if ((watch->events & match) != 0) {
             watch->wake->Notify();
@@ -141,10 +176,15 @@ struct ObjectOwner;
 struct EntryKey {
   int fd;
   std::weak_ptr<ObjectOwner> owner;
-  EntryKey(int descriptor = -1, std::weak_ptr<ObjectOwner> description = {})
-      : fd(descriptor), owner(std::move(description)) {}
+  std::weak_ptr<OpenFileDescription> pipe_description;
+  EntryKey(int descriptor = -1, std::weak_ptr<ObjectOwner> description = {},
+           std::weak_ptr<OpenFileDescription> pipe = {})
+      : fd(descriptor), owner(std::move(description)), pipe_description(std::move(pipe)) {}
   bool operator<(const EntryKey& other) const {
-    return fd < other.fd || (fd == other.fd && owner.owner_before(other.owner));
+    if (fd != other.fd) return fd < other.fd;
+    if (owner.owner_before(other.owner)) return true;
+    if (other.owner.owner_before(owner)) return false;
+    return pipe_description.owner_before(other.pipe_description);
   }
   bool IsVirtual() const {
     return owner.owner_before(std::weak_ptr<ObjectOwner>{}) ||
@@ -169,14 +209,17 @@ struct Entry {
   std::shared_ptr<OwnerWatch> owner_watch = nullptr;
   bool ordinary_eventfd = false;
   uint32_t readable_events = EPOLLIN;
-  // Eventfd, timerfd and inotify publish producer notifications. Sockets,
-  // pipes and nested targets retain their separate readiness path.
+  // Eventfd, timerfd and inotify publish producer notifications. Exclusive
+  // registrations use this path in level mode too.
   std::shared_ptr<EventFd> edge_source = nullptr;
   std::shared_ptr<EventFdEdgeWatch> edge_watch = nullptr;
   std::shared_ptr<EventFd> watch_source = nullptr;
   uint64_t read_generation = 0;
   uint64_t write_generation = 0;
   bool edge_initial = true;
+  // The registration key remains the original number and pipe description.
+  // A live local alias supplies I/O readiness after that number closes.
+  int pipe_alias = -1;
 };
 
 std::atomic<size_t> epoll_count{0};
@@ -184,11 +227,22 @@ std::atomic<size_t> epoll_count{0};
 struct Epoll {
   std::mutex mutex;
   std::map<EntryKey, Entry> entries;
+  // Indexed only after an open pipe registration moves to another local fd.
+  // Ordinary close keeps the registered number's direct lookup.
+  std::map<int, std::set<EntryKey>> pipe_aliases;
   uint64_t next_id = 1;
   // Shared by all aliases and waiters. A descriptor number survives removal
   // without retaining an invalidated iterator or a stale Entry generation.
   EntryKey last_ready;
   std::shared_ptr<EpollWakeChannels> wake = std::make_shared<EpollWakeChannels>();
+
+  void ForgetPipeAlias(const EntryKey& key, const Entry& entry) {
+    if (entry.pipe_alias < 0) return;
+    auto aliases = pipe_aliases.find(entry.pipe_alias);
+    if (aliases == pipe_aliases.end()) return;
+    aliases->second.erase(key);
+    if (aliases->second.empty()) pipe_aliases.erase(aliases);
+  }
 
   void NotifyLocked() {
     wake->Notify();
@@ -217,27 +271,31 @@ struct EpollPollScratch {
 
 class EpollWaiter {
  public:
-  explicit EpollWaiter(std::shared_ptr<Epoll> ep) : ep_(std::move(ep)) {
-    changed_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (changed_ == nullptr) return;
+  EpollWaiter(std::shared_ptr<Epoll> ep, bool may_block) : ep_(std::move(ep)),
+      channel_{CreateEventW(nullptr, FALSE, FALSE, nullptr), may_block} {
+    if (channel_.event == nullptr) return;
     std::lock_guard<std::mutex> lock(ep_->wake->mutex);
-    ep_->wake->waiters.push_back(changed_);
+    ep_->wake->waiters.push_back(&channel_);
   }
   ~EpollWaiter() {
-    if (changed_ == nullptr) return;
+    if (channel_.event == nullptr) return;
     {
       std::lock_guard<std::mutex> lock(ep_->wake->mutex);
-      std::erase(ep_->wake->waiters, changed_);
+      std::erase(ep_->wake->waiters, &channel_);
     }
-    CloseHandle(changed_);
+    CloseHandle(channel_.event);
   }
   EpollWaiter(const EpollWaiter&) = delete;
   EpollWaiter& operator=(const EpollWaiter&) = delete;
-  HANDLE changed() const { return changed_; }
+  HANDLE changed() const { return channel_.event; }
+
+  void SetAvailable(bool available) {
+    channel_.available.store(available, std::memory_order_relaxed);
+  }
 
  private:
   std::shared_ptr<Epoll> ep_;  // survives a concurrent close of the descriptor
-  HANDLE changed_ = nullptr;
+  EpollWakeChannel channel_;
 };
 
 // Caller holds the epoll state lock. Producers only take the source and wake
@@ -249,11 +307,19 @@ uint32_t EventFdEdgeReady(Entry& entry, bool consume) {
   // Inotify also reports RDNORM; eventfd and timerfd report canonical IN.
   const uint32_t input = entry.events & entry.readable_events;
   const uint32_t output = source.read_only ? 0 : entry.events & EPOLLOUT;
+  const uint32_t ready = (source.counter > 0 ? input : 0) |
+                         (source.counter < EventFd::kMax ? output : 0);
+  if (entry.edge_watch->exclusive) {
+    if (!entry.edge_watch->pending) return 0;
+    if (consume && ready != 0) {
+      if (entry.edge_watch->level) entry.edge_watch->wake->NotifyOne();
+      else entry.edge_watch->pending = false;
+    }
+    return ready;
+  }
   if (!entry.edge_initial &&
       (input == 0 || entry.read_generation == source.read_generation) &&
       (output == 0 || entry.write_generation == source.write_generation)) return 0;
-  uint32_t ready = (source.counter > 0 ? input : 0) |
-                   (source.counter < EventFd::kMax ? output : 0);
   if (ready != 0 && consume) {
     entry.read_generation = source.read_generation;
     entry.write_generation = source.write_generation;
@@ -280,11 +346,16 @@ void ConfigureEventFdEntry(Entry& entry, const std::shared_ptr<EventFd>& source,
   // Eventfd, timerfd and inotify all publish producer notifications, so every
   // edge entry uses its source's generations; level entries wake on readiness.
   watch->level = !edge;
+  watch->exclusive = (entry.events & EPOLLEXCLUSIVE) != 0;
   watch->wake = wake;
   std::lock_guard<std::mutex> lock(source->mutex);
+  if (watch->exclusive) {
+    watch->pending = ((watch->events & EPOLLIN) != 0 && source->counter > 0) ||
+                     ((watch->events & EPOLLOUT) != 0 && source->counter < EventFd::kMax);
+  }
   std::erase_if(source->edge_watches, [](const auto& weak) { return weak.expired(); });
   source->edge_watches.push_back(watch);
-  if (edge) entry.edge_source = source;
+  if (edge || watch->exclusive) entry.edge_source = source;
   entry.edge_watch = std::move(watch);
   entry.watch_source = source;
 }
@@ -487,7 +558,8 @@ bool SnapshotEpoll(const std::shared_ptr<Epoll>& ep, EpollPollScratch& scratch) 
     if (entry.edge_source && EventFdEdgeReady(entry, false) != 0) ready = true;
     scratch.keys.push_back(key);
     scratch.ids.push_back(entry.id);
-    scratch.fds.push_back({key.fd, EpollPollInterest(entry), 0});
+    const int fd = entry.pipe_alias >= 0 ? entry.pipe_alias : key.fd;
+    scratch.fds.push_back({fd, EpollPollInterest(entry), 0});
   }
   return ready;
 }
@@ -625,7 +697,10 @@ int SampleVirtualEntries(EpollPollScratch& scratch, bool prepare_wait) {
     }
     if (!owner) continue;
     const Object& object = owner->object;
-    if (object.timer) RefreshTimerFd(*object.timer);
+    // A refresh can itself publish an edge after the epoll snapshot. An
+    // exclusive publisher retains the edge for idle registrations without
+    // interrupting a nonblocking waiter, so force the locked delivery sample.
+    if (object.timer && RefreshTimerFd(*object.timer)) result |= 1;
     if (object.eventfd) item.revents = PollEventFd(*object.eventfd, item.events, nullptr);
     else if (object.epoll) PollEpollOwned(object.epoll, item.events, &item.revents);
     if (item.revents != 0) result |= 1;
@@ -739,11 +814,12 @@ void DupEventObject(int fd, int fd2) {
   if (auto owner = Lookup(fd)) Insert(fd2, owner);
 }
 
-// Virtual registrations retire with their shared owner, independently of the
-// original number. Other descriptor backends retain their existing retirement.
+// Virtual registrations retire with their shared owner. Pipe registrations
+// keep their original key as long as a local alias can observe the pipe.
 void ForgetEpollEntries(int fd) {
-  if (Lookup(fd)) return;
-  if (epoll_count.load(std::memory_order_acquire) == 0) return;
+  if (epoll_count.load(std::memory_order_acquire) == 0 || Lookup(fd)) return;
+  const auto pipe = LookupPipeDescription(fd);
+  std::optional<int> replacement;  // find a live sibling only for a sampled pipe
   std::vector<std::shared_ptr<Epoll>> live;
   {
     std::lock_guard<std::mutex> lock(epolls_mutex);
@@ -758,7 +834,33 @@ void ForgetEpollEntries(int fd) {
   }
   for (auto& ep : live) {
     std::lock_guard<std::mutex> lock(ep->mutex);
-    if (ep->entries.erase(EntryKey(fd)) != 0) ep->NotifyLocked();
+    if (!pipe) {
+      if (ep->entries.erase(EntryKey(fd)) != 0) ep->NotifyLocked();
+      continue;
+    }
+    auto retire_sample = [&](auto it) {
+      if (it == ep->entries.end() || it->first.pipe_description.lock() != pipe) return false;
+      if (!replacement) replacement = FindPipeAlias(fd);
+      if (*replacement < 0) {
+        ep->entries.erase(it);
+      } else {
+        auto& [key, entry] = *it;
+        entry.pipe_alias = *replacement == key.fd ? -1 : *replacement;
+        if (entry.pipe_alias >= 0) ep->pipe_aliases[entry.pipe_alias].insert(key);
+        entry.id = ep->next_id++;  // discard any wait snapshot of the old slot
+      }
+      return true;
+    };
+    auto original = ep->entries.find(EntryKey(fd, {}, pipe));
+    bool changed = original != ep->entries.end() && original->second.pipe_alias < 0 &&
+                   retire_sample(original);
+    auto aliases = ep->pipe_aliases.extract(fd);
+    if (!aliases.empty()) {
+      for (const auto& key : aliases.mapped()) {
+        if (retire_sample(ep->entries.find(key))) changed = true;
+      }
+    }
+    if (changed) ep->NotifyLocked();
   }
 }
 
@@ -804,8 +906,8 @@ int epoll_create1(int flags) {
 
 int epoll_create(int size) { return size <= 0 ? (errno = EINVAL, -1) : epoll_create1(0); }
 
-// Eventfds, timerfds and inotify publish edge notifications. Other descriptor
-// backends still use level readiness; their edge/exclusive contracts remain open.
+// Eventfd, timerfd and inotify publish edge and exclusive notifications.
+// The remaining backends still use level readiness.
 int epoll_ctl(int epfd, int op, int fd, struct epoll_event* event) {
   gesher::record_locks::DescriptorGuard descriptors;
   if (gesher::HandleFromFd(epfd) == INVALID_HANDLE_VALUE ||
@@ -826,7 +928,12 @@ int epoll_ctl(int epfd, int op, int fd, struct epoll_event* event) {
   if (op == EPOLL_CTL_MOD && (events & EPOLLEXCLUSIVE) != 0) return errno = EINVAL, -1;
   if (child && (events & EPOLLEXCLUSIVE) != 0 && op != EPOLL_CTL_DEL) return errno = EINVAL, -1;
   auto owner = gesher::Lookup(fd);
-  gesher::EntryKey key(fd, owner);
+  if (op == EPOLL_CTL_ADD && (events & EPOLLEXCLUSIVE) != 0) {
+    constexpr uint32_t allowed = EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP |
+                                 EPOLLWAKEUP | EPOLLET | EPOLLEXCLUSIVE;
+    if ((events & ~allowed) != 0) return errno = EINVAL, -1;
+  }
+  gesher::EntryKey key(fd, owner, owner ? nullptr : gesher::LookupPipeDescription(fd));
   std::lock_guard<std::mutex> graph(gesher::epoll_graph_mutex);
   if (op == EPOLL_CTL_ADD && child) {
     {
@@ -848,6 +955,8 @@ int epoll_ctl(int epfd, int op, int fd, struct epoll_event* event) {
         break;
       case EPOLL_CTL_MOD:
         if (it == ep->entries.end()) return errno = ENOENT, -1;
+        // A modifiable entry is replaced below; its pipe alias goes with it.
+        if ((it->second.events & EPOLLEXCLUSIVE) == 0) ep->ForgetPipeAlias(it->first, it->second);
         if ((it->second.events & EPOLLEXCLUSIVE) != 0) return errno = EINVAL, -1;
         it->second = {events, event->data, ep->next_id++, true, child, is_socket};
         gesher::ConfigureOwnerEntry(it->second, key, owner, ep);
@@ -856,6 +965,7 @@ int epoll_ctl(int epfd, int op, int fd, struct epoll_event* event) {
         break;
       case EPOLL_CTL_DEL:
         if (it == ep->entries.end()) return errno = ENOENT, -1;
+        ep->ForgetPipeAlias(it->first, it->second);
         ep->entries.erase(it);
         break;
     }
@@ -874,7 +984,7 @@ static int EpollWaitImpl(int epfd, struct epoll_event* events, int maxevents, in
   }
   // Register before the first snapshot. A topology change in the gap before
   // PollFds registers its generic wake channel stays pending on this handle.
-  gesher::EpollWaiter waiter(ep);
+  gesher::EpollWaiter waiter(ep, timeout != 0);
   if (waiter.changed() == nullptr) return gesher::FailWithLastError();
   ULONGLONG deadline = gesher::DeadlineAfter(timeout);
   gesher::PollScratchLease<gesher::EpollPollScratch> lease;
@@ -897,11 +1007,12 @@ static int EpollWaitImpl(int epfd, struct epoll_event* events, int maxevents, in
     else if ((virtual_sample & 2) != 0 && (wait_ms < 0 || wait_ms > 10)) wait_ms = 10;
     bool interrupted = false;
     int ready = gesher::PollFds(fds.data(), fds.size(), wait_ms, waiter.changed(), &interrupted);
+    waiter.SetAvailable(false);
     if (ready < 0) return -1;
     const int virtual_ready = gesher::SampleVirtualEntries(scratch, false);
 
     int count = 0;
-    if (ready > 0 || edge_ready || interrupted || (virtual_ready & 1) != 0) {
+    if (ready > 0 || edge_ready || interrupted || ((virtual_sample | virtual_ready) & 1) != 0) {
       std::lock_guard<std::mutex> lock(ep->mutex);
       // A continuously ready low-numbered fd must not starve the rest when
       // the caller's output buffer is smaller than the ready set. Consult the
@@ -918,6 +1029,7 @@ static int EpollWaitImpl(int epfd, struct epoll_event* events, int maxevents, in
         if ((fds[i].revents & POLLNVAL) != 0) {
           // Closed behind gesher-base's back (_close): Linux would have
           // dropped the entry with the file.
+          ep->ForgetPipeAlias(it->first, it->second);
           ep->entries.erase(it);
           continue;
         }
@@ -933,6 +1045,7 @@ static int EpollWaitImpl(int epfd, struct epoll_event* events, int maxevents, in
     }
     if (count > 0) return count;
     if (timeout == 0 || (timeout > 0 && gesher::MonotonicMicros() >= deadline)) return 0;
+    waiter.SetAvailable(true);
     // The list changed, or what was ready is no longer reportable: again.
   }
 }

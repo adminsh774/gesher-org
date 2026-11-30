@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -23,6 +24,8 @@ static constexpr intptr_t INVALID_HANDLE_VALUE = -1;
 namespace gesher {
 struct EventFd;
 struct EventFdEdgeWatch;
+// A pipe registration is keyed by its open description; none is registered here.
+struct OpenFileDescription;
 struct EpollWakeChannels { void Notify() {} };
 @EPOLL_STATE@
 // This fairness adapter registers no producer-backed sources. Edge publication
@@ -49,7 +52,13 @@ static ULONGLONG MonotonicMicros() {
 }
 static ULONGLONG DeadlineAfter(int timeout) { return timeout < 0 ? ~0ULL : MonotonicMicros() + ULONGLONG(timeout) * 1000; }
 static int MillisUntil(ULONGLONG deadline) { auto now = MonotonicMicros(); return now >= deadline ? 0 : int((deadline - now + 999) / 1000); }
-struct EpollWaiter { explicit EpollWaiter(std::shared_ptr<Epoll>) {} HANDLE changed() { return this; } };
+struct EpollWaiter {
+  // Exclusive producers consult a waiter's availability; this fairness
+  // adapter registers no producer-backed source.
+  explicit EpollWaiter(std::shared_ptr<Epoll>, bool = true) {}
+  HANDLE changed() { return this; }
+  void SetAvailable(bool) {}
+};
 static int FailWithLastError() { return errno = ENOMEM, -1; }
 static int PollFds(pollfd* fds, nfds_t count, int timeout, HANDLE, bool* interrupted) {
   *interrupted = false; return ::poll(fds, count, timeout);

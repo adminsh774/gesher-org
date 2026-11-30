@@ -52,9 +52,13 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
   - applies relocations — `R_X86_64_RELATIVE`/`RELATIVE64`, `RELR`,
     `GLOB_DAT`, `JUMP_SLOT`, `64`, `IRELATIVE`, and the TLS relocations
     `DTPMOD64`/`DTPOFF64`/`TPOFF64`;
-  - resolves `DT_NEEDED` against already-loaded objects, the APK's extracted
-    `lib/x86_64` (search paths), or the bionic shim (which provides the
-    standard libraries' symbols without a real `.so`);
+  - resolves `DT_NEEDED` against already-loaded objects, the executable's
+    `LD_LIBRARY_PATH`, the requesting object's `DT_RUNPATH`, the configured
+    library directories and the bionic shim. A file-backed object expands
+    `$ORIGIN` to its canonical parent directory. Both supported guest ABIs
+    expand `$LIB` to `lib64`. Each object's RUNPATH applies to its own
+    dependencies. Class-loader namespaces and paths inside ZIP archives
+    remain separate gaps;
   - runs `DT_INIT`/`DT_INIT_ARRAY`, and finds exports (`JNI_OnLoad`, `Java_*`)
     by GNU/SysV hash for the JNI layer.
 
@@ -220,9 +224,8 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     load, under the loader's lock, so no other load (into the same
     reservation or not) runs in between. Only the named library goes there;
     its dependencies load anywhere.
-  - A library loaded into a reservation is never unloaded: `dlclose` returns
-    0 and keeps it loaded, as it does every library in gesher (bionic would
-    unload it at its last reference). The caller may still unmap its
+  - A library loaded into a reservation remains resident after `dlclose`
+    releases its reference. The caller may still unmap its
     reservation after `dlclose`, or map over it, as the contract allows: once
     such a `munmap` or anonymous `MAP_FIXED` `mmap` through the shim is
     certain to take place (valid arguments, and for `MAP_FIXED` a range of one
@@ -528,8 +531,7 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
   per-thread proxy. The `.so` only sees proxy `JNIEnv`/`JavaVM` objects whose
   System V tables forward to ART's Microsoft-ABI ones; variadic and `va_list`
   calls are turned into `jvalue` arrays by the method's parameter types.
-  DT_NEEDED libraries are looked up next to the library (an APK's
-  `libc++_shared.so`).
+  The APK's extracted library directory is a default DT_NEEDED search path.
 
 - **gesher-app** copies the APK's `lib/x86_64/*.so` into
   `ApplicationInfo.nativeLibraryDir` before launching
@@ -910,7 +912,13 @@ see "After that" for what is left._
   `dlsym` results
   other than `JNI_OnLoad`/`JNI_OnUnload`/`Java_*` are raw System V
   addresses. No linker namespaces: all app libraries share one global scope.
-  `dlclose` (class loader unloading) runs fini functions but never unmaps.
+  Direct and ART loader handles use the same `dlclose` reference accounting.
+  An ordinary ELF load group runs its finalizers and drops its own mappings
+  after the last reference, including references from dependent groups and
+  resolved ELF imports. A running program-header callback defers reclamation
+  of the mapping it observes. Explicit resident flags, committed TLS modules,
+  caller reservations and process-owned callbacks can retain groups. Full
+  class-loader unloading and committed TLS retirement remain open.
 - **libc++**: every import of the NDK's `libc++_shared.so` now resolves.
   Locales other than C/UTF-8 do not exist (collation and `strftime_l` are the
   C locale's). Symbolic links: `symlink` fails with `EPERM` and `readlink`

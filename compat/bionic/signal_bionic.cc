@@ -27,7 +27,9 @@
 //    interrupt x86-64 code or other blocking calls, which take it at their
 //    next delivery point. A handler of translated code leaves the
 //    interrupted code's FPCR/FPSR as they were, as sigreturn does.
-//  - sigwait/sigwaitinfo/sigtimedwait take pending signals.
+//  - sigwait/sigwaitinfo/sigtimedwait take pending signals. A handler for an
+//    unblocked signal outside the set interrupts sigwaitinfo/sigtimedwait;
+//    Android's sigwait retries.
 //  - Ordinary kill() of another process uses gesher-base's existing mailbox.
 //    Remote RT kill and queued-value sends return ENOSYS before that bitmap
 //    transport. Ordinary external signals and SIGCHLD are pending if every
@@ -683,18 +685,23 @@ void PopProcessPending(int sig, BionicSiginfo* info) {
 // A pending signal whose action this thread cannot run now stays pending (and
 // makes the result -ENOSYS once nothing else is deliverable); it does not hold
 // back the higher-numbered signals behind it.
-int TakeDeliverable(ThreadState* self, BionicSiginfo* info, BionicSigaction* act) {
-  std::lock_guard<std::mutex> lock(S().mutex);
+int TakeDeliverableLocked(ThreadState* self, uint64_t unblocked, BionicSiginfo* info,
+                          BionicSigaction* act) {
   bool unsupported = false;
-  for (int sig = 1; sig < kNsig; ++sig) {
-    if ((self->mask & Bit(sig)) != 0) continue;
-    if ((self->pending.Mask() & Bit(sig)) != 0) {
+  uint64_t own = self->pending.Mask() & unblocked;
+  uint64_t shared = S().process_pending.Mask() & unblocked;
+  while (own != 0 || shared != 0) {
+    const bool thread_directed = own != 0;
+    uint64_t& eligible = thread_directed ? own : shared;
+    const int sig = gesher::signals::NextPendingSignal(eligible);
+    eligible &= ~Bit(sig);
+    if (thread_directed) {
       if (!ClaimActionLocked(self, sig, act)) { unsupported = true; continue; }
       Pop(self->pending, sig, info);
       self->any_pending.store(self->pending.Mask() != 0, std::memory_order_relaxed);
       return sig;
     }
-    if ((S().process_pending.Mask() & Bit(sig)) != 0) {
+    if (!thread_directed) {
       if (!ClaimActionLocked(self, sig, act)) { unsupported = true; continue; }
       PopProcessPending(sig, info);
       return sig;
@@ -702,6 +709,11 @@ int TakeDeliverable(ThreadState* self, BionicSiginfo* info, BionicSigaction* act
   }
   self->any_pending.store(self->pending.Mask() != 0, std::memory_order_relaxed);
   return unsupported ? -kENOSYS : 0;
+}
+
+int TakeDeliverable(ThreadState* self, BionicSiginfo* info, BionicSigaction* act) {
+  std::lock_guard<std::mutex> lock(S().mutex);
+  return TakeDeliverableLocked(self, ~self->mask.load(std::memory_order_relaxed), info, act);
 }
 
 std::atomic<bool> g_process_pending{false};
@@ -1035,10 +1047,17 @@ int TakeWaiting(ThreadState* self, uint64_t want, BionicSiginfo* info,
                 const std::chrono::steady_clock::time_point* deadline,
                 BionicSigaction* act = nullptr) {
   std::unique_lock<std::mutex> lock(S().mutex);
+  // Unblocked signals whose action this thread could not run when it looked
+  // (an SA_ONSTACK handler with an alternate stack, a translated SA_SIGINFO
+  // handler without guest code under way, a default stop). They stay pending
+  // for a delivery point that can run them and no longer end this wait.
+  uint64_t refused = 0;
   for (;;) {
-    for (int sig = 1; sig < kNsig; ++sig) {
-      if ((want & Bit(sig)) == 0) continue;
-      if ((self->pending.Mask() & Bit(sig)) != 0) {
+    const uint64_t own = self->pending.Mask() & want;
+    const uint64_t shared = S().process_pending.Mask() & want;
+    if (own != 0 || shared != 0) {
+      const int sig = gesher::signals::NextPendingSignal(own != 0 ? own : shared);
+      if (own != 0) {
         if (act != nullptr && !ClaimActionLocked(self, sig, act)) {
           self->waiting_for = 0;
           return -kENOSYS;
@@ -1048,7 +1067,7 @@ int TakeWaiting(ThreadState* self, uint64_t want, BionicSiginfo* info,
         self->waiting_for = 0;
         return sig;
       }
-      if ((S().process_pending.Mask() & Bit(sig)) != 0) {
+      if (shared != 0) {
         if (act != nullptr && !ClaimActionLocked(self, sig, act)) {
           self->waiting_for = 0;
           return -kENOSYS;
@@ -1058,13 +1077,38 @@ int TakeWaiting(ThreadState* self, uint64_t want, BionicSiginfo* info,
         return sig;
       }
     }
-    self->waiting_for = want;
-    if (deadline == nullptr) {
-      S().sent.wait(lock);
-    } else if (S().sent.wait_until(lock, *deadline) == std::cv_status::timeout) {
+    if (deadline != nullptr && std::chrono::steady_clock::now() >= *deadline) {
       self->waiting_for = 0;
       return 0;
     }
+    // An ordinary signal which this thread did not block can interrupt a
+    // sigwait, while a selected record takes priority. Claim the action and
+    // record together, then release the lock before invoking the handler.
+    uint64_t unblocked =
+        act == nullptr ? ~self->mask.load(std::memory_order_relaxed) & ~refused : 0;
+    if (((self->pending.Mask() | S().process_pending.Mask()) & unblocked) != 0) {
+      BionicSiginfo interruption;
+      BionicSigaction handler;
+      const int sig = TakeDeliverableLocked(self, unblocked, &interruption, &handler);
+      if (sig < 0) {
+        // Nothing was taken: every record pending in that set was refused.
+        refused |= (self->pending.Mask() | S().process_pending.Mask()) & unblocked;
+        unblocked &= ~refused;
+      }
+      if (sig > 0) {
+        g_process_pending.store(S().process_pending.Mask() != 0, std::memory_order_relaxed);
+        if (handler.handler == kSigIgn || (handler.handler == kSigDfl && DefaultIgnores(sig))) {
+          continue;
+        }
+        self->waiting_for = 0;
+        lock.unlock();
+        Dispatch(self, sig, interruption, handler);
+        return -kEINTR;
+      }
+    }
+    self->waiting_for = want | unblocked;
+    if (deadline == nullptr) S().sent.wait(lock);
+    else S().sent.wait_until(lock, *deadline);
   }
 }
 
@@ -1080,7 +1124,11 @@ int BIONIC_SYSV Sigwait(const uint64_t* set, int* sig) {
   if (set == nullptr) return kEFAULT;
   ThreadState* self = Self();
   if (self == nullptr) return kEAGAIN;
-  int s = TakeWaiting(self, WaitSet(*set), nullptr, nullptr);
+  int s;
+  do {
+    s = TakeWaiting(self, WaitSet(*set), nullptr, nullptr);
+  } while (s == -kEINTR);
+  if (s < 0) return -s;
   *sig = s;
   return 0;
 }
@@ -1088,7 +1136,8 @@ int BIONIC_SYSV Sigwaitinfo(const uint64_t* set, BionicSiginfo* info) {
   if (set == nullptr) return errno = kEFAULT, -1;
   ThreadState* self = Self();
   if (self == nullptr) return errno = kEAGAIN, -1;
-  return TakeWaiting(self, WaitSet(*set), info, nullptr);
+  int sig = TakeWaiting(self, WaitSet(*set), info, nullptr);
+  return sig < 0 ? (errno = -sig, -1) : sig;
 }
 int BIONIC_SYSV Sigtimedwait(const uint64_t* set, BionicSiginfo* info, const LinuxTimespec* ts) {
   if (set == nullptr) return errno = kEFAULT, -1;
@@ -1099,7 +1148,8 @@ int BIONIC_SYSV Sigtimedwait(const uint64_t* set, BionicSiginfo* info, const Lin
   ThreadState* self = Self();
   if (self == nullptr) return errno = kEAGAIN, -1;
   int sig = TakeWaiting(self, WaitSet(*set), info, &deadline);
-  return sig != 0 ? sig : (errno = kEAGAIN, -1);
+  if (sig > 0) return sig;
+  return errno = sig < 0 ? -sig : kEAGAIN, -1;
 }
 
 // sigsuspend: with `mask` in place, waits for a signal it lets through, runs
