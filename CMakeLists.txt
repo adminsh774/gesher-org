@@ -175,6 +175,12 @@ add_executable(xattr_fd_host_test tests/native/xattr_fd_host_test.cc)
 target_compile_options(xattr_fd_host_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(xattr_fd_host_test PRIVATE gesher_posix advapi32)
 
+# AF_UNIX SOCK_SEQPACKET (N44): the walk over queued record bytes that finds
+# the peer's reset marker, against queues that end inside a record.
+add_executable(seqpacket_queue_host_test tests/native/seqpacket_queue_host_test.cc)
+target_compile_options(seqpacket_queue_host_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(seqpacket_queue_host_test PRIVATE gesher_posix)
+
 add_executable(storage_policy_host_test tests/native/storage_policy_host_test.cc)
 target_compile_options(storage_policy_host_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(storage_policy_host_test PRIVATE gesher_posix sqlite)

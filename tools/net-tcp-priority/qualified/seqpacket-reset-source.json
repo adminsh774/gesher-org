@@ -1,0 +1,12 @@
+{
+  "baseline": "c39b5f79c742ae034ad468e6c89ce47d52b8fb67",
+  "before_sha256": {
+    "compat/posix/src/socket_internal.h": "e78e1385bdc2a6b56762a7a8d241bbf91c7b401c97b2bec2a4451c4be09cee98",
+    "compat/posix/src/winsock.cc": "0a20501e0330ffa8a03a22f632ab7f40fe1040e00801e9b33508ea3ece4898ae"
+  },
+  "after_sha256": {
+    "compat/posix/src/socket_internal.h": "96b1fc930c4b4831440632849995e5213d8b4e230d120f27f201bba7795295a0",
+    "compat/posix/src/winsock.cc": "2e15862b9210187df8e27e132ceb2064dc9390c63ce14d02b5b045592ea25521"
+  },
+  "patch_sha256": "4b688bd3a01d278d26cadbd4b3f35d41c5f85793a404ece8737b15144f8e64d7"
+}

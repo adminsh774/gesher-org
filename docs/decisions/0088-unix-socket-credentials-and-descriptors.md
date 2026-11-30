@@ -236,9 +236,25 @@ Each phase is a PR with contract tests:
   description, sent before anything else, and the end is not writable
   meanwhile. `EMSGSIZE` follows the current `SO_SNDBUF` (payload larger than
   `SO_SNDBUF` - 32). Differences from Linux: capacity follows `SO_SNDBUF` in
-  payload bytes, where Linux also counts per-record overhead; after a reset, records the closing end had
-  sent and the reader had not read are lost (Windows discards them with the
-  reset; Linux delivers them after the error); `SHUT_RD` does not make the
+  payload bytes, where Linux also counts per-record overhead. A close over
+  unread records is a reset in band: the last holder of the end takes the
+  unread records off its queue (releasing their descriptors), sends a reset
+  marker and closes in order. Once the closer's end has arrived (its FIN,
+  `POLLHUP`; it can follow `close()` by a moment, and a read before it takes
+  a queued record first), the survivor reports `ECONNRESET` first (with
+  `POLLERR`), as Linux reports the pending error, then reads the records
+  queued for it, then 0. Records queued for the survivor are lost only when
+  another process still holds a duplicate of the closing end (nothing is
+  taken from the queue then, and Windows' reset discards them) or when
+  records arrive in the short window between the last drain and
+  `closesocket`. The close is never made abortive, which would discard them.
+  After the closer's own `shutdown(SHUT_RDWR)` its sending side is ended and
+  carries no marker: the survivor reads its records, then 0, and gets no
+  `ECONNRESET` (Linux reports one). A marker that cannot leave within the
+  close's bound (behind a record tail Windows has not taken) arrives cut,
+  which reads as `ECONNRESET`, or not at all, which reads as 0. After the
+  closer's `SHUT_WR` the reset marker follows its end marker, and the
+  survivor reports `ECONNRESET` before that end. `SHUT_RD` does not make the
   peer's writes fail; a write is not refused with a pending `ECONNRESET`
   first (it is `EPIPE`); Gesher raises
   no `SIGPIPE` for sockets (nor pipes), so `EPIPE` is the only report; two

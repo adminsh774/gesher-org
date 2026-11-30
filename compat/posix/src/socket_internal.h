@@ -119,6 +119,12 @@ struct SocketDescription {
   // The peer reset the connection (closed with records unread): 1 until a
   // read reports ECONNRESET once, then 2 (reads return 0, writes EPIPE).
   std::atomic<int> seqpacket_reset{0};
+  // The peer's reset marker is queued behind records: ECONNRESET was reported
+  // first (as Linux reports the pending error), the records are read next.
+  std::atomic<bool> seqpacket_reset_early{false};
+  // The peer's end arrived and the queue, walked once, held no reset marker:
+  // nothing arrives after that end, so the walk is not repeated.
+  std::atomic<bool> seqpacket_gone_scanned{false};
   // A read took the peer's end marker (its SHUT_WR): reads return 0 from now on.
   std::atomic<bool> seqpacket_peer_write_shutdown{false};
   // What Windows did not take of the last record sent (send mutex): it goes
@@ -234,6 +240,9 @@ int UnixSeqpacketShutdown(Socket s, SocketDescription& description, bool read, b
 // is pending, kSeqpacketPollRdHup for POLLRDHUP, POLLERR until a reset is read).
 inline constexpr short kSeqpacketPollRdHup = 0x4000;  // a bit no WSAPOLLFD event uses
 short SeqpacketPollAdjust(Socket s, SocketDescription& description, short r, int events, bool* suppressed);
+// Do `n` bytes queued at a seqpacket end hold the peer's reset marker? The
+// walk stops at a record not wholly inside them (tests: seqpacket_queue_host_test).
+bool SeqpacketQueueHoldsReset(const char* queued, size_t n);
 // A stream pair end's loopback ports (SocketDescription::stream_ports, cached
 // there); false with errno if they cannot be known.
 bool StreamPorts(Socket s, SocketDescription& description, uint16_t* local, uint16_t* peer);

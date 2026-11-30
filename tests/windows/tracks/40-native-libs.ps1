@@ -205,6 +205,13 @@ Check 'native libs: AF_UNIX SOCK_SEQPACKET records, backpressure, shutdown and d
 } @('unix_seqpacket: all passed (with a broker)', 'unix_seqpacket: all passed (without a broker)',
     'elf_load_test all passed')
 
+# The walk over a seqpacket end's queued bytes that finds the peer's reset
+# marker stays inside them when they end mid-record (each case ends at an
+# inaccessible page).
+Check 'native libs: AF_UNIX SOCK_SEQPACKET queue walk stays inside queued bytes that end mid-record' {
+  & "$Dir/seqpacket_queue_host_test.exe"
+} @('seqpacket queue walk: ', ' checks, 0 failures')
+
 # Blocking record locks (N36, tests/native/record_lock_wait_contract.inc, which
 # the Linux reference also runs): F_SETLKW/F_OFD_SETLKW wake on unlock, close
 # and owner exit, keep OFD locks across dup, serve waiters in arrival order,
