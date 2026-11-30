@@ -1,5 +1,5 @@
 diff --git a/compat/bionic/shim.cc b/compat/bionic/shim.cc
-index ca88e2bd381ff7b4d7c0d72c340786839d66b6c2..b21163f1049eb67e3af766b368e5b69c545b15f1 100644
+index dcc45e7c8a5ed26577935427b3ae4628eed181d8..fc2d77b0c0e58aacefdb52d7398c86e77b323e1b 100644
 --- a/compat/bionic/shim.cc
 +++ b/compat/bionic/shim.cc
 @@ -1697,6 +1697,11 @@ void RegisterLibc(SymbolTable& t) {
