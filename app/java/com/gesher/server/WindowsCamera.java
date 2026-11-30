@@ -178,9 +178,12 @@ public final class WindowsCamera {
                 sizes.add(size);
                 long[] rates = new long[0];
                 if (at >= 0) {
-                    String[] parts = s.substring(at + 1).split("/");
-                    rates = new long[parts.length];
-                    for (int r = 0; r < parts.length; r++) rates[r] = Long.parseLong(parts[r]);
+                    List<Long> parsed = new ArrayList<>();
+                    for (String part : s.substring(at + 1).split("/")) {
+                        if (!part.isEmpty()) parsed.add(Long.parseLong(part));
+                    }
+                    rates = new long[parsed.size()];
+                    for (int r = 0; r < rates.length; r++) rates[r] = parsed.get(r);
                 }
                 durations.add(rates);
             }

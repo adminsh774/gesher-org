@@ -1021,11 +1021,15 @@ class MfCapture : public Capture {
     HRESULT hr = reader_->GetNativeMediaType(kFirstVideoStream, chosen.type_index, &native);
     if (SUCCEEDED(hr)) hr = reader_->SetCurrentMediaType(kFirstVideoStream, nullptr, native);
     SafeRelease(native);
-    if (SUCCEEDED(hr)) {
-      hr = SetOutput(chosen, true);
-      if (FAILED(hr)) hr = SetOutput(chosen, false);
+    if (FAILED(hr)) return hr;  // the source keeps its type; the output is unchanged
+    hr = SetOutput(chosen, true);
+    if (FAILED(hr)) hr = SetOutput(chosen, false);
+    if (FAILED(hr)) {
+      // The source took the new type but the reader no longer gives NV12 out: go back to
+      // the previous type and output, so reading continues at the previous rate.
+      Restore();
+      return hr;
     }
-    if (FAILED(hr)) return hr;
     type_index_ = chosen.type_index;
     frame_duration_ns = SourceFrameDurationNs();
     if (frame_duration_ns == 0) frame_duration_ns = TypeFrameDurationNs(nullptr);
@@ -1033,6 +1037,30 @@ class MfCapture : public Capture {
   }
 
  private:
+  // Restores the native type `type_index_` (or, when the reader chose one, leaves the
+  // source as the reader set it) and NV12 output at the open size; frame_duration_ns
+  // follows what the source then runs at.
+  void Restore() {
+    Mode previous;
+    previous.width = width;
+    previous.height = height;
+    bool selected = false;
+    if (type_index_ >= 0) {
+      for (const Mode& t : NativeTypes(reader_)) {
+        if (static_cast<int64_t>(t.type_index) == type_index_) previous = t;
+      }
+      IMFMediaType* native = nullptr;
+      if (SUCCEEDED(reader_->GetNativeMediaType(kFirstVideoStream,
+                                                static_cast<DWORD>(type_index_), &native))) {
+        selected = SUCCEEDED(reader_->SetCurrentMediaType(kFirstVideoStream, nullptr, native));
+        SafeRelease(native);
+      }
+      if (!selected) type_index_ = -1;
+    }
+    if (FAILED(selected ? SetOutput(previous, true) : E_FAIL)) SetOutput(previous, false);
+    frame_duration_ns = SourceFrameDurationNs();
+    if (frame_duration_ns == 0) frame_duration_ns = TypeFrameDurationNs(nullptr);
+  }
 
   // The frame duration of `type`'s rate (the reader's current output type when null).
   int64_t TypeFrameDurationNs(IMFMediaType* type) {

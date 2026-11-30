@@ -26,7 +26,11 @@ public final class Camera2CaptureDispatchHost {
     private final Callbacks mCallbacks = new Callbacks();
     private WindowsCamera.Capture mCapture;
     private Size mCaptureFor;
-    private int mRateRequested;
+    private int mRateRequested, mRateFailed;
+    private static final int E_NOTIMPL = 0x80004001;
+    /** setFrameRate's next answers: failures (an HRESULT) or no rates (E_NOTIMPL). */
+    private static int rateFailures;
+    private static boolean rateNotImplemented;
     private boolean mDisconnected, mOpening;
     private final CameraImageSource.Choice mSourceChoice = new CameraImageSource.Choice();
 
@@ -181,6 +185,8 @@ public final class Camera2CaptureDispatchHost {
             /** The fixture's modes: 60, 30 and 15 fps; below 15 unreachable. */
             int setFrameRate(int maxFps) {
                 event("rate:" + maxFps);
+                if (rateNotImplemented) return E_NOTIMPL;
+                if (rateFailures > 0) { rateFailures--; return 0x80004005; }
                 int fps = maxFps >= 60 ? 60 : maxFps >= 30 ? 30 : 15;
                 frameDurationNs = 1_000_000_000L / fps;
                 return maxFps < 15 ? 1 : 0;
@@ -303,6 +309,27 @@ public final class Camera2CaptureDispatchHost {
         for (String e : EVENTS) if (e.startsWith("rate:") || e.startsWith("open:")) rates.add(e);
         check(rates.equals(List.of("open:1280x720", "rate:15", "open:1280x720", "rate:15")),
                 "a reopened device (at its fastest rate) applies the range again: " + rates);
+
+        // A failed switch leaves the range unapplied: the next frame retries it, logged once.
+        f = fixture(); rateFailures = 2; CameraService.lastLog = null;
+        f.enqueue(0, 15, 15); f.enqueue(1, 15, 15); f.enqueue(2, 15, 15); f.enqueue(3, 15, 15);
+        f.captureFrames();
+        rates.clear();
+        for (String e : EVENTS) if (e.startsWith("rate:")) rates.add(e);
+        check(rates.equals(List.of("rate:15", "rate:15", "rate:15")),
+                "a failed switch is retried until it succeeds, then not again: " + rates);
+        check(CameraService.lastLog != null && CameraService.lastLog.contains("selecting 15 fps"),
+                "the failure is logged");
+        rateFailures = 0;
+
+        // E_NOTIMPL (nothing to choose): a no-op, not retried and not logged.
+        f = fixture(); rateNotImplemented = true; CameraService.lastLog = null;
+        f.enqueue(0, 15, 15); f.enqueue(1, 15, 15); f.captureFrames();
+        rates.clear();
+        for (String e : EVENTS) if (e.startsWith("rate:")) rates.add(e);
+        check(rates.equals(List.of("rate:15")) && !String.valueOf(CameraService.lastLog).contains("fps"),
+                "E_NOTIMPL is a silent no-op: " + rates + " " + CameraService.lastLog);
+        rateNotImplemented = false;
     }
 
     private static void behavior() {

@@ -221,6 +221,10 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
      * yet, the open size's fastest rate); the capture thread's.
      */
     private int mRateRequested;
+    /** The maximum whose switch last failed (logged once), 0 none; the capture thread's. */
+    private int mRateFailed;
+    /** E_NOTIMPL: a capture with no rates to choose from. */
+    private static final int E_NOTIMPL = 0x80004001;
     /**
      * The AF state machine over {@link #mCapture}'s focus control, for a camera with real
      * autofocus (null for a fixed-focus one); the capture thread's alone.
@@ -1023,6 +1027,7 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
         mCapture = capture;
         mCaptureFor = size;
         mRateRequested = 0;
+        mRateFailed = 0;
         startAutoFocus(capture);
         CameraService.log("camera " + mCameraId + " (" + mDevice.name + ") capturing at "
                 + capture.width + "x" + capture.height + ", frame duration "
@@ -1042,12 +1047,24 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
         if (range == null || range.getUpper() == null) return;
         int max = range.getUpper();
         if (max <= 0 || max == mRateRequested) return;
-        mRateRequested = max;
         int hr = mCapture.setFrameRate(max);
+        if (hr == E_NOTIMPL) {
+            // Nothing to choose (the test capture without Media Foundation).
+            mRateRequested = max;
+            return;
+        }
         if (hr < 0) {
-            CameraService.log(String.format("camera %s: selecting %d fps: HRESULT 0x%08X",
-                    mCameraId, max, hr));
-        } else if (hr == 1) {
+            // The device kept (or went back to) its previous rate; the next frame retries.
+            if (mRateFailed != max) {
+                mRateFailed = max;
+                CameraService.log(String.format("camera %s: selecting %d fps: HRESULT 0x%08X",
+                        mCameraId, max, hr));
+            }
+            return;
+        }
+        mRateRequested = max;
+        mRateFailed = 0;
+        if (hr == 1) {
             CameraService.log("camera " + mCameraId + ": no rate at or below " + max
                     + " fps at " + mCapture.width + "x" + mCapture.height + "; frame duration "
                     + mCapture.frameDurationNs + " ns");
