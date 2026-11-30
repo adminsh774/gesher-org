@@ -3589,6 +3589,10 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                     : new ActivityCallerState.Origin(originalCallerCode, originalCallerCode.uid(),
                             attributedCaller, false, shareIdentity);
             callerSnapshot = ActivityCallerState.capture(callerOrigin, launch, mAm.uriGrants());
+            // ActivityStarter.Request.resolveActivity: the target's declared caller access to
+            // the Intent's content URIs is checked with its URI grants, before any state changes.
+            mAm.uriGrants().enforceRequiredContentUriPermission(callerOrigin.system ? null : callerOrigin.code,
+                    info.requireContentUriPermissionFromCaller, launch);
         }
         final List<UriGrants.Grant> preparedGrants = mAm.uriGrants().prepareIntent(
                 callerOrigin.uid, info.packageName, launch);

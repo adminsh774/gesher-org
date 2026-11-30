@@ -121,6 +121,10 @@ public final class ActivityFinishFixture {
     }
     private static ApkPackage code(String packageName, String sharedUserId, int uid, String authority,
             boolean exported) throws Exception {
+        return code(packageName, sharedUserId, uid, authority, exported, ActivityInfo.CONTENT_URI_PERMISSION_NONE);
+    }
+    private static ApkPackage code(String packageName, String sharedUserId, int uid, String authority,
+            boolean exported, int requiredCallerUriPermission) throws Exception {
         PackageImpl parsed = (PackageImpl) PackageImpl.forTesting(packageName, "/fixture/finish/base.apk");
         parsed.setEnabled(true); parsed.setTargetSdkVersion(36);
         if (sharedUserId != null) parsed.setSharedUserId(sharedUserId);
@@ -134,6 +138,7 @@ public final class ActivityFinishFixture {
             ParsedActivityImpl activity = new ParsedActivityImpl();
             activity.setPackageName(packageName); activity.setName(packageName + "." + name); activity.setEnabled(true);
             activity.setExported(exported);
+            activity.setRequireContentUriPermissionFromCaller(requiredCallerUriPermission);
             parsed.addActivity(activity);
         }
         if (authority != null) {
@@ -602,6 +607,138 @@ public final class ActivityFinishFixture {
         } finally { Binder.restoreCallingIdentity(old); }
         check(!grants.canAccess(recipient, data, read, 0), "Start grants outlived the started record");
         System.out.println("Activity start URI grants published before the activity monitor passed");
+    }
+
+    /**
+     * android:requireContentUriPermissionFromCaller: the start is refused unless the caller
+     * itself holds the declared access to every content URI of the Intent (data, ClipData,
+     * ClipData Intents and EXTRA_STREAM), with or without grant flags. A URI grant the
+     * caller holds satisfies it until its owner ends; a refused start creates no record
+     * and publishes none of its grants.
+     */
+    private static Intent withClip(Intent intent, ClipData clip) { intent.setClipData(clip); return intent; }
+    private static List<Object> snapshot(Harness h) {
+        synchronized (h.atm) { return new ArrayList<>(h.records); }
+    }
+    /** Records can only leave (an abandoned process launch), never join, after a refusal. */
+    private static boolean noneAdded(Harness h, List<Object> before) {
+        synchronized (h.atm) {
+            for (Object record : h.records) if (!before.contains(record)) return false;
+            return true;
+        }
+    }
+
+    private static void requiredCallerContentUriPermission() throws Exception {
+        String authority = OWNER + ".files";
+        Uri own = Uri.parse("content://" + authority + "/own");
+        Uri privateUri = Uri.parse("content://fixture.finish.other.files/private");
+        int read = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+        int[] modes = {ActivityInfo.CONTENT_URI_PERMISSION_READ, ActivityInfo.CONTENT_URI_PERMISSION_WRITE,
+                ActivityInfo.CONTENT_URI_PERMISSION_READ_OR_WRITE, ActivityInfo.CONTENT_URI_PERMISSION_READ_AND_WRITE};
+        // With only a read grant: read and read-or-write are met, write and read-and-write are not.
+        boolean[] metByRead = {true, false, true, false};
+        List<ApkPackage> peers = new ArrayList<>();
+        for (int i = 0; i < modes.length; i++) {
+            peers.add(code("fixture.finish.required" + i, null, UID + 10 + i, null, true, modes[i]));
+        }
+        ApkPackage plain = code("fixture.finish.plain", null, UID + 1, null, true);
+        ApkPackage other = code("fixture.finish.other", null, UID + 2, privateUri.getAuthority());
+        peers.add(plain); peers.add(other);
+        Harness h = new Harness(code(OWNER, null, UID, authority), peers.toArray(new ApkPackage[0]));
+        var uriGrants = h.atmType.getDeclaredMethod("uriGrants");
+        uriGrants.setAccessible(true);
+        UriGrants grants = (UriGrants) uriGrants.invoke(h.atm);
+        var prepare = UriGrants.class.getDeclaredMethod("prepareIntent", int.class, String.class, Intent.class);
+        var publish = UriGrants.class.getDeclaredMethod("publish", IBinder.class, List.class);
+        var revoke = UriGrants.class.getDeclaredMethod("revokeByOwner", IBinder.class);
+        prepare.setAccessible(true); publish.setAccessible(true); revoke.setAccessible(true);
+        h.record("Parent", 80, "anchor", "STOPPED");
+        ActivityTaskManagerService atm = (ActivityTaskManagerService) h.atm;
+        for (int i = 0; i < modes.length; i++) {
+            check(peers.get(i).activityInfo(peers.get(i).packageName + ".Receiver", 0)
+                            .requireContentUriPermissionFromCaller == modes[i],
+                    "PackageManager lost requireContentUriPermissionFromCaller " + modes[i]);
+        }
+        for (int i = 0; i < modes.length; i++) {
+            String name = peers.get(i).packageName;
+            ApkPackage target = peers.get(i);
+            int mode = modes[i];
+            boolean met = metByRead[i];
+            Intent base = new Intent().setClassName(name, name + ".Receiver").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            int[] result = {Integer.MIN_VALUE};
+            h.asApp(() -> result[0] = atm.startActivity(h.thread, OWNER, null, new Intent(base).setData(own),
+                    null, null, null, -1, 0, null, null));
+            check(result[0] >= ActivityManager.START_SUCCESS, "The caller's own content URI was refused: " + result[0]);
+            h.asApp(() -> result[0] = atm.startActivity(h.thread, OWNER, null,
+                    new Intent(base).setData(Uri.parse("file:///fixture/not-content")), null, null, null, -1, 0, null, null));
+            check(result[0] >= ActivityManager.START_SUCCESS, "A non-content URI was checked: " + result[0]);
+
+            ClipData clip = ClipData.newRawUri("own", own);
+            clip.addItem(new ClipData.Item(privateUri));
+            ClipData nested = ClipData.newRawUri("own", own);
+            nested.addItem(new ClipData.Item(new Intent().setData(privateUri)));
+            List<Intent> carrying = List.of(
+                    new Intent(base).setData(privateUri),
+                    withClip(new Intent(base).setData(own).addFlags(read), clip),
+                    withClip(new Intent(base), nested),
+                    new Intent(base).putExtra(Intent.EXTRA_STREAM, privateUri),
+                    new Intent(base).putParcelableArrayListExtra(Intent.EXTRA_STREAM,
+                            new ArrayList<>(List.of(own, privateUri))));
+            for (Intent denied : carrying) {
+                List<Object> before = snapshot(h);
+                h.asApp(() -> {
+                    try {
+                        atm.startActivity(h.thread, OWNER, null, new Intent(denied), null, null, null, -1, 0, null, null);
+                        throw new AssertionError("Started without the caller's access to " + privateUri + ": " + denied);
+                    } catch (SecurityException expected) {
+                        check(expected.getMessage() != null && expected.getMessage().contains(privateUri.toString()),
+                                "The refusal does not name the URI");
+                    }
+                });
+                check(noneAdded(h, before) && !grants.canAccess(target, own, read, 0),
+                        "A refused start created a record or published a grant");
+            }
+
+            // A URI grant the caller holds satisfies the requirement while it is owned.
+            IBinder owner = new Binder("fixture caller grant");
+            publish.invoke(grants, owner, prepare.invoke(grants, other.uid(), OWNER,
+                    new Intent().setData(privateUri).addFlags(read)));
+            check(grants.canAccess(h.apk, privateUri, read, 0), "The caller's URI grant was not published");
+            for (Intent carried : carrying) {
+                if (met) {
+                    h.asApp(() -> result[0] = atm.startActivity(h.thread, OWNER, null, new Intent(carried),
+                            null, null, null, -1, 0, null, null));
+                    check(result[0] >= ActivityManager.START_SUCCESS,
+                            "A held read grant did not satisfy " + mode + ": " + result[0]);
+                } else {
+                    h.asApp(() -> {
+                        try {
+                            atm.startActivity(h.thread, OWNER, null, new Intent(carried), null, null, null, -1, 0, null, null);
+                            throw new AssertionError("A read grant satisfied the write requirement " + mode);
+                        } catch (SecurityException expected) { checks++; }
+                    });
+                }
+            }
+            revoke.invoke(grants, owner);
+            List<Object> before = snapshot(h);
+            h.asApp(() -> {
+                try {
+                    atm.startActivity(h.thread, OWNER, null, new Intent(base).setData(privateUri),
+                            null, null, null, -1, 0, null, null);
+                    throw new AssertionError("A revoked caller grant still satisfied the requirement");
+                } catch (SecurityException expected) { checks++; }
+            });
+            check(noneAdded(h, before), "A start after revocation created a record");
+        }
+        // Without the attribute the caller's access is not required unless it grants.
+        int[] plainResult = {Integer.MIN_VALUE};
+        h.asApp(() -> plainResult[0] = atm.startActivity(h.thread, OWNER, null, new Intent()
+                .setClassName(plain.packageName, plain.packageName + ".Receiver")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).setData(privateUri), null, null, null, -1, 0, null, null));
+        check(plainResult[0] >= ActivityManager.START_SUCCESS && !grants.canAccess(plain, privateUri, read, 0),
+                "An activity without the attribute refused an unflagged URI: " + plainResult[0]);
+        System.out.println("Activity requireContentUriPermissionFromCaller passed: data, ClipData, nested Intent,"
+                + " EXTRA_STREAM, held and revoked grants, four modes");
     }
 
     @SuppressWarnings("unchecked")
@@ -1631,6 +1768,7 @@ public final class ActivityFinishFixture {
             activityResultUriGrants();
             resultGrantLockOrder();
             startGrantLockOrder();
+            requiredCallerContentUriPermission();
         }
         if (group.equals("all") || group.equals("resume")) resumeResultRecovery();
         if (group.equals("all") || group.equals("affinity")) affinity();

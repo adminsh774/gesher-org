@@ -836,6 +836,65 @@ public final class UriGrants {
         return result;
     }
 
+    /**
+     * UriGrantsManagerService.enforceRequireContentUriPermissionFromCaller*: an Activity
+     * that declares {@code android:requireContentUriPermissionFromCaller} is started only
+     * when its caller itself holds the declared access (its own provider, a provider
+     * permission or a URI grant) to every content URI the Intent carries: EXTRA_STREAM,
+     * data and ClipData, recursing into ClipData Intents with the top-level grant flags,
+     * whether or not the Intent has grant flags. {@code caller} null means the system.
+     */
+    void enforceRequiredContentUriPermission(ApkPackage caller, int required, Intent root) {
+        if (root == null || caller == null || required == android.content.pm.ActivityInfo.CONTENT_URI_PERMISSION_NONE
+                || (!android.content.pm.ActivityInfo.isRequiredContentUriPermissionRead(required)
+                        && !android.content.pm.ActivityInfo.isRequiredContentUriPermissionWrite(required))) return;
+        int prefix = root.getFlags() & Intent.FLAG_GRANT_PREFIX_URI_PERMISSION;
+        Set<Intent> seen = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        java.util.ArrayDeque<Intent> pending = new java.util.ArrayDeque<>();
+        pending.add(root);
+        while (!pending.isEmpty()) {
+            Intent intent = pending.removeFirst();
+            if (!seen.add(intent)) continue;
+            try {
+                requireCallerAccess(caller, required, prefix,
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class));
+            } catch (android.os.BadParcelableException malformed) {
+                SystemServer.log("requireContentUriPermissionFromCaller: malformed EXTRA_STREAM URI");
+            }
+            try {
+                ArrayList<Uri> streams = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri.class);
+                if (streams != null) {
+                    for (Uri uri : streams) requireCallerAccess(caller, required, prefix, uri);
+                }
+            } catch (android.os.BadParcelableException malformed) {
+                SystemServer.log("requireContentUriPermissionFromCaller: malformed EXTRA_STREAM list");
+            }
+            requireCallerAccess(caller, required, prefix, intent.getData());
+            android.content.ClipData clip = intent.getClipData();
+            if (clip == null) continue;
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                android.content.ClipData.Item item = clip.getItemAt(i);
+                if (item.getUri() != null) requireCallerAccess(caller, required, prefix, item.getUri());
+                else if (item.getIntent() != null) pending.add(item.getIntent());
+            }
+        }
+    }
+
+    private void requireCallerAccess(ApkPackage caller, int required, int prefix, Uri uri) {
+        if (uri == null || !"content".equals(uri.getScheme())) return;
+        boolean read = !android.content.pm.ActivityInfo.isRequiredContentUriPermissionRead(required)
+                || canAccessForCaller(caller, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION | prefix, 0);
+        boolean write = !android.content.pm.ActivityInfo.isRequiredContentUriPermissionWrite(required)
+                || canAccessForCaller(caller, uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION | prefix, 0);
+        boolean allowed = required == android.content.pm.ActivityInfo.CONTENT_URI_PERMISSION_READ_OR_WRITE
+                ? read || write : read && write;
+        if (!allowed) {
+            throw new SecurityException("You can't launch this activity because you don't have the required "
+                    + android.content.pm.ActivityInfo.requiredContentUriPermissionToShortString(required)
+                    + " access to " + uri);
+        }
+    }
+
     void publish(IBinder owner, List<Grant> grants) {
         if (owner == null) throw new IllegalArgumentException("Missing URI permission owner");
         publishChecked(owner, grants);
