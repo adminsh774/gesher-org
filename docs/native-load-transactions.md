@@ -142,10 +142,11 @@ uses the production ARM translator. The driver accepts the graph directory and
 optional `--arm64`. CMake builds the failure variant from the real loader and
 keeps the ordinary production target separate.
 
-The host and ARM translator must be built together with API version 4, which
-adds rollback and private TLS preparation. Mixed version-3/version-4 binaries
-are rejected before accessing the appended API fields; they are not compatible
-fallback configurations.
+The host and ARM translator must be built together with API version 5. Version
+4 added rollback and private TLS preparation; version 5 adds `tls_retire`, which
+gives a published module's TLS back when its library is unloaded (its last
+`dlclose`). Mixed-version binaries are rejected before accessing the appended
+API fields; they are not compatible fallback configurations.
 
 Cross-compilation and linking establish build integration only. Report the
 exact candidate commit, source hashes, compiler, command, result, and runtime
