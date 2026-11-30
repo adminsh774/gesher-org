@@ -41,7 +41,7 @@ class ScandirReportTests(unittest.TestCase):
 
     def test_unrelated_and_production_edits_do_not_relabel_historical_results(self):
         for name in ('.github/workflows/ci.yml', 'compat/bionic/shim_internal.h',
-                     'tools/net-tcp-priority/test-selected-policy.py',
+                     'tools/net-tcp-priority/manifest.py',
                      'compat/bionic/posix_bionic.cc'):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)

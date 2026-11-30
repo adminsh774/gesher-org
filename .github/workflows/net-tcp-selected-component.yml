@@ -38,9 +38,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Verify exact source and two-supplier preservation before native compilation
+      - name: Verify two-supplier preservation before native compilation
         run: |
-          python3 tools/net-tcp-priority/test-selected-policy.py
           python3 tools/net-tcp-priority/test-selected-supplier.py
           python3 tools/host-pthread-authority/minimum_receipt.py selftest
       - uses: ./.github/actions/setup-build

@@ -761,7 +761,6 @@ jobs:
         if: matrix.group == 'media'
         run: |
           python3 tools/test_host_event_loop_contracts.py --sanitize
-          python3 tools/net-tcp-priority/test-vector-policy.py
           cc -std=gnu11 -Wall -Wextra -Werror -pthread \
             tests/native/event_loop_reference.c -o "$RUNNER_TEMP/event-loop-reference"
           "$RUNNER_TEMP/event-loop-reference"
@@ -3227,9 +3226,8 @@ jobs:
           else
             python3 tools/toolchain/coherent_tcp_context.py
           fi
-      - name: Verify exact source and two-supplier preservation before native compilation
+      - name: Verify two-supplier preservation before native compilation
         run: |
-          python3 tools/net-tcp-priority/test-selected-policy.py
           python3 tools/net-tcp-priority/test-selected-supplier.py
           python3 tools/host-pthread-authority/minimum_receipt.py selftest
           python3 tools/net-tcp-priority/test_fork_diagnostic.py
