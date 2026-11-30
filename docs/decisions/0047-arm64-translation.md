@@ -170,8 +170,16 @@ returns these definitions. IFUNC resolvers get bionic's arm64 arguments.
   one).
 - Each nesting level of a guest→host→guest chain, and each guest thread, uses
   its own `dynarmic::A64::Jit` with its own translated-code cache (Run() is not
-  reentrant and a Jit is single-threaded): 32 MiB for the outermost, 8 MiB per
-  nested level, so deep callbacks and many threads cost memory. A shared block
+  reentrant and a Jit is single-threaded): 256 MiB for the outermost, 8 MiB per
+  nested level, reserved and committed as code fills them. Committed code
+  stays committed (dynarmic reuses it after emptying a full cache), so a busy
+  thread can commit up to 256 MiB, and deep callbacks and many busy threads
+  cost memory. A full cache is dropped whole and its code translated again,
+  so the outermost size covers a WebView renderer thread's working set (over
+  200k blocks, #687; 32 MiB emptied every few seconds). A pooled Env (an
+  exited thread's) drops its nested Jits, and its primary Jit too once that
+  has translated about what 32 MiB holds, so parked Envs commit no more code
+  than before; an exiting thread's large cache is freed. A shared block
   cache is possible future work. The nested guest runs below the outer guest's
   live frames on the thread's guest stack (8 MiB, guard page at the bottom).
 - The thunk into System V host code saves `rsi`, `rdi` and `xmm6`–`xmm15`,

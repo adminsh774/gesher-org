@@ -95,6 +95,48 @@ class GuestMxcsrScope {
   unsigned saved_;
 };
 
+// --- per-thread counters (GESHER_ARM64_PROFILE) -------------------------------
+// Written only by the owning thread (a plain increment), read by the profiler.
+struct Counter {
+  std::atomic<uint64_t> v{0};
+  void Bump() { v.store(v.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }
+  uint64_t Get() const { return v.load(std::memory_order_relaxed); }
+};
+// Written by any thread (an invalidation another thread broadcasts).
+struct SharedCounter {
+  std::atomic<uint64_t> v{0};
+  void Add(uint64_t n) { v.fetch_add(n, std::memory_order_relaxed); }
+  uint64_t Get() const { return v.load(std::memory_order_relaxed); }
+};
+struct ThreadCounters {
+  Counter host_calls, syscalls, excl_reads, excl_writes, excl_cas_failed, hints, waits, runs;
+  // The translator's own work on this thread:
+  Counter code_reads;          // guest instructions read to translate them (MemoryReadCode)
+  Counter code_runs;           // ... in runs of consecutive words: about the blocks translated
+  Counter access_faults;       // access violations the vectored handler saw on this thread
+  Counter ordered_faults;      // ... acquire loads it completed (CompleteOrderedLoad)
+  Counter queries;             // VirtualQuery calls the translator made on this thread
+  Counter region_lookups;      // InGuestCode lookups under g_regions_mutex (cache misses)
+  Counter protection_changes;  // guest mmap/mprotect/munmap/mremap code-record updates
+  Counter invalidations_sent;  // ranges this thread broadcast to every Jit (InvalidateEveryJit)
+  Counter cache_clears;        // whole code caches dropped (JitCode::Clear)
+  SharedCounter invalidations_received;  // ranges that reached this thread's Jits
+  SharedCounter invalidated_pages;       // ... their size in pages
+};
+// The calling thread's counters (its Env's), or null on a thread without one.
+thread_local ThreadCounters* t_counters = nullptr;
+
+template <Counter ThreadCounters::*kCounter>
+void CountHere() {
+  if (ThreadCounters* counters = t_counters) (counters->*kCounter).Bump();
+}
+
+// VirtualQuery for the translator, counted for the profiler (a kernel call).
+SIZE_T QueryMemory(const void* address, MEMORY_BASIC_INFORMATION* mbi) {
+  CountHere<&ThreadCounters::queries>();
+  return VirtualQuery(address, mbi, sizeof(*mbi));
+}
+
 // --- guest code regions -------------------------------------------------------
 struct CodeRegion {
   uintptr_t start;
@@ -131,7 +173,8 @@ std::atomic<uint64_t> g_regions_epoch{1};
 // code.
 class JitCode {
  public:
-  explicit JitCode(A64::Jit* jit) : jit_(jit) {}
+  // `counters`: the owning thread's (its Env's, which outlives the Jit).
+  JitCode(A64::Jit* jit, ThreadCounters* counters) : jit_(jit), counters_(counters) {}
   A64::Jit* jit() const { return jit_; }
 
   // The owning thread, inside Run (MemoryReadCode), before it reads code at
@@ -152,6 +195,7 @@ class JitCode {
     }
     last_page_ = kNoPage;
     posted_.store(0, std::memory_order_relaxed);
+    counters_->cache_clears.Bump();
     jit_->ClearCache();
   }
 
@@ -176,6 +220,8 @@ class JitCode {
       end = end > UINTPTR_MAX - 0xFFF ? UINTPTR_MAX & ~uintptr_t{0xFFF}
                                       : (end + 0xFFF) & ~uintptr_t{0xFFF};
     }
+    counters_->invalidations_received.Add(1);
+    counters_->invalidated_pages.Add(((end - start) + 0xFFF) >> 12);
     jit_->InvalidateCacheRange(start, end - start);
   }
 
@@ -215,6 +261,7 @@ class JitCode {
   }
 
   A64::Jit* const jit_;
+  ThreadCounters* const counters_;
   std::mutex mutex_;
   std::map<uintptr_t, uintptr_t> pages_;
   uintptr_t last_page_ = kNoPage;
@@ -306,6 +353,7 @@ void UnregisterJit(JitCode* code) {
 
 void InvalidateEveryJit(uintptr_t start, uintptr_t end) {
   if (end <= start) return;
+  CountHere<&ThreadCounters::invalidations_sent>();
   std::lock_guard<std::mutex> lock(g_live_jits_mutex);
   for (JitCode* code : g_live_jits) code->Invalidate(start, end);
 }
@@ -959,24 +1007,45 @@ bool FastmemEnabled() {
   return enabled;
 }
 
+// Advances when a page leaves g_host_pages (ApiUnbindHostFunction): each
+// thread's copies of the pages it found are then stale.
+std::atomic<uint64_t> g_host_pages_epoch{1};
+
 bool HostExecutable(uintptr_t addr) {
   uintptr_t page = addr & ~uintptr_t{0xFFF};
+  // Every guest call of a host pointer (a JNIEnv or GL function) comes here:
+  // a page this thread found already needs no lock (the shared lock of
+  // libc++'s shared_mutex is a mutex every calling thread shares).
+  constexpr size_t kCached = 16;
+  static thread_local uintptr_t cached[kCached] = {};
+  static thread_local uint64_t seen = 0;
+  const uint64_t epoch = g_host_pages_epoch.load(std::memory_order_acquire);
+  if (seen != epoch) {
+    for (uintptr_t& p : cached) p = 0;
+    seen = epoch;
+  }
+  uintptr_t& slot = cached[(page >> 12) % kCached];
+  if (slot == page && page != 0) return true;
   {
     std::shared_lock<std::shared_mutex> lock(g_host_pages_mutex);
     auto it = g_host_pages.find(page);
-    if (it != g_host_pages.end()) return it->second;
+    if (it != g_host_pages.end()) {
+      if (it->second) slot = page;
+      return it->second;
+    }
   }
   bool exec = HostExecutableUncached(addr);
   if (exec) {  // only positive answers: a page may be mapped later
     std::unique_lock<std::shared_mutex> lock(g_host_pages_mutex);
     g_host_pages[page] = true;
+    slot = page;
   }
   return exec;
 }
 
 bool HostExecutableUncached(uintptr_t addr) {
   MEMORY_BASIC_INFORMATION mbi;
-  if (addr < 0x10000 || VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) == 0) {
+  if (addr < 0x10000 || QueryMemory(reinterpret_cast<void*>(addr), &mbi) == 0) {
     return false;
   }
   if (mbi.State != MEM_COMMIT) return false;
@@ -984,17 +1053,6 @@ bool HostExecutableUncached(uintptr_t addr) {
   return p == PAGE_EXECUTE || p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE ||
          p == PAGE_EXECUTE_WRITECOPY;
 }
-
-// Per-thread counters: written only by the owning thread (a plain increment),
-// read by the profiler.
-struct Counter {
-  std::atomic<uint64_t> v{0};
-  void Bump() { v.store(v.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }
-  uint64_t Get() const { return v.load(std::memory_order_relaxed); }
-};
-struct ThreadCounters {
-  Counter host_calls, syscalls, excl_reads, excl_writes, excl_cas_failed, hints, waits, runs;
-};
 
 class Env;
 std::mutex g_envs_mutex;
@@ -1148,7 +1206,10 @@ class Env final : public A64::UserCallbacks {
       std::lock_guard<std::mutex> lock(g_tls_mutex);
       std::erase_if(g_tls_blocks, [this](const TlsBlock& block) { return block.base == tls_block_; });
     }
-    if (t_env_raw == this) t_env_raw = nullptr;
+    if (t_env_raw == this) {
+      t_env_raw = nullptr;
+      t_counters = nullptr;
+    }
     for (auto& jit : jits_) jit->ClearExclusiveState();
     for (size_t id : ids_) Monitor().ClearProcessor(id);
   }
@@ -1194,7 +1255,7 @@ class Env final : public A64::UserCallbacks {
                                   bool* fault_committed) {
     for (uintptr_t p = low; p < high;) {
       MEMORY_BASIC_INFORMATION mbi;
-      if (VirtualQuery(reinterpret_cast<void*>(p), &mbi, sizeof(mbi)) == 0) return false;
+      if (QueryMemory(reinterpret_cast<void*>(p), &mbi) == 0) return false;
       const uintptr_t end =
           std::min(high, reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
       if (mbi.State == MEM_RESERVE) {
@@ -1209,9 +1270,12 @@ class Env final : public A64::UserCallbacks {
   }
 
   // Nested Jits (re-entrant guest->host->guest callbacks) are dropped when
-  // the Env is pooled: a parked Env keeps only its primary Jit's code cache.
-  void DropNestedJits() {
-    while (jits_.size() > 1) {
+  // the Env is pooled: a parked Env keeps at most its primary Jit's code cache.
+  void DropNestedJits() { DropJitsAbove(1); }
+  // The primary Jit too (the next thread creates a fresh one).
+  void DropPrimaryJit() { DropJitsAbove(0); }
+  void DropJitsAbove(size_t keep) {
+    while (jits_.size() > keep) {
       UnregisterJit(code_.back().get());
       code_.pop_back();
       jits_.pop_back();
@@ -1263,7 +1327,7 @@ class Env final : public A64::UserCallbacks {
       const uintptr_t base = slot.load(std::memory_order_acquire);
       if (base == 0 || addr < base + kGuardSize || addr >= base + kStackSize) continue;
       MEMORY_BASIC_INFORMATION mbi;
-      if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) == 0 ||
+      if (QueryMemory(reinterpret_cast<void*>(addr), &mbi) == 0 ||
           mbi.State != MEM_RESERVE || reinterpret_cast<uintptr_t>(mbi.AllocationBase) != base) {
         return false;
       }
@@ -1280,10 +1344,21 @@ class Env final : public A64::UserCallbacks {
   // region at its low end stays reserved). Detach() has also removed
   // this thread's TLS block from publication, and Attach() reconstructs its
   // TCB/module images, so those dead pages can be decommitted too. Addresses
-  // and translated code remain intact. Unpark() recommits both allocations
+  // remain intact, and so does a primary Jit's translated code unless it has
+  // grown large (below). Unpark() recommits both allocations
   // before Attach(); false if the system cannot (the Env is then freed).
   void Park() {
     DropNestedJits();
+    // The primary Jit's code cache (256 MiB of address space) is committed as
+    // it fills and stays committed, even after dynarmic empties it. A parked
+    // Env keeps it only while it holds about what the 32 MiB cache before
+    // could: dynarmic emits roughly 48 bytes of x64 per A64 instruction (a
+    // WebView renderer thread filled 32 MiB after about 700k instructions read
+    // for translation), so above 640Ki instructions the Jit goes, and a pooled
+    // Env commits no more code than before. A busy thread's large cache is
+    // freed when the thread exits rather than kept for whichever thread comes next.
+    constexpr uint64_t kParkedCodeWords = 640 * 1024;
+    if (primary_code_words_ > kParkedCodeWords) DropPrimaryJit();
     if (stack_base_ != nullptr) {
       // All of it, not only down to stack_committed_low_: a page the guest's
       // mprotect committed below it (or another thread's fault) goes too, so
@@ -1353,10 +1428,16 @@ class Env final : public A64::UserCallbacks {
         conf.recompile_on_fastmem_failure = false;
       }
       // The outermost Jit runs almost all guest code; nested ones are short.
-      conf.code_cache_size = (jits_.empty() ? 32 : 8) * 1024 * 1024;
+      // The cache is reserved address space, committed as it fills (the
+      // dynarmic memory patch), so the size only bounds a thread's working
+      // set. When it fills, dynarmic drops the whole cache and the thread
+      // translates its hot code again: a WebView renderer thread runs over
+      // 200k distinct blocks (#687), which 32 MiB emptied every few seconds.
+      conf.code_cache_size = (jits_.empty() ? size_t{256} : size_t{8}) * 1024 * 1024;
+      if (jits_.empty()) primary_code_words_ = 0;
       jits_.push_back(std::make_unique<A64::Jit>(conf));
       code_generations_.push_back(g_code_generation.load(std::memory_order_acquire));
-      code_.push_back(std::make_unique<JitCode>(jits_.back().get()));
+      code_.push_back(std::make_unique<JitCode>(jits_.back().get(), &counters_));
       RegisterJit(code_.back().get());
       code_epochs_.push_back(ExternalEpoch());
     }
@@ -1391,6 +1472,10 @@ class Env final : public A64::UserCallbacks {
     // before the record existed, and would leave this translation behind.
     // One that removes it after this point finds the record.
     if (!InGuestCode(a)) return std::nullopt;
+    counters_.code_reads.Bump();
+    if (depth_ == 1) ++primary_code_words_;
+    if (a != next_code_read_) counters_.code_runs.Bump();
+    next_code_read_ = a + 4;
     uint32_t v;
     std::memcpy(&v, reinterpret_cast<void*>(a), 4);
     return v;
@@ -2149,10 +2234,14 @@ class Env final : public A64::UserCallbacks {
   uint64_t wait_pc_ = 0;       // the WFE of the current wait, 0 if none
   uint64_t wait_start_ = 0;    // when that wait began (QPC)
   uint64_t last_wfe_ = 0;
+  uint64_t next_code_read_ = 0;  // the word after the last MemoryReadCode (the profiler's runs)
 
  public:
   // For the profiler (another thread reads these while this one runs).
   ThreadCounters counters_;
+  // A64 instructions read to translate them for the primary Jit since it was
+  // created (Park() drops a primary Jit that has translated much).
+  uint64_t primary_code_words_ = 0;
   std::atomic<A64::Jit*> running_jit_{nullptr};  // the Jit in Run(), if any
   std::atomic<bool> signal_interrupt_{false};    // a signal was queued for this thread
 
@@ -2297,7 +2386,10 @@ void ReleaseRetiredEnvs() {
 
 struct EnvRelease {
   void operator()(Env* env) const {
-    if (t_env_raw == env) t_env_raw = nullptr;
+    if (t_env_raw == env) {
+      t_env_raw = nullptr;
+      t_counters = nullptr;
+    }
     while (!g_env_pool_mutex.try_lock()) {
       if (g_fork_holds_all.load(std::memory_order_acquire)) {
         env->retired_next_ = g_retired_envs.load(std::memory_order_relaxed);
@@ -2338,6 +2430,7 @@ Env* ThreadEnv() {
     env->Attach();
     t_env.reset(env);
     t_env_raw = env;
+    t_counters = &env->counters_;
     if (ProfilePeriodMs() > 0) StartProfiler();
   }
   return t_env.get();
@@ -2394,7 +2487,11 @@ void* MakeHostEntry(const void* fn) {
 // ordered 128-bit read) as a locked read-modify-write that leaves memory as it
 // was: `lock xadd [m], r` with r zeroed, or `lock cmpxchg16b [m]` with
 // rdx:rax = rcx:rbx = 0 (src/dynarmic/backend/x64/emit_x64_memory.h,
-// EmitReadMemoryMov). A locked instruction always performs its write cycle, so
+// EmitReadMemoryMov). patch-dynarmic-fpsr.py makes the loads below 128 bits
+// plain x86 loads (already acquires on x86-TSO); the 128-bit one, and code a
+// dynarmic without that patch emits, still come here, at the cost of an
+// exception dispatch and VirtualQuery calls each (the profiler's "acquire
+// loads completed"). A locked instruction always performs its write cycle, so
 // on a page the guest may only read (Dart's write-protected VM isolate heap,
 // .rodata, any PROT_READ mapping) the guest's load faults as a write, where
 // the AArch64 load succeeds. CompleteOrderedLoad finishes such a load in the
@@ -2436,7 +2533,7 @@ bool ReadableRange(uintptr_t addr, size_t size) {
   if (end < addr) return false;
   for (uintptr_t at = addr; at < end;) {
     MEMORY_BASIC_INFORMATION mbi;
-    if (VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi)) == 0) return false;
+    if (QueryMemory(reinterpret_cast<void*>(at), &mbi) == 0) return false;
     if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) != 0) return false;
     const DWORD p = mbi.Protect & 0xFF;
     if (p != PAGE_READONLY && p != PAGE_READWRITE && p != PAGE_WRITECOPY &&
@@ -2463,7 +2560,7 @@ OrderedLoad CompleteOrderedLoad(CONTEXT* c, uintptr_t fault) {
   // Only dynarmic's generated code (private executable memory): never an
   // instruction of this DLL or of any other image.
   MEMORY_BASIC_INFORMATION jit_code;
-  if (VirtualQuery(reinterpret_cast<void*>(c->Rip), &jit_code, sizeof(jit_code)) == 0 ||
+  if (QueryMemory(reinterpret_cast<void*>(c->Rip), &jit_code) == 0 ||
       jit_code.State != MEM_COMMIT || jit_code.Type != MEM_PRIVATE) {
     return OrderedLoad::kNone;
   }
@@ -2667,23 +2764,34 @@ void PrintTop(const char* what, std::array<ProfileSlot, N>& slots, uint32_t samp
   }
 }
 
+// ReadCounters' order: the first eight are the guest's own operations, the
+// rest the translator's work for it.
+constexpr int kProfileCounters = 19;
 struct ProfileState {
   DWORD tid = 0;               // the thread these numbers are about
   uint64_t user = 0;           // the thread's user time at the last tick (100 ns)
   uint64_t period_user = 0;    // ... at the start of the report period
   ULONGLONG busy_until = 0;    // sample on ticks until then (user time moved)
-  uint64_t base[8] = {};       // the counters at the start of the period
+  uint64_t base[kProfileCounters] = {};  // the counters at the start of the period
   uint32_t samples = 0, in_guest = 0, in_host = 0;
   std::array<ProfileSlot, 16> pcs{};
   std::array<ProfileSlot, 8> host_fns{};
   std::array<ProfileSlot, 8> rips{};
 };
 
-void ReadCounters(Env* env, uint64_t out[8]) {
+void ReadCounters(Env* env, uint64_t out[kProfileCounters]) {
   const ThreadCounters& c = env->counters_;
-  const Counter* all[8] = {&c.host_calls, &c.excl_reads, &c.excl_writes, &c.excl_cas_failed,
-                           &c.syscalls,   &c.hints,      &c.waits,       &c.runs};
-  for (int i = 0; i < 8; ++i) out[i] = all[i]->Get();
+  const Counter* all[] = {&c.host_calls,     &c.excl_reads,         &c.excl_writes,
+                          &c.excl_cas_failed, &c.syscalls,           &c.hints,
+                          &c.waits,          &c.runs,               &c.code_reads,
+                          &c.code_runs,      &c.access_faults,      &c.ordered_faults,
+                          &c.queries,        &c.region_lookups,     &c.protection_changes,
+                          &c.invalidations_sent, &c.cache_clears};
+  constexpr int kOwn = static_cast<int>(sizeof(all) / sizeof(all[0]));
+  static_assert(kOwn + 2 == kProfileCounters);
+  for (int i = 0; i < kOwn; ++i) out[i] = all[i]->Get();
+  out[kOwn] = c.invalidations_received.Get();
+  out[kOwn + 1] = c.invalidated_pages.Get();
 }
 
 uint64_t UserTime(HANDLE thread) {
@@ -2751,7 +2859,7 @@ DWORD WINAPI ProfilerThread(void*) {
     struct Hot {
       DWORD tid;
       double cpu;
-      uint64_t delta[8];
+      uint64_t delta[kProfileCounters];
       uint64_t last_syscall;
       ProfileState st;
     };
@@ -2763,12 +2871,12 @@ DWORD WINAPI ProfilerThread(void*) {
       auto it = states.find(env);
       if (it == states.end()) continue;
       ProfileState& st = it->second;
-      uint64_t c[8];
+      uint64_t c[kProfileCounters];
       ReadCounters(env, c);
       const double cpu = static_cast<double>(st.user - st.period_user) / 1e5 / seconds;  // %
       if (cpu >= 25.0 && st.samples != 0) {
         Hot h{env->tid_, cpu, {}, env->last_syscall_.load(std::memory_order_relaxed), st};
-        for (int i = 0; i < 8; ++i) h.delta[i] = c[i] - st.base[i];
+        for (int i = 0; i < kProfileCounters; ++i) h.delta[i] = c[i] - st.base[i];
         hot.push_back(h);
       }
       st.period_user = st.user;
@@ -2806,6 +2914,16 @@ DWORD WINAPI ProfilerThread(void*) {
                    rate(h.delta[1]), rate(h.delta[2]), rate(h.delta[3]), rate(refused),
                    rate(h.delta[5]), rate(h.delta[6]), rate(h.delta[7]), h.st.samples,
                    h.st.in_guest, h.st.in_host);
+      // The translator's own work for this thread: translation, the vectored
+      // handler, kernel queries and the code-cache maintenance it caused or got.
+      std::fprintf(stderr,
+                   "    translator per second: code words read %llu (in %llu runs), access "
+                   "faults %llu (acquire loads completed %llu), VirtualQuery %llu, locked region "
+                   "lookups %llu, code-record updates %llu, invalidations sent %llu, received "
+                   "%llu (%llu pages), cache clears %llu\n",
+                   rate(h.delta[8]), rate(h.delta[9]), rate(h.delta[10]), rate(h.delta[11]),
+                   rate(h.delta[12]), rate(h.delta[13]), rate(h.delta[14]), rate(h.delta[15]),
+                   rate(h.delta[17]), rate(h.delta[18]), rate(h.delta[16]));
       PrintTop("guest pc  ", h.st.pcs, h.st.samples, 6);
       PrintTop("host call ", h.st.host_fns, h.st.samples, 4);
       PrintTop("host rip  ", h.st.rips, h.st.samples, 4);
@@ -2946,6 +3064,7 @@ LONG CALLBACK VectoredHandler(EXCEPTION_POINTERS* info) {
     GuestCrash(kSigIll, 1, "ILL_ILLOPC", c->Rip, detail);
   };
   if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2) {
+    CountHere<&ThreadCounters::access_faults>();
     auto kind = r->ExceptionInformation[0];
     auto addr = static_cast<uintptr_t>(r->ExceptionInformation[1]);
     if (kind == 8 && addr == c->Rip && InGuestCode(addr)) {
@@ -2965,16 +3084,13 @@ LONG CALLBACK VectoredHandler(EXCEPTION_POINTERS* info) {
     if (!(kind == 8 && addr == c->Rip)) host_ran_guest_code();
     if (!t_guest_running && addr < 0x10000) NoteHostCallFault(r, c);
     if (t_guest_running) {
-      bool mapped = false;
-      MEMORY_BASIC_INFORMATION mbi;
-      if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) != 0) {
-        mapped = mbi.State == MEM_COMMIT;
-      }
       const char* detail = kind == 1 ? "guest write" : kind == 8 ? "guest execute" : "guest read";
       if (kind == 1) {
         // An acquire load that faulted as a write (see CompleteOrderedLoad).
+        // Before the region query below, which only the crash report needs.
         switch (CompleteOrderedLoad(c, addr)) {
           case OrderedLoad::kCompleted:
+            CountHere<&ThreadCounters::ordered_faults>();
             return EXCEPTION_CONTINUE_EXECUTION;
           case OrderedLoad::kUnreadable:
             detail = "guest read";
@@ -2982,6 +3098,11 @@ LONG CALLBACK VectoredHandler(EXCEPTION_POINTERS* info) {
           case OrderedLoad::kNone:
             break;
         }
+      }
+      bool mapped = false;
+      MEMORY_BASIC_INFORMATION mbi;
+      if (QueryMemory(reinterpret_cast<void*>(addr), &mbi) != 0) {
+        mapped = mbi.State == MEM_COMMIT;
       }
       if (t_env_raw != nullptr && t_env_raw->InStackGuard(addr)) {
         mapped = true;
@@ -3067,6 +3188,7 @@ void ApiUnbindHostFunction(void* fn) {
   {
     std::unique_lock<std::shared_mutex> lock(g_host_pages_mutex);
     g_host_pages.erase(reinterpret_cast<uintptr_t>(fn) & ~uintptr_t{0xfff});
+    g_host_pages_epoch.fetch_add(1, std::memory_order_release);
   }
   // Live and pooled Jits may have translated the slot. Retire those copies
   // before their next dispatch, after all instruction writes are complete.
@@ -3262,17 +3384,34 @@ void GESHER_SYSV ForkChild() {
   g_fork_holds_all.store(false, std::memory_order_relaxed);
 }
 
+// The last few regions this thread matched, valid while g_regions_epoch
+// stays: a region only grows (AddRegion coalesces) until one is removed or
+// shortened, which advances the epoch. A few, not one: a thread translates
+// code of several regions in turn (a library, a JIT buffer, the trampolines),
+// and each miss is a lookup under g_regions_mutex, whose shared lock is a
+// mutex every thread shares (libc++'s shared_mutex).
 bool InGuestCode(uintptr_t addr) {
-  static thread_local CodeRegion last{0, 0};
+  constexpr size_t kCached = 4;
+  static thread_local CodeRegion cached[kCached] = {};
+  static thread_local size_t next_slot = 0;
   static thread_local uint64_t seen = 0;
   const uint64_t epoch = g_regions_epoch.load(std::memory_order_acquire);
-  if (seen == epoch && addr >= last.start && addr < last.end) return true;
+  if (seen == epoch) {
+    for (const CodeRegion& r : cached) {
+      if (addr >= r.start && addr < r.end) return true;
+    }
+  }
+  CountHere<&ThreadCounters::region_lookups>();
   std::shared_lock<std::shared_mutex> lock(g_regions_mutex);
-  last = {0, 0};
-  seen = g_regions_epoch.load(std::memory_order_relaxed);
+  const uint64_t now = g_regions_epoch.load(std::memory_order_relaxed);
+  if (seen != now) {
+    for (CodeRegion& r : cached) r = {0, 0};
+    seen = now;
+  }
   for (const CodeRegion& r : g_regions) {
     if (addr >= r.start && addr < r.end) {
-      last = r;
+      cached[next_slot] = r;
+      next_slot = (next_slot + 1) % kCached;
       return true;
     }
   }
@@ -3359,6 +3498,7 @@ bool InTranslatorCode(const void* start, size_t size) {
 }
 
 void GuestProtectionChanged(const void* start, size_t size, bool exec, bool write, bool mapped) {
+  CountHere<&ThreadCounters::protection_changes>();
   uintptr_t first, end;
   if (!PageRange(start, size, &first, &end)) return;
   std::vector<CodeRegion> stale;
@@ -3393,6 +3533,7 @@ void ForgetGuestProtection(const void* start, size_t size) {
 }
 
 void GuestCodeUnmapped(const void* start, size_t size) {
+  CountHere<&ThreadCounters::protection_changes>();
   uintptr_t first, end;
   if (!PageRange(start, size, &first, &end)) return;
   {
@@ -3632,7 +3773,7 @@ size_t EntryStackWords(const uint64_t* stack) {
     constexpr DWORD kReadable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
                                 PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
                                 PAGE_EXECUTE_WRITECOPY;
-    if (VirtualQuery(stack, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.State == MEM_COMMIT &&
+    if (QueryMemory(stack, &mbi) == sizeof(mbi) && mbi.State == MEM_COMMIT &&
         (mbi.Protect & kReadable) != 0 && (mbi.Protect & PAGE_GUARD) == 0) {
       end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
     }

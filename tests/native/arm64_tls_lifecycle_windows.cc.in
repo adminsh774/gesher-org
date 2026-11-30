@@ -92,6 +92,10 @@ const gesher_arm64_host* g_host = &host;
 #undef VirtualFree
 class Env;
 thread_local Env* t_env_raw = nullptr;
+// The profiler's per-thread counters: the lifecycle publishes and clears them
+// with t_env_raw; their contents are not part of this fixture.
+struct ThreadCounters {};
+thread_local ThreadCounters* t_counters = nullptr;
 std::mutex g_envs_mutex;
 std::vector<Env*> g_envs;
 // The translator's scope that keeps the caller's floating-point environment.
@@ -118,6 +122,9 @@ class Env {
   std::atomic<uintptr_t> stack_committed_low_{0};
   unsigned nested_jit_drops_ = 0;
   void DropNestedJits() { ++nested_jit_drops_; }
+  uint64_t primary_code_words_ = 0;
+  unsigned primary_jit_drops_ = 0;
+  void DropPrimaryJit() { ++primary_jit_drops_; }
   uint8_t* tls_block_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, kTlsBlockSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
   uint8_t* stack_base_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, kStackSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
   uint64_t tls_pointer_ = 0, stack_cur_ = 0, stack_top_ = reinterpret_cast<uintptr_t>(stack_base_) + kStackSize;
@@ -130,6 +137,7 @@ class Env {
   std::atomic<bool> signal_interrupt_{false};
   std::vector<std::unique_ptr<JitBoundary>> jits_;
   std::vector<size_t> ids_;
+  ThreadCounters counters_;
   Env* retired_next_ = nullptr;
   Env() {
     ++constructed;
@@ -224,6 +232,7 @@ void TestMethods() {
   Check(Committed(old->stack_base_ + Env::kGuardSize, Env::kStackSize - Env::kGuardSize) == 0,
         "park decommits dead stack");
   Check(old->nested_jit_drops_ == 1, "park drops nested Jits");
+  Check(old->primary_jit_drops_ == 0, "park keeps a primary Jit that translated little");
   Check(old->stack_committed_low_.load() ==
             reinterpret_cast<uintptr_t>(old->stack_base_) + Env::kStackSize,
         "park leaves no committed stack recorded");
@@ -348,7 +357,9 @@ void TestActiveCommit() {
   rendezvous.arrive_and_wait();
   parked.Attach();
   parked.Detach();
+  parked.primary_code_words_ = 640 * 1024 + 1;
   parked.Park();
+  Check(parked.primary_jit_drops_ == 1, "park drops a primary Jit that translated much");
   Check(Committed(parked.tls_block_, kTlsBlockSize) == 0 && g_tls_blocks.size() == 3,
         "parked reservation is absent from the live growth registry");
   const unsigned char stable_image[] = {0x41, 0x52};

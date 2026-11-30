@@ -273,7 +273,16 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   creations/reuses, then each thread above a quarter of a core: guest -> host calls, raw syscalls (and the last number), exclusive
   loads/stores, store CAS failures and monitor refusals, hint instructions,
   WFE waits, `Run()` entries, and the hottest guest PCs (object+offset),
-  host functions and host RIPs. `GESHER_ARM64_PROFILE_PC=1` also turns off
+  host functions and host RIPs. A second line per thread gives the
+  translator's own work for it, per second: guest code words read for
+  translation (and the runs they came in, about the blocks translated),
+  access violations the vectored handler saw on the thread and the acquire
+  loads among them it completed, the translator's `VirtualQuery` calls, guest
+  code-region lookups that missed the thread's cache (a shared lock), guest
+  mapping calls that updated the code record, invalidations the thread
+  broadcast and those that reached its Jits (with their pages), and whole
+  code caches Gesher dropped (`JitCode::Clear`; dynarmic emptying a full
+  cache by itself is not counted). `GESHER_ARM64_PROFILE_PC=1` also turns off
   block linking so the sampled PC is the current block's, not the last
   dispatched one (slower).
 
@@ -308,7 +317,14 @@ the empty entry is zero: the table is its own VirtualAlloc, never filled
 each Jit's code cache commits 4 MiB up front instead of 16 MiB; the constant
 pool is no longer memset (fresh committed pages are zero; code space is
 cleared only once reused after the prelude; it keeps its 2 MiB, now
-commit-only until used) - and the exclusive monitor's `SetActiveProcessorCount` (above).
+commit-only until used) - the exclusive monitor's `SetActiveProcessorCount` (above),
+and acquire loads: a fastmem LDAR/LDARH/LDARB/LDLAR is a plain x86 load instead
+of dynarmic's `lock xadd [m], 0` (x86-TSO loads are acquires and ordered stores
+stay `xchg`, so STLR followed by LDAR keeps its RCsc order). The locked form
+took every acquire-loaded cache line exclusive, and faulted as a write on a
+page the guest may only read (V8's read-only heap and R-X code, Dart's VM
+isolate), where the vectored handler completed it; that handler path remains
+for the 128-bit ordered load.
 
 Boost headers (interval containers) are needed to build dynarmic; the workflow
 fetches a pinned Boost. The DLL links the CRT and libunwind statically, so it

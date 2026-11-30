@@ -242,11 +242,13 @@ const gesher_arm64_host* g_host = nullptr;
 thread_local int t_guest_running = 0;
 std::shared_mutex g_host_pages_mutex;
 std::unordered_map<uintptr_t, bool> g_host_pages;
+std::atomic<uint64_t> g_host_pages_epoch{1};
 // translator.h declares these in gesher_arm64; the protection section defines them here.
 void ForgetGuestProtection(const void* start, size_t size);
 void AddGuestCode(const void* start, size_t size);
 @FENV@
 @PROFILE@
+@COUNTERS@
 @REGISTRY@
 @TLS@
 // The shared native TLS assertions use explicit live-block seams. Translated
@@ -271,7 +273,8 @@ class TlsTestBlock {
 @CLASSIFY@
 @BINDINGS@
 @PROTECTION@
-@COUNTERS@
+class Env;
+@ENV_GLOBALS@
 
 // Adapter around the real dispatch/SVC/Attach methods. Host ABI marshalling
 // and Jit construction are represented by controllable callbacks.
@@ -314,7 +317,7 @@ class Env final : public A64::UserCallbacks {
     while (jits_.size() <= depth) {
       jits_.push_back(std::make_unique<A64::Jit>());
       code_generations_.push_back(g_code_generation.load(std::memory_order_acquire));
-      code_.push_back(std::make_unique<JitCode>(jits_.back().get()));
+      code_.push_back(std::make_unique<JitCode>(jits_.back().get(), &counters_));
       RegisterJit(code_.back().get());
       // Production MemoryReadCode marks the page before it reads guest code.
       JitCode* code = code_.back().get();
