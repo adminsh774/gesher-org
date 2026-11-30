@@ -2729,6 +2729,13 @@ struct KeptBy {
   const char* why;
 };
 
+// Objects in a caller's reservation that the caller unmapped while handles to
+// them were open (ForgetReservedMappings): Close still accepts those handles.
+std::vector<Library*>& ForgottenReservedObjects() {  // under g_mutex
+  static std::vector<Library*> libraries;
+  return libraries;
+}
+
 // The objects whose last reference or pin went since the previous collection
 // (GESHER_TRACE_DL names what each one's unload kept and why).
 std::vector<Library*> g_traced_closes;  // under g_mutex
@@ -2861,8 +2868,16 @@ void NoteReleaseLocked(Library* library) {
 
 bool Close(Library* library) {
   std::lock_guard<LoaderMutex> lock(g_mutex);
-  if (library == nullptr ||
-      std::find(Loaded().begin(), Loaded().end(), library) == Loaded().end() ||
+  if (library == nullptr) return false;
+  // A library whose reservation the caller unmapped while it was open is
+  // gone already; its handles still close.
+  auto& forgotten = ForgottenReservedObjects();
+  if (std::find(forgotten.begin(), forgotten.end(), library) != forgotten.end()) {
+    if (library->open_references == 0) return false;
+    --library->open_references;
+    return true;
+  }
+  if (std::find(Loaded().begin(), Loaded().end(), library) == Loaded().end() ||
       library->open_references == 0) return false;
   if (--library->open_references != 0) {
     if (TraceDl()) {
@@ -2932,6 +2947,7 @@ void ForgetReservedMappings(const void* addr, size_t length) {
       }
       RetireLocked(lib);
       ForgetReservedObject(lib);
+      if (lib->open_references != 0) ForgottenReservedObjects().push_back(lib);
     }
   }
   // No dl_iterate_phdr callback starts for these objects now; one already

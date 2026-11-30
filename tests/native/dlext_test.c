@@ -753,6 +753,7 @@ static int run(void) {
     check("  takes it out of dl_iterate_phdr and dlsym",
           !query("libdlext_unmap.so").found && dlsym(hm, "gesher_dlext_unmap_marker") == NULL &&
               dlsym(RTLD_DEFAULT, "gesher_dlext_unmap_marker") == NULL);
+    check("  its open handle still closes, once", dlclose(hm) == 0 && dlclose(hm) != 0);
   }
 
   // --- MAP_FIXED over the reservation retires it too ------------------------
