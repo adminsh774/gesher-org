@@ -33,6 +33,25 @@
 
 namespace gesher::media {
 
+// An access a started stream holds: in an app process, the app's OP_RECORD_AUDIO
+// (record_op.h). Destroying it ends the access. While muted() the stream records
+// silence, as audioserver silences a client whose op is not allowed.
+class CaptureAccess {
+ public:
+  virtual ~CaptureAccess() = default;
+  virtual bool muted() const = 0;
+};
+// Opens the access for a stream that is starting; null denies the start.
+using CaptureAccessGate = std::shared_ptr<CaptureAccess> (*)();
+// The process's gate: every recorder of an app process (AudioRecord, AAudio and
+// OpenSL ES input, MediaRecorder's audio) holds its access from each Start() to
+// its Stop(), failure or Release(). Installed by the app process's Java host
+// (record_op.h); a process without one starts streams without an access.
+inline std::atomic<CaptureAccessGate> g_capture_access_gate{nullptr};
+inline void SetCaptureAccessGate(CaptureAccessGate gate) {
+  g_capture_access_gate.store(gate, std::memory_order_release);
+}
+
 struct CaptureParams {
   uint32_t sample_rate = 48000;
   uint32_t channels = 1;
@@ -52,6 +71,7 @@ struct CaptureEvents {
 
 inline constexpr int kCaptureUnavailable = -19; // Android native NO_INIT (-ENODEV).
 inline constexpr int kCaptureDeadObject = -32; // Android native DEAD_OBJECT (-EPIPE).
+inline constexpr int kCapturePermissionDenied = -1; // Android native PERMISSION_DENIED (-EPERM).
 
 class CaptureEngine;
 
@@ -153,6 +173,8 @@ class CaptureStream {
   uint32_t update_period_ = 0;
   uint64_t next_update_ = 0;
   CaptureEvents events_;
+  // The access this start holds (g_capture_access_gate); released outside mu_.
+  std::shared_ptr<CaptureAccess> access_;
 };
 
 std::shared_ptr<CaptureStream> OpenCapture(const CaptureParams& params, std::string* error);
