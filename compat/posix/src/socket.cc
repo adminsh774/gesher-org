@@ -460,6 +460,8 @@ int accept4(int fd, struct sockaddr* addr, socklen_t* len, int flags) {
   ws::Address peer;
   ws::Socket s = ws::Accept(state.socket, &peer);
   if (s == ws::kInvalidSocket) return -1;
+  // A connection taken off the listener, for edge-triggered epoll (epoll_progress.cc).
+  state.description->edge_consumed.fetch_add(1, std::memory_order_relaxed);
   FromAddress(peer, addr, len);
   return RegisterNew(s, (flags & SOCK_NONBLOCK) != 0);
 }

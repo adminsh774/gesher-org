@@ -232,6 +232,7 @@ struct OpenFileDescription {
   Handle admission;
   HANDLE pipe_mutex = &admission;
   std::atomic<int> pipe_capacity{0};
+  std::atomic<uint64_t> edge_consumed{0}, edge_short_writes{0};
   int flags;
   bool known = true, owned = true;
   explicit OpenFileDescription(int value) : flags(value) { admission.kind = Kind::Mutex; }

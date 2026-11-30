@@ -107,6 +107,9 @@ def main() -> int:
         (work / "gesher").mkdir()
         (work / "gesher/timerfd.h").write_text((ROOT / "compat/posix/include/gesher/timerfd.h").read_text())
         (work / "gesher/resume.h").write_text((ROOT / "compat/posix/include/gesher/resume.h").read_text())
+        # Epoll entry state names the generic edge progress type.
+        if '#include "epoll_progress.h"' in epoll:
+            (work / "epoll_progress.h").write_text(read("compat/posix/src/epoll_progress.h"))
         command = shlex.split(args.cxx) + ["-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                     "-fno-exceptions", "-fno-builtin", "-pthread", "-I", str(work),
                     "-I", str(ROOT / "tests/native"), str(generated), "-o", str(exe)]

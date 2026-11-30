@@ -36,9 +36,15 @@ int QueryPipe(HANDLE file, void* value, ULONG size, FILE_INFORMATION_CLASS kind)
 
 class PipeAdmission {
  public:
+  // How long a readiness or FIONREAD query waits for a concurrent query.
+  static constexpr DWORD kQueryMs = 10;
   ~PipeAdmission() { if (mutex_) ReleaseMutex(mutex_); }
+  // `query_ms`: how long a readiness or FIONREAD query waits for another
+  // query on the same pipe (several pollers or epolls), which holds the
+  // admission for one native call. A blocked transfer still fails it.
   int Acquire(const DescriptorSnapshotPtr& snapshot, bool waiting, HANDLE canceled = nullptr,
-              bool nonblocking_io = false, bool require_known = true, HANDLE interrupted = nullptr) {
+              bool nonblocking_io = false, bool require_known = true, HANDLE interrupted = nullptr,
+              DWORD query_ms = 0) {
     auto& description = *snapshot->description;
     if (!description.OwnedPipe() || (require_known && !description.KnownPipeStatus()))
       return errno = EOPNOTSUPP, -1;
@@ -51,7 +57,7 @@ class PipeAdmission {
       if (interrupted && WaitForSingleObject(interrupted, 0) == WAIT_OBJECT_0) return errno = EINTR, -1;
       // Admission serializes calls on the file object. Contention between
       // immediate native transfers says nothing about pipe capacity.
-      const DWORD wait = WaitForSingleObject(description.pipe_mutex, transfer ? 10 : 0);
+      const DWORD wait = WaitForSingleObject(description.pipe_mutex, transfer ? 10 : query_ms);
       if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
         mutex_ = description.pipe_mutex;
         // An alias can set a new wait policy before we acquire the gate.
@@ -505,6 +511,13 @@ static int TransferPipeWithInterrupt(const DescriptorSnapshotPtr& snapshot, void
     result = TransferFifo(snapshot, bytes, count, writing, canceled, interrupted);
   else result = TransferPipeBody(snapshot, bytes, count, writing, canceled, interrupted);
   const int saved = errno;
+  // Progress for edge-triggered and exclusive epoll registrations.
+  if (!writing && result > 0) {
+    snapshot->description->edge_consumed.fetch_add(static_cast<uint64_t>(result),
+                                                    std::memory_order_relaxed);
+  } else if (writing && (result < 0 ? saved == EAGAIN : static_cast<unsigned>(result) < count)) {
+    snapshot->description->edge_short_writes.fetch_add(1, std::memory_order_relaxed);
+  }
   pthread_setcancelstate(previous, nullptr);
   pthread_testcancel();
   errno = saved;
@@ -530,7 +543,7 @@ int PollPipeHandle(const DescriptorSnapshotPtr& snapshot, short events, short* r
   *ready = 0;
   if (snapshot->kind == DescriptorKind::kFifo) return PollFifo(snapshot, events, ready);
   PipeAdmission admission;
-  if (admission.Acquire(snapshot, false) < 0) return -1;
+  if (admission.Acquire(snapshot, false, nullptr, false, true, nullptr, PipeAdmission::kQueryMs) < 0) return -1;
   const int flags = snapshot->description->Flags();
   FILE_PIPE_LOCAL_INFORMATION info{};
   if (QueryPipe(snapshot->handle, &info, sizeof(info), FilePipeLocalInformation) < 0) return -1;
@@ -583,7 +596,7 @@ int PipeBytesAvailable(const DescriptorSnapshotPtr& snapshot, int* bytes) {
   if (!bytes) return errno = EFAULT, -1;
   if (snapshot->kind == DescriptorKind::kFifo) return FifoBytesAvailable(snapshot, bytes);
   PipeAdmission admission;
-  if (admission.Acquire(snapshot, false) < 0) return -1;
+  if (admission.Acquire(snapshot, false, nullptr, false, true, nullptr, PipeAdmission::kQueryMs) < 0) return -1;
   // The writer's quota is not the queue length, especially while a reader
   // is pending or after its last peer closes. Do not manufacture FIONREAD.
   if ((snapshot->description->Flags() & O_ACCMODE) == O_WRONLY) return errno = EOPNOTSUPP, -1;

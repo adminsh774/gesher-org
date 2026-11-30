@@ -13,6 +13,8 @@
 
 #include <memory>
 
+#include "epoll_progress.h"
+
 namespace gesher {
 
 struct EventFd;
@@ -70,6 +72,9 @@ int ReadTimerFd(TimerFd& timer, void* buf, unsigned int count);
 // Virtual registrations instead belong to their shared event object: aliases
 // and actual in-flight I/O retain them, while epoll observations do not.
 void ForgetEpollEntries(int fd);
+// A write that came up short: wakes pollers once a generic edge (EPOLLET or
+// EPOLLEXCLUSIVE pipe, FIFO or socket) registration exists (epoll.cc).
+void WakeEdgeWaiters();
 struct OpenFileDescription;
 std::shared_ptr<OpenFileDescription> LookupPipeDescription(int fd);
 // Descriptor publication/replacement is locked by the caller. The returned

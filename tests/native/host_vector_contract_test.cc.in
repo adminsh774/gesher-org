@@ -88,6 +88,8 @@ static int notified, woke;
 static void InotifyNoteWrite(int) { ++notified; }
 static bool HasPollWaiters() { return true; }
 static void WakePollers() { ++woke; }
+// No edge-triggered epoll registration exists in this fixture.
+[[maybe_unused]] static void WakeEdgeWaiters() {}
 struct DescriptorSnapshot {
   HANDLE handle;
   ~DescriptorSnapshot() { ::close(static_cast<int>(handle)); }

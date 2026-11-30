@@ -2052,9 +2052,9 @@ bool StreamPorts(Socket s, SocketDescription& description, uint16_t* local, uint
   return true;
 }
 
-ptrdiff_t SendOwned(Socket s, const Buffer* buffers, size_t count, int flags, const Address* to,
-                    std::shared_ptr<SocketDescription>& description, bool dont_wait,
-                    const RightsToken* rights) {
+static ptrdiff_t SendOwnedBody(Socket s, const Buffer* buffers, size_t count, int flags, const Address* to,
+                               std::shared_ptr<SocketDescription>& description, bool dont_wait,
+                               const RightsToken* rights) {
   if (description && description->netlink) {
     if (rights != nullptr && rights->count != 0) return errno = EOPNOTSUPP, -1;
     return gesher::NetlinkSend(*description->netlink, buffers, count, 0, nullptr, 0);
@@ -2078,10 +2078,10 @@ ptrdiff_t SendOwned(Socket s, const Buffer* buffers, size_t count, int flags, co
   return sent;
 }
 
-ptrdiff_t RecvOwned(Socket s, Buffer* buffers, size_t count, int flags, Address* from,
-                    std::shared_ptr<SocketDescription>& description, bool dont_wait,
-                    int* result_flags, UnixCredentials* credentials, RightsToken* rights,
-                    std::vector<int>* stream_rights) {
+static ptrdiff_t RecvOwnedBody(Socket s, Buffer* buffers, size_t count, int flags, Address* from,
+                               std::shared_ptr<SocketDescription>& description, bool dont_wait,
+                               int* result_flags, UnixCredentials* credentials, RightsToken* rights,
+                               std::vector<int>* stream_rights) {
   if (description && description->netlink) {
     if (rights != nullptr) *rights = {};
     if (credentials != nullptr) *credentials = {};
@@ -2104,6 +2104,36 @@ ptrdiff_t RecvOwned(Socket s, Buffer* buffers, size_t count, int flags, Address*
   if (n > 0 && (flags & kMsgPeek) == 0 && description->unix_stream_pair.load()) {
     StreamReceived(s, *description, static_cast<size_t>(n), stream_rights,
                    (flags & kMsgCmsgCloexec) != 0);
+  }
+  return n;
+}
+
+// Progress for edge-triggered and exclusive epoll registrations.
+ptrdiff_t SendOwned(Socket s, const Buffer* buffers, size_t count, int flags, const Address* to,
+                    std::shared_ptr<SocketDescription>& description, bool dont_wait,
+                    const RightsToken* rights) {
+  const ptrdiff_t sent = SendOwnedBody(s, buffers, count, flags, to, description, dont_wait, rights);
+  if (description) {
+    size_t total = 0;
+    for (size_t i = 0; i < count; ++i) total += buffers[i].len;
+    if (sent < 0 ? errno == EAGAIN : static_cast<size_t>(sent) < total) {
+      description->edge_short_writes.fetch_add(1, std::memory_order_relaxed);
+      const int saved = errno;
+      gesher::WakeEdgeWaiters();
+      errno = saved;
+    }
+  }
+  return sent;
+}
+
+ptrdiff_t RecvOwned(Socket s, Buffer* buffers, size_t count, int flags, Address* from,
+                    std::shared_ptr<SocketDescription>& description, bool dont_wait,
+                    int* result_flags, UnixCredentials* credentials, RightsToken* rights,
+                    std::vector<int>* stream_rights) {
+  const ptrdiff_t n = RecvOwnedBody(s, buffers, count, flags, from, description, dont_wait,
+                                    result_flags, credentials, rights, stream_rights);
+  if (n > 0 && (flags & kMsgPeek) == 0 && description) {
+    description->edge_consumed.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
   }
   return n;
 }

@@ -45,6 +45,7 @@ static void check(const char* what, int ok) {
 }
 #include "../../tests/native/epoll_nested_test.inc"
 #include "../../tests/native/event_loop_contract_test.inc"
+#include "../../tests/native/epoll_readiness_contract_test.inc"
 #include "../../tests/native/epoll_eventfd_edge_wait_test.inc"
 #define OWNER_READONLY_REAL
 #include "../../tests/native/epoll_virtual_owner_test.inc"
@@ -155,6 +156,7 @@ int main(int argc, char** argv) {
   if (argc != 1) return 2;
   test_epoll_nested();
   test_event_loop_contracts();
+  test_epoll_readiness_contracts();
   test_epoll_eventfd_edge_waits();
   test_epoll_virtual_owners();
   test_epoll_readonly_owners();

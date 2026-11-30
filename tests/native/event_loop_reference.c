@@ -9,8 +9,10 @@ static void check(const char* label, int passed) {
   if (!passed) { ++failed; printf("FAIL %s\n", label); }
 }
 #include "event_loop_contract_test.inc"
+#include "epoll_readiness_contract_test.inc"
 int main(void) {
   test_event_loop_contracts();
+  test_epoll_readiness_contracts();
   printf("event loop contracts: %d checks, %d failures\n", checked, failed);
   return failed != 0;
 }

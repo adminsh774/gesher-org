@@ -90,6 +90,8 @@ int main() {
         for header in ("timerfd.h", "resume.h"):
             (directory / "gesher" / header).write_text(read("compat/posix/include/gesher/" + header))
         (directory / "poll_scratch.h").write_text(read("compat/posix/src/poll_scratch.h"))
+        if '#include "epoll_progress.h"' in epoll:
+            (directory / "epoll_progress.h").write_text(read("compat/posix/src/epoll_progress.h"))
         (directory / "epoll_readonly_edges_host.cc").write_text(extension)
         for role, content in (("reference", reference), ("production-host", host)):
             path, binary = directory / (role + ".cc"), directory / role

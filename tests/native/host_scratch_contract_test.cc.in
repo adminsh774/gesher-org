@@ -31,6 +31,7 @@
 #include <unistd.h>
 #include <vector>
 #include "poll_scratch.h"
+#include "epoll_progress.h"
 #include "socket_internal.h"
 @HAS_SCRATCH@
 @VIRTUAL_OWNER@
@@ -208,6 +209,10 @@ struct OpenFileDescription;
 // The complete-source owner gate separately executes virtual identity sampling.
 static int SampleVirtualEntries(EpollPollScratch&, bool) { return 0; }
 #endif
+// No generic edge (EPOLLET or EPOLLEXCLUSIVE pipe/socket) registration is made
+// here; epoll_readiness_contract_test.inc runs those on Windows and guests.
+[[maybe_unused]] static int LookAtEdges(const std::shared_ptr<Epoll>&, EpollPollScratch&) { return 0; }
+[[maybe_unused]] static void SampleEdgeArrivals(EpollPollScratch&) {}
 using PollObserver = void (*)(void*);
 static std::mutex registry_mutex;
 static std::map<int, std::shared_ptr<EventFd>> events;

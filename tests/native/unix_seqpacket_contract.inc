@@ -604,14 +604,7 @@ static void seqpacket_readiness(void) {
   e.data.fd = sv[1];
   check("epoll_ctl(EPOLLIN | EPOLLET)", ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, sv[1], &e) == 0);
   check("a record is one edge", send(sv[0], "1", 1, 0) == 1 && epoll_wait(ep, out, 2, 1000) == 1);
-#ifndef SEQPACKET_EPOLL_SOCKET_EDGES_OPEN
   check("not reported again while unread", epoll_wait(ep, out, 2, 100) == 0);
-#else
-  // Gesher's epoll reports sockets level-triggered even with EPOLLET (an open
-  // epoll contract, compat/posix/src/epoll.cc "Other descriptor backends still
-  // use level readiness"); the Linux reference checks the edge.
-  (void)epoll_wait(ep, out, 2, 0);
-#endif
   check("another record is a new edge", send(sv[0], "2", 1, 0) == 1 && epoll_wait(ep, out, 2, 1000) == 1);
   check("both records are queued", recv(sv[1], buf, sizeof(buf), 0) == 1 && buf[0] == '1' &&
                                        recv(sv[1], buf, sizeof(buf), 0) == 1 && buf[0] == '2');

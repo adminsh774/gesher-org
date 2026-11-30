@@ -25,6 +25,9 @@
 #include <sys/eventfd.h>
 #include <gesher/timerfd.h>
 #include <gesher/resume.h>
+#if __has_include("epoll_progress.h")
+#include "epoll_progress.h"
+#endif
 
 using DWORD = uint32_t;
 using VOID = void;

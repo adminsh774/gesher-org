@@ -75,9 +75,27 @@ object, as Linux shares the open file, and `close`, `read` and `write`
   fd added while a thread waits is seen at once. Errors are Linux's,
   `EPERM` for regular files and directories included. `struct epoll_event`
   is packed, as on x86-64 Linux.
-- **An entry goes when its fd number is closed** (or replaced by `dup2`),
-  not, as on Linux, when the last fd for the file is; a number reused by a
-  later `open` is never reported for the old registration.
+- **An entry belongs to the open file**, as on Linux: closing its number
+  while another fd keeps a pipe, FIFO, socket, eventfd, timerfd, inotify or
+  epoll open keeps the registration (it is sampled through that fd), and it
+  goes with the last one; a number reused by a later `open` is a different
+  registration. Other files' entries go with their number.
+- **`EPOLLET` and `EPOLLEXCLUSIVE`** (roadmap #56 N33): eventfd, timerfd and
+  inotify publish producer notifications. Pipes, FIFOs, sockets and nested
+  epolls have none on Windows, so an edge-triggered registration compares
+  its readiness and progress between looks (`epoll_progress.cc`): the bytes
+  this process consumed plus the bytes still queued grow only with new data,
+  short writes count lost room, and a nested epoll sums its registrations'
+  progress. Readiness already reported is left out of the wait; while input
+  stays left out (a partial read) it is looked at every 10 ms, the cadence
+  pipes and sockets already have, and so is one whose hangup or error was
+  reported (a socket's peer FIN leaves it writable; a FIFO regains a writer
+  or reader). Datagram, record, listening and netlink sockets have no exact
+  count: a read there counts as a possible new event, and while one stays
+  readable it is reported again every 250 ms, since a datagram behind an
+  unread one or a connection behind an unaccepted one may change neither
+  count (spurious events, not lost ones). `EPOLLEXCLUSIVE` registrations of one pipe, FIFO or socket in
+  several epolls form a group; the first epoll that sees an event claims it.
 
 `probes/posix/epoll_probe.cc` tests them; CI runs it on Windows.
 
@@ -94,7 +112,9 @@ object, as Linux shares the open file, and `close`, `read` and `write`
   the path model, [0010](0010-paths.md).
 - `gethostbyname` and the other legacy resolver functions are declared but
   not implemented.
-- `EPOLLET` is accepted but level-triggered. Nested epolls (an epoll fd in
-  an interest list) fail with `EINVAL`, and `poll` sees an epoll fd as
-  `NUL`, always ready. Several threads in `epoll_wait` on one epoll are
-  woken by `epoll_ctl` one at a time.
+- Edge progress counts what this process reads. When another process (or a
+  descriptor outside the epoll's process) also reads the same pipe, FIFO or
+  socket, an arrival hidden by its read is reported only with the next
+  arrival or readiness change.
+- A listening or datagram socket's `EPOLLET` registration that stays
+  readable is reported again every 250 ms (Windows gives no queue length).

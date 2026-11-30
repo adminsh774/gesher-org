@@ -133,6 +133,8 @@ int main() {
         directory = args.keep_dir or Path(temporary)
         directory.mkdir(parents=True, exist_ok=True)
         (directory / 'poll_scratch.h').write_text(read('compat/posix/src/poll_scratch.h'))
+        if '#include "epoll_progress.h"' in source:
+            (directory / 'epoll_progress.h').write_text(read('compat/posix/src/epoll_progress.h'))
         for role, content in variants:
             path = directory / (role + '.cc')
             path.write_text(content)

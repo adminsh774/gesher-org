@@ -92,8 +92,11 @@ static void ForgetNativeFence(int fd) { ++native_fence_forgets; last_native_fenc
 struct OpenFileDescription;
 static std::shared_ptr<OpenFileDescription> LookupPipeDescription(int) { return nullptr; }
 static int FindPipeAlias(int) { return -1; }
-struct SocketFd {};
+// No socket is registered here; their generic edges and close/reuse run in
+// epoll_readiness_contract_test.inc on Windows, both guests and Linux.
+struct SocketFd { std::shared_ptr<void> description; };
 static bool LookupSocket(int, SocketFd*) { return false; }
+static int FindSocketAlias(const void*, int) { return -1; }
 static HANDLE HandleFromFd(int fd) { return HostValid(fd) ? reinterpret_cast<HANDLE>(intptr_t(fd + 1)) : INVALID_HANDLE_VALUE; }
 static int ReserveFd() { return HostReserve(); }
 static int FailWithLastError() { return errno = ENOMEM, -1; }
@@ -143,6 +146,14 @@ static int adapted_poll(pollfd*, nfds_t, int);
 #define epoll_pwait adapted_epoll_pwait
 @EPOLL_SOURCE@
 
+#if __has_include("epoll_progress.h")
+#include "epoll_progress.h"
+namespace gesher {
+// Pipe, FIFO and socket counters are outside this corpus: a registered
+// eventfd, timerfd, inotify or epoll has no file progress.
+void SampleEdgeProgress(int, EdgeProgress* progress) { *progress = {}; }
+}
+#endif
 namespace gesher {
 static int PollFds(pollfd* fds, nfds_t count, int timeout, HANDLE interrupt, bool* interrupted) {
   ++host_poll_calls;
