@@ -1,27 +1,164 @@
 # Architecture
 
-Gesher runs an Android app as a single Windows process. Inside that process are
-Android's own runtime and framework, compiled for Windows, sitting on a thin
-layer that maps Linux and Android platform services onto Win32.
+Gesher runs Android apps as Windows processes. An installed Gesher starts a
+small "device" of Windows processes that plays the part of an Android phone.
+Each app runs in a process of its own and talks to the device over Binder, as
+it does on a phone.
+
+Every process that runs Android code is `dalvikvm.exe`: the Android Runtime
+(ART) with AOSP's `framework.jar`, on a thin layer that maps Linux and Android
+platform services onto Win32.
+
+## The device
 
 ```
-┌──────────────────────────── app.exe (one per running app) ───────────────────────────┐
-│  app code: classes.dex                    app native code: lib*.so                    │
-│ ─────────────────────────────────────    ──────────────────────────────────────────── │
-│  framework.jar  (AOSP, unmodified where   ELF loader ─ bionic-on-Win32                │
-│  possible)                                └ arm64 → x86-64 translator (phase 7)       │
-│  in-process system services:                                                          │
-│   ActivityManager, WindowManager,                                                     │
-│   PackageManager, InputMethod, ...                                                    │
-│ ─────────────────────────────────────                                                 │
-│  libcore (java.*) + Conscrypt (TLS)  ──► Windows cert store                           │
-│  ART runtime  (AOSP, ported)                                                          │
-│  libandroid_runtime, HWUI, Skia  ──► OpenGL ES ──► ANGLE ──► Direct3D 11              │
-│ ───────────────────────────────────────────────────────────────────────────────────── │
-│  gesher-base: the Linux-isms ART and friends need, on Win32                           │
-│   mmap/mprotect → VirtualAlloc/MapViewOfFile   futex → WaitOnAddress                  │
-│   SIGSEGV → vectored exception handlers         /proc → synthesized                   │
-└───────────────────────────────────────────────────────────────────────────────────────┘
+Explorer / Start menu / .apk double-click
+        │
+        ▼
+gesher-launch.exe ──► gesher-app.exe ──► dalvikvm  com.gesher.app.Launcher
+ (no console window)   (gesher-app.ps1      (the launcher: starts the device if
+                        is the fallback)     it does not run, then asks it to
+                                             start the app)
+                                                   │ starts, detached, once
+        ┌──────────────────────────────────────────┘
+        ▼
+┌──────────────────────────── the device (one per Windows user) ───────────────────────┐
+│  binderd.exe          the Binder driver as a process                                 │
+│  servicemanager.exe   AOSP's servicemanager, over binderd                            │
+│  system server        dalvikvm  com.gesher.server.SystemServer --persistent          │
+│                       about 65 services registered in Services.java                  │
+│                       starts an app process when a package needs one                 │
+│  app process, one per running app (started by the system server)                     │
+│                       dalvikvm  android.app.GesherAppProcess --package P             │
+│                       app code, framework.jar, ART, HWUI/Skia, its own Win32 windows │
+└──────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+There is one device per data directory (`$ANDROID_DATA`, found through its
+state file and a mutex named after it), which for an installed Gesher is one
+per Windows user
+([`Device.java`](../app/java/com/gesher/server/Device.java)).
+
+The system server ends the device after `GESHER_IDLE_TIMEOUT` seconds (default
+600) with no app in use, or on `gesher-app shutdown`.
+
+### Who starts whom
+
+1. `gesher-launch.exe` is what Explorer starts for an app shortcut, an `.apk`
+   or a toast click. It runs `gesher-app.exe`, or `gesher-app.ps1` if the
+   executable is not installed
+   ([`gesher_launch.cc`](../compat/shell/gesher_launch.cc),
+   [`gesher_app.cc`](../compat/shell/gesher_app.cc),
+   [`gesher-app.ps1`](../tools/package/gesher-app.ps1)).
+2. `gesher-app` runs `dalvikvm` with `com.gesher.app.Launcher`
+   ([`Launcher.java`](../app/java/com/gesher/app/Launcher.java)).
+3. The launcher finds the device through its state file, under a mutex. If the
+   device is not running, the launcher starts `binderd.exe`, waits for its
+   pipe, starts `servicemanager.exe`, then starts the system server with
+   `--persistent --adopt <binderd>,<servicemanager>`. All three are detached;
+   the system server puts itself, binderd and servicemanager (`--adopt`) and
+   every app process it starts in its kill-on-close job, so they all end when
+   it ends.
+4. The system server publishes its services with servicemanager
+   ([`SystemServer.java`](../app/java/com/gesher/server/SystemServer.java)).
+5. When an activity, service, broadcast or provider needs a package with no
+   process, the system server starts a new `dalvikvm` running
+   `android.app.GesherAppProcess`
+   ([`Zygote.java`](../app/java/com/gesher/server/Zygote.java),
+   [`ActivityTaskManagerService.java`](../app/java/com/gesher/server/ActivityTaskManagerService.java)).
+   Windows has no fork, so there is no zygote to fork from: each app process
+   is a fresh VM. (Gesher does implement a real fork for translated arm64
+   native code inside an app, [ADR 0092](decisions/0092-arm64-guest-fork.md);
+   that is not how app processes start.)
+6. The app process attaches to the system server
+   (`ActivityThread.attach` → `attachApplication`), and the server drives it
+   with the framework's own client transactions.
+
+The app process draws its own windows: each top-level Win32 window is created
+by the app's process, not by the system server
+([`GesherAppProcess.java`](../app/java/android/app/GesherAppProcess.java),
+[graphics](graphics.md)).
+
+### How an app call reaches a service
+
+```
+app code ─► android.content.pm.IPackageManager.Stub.Proxy      (framework.jar)
+         ─► /dev/binder in gesher-base ─► named pipe ─► binderd
+         ─► system server, Binder thread
+         ─► com.gesher.server.stub.IPackageManagerStub          (generated)
+         ─► StandIn proxy ─► PackageManagerService
+         ─► Windows* class ─► native method ─► compat/*
+```
+
+- `IFooStub` is a concrete `IFoo.Stub` that
+  [`app/gen/StubGen.java`](../app/gen/StubGen.java) writes at build time for
+  each interface listed in [`app/build.sh`](../app/build.sh). Its generated
+  `onTransact` unmarshals the call and delegates it.
+- [`StandIn`](../app/java/com/gesher/server/StandIn.java) is a `Proxy` over the
+  interface. It dispatches to a subclass of `IFoo.Default` that overrides only
+  what Gesher implements. A method it does not override is logged once and gets
+  `Default`'s answer, or throws in strict mode (`--strict-services`).
+- Services that need Windows call a `Windows*` class, for example
+  `WindowsPrint` or `WindowsHello`. Its `native` methods are registered by the
+  matching file under [`compat/`](../compat), for example
+  [`compat/print/print_jni.cc`](../compat/print/print_jni.cc).
+- A service whose interface has no generated stub is a plain `Binder` with the
+  proxy as its local interface. It serves its own process only.
+- A few services are served in each app's own process, in both modes, not by
+  the system server: `media.camera`, accessibility and the proxy settings
+  (`installInProcess` in
+  [`GesherAppProcess.java`](../app/java/android/app/GesherAppProcess.java)).
+- [`binderd.cc`](../compat/binder/binderd.cc) keeps what the Linux driver keeps:
+  processes, threads, nodes, references, transactions and death notices. File
+  descriptors travel as Windows handles.
+
+See [Binder and system services](services.md) for the piece-by-piece table and
+the architecture decisions it links.
+
+### Single-process mode
+
+A second mode runs one app alone, with no device
+(`gesher-app my.apk --single-process`, entry
+[`Main.java`](../app/java/com/gesher/app/Main.java)).
+
+- There is no binderd, servicemanager or system server.
+- `Services.createInProcess` builds the same stand-in services, and
+  `Services.installInProcess` serves them in the app's own process. A stand-in
+  servicemanager replaces `ServiceManager.sServiceManager`, because without a
+  driver `BinderInternal.getContextObject()` has none to return.
+- Calls are direct: `IFoo.Stub.asInterface` returns the stub itself, with no
+  Parcel round trip.
+
+`--system-server` is a third form: a device for this run only, with the app
+attached in the calling process ([`gesher-app.ps1`](../tools/package/gesher-app.ps1)
+and [`gesher_app.cc`](../compat/shell/gesher_app.cc)).
+
+| | Device (default) | `--single-process` |
+|---|---|---|
+| Processes | binderd, servicemanager, system server, one per app | the app alone |
+| Service calls | Binder over binderd | direct Java calls |
+| Shared between apps | services, installed packages, accounts, notifications | nothing |
+| Lifetime | until `shutdown` or idle timeout | until the app ends |
+| Started by | `gesher-app launch`, shortcuts, `.apk` | `gesher-app my.apk --single-process` |
+
+## Inside an app process
+
+```
+┌──────────────────────── dalvikvm (one per running app) ───────────────────────────┐
+│  app code: classes.dex                    app native code: lib*.so                │
+│ ─────────────────────────────────────    ───────────────────────────────────────  │
+│  framework.jar  (AOSP, unmodified where   ELF loader ─ bionic-on-Win32            │
+│  possible), calling system services       └ arm64 → x86-64 translator             │
+│  over Binder                                                                      │
+│ ─────────────────────────────────────                                             │
+│  libcore (java.*) + Conscrypt (TLS)  ──► Windows cert store                       │
+│  ART runtime  (AOSP, ported)                                                      │
+│  libandroid_runtime, HWUI, Skia  ──► OpenGL ES ──► ANGLE ──► Direct3D 11          │
+│ ───────────────────────────────────────────────────────────────────────────────── │
+│  gesher-base: the Linux-isms ART and friends need, on Win32                       │
+│   mmap/mprotect → VirtualAlloc/MapViewOfFile   futex → WaitOnAddress              │
+│   SIGSEGV → vectored exception handlers         /proc → synthesized               │
+└───────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ## Components
@@ -29,7 +166,8 @@ layer that maps Linux and Android platform services onto Win32.
 ### 1. APK loader
 Opens the `.apk` (a zip), parses the binary `AndroidManifest.xml` and
 `resources.arsc`, picks the right native-library ABI, and prepares a per-app
-data directory under `%LOCALAPPDATA%\Gesher\<package>`. Registered as the
+data directory, `$ANDROID_DATA/data/<package>` (see
+[app data storage](app-data-storage.md)). Registered as the
 handler for `.apk` files.
 
 ### 2. ART
@@ -51,11 +189,14 @@ The scale of the remaining work is tracked by the
 Linux-specific API use in the projects we port.
 
 ### 3. Framework and system services
-On a phone, an app talks to `system_server` over Binder. Gesher runs the real
-`framework.jar` and replaces the remote services with in-process
-implementations, the same approach Robolectric uses to run the framework on a
-JVM. Only the services an app actually touches are implemented, and missing
-pieces fail loudly so they can be prioritised.
+Gesher runs the real `framework.jar`. On a phone an app talks to
+`system_server` over Binder. Gesher keeps that shape: the system server is
+`com.gesher.server.SystemServer`, and its services are Java re-implementations
+(`Services.java`) served behind generated Binder stubs, as
+[described above](#how-an-app-call-reaches-a-service). In single-process mode
+the same services run inside the app, the approach Robolectric uses to run the
+framework on a JVM. Only the services an app actually touches are implemented,
+and an unimplemented method is logged so it can be prioritised.
 
 ### 4. Graphics
 HWUI and Skia render through OpenGL ES. On Windows, OpenGL ES is provided by
@@ -66,8 +207,9 @@ backends.
 ### 5. Native libraries
 Many apps ship `.so` files. Gesher loads ELF shared objects itself and links
 them against a Windows implementation of bionic (Android's libc). x86-64
-libraries run directly; arm64-only apps need dynamic binary translation
-(phase 7), following the approach of Box64 and FEX.
+libraries run directly; arm64-only apps run through dynamic binary translation
+with dynarmic, the guest sharing the host's address space
+([ADR 0047](decisions/0047-arm64-translation.md)).
 
 ### 6. Windows integration
 Each Activity task becomes a top-level window. Mouse and pen become touch
