@@ -203,6 +203,13 @@ GraphicsDex 'android.graphics (Bitmap, Canvas, Paint text, codecs) and a Surface
 # drawing a RenderNode tree into the window's Surface.
 GraphicsDex 'HardwareRenderer: a RenderNode tree into the Win32 window (CPU pipeline)' HardwareRendererTest
 
+# ImageReader's BufferQueue contract with a Canvas producer (docs/media.md,
+# "Video"): maxImages and its IllegalStateException, slots returned by
+# Image.close, no torn or reordered frame under a concurrent producer, and a
+# producer of a closed reader stopped with Android's exception.
+GraphicsDex 'ImageReader slots: maxImages, slot return, concurrent producer without tearing, close under a producer' `
+  ImageReaderSlotsTest
+
 # Legacy RenderScript (docs/renderscript.md): librs_jni.so over libRS's CPU
 # runtime; each intrinsic against an independent Java computation, and ScriptC
 # (no bitcode compiler), BLAS and USAGE_IO failing as Android fails.
