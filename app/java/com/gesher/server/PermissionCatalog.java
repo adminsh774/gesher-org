@@ -8,7 +8,9 @@ import android.content.pm.PermissionGroupInfo;
 import android.content.pm.PermissionInfo;
 import android.content.res.AssetManager;
 import android.content.res.XmlResourceParser;
+import android.os.Bundle;
 import com.android.internal.pm.pkg.component.ParsedPermission;
+import com.android.internal.pm.pkg.component.ParsedPermissionGroup;
 import org.xmlpull.v1.XmlPullParser;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -49,15 +51,32 @@ final class PermissionCatalog {
                         info.protectionLevel = xml.getAttributeIntValue(ANDROID, "protectionLevel", 0);
                         info.flags = xml.getAttributeIntValue(ANDROID, "permissionFlags", 0);
                         info.group = xml.getAttributeValue(ANDROID, "permissionGroup");
+                        info.icon = xml.getAttributeResourceValue(ANDROID, "icon", 0);
+                        info.logo = xml.getAttributeResourceValue(ANDROID, "logo", 0);
+                        info.banner = xml.getAttributeResourceValue(ANDROID, "banner", 0);
                         info.labelRes = xml.getAttributeResourceValue(ANDROID, "label", 0);
+                        if (info.labelRes == 0) info.nonLocalizedLabel = nonLocalizedLabel(xml);
                         info.descriptionRes = xml.getAttributeResourceValue(ANDROID, "description", 0);
+                        info.requestRes = xml.getAttributeResourceValue(ANDROID, "request", 0);
                         mFramework.put(name, info);
                     } else if ("permission-group".equals(xml.getName())) {
-                        PermissionGroupInfo info = new PermissionGroupInfo();
+                        int requestDetailRes = xml.getAttributeResourceValue(ANDROID, "requestDetail", 0);
+                        int backgroundRequestRes = xml.getAttributeResourceValue(ANDROID, "backgroundRequest", 0);
+                        int backgroundRequestDetailRes = xml.getAttributeResourceValue(
+                                ANDROID, "backgroundRequestDetail", 0);
+                        PermissionGroupInfo info = new PermissionGroupInfo(
+                                requestDetailRes, backgroundRequestRes, backgroundRequestDetailRes);
                         info.name = name;
                         info.packageName = "android";
+                        info.icon = xml.getAttributeResourceValue(ANDROID, "icon", 0);
+                        info.logo = xml.getAttributeResourceValue(ANDROID, "logo", 0);
+                        info.banner = xml.getAttributeResourceValue(ANDROID, "banner", 0);
                         info.labelRes = xml.getAttributeResourceValue(ANDROID, "label", 0);
+                        if (info.labelRes == 0) info.nonLocalizedLabel = nonLocalizedLabel(xml);
                         info.descriptionRes = xml.getAttributeResourceValue(ANDROID, "description", 0);
+                        info.priority = xml.getAttributeIntValue(ANDROID, "priority", 0);
+                        info.flags = xml.getAttributeIntValue(ANDROID, "permissionGroupFlags", 0);
+                        info.requestRes = xml.getAttributeResourceValue(ANDROID, "request", 0);
                         mGroups.put(name, info);
                     }
                 }
@@ -91,14 +110,31 @@ final class PermissionCatalog {
         mLoaded = true;
     }
 
+    private static String nonLocalizedLabel(XmlResourceParser xml) {
+        String label = xml.getAttributeValue(ANDROID, "label");
+        return label != null && !label.startsWith("@") && !label.startsWith("?") ? label : null;
+    }
+
+    private static PermissionInfo copyPermission(PermissionInfo info) {
+        PermissionInfo copy = new PermissionInfo(info);
+        if (copy.metaData != null) copy.metaData = new Bundle(copy.metaData);
+        return copy;
+    }
+
+    private static PermissionGroupInfo copyGroup(PermissionGroupInfo info) {
+        PermissionGroupInfo copy = new PermissionGroupInfo(info);
+        if (copy.metaData != null) copy.metaData = new Bundle(copy.metaData);
+        return copy;
+    }
+
     PermissionInfo get(String name) {
         load();
         PermissionInfo framework = mFramework.get(name);
-        if (framework != null) return new PermissionInfo(framework);
+        if (framework != null) return copyPermission(framework);
         // Framework permission names cannot be replaced by an APK declaration.
         if (name == null || name.startsWith("android.permission.")) return null;
         PermissionInfo declared = declarations().permissions.get(name);
-        return declared == null ? null : new PermissionInfo(declared);
+        return declared == null ? null : copyPermission(declared);
     }
 
     boolean isProtectedBroadcast(String name) {
@@ -132,15 +168,21 @@ final class PermissionCatalog {
 
     Map<String, PermissionInfo> permissions() {
         load();
-        Map<String, PermissionInfo> result = new LinkedHashMap<>(mFramework);
+        Map<String, PermissionInfo> result = new LinkedHashMap<>();
+        for (PermissionInfo info : mFramework.values()) {
+            result.put(info.name, copyPermission(info));
+        }
         for (PermissionInfo info : declarations().permissions.values()) {
-            result.put(info.name, new PermissionInfo(info));
+            result.put(info.name, copyPermission(info));
         }
         return result;
     }
 
     /** Application declarations of one immutable published package map. */
-    private record Declarations(Map<String, ApkPackage> packages, Map<String, PermissionInfo> permissions) { }
+    private record Declarations(
+            Map<String, ApkPackage> packages,
+            Map<String, PermissionInfo> permissions,
+            Map<String, PermissionGroupInfo> groups) { }
     // Keyed by PM's published map object, like PermissionPolicy's UID index: a
     // replacement, removal or rollback publishes another map. The entries are
     // private and only copies leave this class.
@@ -156,6 +198,9 @@ final class PermissionCatalog {
         Map<String, PermissionInfo> result = new LinkedHashMap<>();
         Map<String, ApkPackage> owners = new java.util.HashMap<>();
         java.util.Set<String> conflicts = new java.util.HashSet<>();
+        Map<String, PermissionGroupInfo> groupResult = new LinkedHashMap<>();
+        Map<String, ApkPackage> groupOwners = new java.util.HashMap<>();
+        java.util.Set<String> groupConflicts = new java.util.HashSet<>();
         for (ApkPackage pkg : packages.values()) {
             for (ParsedPermission permission : pkg.parsed.getPermissions()) {
                 String name = permission.getName();
@@ -176,8 +221,22 @@ final class PermissionCatalog {
                 // declaration's position in the catalogue unchanged.
                 result.put(name, declaredPermission(pkg, permission));
             }
+            for (ParsedPermissionGroup group : pkg.parsed.getPermissionGroups()) {
+                String name = group.getName();
+                if (name == null || mGroups.containsKey(name)
+                        || name.startsWith("android.permission-group.")
+                        || groupConflicts.contains(name)) continue;
+                ApkPackage owner = groupOwners.get(name);
+                if (owner != null && !pkg.signaturesMatch(owner)) {
+                    groupResult.remove(name);
+                    groupConflicts.add(name);
+                    continue;
+                }
+                groupOwners.put(name, pkg);
+                groupResult.put(name, declaredPermissionGroup(pkg, group));
+            }
         }
-        current = new Declarations(packages, result);
+        current = new Declarations(packages, result, groupResult);
         mDeclarations = current;
         return current;
     }
@@ -189,10 +248,58 @@ final class PermissionCatalog {
         info.protectionLevel = parsed.getProtectionLevel();
         info.flags = parsed.getFlags();
         info.group = parsed.getGroup();
+        info.icon = parsed.getIcon();
+        info.logo = parsed.getLogo();
+        info.banner = parsed.getBanner();
         info.labelRes = parsed.getLabelRes();
+        info.nonLocalizedLabel = parsed.getNonLocalizedLabel();
         info.descriptionRes = parsed.getDescriptionRes();
+        info.requestRes = parsed.getRequestRes();
+        Bundle meta = parsed.getMetaData();
+        if (meta != null) info.metaData = new Bundle(meta);
         return info;
     }
 
-    Map<String, PermissionGroupInfo> groups() { load(); return new LinkedHashMap<>(mGroups); }
+    private static PermissionGroupInfo declaredPermissionGroup(ApkPackage pkg, ParsedPermissionGroup parsed) {
+        PermissionGroupInfo info = new PermissionGroupInfo(
+                parsed.getRequestDetailRes(),
+                parsed.getBackgroundRequestRes(),
+                parsed.getBackgroundRequestDetailRes());
+        info.name = parsed.getName();
+        info.packageName = pkg.packageName;
+        info.icon = parsed.getIcon();
+        info.logo = parsed.getLogo();
+        info.banner = parsed.getBanner();
+        info.labelRes = parsed.getLabelRes();
+        info.nonLocalizedLabel = parsed.getNonLocalizedLabel();
+        info.descriptionRes = parsed.getDescriptionRes();
+        info.priority = parsed.getPriority();
+        info.flags = parsed.getFlags();
+        info.requestRes = parsed.getRequestRes();
+        Bundle meta = parsed.getMetaData();
+        if (meta != null) info.metaData = new Bundle(meta);
+        return info;
+    }
+
+    PermissionGroupInfo getGroup(String name) {
+        load();
+        PermissionGroupInfo framework = mGroups.get(name);
+        if (framework != null) return copyGroup(framework);
+        // Framework permission-group names cannot be replaced by an APK declaration.
+        if (name == null || name.startsWith("android.permission-group.")) return null;
+        PermissionGroupInfo declared = declarations().groups.get(name);
+        return declared == null ? null : copyGroup(declared);
+    }
+
+    Map<String, PermissionGroupInfo> groups() {
+        load();
+        Map<String, PermissionGroupInfo> result = new LinkedHashMap<>();
+        for (PermissionGroupInfo info : mGroups.values()) {
+            result.put(info.name, copyGroup(info));
+        }
+        for (PermissionGroupInfo info : declarations().groups.values()) {
+            result.put(info.name, copyGroup(info));
+        }
+        return result;
+    }
 }

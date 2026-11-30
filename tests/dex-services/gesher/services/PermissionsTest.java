@@ -6,6 +6,8 @@ package gesher.services;
 
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.content.pm.ParceledListSlice;
+import android.content.pm.PermissionGroupInfo;
 import android.content.pm.PermissionInfo;
 import android.content.res.AssetManager;
 import java.lang.reflect.Method;
@@ -32,6 +34,39 @@ public final class PermissionsTest {
                 "dangerous protection level lost while reading compiled framework manifest");
         require(metadata.invoke(policy, "android.permission.NOT_A_REAL_PERMISSION", "android", 0) == null,
                 "invented metadata for an unknown permission");
+
+        Method groupMeta = policyClass.getMethod("getPermissionGroupInfo", String.class, int.class);
+        Method allGroups = policyClass.getMethod("getAllPermissionGroups", int.class);
+        for (String groupName : List.of(
+                "android.permission-group.LOCATION",
+                "android.permission-group.CAMERA",
+                "android.permission-group.MICROPHONE",
+                "android.permission-group.CONTACTS")) {
+            PermissionGroupInfo group = (PermissionGroupInfo) groupMeta.invoke(policy, groupName, 0);
+            require(group != null && "android".equals(group.packageName),
+                    "framework permission group missing: " + groupName);
+            require(group.icon != 0 && group.labelRes != 0,
+                    "framework permission group icon/labelRes missing: " + groupName);
+        }
+        @SuppressWarnings("unchecked")
+        List<PermissionGroupInfo> groups = ((ParceledListSlice<PermissionGroupInfo>) allGroups.invoke(policy, 0)).getList();
+        PermissionGroupInfo listedLocation = null;
+        for (PermissionGroupInfo g : groups) {
+            if ("android.permission-group.LOCATION".equals(g.name)) {
+                listedLocation = g;
+                break;
+            }
+        }
+        require(listedLocation != null && listedLocation.icon != 0 && listedLocation.labelRes != 0,
+                "getAllPermissionGroups missing LOCATION metadata");
+        int expectedIcon = listedLocation.icon;
+        int expectedLabel = listedLocation.labelRes;
+        listedLocation.icon = 0;
+        listedLocation.labelRes = 0;
+        PermissionGroupInfo afterMutate = (PermissionGroupInfo) groupMeta.invoke(
+                policy, "android.permission-group.LOCATION", 0);
+        require(afterMutate.icon == expectedIcon && afterMutate.labelRes == expectedLabel,
+                "getAllPermissionGroups did not return defensive copies");
         Method check = policyClass.getMethod("checkPermission", String.class, String.class, String.class, int.class);
         require((int)check.invoke(policy, "com.example.untrusted", "android.permission.FAKE_PACKAGE_SIGNATURE", "default:0", 0)
                 == PackageManager.PERMISSION_DENIED, "unknown caller received signature spoofing permission");

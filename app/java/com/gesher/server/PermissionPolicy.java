@@ -119,20 +119,28 @@ public final class PermissionPolicy extends IPermissionManager.Default {
         if (userId != 0) throw new IllegalArgumentException("Only user 0 is available");
     }
 
+    private static <T extends android.content.pm.PackageItemInfo> T withMetaData(T info, int flags) {
+        if (info != null && (flags & PackageManager.GET_META_DATA) == 0) info.metaData = null;
+        return info;
+    }
+
     @Override public PermissionInfo getPermissionInfo(String name, String opPackageName, int flags) {
-        return mCatalog.get(name);
+        return withMetaData(mCatalog.get(name), flags);
     }
     @Override public PermissionGroupInfo getPermissionGroupInfo(String name, int flags) {
-        PermissionGroupInfo info = mCatalog.groups().get(name);
-        return info == null ? null : new PermissionGroupInfo(info);
+        return withMetaData(mCatalog.getGroup(name), flags);
     }
     @Override public ParceledListSlice getAllPermissionGroups(int flags) {
-        return new ParceledListSlice<>(new ArrayList<>(mCatalog.groups().values()));
+        List<PermissionGroupInfo> result = new ArrayList<>();
+        for (PermissionGroupInfo info : mCatalog.groups().values()) {
+            result.add(withMetaData(info, flags));
+        }
+        return new ParceledListSlice<>(result);
     }
     @Override public ParceledListSlice queryPermissionsByGroup(String group, int flags) {
         List<PermissionInfo> result = new ArrayList<>();
         for (PermissionInfo info : mCatalog.permissions().values()) {
-            if (java.util.Objects.equals(group, info.group)) result.add(new PermissionInfo(info));
+            if (java.util.Objects.equals(group, info.group)) result.add(withMetaData(info, flags));
         }
         return new ParceledListSlice<>(result);
     }

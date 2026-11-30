@@ -1320,7 +1320,9 @@ public final class ApkPackage {
             // A browser's filter (ComponentResolver): App Links resolution keeps browsers apart.
             ri.handleAllWebDataURI = filter.handleAllWebDataURI();
             ri.labelRes = info.getLabelRes();
+            ri.nonLocalizedLabel = info.getNonLocalizedLabel();
             ri.icon = info.getIcon();
+            ri.iconResourceId = info.getIcon();
             return ri;
         }
     }

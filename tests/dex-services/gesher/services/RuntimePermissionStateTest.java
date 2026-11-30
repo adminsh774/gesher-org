@@ -9,15 +9,21 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.content.pm.ParceledListSlice;
+import android.content.pm.PermissionGroupInfo;
 import android.content.pm.PermissionInfo;
+import android.content.pm.ResolveInfo;
 import android.content.pm.Signature;
 import android.os.Binder;
+import android.os.Bundle;
 import android.os.IBinder;
 import android.os.IInterface;
 import android.os.Parcel;
 import android.os.RemoteException;
 import android.permission.IPermissionManager;
 import com.android.internal.pm.parsing.pkg.PackageImpl;
+import com.android.internal.pm.pkg.component.ParsedActivityImpl;
+import com.android.internal.pm.pkg.component.ParsedIntentInfoImpl;
 import com.android.internal.pm.pkg.component.ParsedPermissionGroupImpl;
 import com.android.internal.pm.pkg.component.ParsedPermissionImpl;
 import com.android.internal.pm.pkg.component.ParsedUsesPermissionImpl;
@@ -1361,6 +1367,174 @@ public final class RuntimePermissionStateTest {
         System.out.println("Runtime process permission generation passed: retired and replacement installations");
     }
 
+    private static ApkPackage wrapParsed(PackageImpl parsed, int uid, byte signer) throws Exception {
+        parsed.hideAsFinal();
+        ApkPackage apk = (ApkPackage)UNSAFE.allocateInstance(ApkPackage.class);
+        set(apk, "packageName", parsed.getPackageName()); set(apk, "parsed", parsed); set(apk, "mUid", uid);
+        set(apk, "apkPath", "/fixture/" + parsed.getPackageName() + "/base.apk");
+        set(apk, "mDataDir", "/fixture/" + parsed.getPackageName() + "/data");
+        set(apk, "sharedLibraries", field(type("SharedLibraryGraph"), "EMPTY").get(null));
+        set(apk, "mSigningIdentityChecked", true);
+        set(apk, "mVerifiedSignatures", new Signature[]{new Signature(new byte[]{signer})});
+        return apk;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void permissionMetadataAndGroups() throws Exception {
+        PackageImpl oneParsed = (PackageImpl)PackageImpl.forTesting("fixture.meta.one", "/fixture/meta.one/base.apk");
+        oneParsed.setEnabled(true); oneParsed.setTargetSdkVersion(36);
+        ParsedPermissionGroupImpl metaGroup = new ParsedPermissionGroupImpl();
+        metaGroup.setName("fixture.meta.GROUP"); metaGroup.setPackageName("fixture.meta.one");
+        metaGroup.setIcon(11); metaGroup.setLogo(12); metaGroup.setBanner(13);
+        metaGroup.setLabelRes(14); metaGroup.setNonLocalizedLabel("Meta Group");
+        metaGroup.setDescriptionRes(15); metaGroup.setPriority(42);
+        metaGroup.setFlags(PermissionGroupInfo.FLAG_PERSONAL_INFO);
+        metaGroup.setRequestRes(16); metaGroup.setRequestDetailRes(17);
+        metaGroup.setBackgroundRequestRes(18); metaGroup.setBackgroundRequestDetailRes(19);
+        Bundle groupMeta = new Bundle(); groupMeta.putString("k", "group-v");
+        metaGroup.setMetaData(groupMeta);
+        oneParsed.addPermissionGroup(metaGroup);
+
+        ParsedPermissionGroupImpl reservedGroup = new ParsedPermissionGroupImpl();
+        reservedGroup.setName("android.permission-group.RESERVED_TEST"); reservedGroup.setPackageName("fixture.meta.one");
+        oneParsed.addPermissionGroup(reservedGroup);
+
+        ParsedPermissionGroupImpl conflictOne = new ParsedPermissionGroupImpl();
+        conflictOne.setName("fixture.meta.CONFLICT_GROUP"); conflictOne.setPackageName("fixture.meta.one");
+        oneParsed.addPermissionGroup(conflictOne);
+
+        ParsedPermissionGroupImpl sharedOne = new ParsedPermissionGroupImpl();
+        sharedOne.setName("fixture.meta.SHARED_GROUP"); sharedOne.setPackageName("fixture.meta.one");
+        sharedOne.setPriority(10); sharedOne.setNonLocalizedLabel("first");
+        oneParsed.addPermissionGroup(sharedOne);
+
+        ParsedPermissionImpl metaPerm = new ParsedPermissionImpl();
+        metaPerm.setName("fixture.meta.PERM"); metaPerm.setPackageName("fixture.meta.one");
+        metaPerm.setProtectionLevel(PermissionInfo.PROTECTION_DANGEROUS);
+        metaPerm.setGroup("fixture.meta.GROUP");
+        metaPerm.setIcon(21); metaPerm.setLogo(22); metaPerm.setBanner(23);
+        metaPerm.setLabelRes(24); metaPerm.setNonLocalizedLabel("Meta Perm");
+        metaPerm.setDescriptionRes(25); metaPerm.setRequestRes(26);
+        Bundle permMeta = new Bundle(); permMeta.putString("k", "perm-v");
+        metaPerm.setMetaData(permMeta);
+        oneParsed.addPermission(metaPerm);
+
+        ParsedPermissionImpl reservedPerm = new ParsedPermissionImpl();
+        reservedPerm.setName("android.permission.RESERVED_TEST"); reservedPerm.setPackageName("fixture.meta.one");
+        oneParsed.addPermission(reservedPerm);
+
+        ParsedIntentInfoImpl intentInfo = new ParsedIntentInfoImpl();
+        intentInfo.setNonLocalizedLabel("Filter Label");
+        intentInfo.setLabelRes(101);
+        intentInfo.setIcon(202);
+        intentInfo.setHasDefault(true);
+        intentInfo.getIntentFilter().addCategory(Intent.CATEGORY_DEFAULT);
+        intentInfo.getIntentFilter().addAction("fixture.meta.ACTION");
+        ParsedActivityImpl activity = new ParsedActivityImpl();
+        activity.setName("fixture.meta.one.MainActivity");
+        activity.setEnabled(true);
+        activity.setExported(true);
+        activity.addIntent(intentInfo);
+        oneParsed.addActivity(activity);
+
+        PackageImpl twoParsed = (PackageImpl)PackageImpl.forTesting("fixture.meta.two", "/fixture/meta.two/base.apk");
+        twoParsed.setEnabled(true); twoParsed.setTargetSdkVersion(36);
+        ParsedPermissionGroupImpl sharedTwo = new ParsedPermissionGroupImpl();
+        sharedTwo.setName("fixture.meta.SHARED_GROUP"); sharedTwo.setPackageName("fixture.meta.two");
+        sharedTwo.setPriority(20); sharedTwo.setNonLocalizedLabel("second");
+        twoParsed.addPermissionGroup(sharedTwo);
+
+        PackageImpl conflictParsed = (PackageImpl)PackageImpl.forTesting("fixture.meta.conflict", "/fixture/meta.conflict/base.apk");
+        conflictParsed.setEnabled(true); conflictParsed.setTargetSdkVersion(36);
+        ParsedPermissionGroupImpl conflictTwo = new ParsedPermissionGroupImpl();
+        conflictTwo.setName("fixture.meta.CONFLICT_GROUP"); conflictTwo.setPackageName("fixture.meta.conflict");
+        conflictParsed.addPermissionGroup(conflictTwo);
+
+        ApkPackage one = wrapParsed(oneParsed, UID + 10, (byte)7);
+        ApkPackage two = wrapParsed(twoParsed, UID + 11, (byte)7);
+        ApkPackage conflict = wrapParsed(conflictParsed, UID + 12, (byte)8);
+
+        PackageManagerService metaPm = (PackageManagerService)make(PackageManagerService.class,
+                new Class<?>[]{Collection.class, boolean.class}, List.of(one, two, conflict), false);
+        PermissionPolicy localPolicy = metaPm.permissions();
+        if (!binder) set(get(localPolicy, "mCatalog"), "mLoaded", true);
+        IPermissionManager api = api(localPolicy);
+
+        PermissionInfo perm = api.getPermissionInfo("fixture.meta.PERM", "fixture.meta.one", 0);
+        check(perm != null && perm.icon == 21 && perm.logo == 22 && perm.banner == 23
+                && perm.labelRes == 24 && "Meta Perm".contentEquals(perm.nonLocalizedLabel)
+                && perm.descriptionRes == 25 && perm.requestRes == 26,
+                "App-declared permission metadata was not preserved");
+        List<PermissionInfo> byGroup = ((ParceledListSlice<PermissionInfo>)api.queryPermissionsByGroup(
+                "fixture.meta.GROUP", 0)).getList();
+        check(byGroup.size() == 1 && byGroup.get(0).icon == 21 && byGroup.get(0).requestRes == 26,
+                "queryPermissionsByGroup did not preserve app-declared permission metadata");
+
+        PermissionGroupInfo group = api.getPermissionGroupInfo("fixture.meta.GROUP", 0);
+        check(group != null && "fixture.meta.one".equals(group.packageName)
+                && group.icon == 11 && group.logo == 12 && group.banner == 13
+                && group.labelRes == 14 && "Meta Group".contentEquals(group.nonLocalizedLabel)
+                && group.descriptionRes == 15 && group.priority == 42
+                && group.flags == PermissionGroupInfo.FLAG_PERSONAL_INFO
+                && group.requestRes == 16 && group.requestDetailResourceId == 17
+                && group.backgroundRequestResourceId == 18 && group.backgroundRequestDetailResourceId == 19,
+                "App-declared permission-group metadata was not preserved");
+
+        check(api.getPermissionGroupInfo("android.permission-group.RESERVED_TEST", 0) == null
+                && api.getPermissionInfo("android.permission.RESERVED_TEST", "fixture.meta.one", 0) == null,
+                "Application declaration infiltrated reserved android.permission(-group) namespace");
+        check(api.getPermissionGroupInfo("fixture.meta.CONFLICT_GROUP", 0) == null,
+                "Conflicting permission-group across distinct signers did not fail closed");
+        PermissionGroupInfo shared = api.getPermissionGroupInfo("fixture.meta.SHARED_GROUP", 0);
+        check(shared != null && shared.priority == 20 && "second".contentEquals(shared.nonLocalizedLabel),
+                "Same-signer duplicate permission-group did not take the last declaration");
+
+        List<PermissionGroupInfo> allGroups = ((ParceledListSlice<PermissionGroupInfo>)localPolicy
+                .getAllPermissionGroups(0)).getList();
+        PermissionGroupInfo found = null;
+        for (PermissionGroupInfo candidate : allGroups) {
+            check(!"fixture.meta.CONFLICT_GROUP".equals(candidate.name),
+                    "Conflicting permission-group leaked into getAllPermissionGroups");
+            if ("fixture.meta.GROUP".equals(candidate.name)) found = candidate;
+        }
+        check(found != null && found.icon == 11, "App-declared permission-group missing from getAllPermissionGroups");
+        found.icon = 0; found.nonLocalizedLabel = "mutated";
+        PermissionGroupInfo reread = localPolicy.getPermissionGroupInfo("fixture.meta.GROUP", 0);
+        check(reread.icon == 11 && "Meta Group".contentEquals(reread.nonLocalizedLabel),
+                "getAllPermissionGroups did not return defensive copies");
+
+        // Verify metaData from ParsedPermission/ParsedPermissionGroup flows through and respects GET_META_DATA.
+        PermissionInfo permWithMeta = api.getPermissionInfo("fixture.meta.PERM", "fixture.meta.one",
+                PackageManager.GET_META_DATA);
+        PermissionGroupInfo groupWithMeta = api.getPermissionGroupInfo("fixture.meta.GROUP",
+                PackageManager.GET_META_DATA);
+        check(perm.metaData == null && permWithMeta.metaData != null
+                && "perm-v".equals(permWithMeta.metaData.getString("k")),
+                "getPermissionInfo did not respect GET_META_DATA");
+        check(group.metaData == null && groupWithMeta.metaData != null
+                && "group-v".equals(groupWithMeta.metaData.getString("k")),
+                "getPermissionGroupInfo did not respect GET_META_DATA");
+        check(byGroup.get(0).metaData == null
+                && ((ParceledListSlice<PermissionInfo>)api.queryPermissionsByGroup(
+                        "fixture.meta.GROUP", PackageManager.GET_META_DATA)).getList().get(0).metaData != null,
+                "queryPermissionsByGroup did not respect GET_META_DATA");
+        check(found.metaData == null
+                && ((ParceledListSlice<PermissionGroupInfo>)localPolicy.getAllPermissionGroups(
+                        PackageManager.GET_META_DATA)).getList().stream()
+                        .anyMatch(g -> "fixture.meta.GROUP".equals(g.name) && g.metaData != null),
+                "getAllPermissionGroups did not respect GET_META_DATA");
+        permWithMeta.metaData.putString("k", "mutated");
+        check("perm-v".equals(localPolicy.getPermissionInfo("fixture.meta.PERM", "fixture.meta.one",
+                PackageManager.GET_META_DATA).metaData.getString("k")),
+                "PermissionCatalog did not defensively copy metaData Bundle");
+
+        List<ResolveInfo> resolved = one.queryIntentActivities(
+                new Intent("fixture.meta.ACTION"), null, PackageManager.MATCH_DEFAULT_ONLY);
+        check(resolved.size() == 1 && "Filter Label".contentEquals(resolved.get(0).nonLocalizedLabel)
+                && resolved.get(0).icon == 202 && resolved.get(0).iconResourceId == 202,
+                "Match.resolveInfo did not preserve nonLocalizedLabel and iconResourceId");
+    }
+
     public static int run(boolean binderTransport) throws Exception {
         binder = binderTransport; checks = 0;
         Harness harness = new Harness();
@@ -1369,6 +1543,7 @@ public final class RuntimePermissionStateTest {
         installerAllowlist(harness);
         concurrentAllowlists(harness);
         processPermissionGeneration(harness);
+        permissionMetadataAndGroups();
 
         return checks;
     }
