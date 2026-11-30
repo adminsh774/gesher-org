@@ -131,6 +131,9 @@ bool CheckExternalStorageAccess(const std::wstring&, AccessKind) { return true; 
 bool CheckExternalStorageHandle(void*, AccessKind) { return true; }
 static bool BinderDeviceExists() { return false; }
 static int SystemFontPath(const char*, std::wstring*) { return 0; }
+// The PC storage volumes are off in this fixture (tests/paths/pc_storage_policy_test.cc).
+static int PcStoragePath(const char*, std::wstring*) { return 0; }
+static void ForgetPcStorageMapping(const std::wstring&) {}
 namespace system_linker {
 inline constexpr char kPath[] = "/system/bin/linker64";
 static const std::wstring& File() { static const std::wstring none; return none; }

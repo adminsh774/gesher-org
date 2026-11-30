@@ -41,9 +41,9 @@
     "tools/test_temp_directory.py": "d8583073123077066b161dd24d6c77d37f972093f68c0b93cc8b016935f773b6"
   },
   "helper_sha256": {
-    "compat/posix/include/gesher/storage_policy.h": "9ef326e6b0783eb88540259aad0b77c4e5832e8bf4b42c640080065ea08fa2b5",
-    "compat/posix/src/storage_policy.cc": "40704f856610896082eac4fe7055ee8634a27860f86504a5874d12ed980cd373",
-    "compat/posix/src/storage_policy.h": "b40df105a58d1c17a3144442b9c3b1cf1f2ce69ff71a3bb7f969c979c1d71770"
+    "compat/posix/include/gesher/storage_policy.h": "f9491cfb259f4c86663f428c731892b2a5b3e08a8b93ce4f416cbfbd53e66bbf",
+    "compat/posix/src/storage_policy.cc": "c5bf056c4dbde397e55336570595cbec23cbed8d9e238f176ce8107000776769",
+    "compat/posix/src/storage_policy.h": "35f91172b60ea9e19595c66065809332b32450492c2659e058878c2c14b9b374"
   },
   "patch_sha256": "d4dde9514b700a42f900d7fb5011aabb6d95303bb52681e65e3fe313568651e3",
   "native_runtime_approval": false

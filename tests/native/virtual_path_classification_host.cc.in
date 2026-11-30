@@ -59,6 +59,19 @@ static void Lengthen(std::wstring*) {}
 // The frozen launch root is outside this classifier/allocation fixture.
 // Its real initialization is covered by storage_policy_host_test.
 [[maybe_unused]] static std::wstring ExternalStorageDataRoot() { return L"C:/runtime/data"; }
+// PC storage volume mapping (gesher/pc_storage_paths.h) is likewise outside this
+// fixture; tests/paths/pc_storage_policy_test.cc covers it.
+[[maybe_unused]] static std::wstring ExternalStorageUserProfile() { return L"C:/runtime/user"; }
+[[maybe_unused]] static std::string_view PcStorageVolumeTag(std::string_view) { return {}; }
+[[maybe_unused]] static bool PcStorageVolumeExposed(std::string_view) { return false; }
+[[maybe_unused]] static void NotePcStorageMapping(const std::wstring&) {}
+[[maybe_unused]] static bool MapPcStoragePath(std::string_view, const wchar_t*, std::wstring*) {
+  return false;
+}
+[[maybe_unused]] static std::wstring ClampPcRelativePath(std::wstring base, std::string_view suffix) {
+  for (char c : suffix) base += static_cast<wchar_t>(static_cast<unsigned char>(c));
+  return base;
+}
 
 @PRODUCTION@
 @REFERENCE@

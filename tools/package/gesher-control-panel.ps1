@@ -50,6 +50,8 @@ $script:AppWindowsFile = Join-Path $root 'data/system/app-windows.properties'
 $script:ProxyFile = Join-Path $root 'data/system/proxy.properties'
 # Gesher's camera settings: image_picker_fallback=true.
 $script:CameraFile = Join-Path $root 'data/system/camera.properties'
+# Gesher's PC non-system storage settings: pc_storage_enabled=true|false, pc_drives=D,E,...
+$script:PcStorageFile = Join-Path $root 'data/system/pc-storage.properties'
 
 $isHe = ($script:GesherUiLanguage -eq 'he')
 $flowDirection = if ($isHe) { 'RightToLeft' } else { 'LeftToRight' }
@@ -62,6 +64,7 @@ $script:ViewState = @{ Device = $null; Microg = $null; Store = $null; AppsSignat
 $script:LiveState = @{ Stamp = $null; AppsStamp = $null; PendingSince = $null; PendingFirst = $null; Tick = 0; WasVisible = $false; RecoveryAt = $null }
 $script:MetadataMonitor = $null
 $script:UpdatingCameraView = $false
+$script:UpdatingPcStorageView = $false
 
 # Camera image-picker fallback setting (data/system/camera.properties).
 function Get-CameraImagePickerEnabled {
@@ -94,6 +97,61 @@ function Set-CameraImagePickerEnabled([bool] $enabled) {
     $temporary = $script:CameraFile + '.tmp'
     [IO.File]::WriteAllLines($temporary, $lines, [Text.UTF8Encoding]::new($false))
     Move-Item -LiteralPath $temporary -Destination $script:CameraFile -Force
+}
+
+# PC non-system storage settings (data/system/pc-storage.properties).
+function Get-PcStorageSettings {
+    $result = @{ Enabled = $false; Drives = [string[]]@() }
+    if ([string]::IsNullOrEmpty($script:PcStorageFile) -or -not (Test-Path -LiteralPath $script:PcStorageFile)) { return $result }
+    try {
+        foreach ($line in Get-Content -LiteralPath $script:PcStorageFile) {
+            if ($line -match '^\s*pc_storage_enabled\s*[=:]\s*(.+?)\s*$') {
+                $result.Enabled = ($Matches[1].Trim().ToLowerInvariant() -eq 'true')
+            } elseif ($line -match '^\s*pc_drives\s*[=:]\s*(.*?)\s*$') {
+                $drivesList = [System.Collections.Generic.List[string]]::new()
+                $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                foreach ($part in ($Matches[1] -split ',')) {
+                    $letter = $part.Trim().TrimEnd('\', ':').ToUpperInvariant()
+                    if ($letter -match '\A[A-Z]\z' -and $seen.Add($letter)) {
+                        $drivesList.Add($letter)
+                    }
+                }
+                $result.Drives = $drivesList.ToArray()
+            }
+        }
+    } catch { return @{ Enabled = $false; Drives = [string[]]@() } }
+    return $result
+}
+
+function Set-PcStorageSettings([bool] $enabled, [string[]] $drives) {
+    $lines = [System.Collections.Generic.List[string]]::new()
+    if (Test-Path -LiteralPath $script:PcStorageFile) {
+        foreach ($line in Get-Content -LiteralPath $script:PcStorageFile) {
+            if ($line -match '^\s*(pc_storage_enabled|pc_drives)\s*[=:]') { continue }
+            $lines.Add($line)
+        }
+    } else {
+        $lines.Add('#Gesher PC non-system storage settings')
+    }
+    $lines.Add('pc_storage_enabled=' + $(if ($enabled) { 'true' } else { 'false' }))
+    $cleanDrives = [System.Collections.Generic.List[string]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if ($null -ne $drives) {
+        foreach ($drive in $drives) {
+            if ([string]::IsNullOrWhiteSpace($drive)) { continue }
+            $letter = $drive.Trim().TrimEnd('\', ':').ToUpperInvariant()
+            if ($letter -match '\A[A-Z]\z' -and $seen.Add($letter)) {
+                $cleanDrives.Add($letter)
+            }
+        }
+    }
+    $lines.Add('pc_drives=' + ($cleanDrives -join ','))
+    $directory = Split-Path -Parent $script:PcStorageFile
+    if (-not (Test-Path -LiteralPath $directory)) { [void](New-Item -ItemType Directory -Path $directory) }
+    # The system server reads the file at any time: write a sibling, then move it into place.
+    $temporary = $script:PcStorageFile + '.tmp'
+    [IO.File]::WriteAllLines($temporary, $lines, [Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $temporary -Destination $script:PcStorageFile -Force
 }
 
 # Packages whose tasks are windows of their own (AppWindows.java's file).
@@ -446,6 +504,7 @@ function Get-StateStamp {
         Get-FileStamp $script:AppWindowsFile
         Get-FileStamp $script:ProxyFile
         Get-FileStamp $script:CameraFile
+        Get-FileStamp $script:PcStorageFile
     ) -join '|')
 }
 
@@ -481,6 +540,7 @@ function Update-PanelMetadataWatch {
         $script:AppWindowsFile
         $script:ProxyFile
         $(if (-not [string]::IsNullOrEmpty($script:CameraFile)) { $script:CameraFile })
+        $(if (-not [string]::IsNullOrEmpty($script:PcStorageFile)) { $script:PcStorageFile })
     ) + @($script:ViewState.AppFiles)
     $script:MetadataMonitor.SetFiles($root, [string[]]$paths)
 }
@@ -665,6 +725,8 @@ $updateVersionText = $window.FindName('UpdateVersionText')
 $updateStatusText = $window.FindName('UpdateStatusText')
 $automaticUpdateChecks = $window.FindName('AutomaticUpdateChecks')
 $cameraImagePickerFallback = $window.FindName('CameraImagePickerFallback')
+$pcStorageEnabled = $window.FindName('PcStorageEnabled')
+$pcStorageDrivesPanel = $window.FindName('PcStorageDrivesPanel')
 $btnCheckUpdate = $window.FindName('BtnCheckUpdate')
 $btnInstallUpdate = $window.FindName('BtnInstallUpdate')
 $btnCancelUpdate = $window.FindName('BtnCancelUpdate')
@@ -913,6 +975,7 @@ function Refresh-Dashboard {
     Update-DeviceView (Get-DeviceStatus)
     Update-MicrogView (Get-MicrogStatus)
     if (Get-Command Update-CameraView -ErrorAction SilentlyContinue) { Update-CameraView }
+    if (Get-Command Update-PcStorageView -ErrorAction SilentlyContinue) { Update-PcStorageView }
     $installed = Get-InstalledApps $appReadStamps
     Update-StoreView $installed
     Update-AppsView $installed $appReadStamps
@@ -2145,6 +2208,98 @@ function Set-PanelCameraImagePickerFallback([bool] $enabled) {
 
 $cameraImagePickerFallback.Add_Checked({ Set-PanelCameraImagePickerFallback $true })
 $cameraImagePickerFallback.Add_Unchecked({ Set-PanelCameraImagePickerFallback $false })
+
+function Get-AvailablePcDrives {
+    try {
+        return @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -in 'Fixed', 'Removable' } | Sort-Object Name)
+    } catch {
+        return @()
+    }
+}
+
+function Save-PanelPcStorageSettings {
+    if ($script:UpdatingPcStorageView) { return }
+    try {
+        $enabled = ($null -ne $pcStorageEnabled -and [bool]$pcStorageEnabled.IsChecked)
+        $selectedDrives = @()
+        $panelLetters = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        if ($null -ne $pcStorageDrivesPanel) {
+            foreach ($child in $pcStorageDrivesPanel.Children) {
+                if ($child -is [System.Windows.Controls.CheckBox]) {
+                    $letter = [string]$child.Tag
+                    [void]$panelLetters.Add($letter)
+                    if ([bool]$child.IsChecked) {
+                        $selectedDrives += $letter
+                    }
+                }
+            }
+        }
+        foreach ($drive in @((Get-PcStorageSettings).Drives)) {
+            $letter = [string]$drive
+            if (-not [string]::IsNullOrWhiteSpace($letter) -and -not $panelLetters.Contains($letter)) {
+                $selectedDrives += $letter
+            }
+        }
+        Set-PcStorageSettings $enabled $selectedDrives
+        $statusMessage.Text = Get-GesherText 'cp_pc_storage_saved'
+    } catch {
+        Show-ModernMessageDialog -Title (Get-GesherText 'cp_title') -Message (Get-GesherText 'cp_pc_storage_failed' @($_.Exception.Message)) -IsError $true
+        Update-PcStorageView
+    }
+}
+
+function Update-PcStorageView {
+    if ($null -eq $pcStorageEnabled -or $null -eq $pcStorageDrivesPanel) { return }
+    $script:UpdatingPcStorageView = $true
+    try {
+        $settings = Get-PcStorageSettings
+        $pcStorageEnabled.IsChecked = [bool]$settings.Enabled
+        $selectedSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($d in @($settings.Drives)) { [void]$selectedSet.Add([string]$d) }
+
+        $drives = @(Get-AvailablePcDrives)
+        $desiredLetters = @($drives | ForEach-Object { $_.Name.TrimEnd('\', ':').ToUpperInvariant() })
+        $currentLetters = @(
+            $pcStorageDrivesPanel.Children |
+                Where-Object { $_ -is [System.Windows.Controls.CheckBox] } |
+                ForEach-Object { [string]$_.Tag }
+        )
+
+        if (($desiredLetters -join ',') -ne ($currentLetters -join ',')) {
+            $pcStorageDrivesPanel.Children.Clear()
+            foreach ($drive in $drives) {
+                $letter = $drive.Name.TrimEnd('\', ':').ToUpperInvariant()
+                if ($letter -notmatch '\A[A-Z]\z') { continue }
+                $label = if ($drive.IsReady -and -not [string]::IsNullOrWhiteSpace($drive.VolumeLabel)) {
+                    "${letter}: ($($drive.VolumeLabel))"
+                } else {
+                    "${letter}:"
+                }
+                $box = [System.Windows.Controls.CheckBox]::new()
+                $box.Content = $label
+                $box.Tag = $letter
+                $box.FontSize = 12
+                $box.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#475467')
+                $box.Margin = [System.Windows.Thickness]::new(0, 2, 14, 2)
+                $box.IsChecked = $selectedSet.Contains($letter)
+                $box.Add_Checked({ Save-PanelPcStorageSettings })
+                $box.Add_Unchecked({ Save-PanelPcStorageSettings })
+                [void]$pcStorageDrivesPanel.Children.Add($box)
+            }
+        } else {
+            foreach ($child in $pcStorageDrivesPanel.Children) {
+                if ($child -is [System.Windows.Controls.CheckBox]) {
+                    $child.IsChecked = $selectedSet.Contains([string]$child.Tag)
+                }
+            }
+        }
+    } finally {
+        $script:UpdatingPcStorageView = $false
+    }
+}
+
+$pcStorageEnabled.Add_Checked({ Save-PanelPcStorageSettings })
+$pcStorageEnabled.Add_Unchecked({ Save-PanelPcStorageSettings })
 $btnUpdateNotes.Add_Click({
     try {
         if ($script:UpdateState.Release) { Start-Process -FilePath $script:UpdateState.Release.Url }
