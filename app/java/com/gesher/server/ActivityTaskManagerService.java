@@ -1087,30 +1087,75 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         final ActivityRecord source;
         final ProcessRecord process;
         final ApkPackage code;
+        final ActivityRecord recipient;
+        final ProcessRecord recipientProcess;
+        final ApkPackage recipientCode;
+        final String targetWho;
+        final int targetCode;
+        final IBinder reservationKey;
+        final boolean forwarded = (intent.getFlags() & Intent.FLAG_ACTIVITY_FORWARD_RESULT) != 0;
         final Object reservation = new Object();
         synchronized (this) {
             source = forToken(token);
             if (source == null || source.app == null || source.app.thread == null
                     || source.finishing || source.state == State.DESTROYED || source.app.exiting
-                    || !mProcesses.contains(source.app) || caller == null || requestCode < 0
+                    || !mProcesses.contains(source.app) || caller == null
                     || source.app.pid != Binder.getCallingPid()
                     || !caller.asBinder().equals(source.app.thread.asBinder())
                     || !source.info.packageName.equals(callingPackage)
                     || !source.info.packageName.equals(source.app.packageName)) {
                 throw new SecurityException("Account chooser must come from its own live activity");
             }
-            if (mAccounts == null) return ActivityManager.START_INTENT_NOT_RESOLVED;
-            if (mAccountChoosers.containsKey(token) || mAccountChoosers.size() >= 16) {
-                throw new IllegalStateException("Account chooser already pending");
+            if (forwarded && requestCode >= 0) {
+                return ActivityManager.START_FORWARD_AND_REQUEST_CONFLICT;
+            }
+            if (!forwarded && requestCode < 0) {
+                throw new SecurityException("Account chooser must come from its own live activity");
             }
             process = source.app; code = mPm.get(callingPackage);
             if (code == null) throw new SecurityException("Unknown chooser package");
-            mAccountChoosers.put(token, reservation);
+            // Every check that can refuse the start comes before a forwarded result's
+            // route is taken from the trampoline: a refused start leaves it in place.
+            if (mAccounts == null) return ActivityManager.START_INTENT_NOT_RESOLVED;
+            reservationKey = token;
+            if (mAccountChoosers.containsKey(reservationKey) || mAccountChoosers.size() >= 16) {
+                throw new IllegalStateException("Account chooser already pending");
+            }
+            if (forwarded) {
+                ActivityResultRoute route = takeForwardResultLocked(source);
+                recipient = route.recipient;
+                targetWho = route.who;
+                targetCode = route.requestCode;
+                recipientProcess = recipient != null ? recipient.app : null;
+                recipientCode = recipient != null ? mPm.get(recipient.info.packageName) : null;
+            } else {
+                recipient = source;
+                recipientProcess = process;
+                recipientCode = code;
+                targetWho = resultWho;
+                targetCode = requestCode;
+            }
+            mAccountChoosers.put(reservationKey, reservation);
             updateIdle();
         }
         AccountChooser.Lifetime lifetime = new AccountChooser.Lifetime() {
             private boolean valid() {
-                return mAccountChoosers.get(token) == reservation && source.app == process
+                if (mAccountChoosers.get(reservationKey) != reservation) return false;
+                if (forwarded && recipient == null) {
+                    // No activity waits for the result (AOSP shows the chooser all the
+                    // same): the choice still grants the starting package the account.
+                    return !process.exiting && mProcesses.contains(process)
+                            && mPm.get(callingPackage) == code;
+                }
+                if (forwarded) {
+                    return recipient.app == recipientProcess
+                            && recipientProcess != null && !recipientProcess.exiting
+                            && mProcesses.contains(recipientProcess)
+                            && !recipient.finishing && recipient.state != State.DESTROYED
+                            && mActivities.contains(recipient)
+                            && mPm.get(recipient.info.packageName) == recipientCode;
+                }
+                return source.app == process
                         && !process.exiting && mProcesses.contains(process)
                         && !source.finishing && source.state != State.DESTROYED
                         && mActivities.contains(source) && mPm.get(callingPackage) == code;
@@ -1130,13 +1175,16 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 boolean deliver;
                 synchronized (ActivityTaskManagerService.this) {
                     deliver = lifetime.active();
-                    mAccountChoosers.remove(token, reservation);
+                    mAccountChoosers.remove(reservationKey, reservation);
                     updateIdle();
                     ActivityTaskManagerService.this.notifyAll();
                 }
-                if (deliver) deliverResult(source, resultWho, requestCode, data == null
-                        ? android.app.Activity.RESULT_CANCELED : android.app.Activity.RESULT_OK, data);
+                if (deliver && recipient != null && targetCode >= 0) {
+                    deliverResult(recipient, targetWho, targetCode, data == null
+                            ? android.app.Activity.RESULT_CANCELED : android.app.Activity.RESULT_OK, data);
+                }
             };
+            final IBinder launchToken = forwarded && recipient != null ? recipient.token : token;
             AccountChooser.Launcher launcher = (authIntent, finished) -> {
                 if (authIntent.getComponent() == null || !lifetime.active()) return false;
                 // The authenticator's response validator supplies this explicit component;
@@ -1148,7 +1196,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 long identity = Binder.clearCallingIdentity();
                 try {
                     return start(null, new Intent(authIntent), authIntent.getType(), callingPackage,
-                            token, null, -1, new ActivityRecord[1]) == ActivityManager.START_SUCCESS;
+                            launchToken, null, -1, new ActivityRecord[1]) == ActivityManager.START_SUCCESS;
                 } finally {
                     Binder.restoreCallingIdentity(identity);
                     if (previous == null) mVerifiedCreator.remove(); else mVerifiedCreator.set(previous);
@@ -1162,9 +1210,14 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
             return ActivityManager.START_SUCCESS;
         } catch (RuntimeException | Error e) {
             synchronized (this) {
-                mAccountChoosers.remove(token, reservation);
+                mAccountChoosers.remove(reservationKey, reservation);
                 updateIdle();
                 notifyAll();
+            }
+            // The forwarded route was taken from the trampoline: its recipient learns
+            // that no account was chosen (ActivityStarter's RESULT_CANCELED).
+            if (forwarded && recipient != null && targetCode >= 0) {
+                cancelActivityResult(new ActivityResultRoute(recipient, targetWho, targetCode));
             }
             throw e;
         }
@@ -2609,9 +2662,14 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         if (recipient != null) {
             // A finishing trampoline may already have queued its result. Preserve
             // results from other children, even with identical who/request codes.
-            recipient.pendingResults.removeIf(result -> result instanceof PendingActivityResult pending
-                    && pending.source == source && result.mRequestCode == source.requestCode
-                    && java.util.Objects.equals(result.mResultWho, source.resultWho));
+            final ActivityRecord target = recipient;
+            target.pendingResults.removeIf(result -> {
+                if (!(result instanceof PendingActivityResult pending) || pending.source != source
+                        || result.mRequestCode != source.requestCode
+                        || !java.util.Objects.equals(result.mResultWho, source.resultWho)) return false;
+                target.callerState.remove(result.mCallerToken);  // never delivered
+                return true;
+            });
         }
         return route;
     }
