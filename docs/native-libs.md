@@ -220,9 +220,9 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     load, under the loader's lock, so no other load (into the same
     reservation or not) runs in between. Only the named library goes there;
     its dependencies load anywhere.
-  - A library loaded into a reservation is never unloaded: `dlclose` returns
-    0 and keeps it loaded, as it does every library in gesher (bionic would
-    unload it at its last reference). The caller may still unmap its
+  - A library loaded into a reservation stays loaded after its last
+    `dlclose` (bionic would unload it; gesher keeps the caller-owned pages
+    described until the caller replaces them). The caller may still unmap its
     reservation after `dlclose`, or map over it, as the contract allows: once
     such a `munmap` or anonymous `MAP_FIXED` `mmap` through the shim is
     certain to take place (valid arguments, and for `MAP_FIXED` a range of one
@@ -910,7 +910,55 @@ see "After that" for what is left._
   `dlsym` results
   other than `JNI_OnLoad`/`JNI_OnUnload`/`Java_*` are raw System V
   addresses. No linker namespaces: all app libraries share one global scope.
-  `dlclose` (class loader unloading) runs fini functions but never unmaps.
+- **`dlclose` unloads at the last reference** (N06, issue #738), as bionic's
+  `soinfo_unload` does. Every handle that `dlopen`, `android_dlopen_ext`,
+  ART's `System.loadLibrary` (through the host `dlopen`) and `RTLD_NOLOAD`
+  return holds a reference; `dlclose` releases one (`elf::Close`), and a
+  `dlclose` of a handle with none left fails with `dlerror`. When nothing
+  keeps a load group any more, its finalizers run (each library's
+  `DT_FINI_ARRAY` in reverse, then `DT_FINI`, libraries in reverse order of
+  initialization, all before any of them is withdrawn), it leaves `dlsym`,
+  `dl_iterate_phdr` (`dlpi_subs` counts it), `dladdr` and the arm64
+  translator's code ranges, the JNI entry stubs made for its functions are
+  forgotten, and its pages are unmapped. The next `dlopen` maps it afresh:
+  its constructors run again over fresh `.data`/`.bss`, which is what an
+  engine that unloads and reloads its libraries in one process (Unity's
+  `libmain.so` reloading `libunity.so`/`libil2cpp.so`) needs. What keeps a
+  library loaded:
+  - another open reference to it or to any library of its load group (bionic
+    counts references on the group's root);
+  - a live library whose `DT_NEEDED` names it, or whose relocations bound to
+    it, also through gesher's global-scope fallback (bionic counts only
+    `DT_NEEDED`; keeping the bound library is the safer choice here);
+  - `RTLD_NODELETE` or `DF_1_NODELETE`, and the main executable. `RTLD_GLOBAL`
+    alone does not keep a library, as in bionic;
+  - a pending `thread_local` destructor (`__cxa_thread_atexit_impl`) of the
+    library, until it ran, and an NDK camera or sensor callback (lifetime
+    pins); a library whose finalizer registers one is still finalized but
+    stays mapped until the destructor ran;
+  - an `atexit`/`__cxa_atexit(…, NULL)` or `pthread_atfork` registration of
+    its code: those run for the life of the process, so the library stays
+    loaded for good (entries with the library's `__dso_handle` are run by its
+    own finalizer through `__cxa_finalize`);
+  - `PT_TLS`: a library with thread-locals is not unloaded yet (its TLS
+    module stays registered), and a library in a caller's reservation (see
+    `android_dlopen_ext` above).
+  A `dl_iterate_phdr` callback running for a library keeps its pages mapped
+  until it returns. A `dlopen` from a finalizer of a library being unloaded
+  does not return that library; a `dlopen` from another thread is serialized
+  with the unload under the loader's lock and then loads a fresh copy. In a
+  forked child, libraries another thread was finalizing at the fork stay
+  loaded and are never finalized again. Each `dlclose` with
+  `GESHER_TRACE_DL` set names the libraries it unloads or keeps and why
+  (open references, a pin, nodelete, TLS, a reserved mapping, `DT_NEEDED`,
+  relocation-dependent), and each `dlopen` its flags. Full ART class-loader
+  unloading does not exist (ART never closes its handles), and libraries
+  with `PT_TLS` are not retired yet. Tested by `tests/native/dlext_test.c`
+  (x86-64 and arm64-v8a: reload, `RTLD_GLOBAL`, `RTLD_NODELETE`,
+  `RTLD_NOLOAD`, an open racing a close), `tools/test_elf_finalizers.py`
+  (the production collection, pins, the open's wait and the forked child)
+  and `tools/test_jni_stub_retirement.py`; `tests/native/elf-close-lifecycle`
+  is the standalone Android/Linux oracle.
 - **libc++**: every import of the NDK's `libc++_shared.so` now resolves.
   Locales other than C/UTF-8 do not exist (collation and `strftime_l` are the
   C locale's). Symbolic links: `symlink` fails with `EPERM` and `readlink`
