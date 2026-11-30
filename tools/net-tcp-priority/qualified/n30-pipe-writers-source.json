@@ -1,0 +1,15 @@
+{
+  "baseline": "953ac8b8a91b79ae73223c37e4c7248c0d1bc263",
+  "before_sha256": {
+    "compat/posix/src/pipe_io.cc": "8014468cb4d2312bf3030d44dc7979ba1ebcbb6d98d9dc3ebc33f6449f98778e",
+    "compat/posix/src/pipe_io.h": "66ccd3f8977cba0fbfbafc2a47c4720e4fc768a8ab1455a255b320213a632098",
+    "compat/posix/src/system.cc": "9d7c26a62d7fd556fb29a66b2d4de29c7c44e6201654448da2f8885102d38b35"
+  },
+  "after_sha256": {
+    "compat/posix/src/pipe_io.cc": "84eacf2934926792fee14f5b8a526aafb633f72c3376ecf4b7f0f962f8587d9f",
+    "compat/posix/src/pipe_io.h": "48796ad3693f1f03376045a832f11d11ebfa3e8bf29d54bfae49e021964309ae",
+    "compat/posix/src/system.cc": "e5a95af0877c6bbf2e5802aa3675006575787396b5380e2464cf08f974eb1f18"
+  },
+  "patch_sha256": "372c8d112dc1e1478e5c32e1b3a5955dc6940106149db65468488bda27faf52e",
+  "native_runtime_approval": false
+}

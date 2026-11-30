@@ -52,6 +52,9 @@ no-op and metadata-only updates remain usable during an admitted transfer.
 | Pipe `FIONBIO` | Same real transition and failure policy as `F_SETFL`. |
 | Fresh proc-fd open for pipes or another unsupported non-disk object | `EOPNOTSUPP`; no substitution of `dup`, changed direction, forced `FD_CLOEXEC`, or shared status masquerading as a fresh open. |
 | `dup`, `dup2`, snapshots and aware inheritance | Keep shared status and the real endpoint, with independent descriptor flags as appropriate. |
+| Concurrent writers (threads, dups, aware processes sharing the description) | A write of at most `PIPE_BUF` is never interleaved with another writer's bytes: each transfer holds the description's admission, and a blocking write of at most `PIPE_BUF` waits for room for all of it with nothing pending. End of file comes after the last write end in any process closes; `EPIPE` after the last read end. |
+| Blocking read on an empty pipe | Waits with a request of at most 60 KiB (64 KiB less `PIPE_BUF`). A pending read reserves its size from the writer's reported room, so a larger one would hide `POLLOUT` of the empty pipe from an event-loop writer. When the write that wakes it fills those 60 KiB, the rest the pipe then holds is read at once, up to all the read asked for, so `read(61441)` woken by `write(61441)` returns 61441 bytes as on Linux. A read of buffered bytes takes up to all it asks for. |
+| `F_GETPIPE_SZ` / `F_SETPIPE_SZ` | The pipe's real 64 KiB capacity. `F_SETPIPE_SZ` for a size up to 64 KiB returns that capacity (Linux may use a larger capacity than requested); a larger size fails with `EPERM`, since a Windows pipe's quota is fixed at creation; a size Linux rejects is `EINVAL`; a non-pipe is `EBADF`. FIFOs behave the same with their 64 KiB ring. |
 
 Native export reserves known pipe policy through `CreateProcess`. Failure
 restores ownership; success marks the endpoint unmediated. A native program

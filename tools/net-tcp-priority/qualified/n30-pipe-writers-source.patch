@@ -1,0 +1,143 @@
+diff --git a/compat/posix/src/pipe_io.cc b/compat/posix/src/pipe_io.cc
+index 516eba16328b0eb72c69efdf3f53b230d9a70922..1eab7f670dd6005d864fa92b7c8715d89c50097a 100644
+--- a/compat/posix/src/pipe_io.cc
++++ b/compat/posix/src/pipe_io.cc
+@@ -21,6 +21,9 @@
+ #include <cstdio>
+ 
+ namespace gesher {
++// Every pipe this runtime creates has this allocation in each direction.
++constexpr DWORD kPipeBufferSize = 65536;
++
+ namespace {
+ int QueryPipe(HANDLE file, void* value, ULONG size, FILE_INFORMATION_CLASS kind) {
+   using Query = LONG(WINAPI*)(HANDLE, PIO_STATUS_BLOCK, void*, ULONG, FILE_INFORMATION_CLASS);
+@@ -373,9 +376,6 @@ int SetPipeNonBlocking(HANDLE file, bool nonblocking) {
+   return GetLastError() == ERROR_PIPE_BUSY ? (errno = EOPNOTSUPP, -1) : FailWithLastError();
+ }
+ 
+-// Every pipe this runtime creates has this allocation in each direction.
+-constexpr DWORD kPipeBufferSize = 65536;
+-
+ int CreatePipeDescriptors(int descriptors[2], int flags) {
+   if (!descriptors) return errno = EFAULT, -1;
+   unsigned char nonce[16];
+@@ -474,6 +474,21 @@ int TransferPipeBody(const DescriptorSnapshotPtr& snapshot, void* bytes, unsigne
+           // reserve quota too. Let the actual write decide EAGAIN/peer failure.
+           const unsigned quota = info.WriteQuotaAvailable ? static_cast<unsigned>(info.WriteQuotaAvailable) : 4096u;
+           amount = std::min(amount, quota);
++        } else if (!writing && !immediate && description.KnownPipeStatus() &&
++                   amount > kPipeBufferSize - 4096) {
++          // A read pending on an empty pipe reserves its size from the room
++          // the writer sees (WriteInPieces): a read of more than 60 KiB would
++          // leave the empty pipe less than PIPE_BUF of reported room, and a
++          // writer waiting for POLLOUT would wait forever, where Linux
++          // reports an empty pipe writable. A read that has to wait asks for
++          // at most 60 KiB; when the write that wakes it fills that, the
++          // rest of what the pipe then holds is read at once, up to all the
++          // caller asked for, so the read returns what a Linux read woken by
++          // the same write returns. A read of buffered bytes takes up to all
++          // it asked for.
++          FILE_PIPE_LOCAL_INFORMATION info{};
++          if (QueryPipe(snapshot->handle, &info, sizeof(info), FilePipeLocalInformation) < 0) return -1;
++          if (info.ReadDataAvailable == 0) amount = kPipeBufferSize - 4096;
+         }
+       }
+       if (writing && !immediate && description.OwnedPipe() && description.KnownPipeStatus()) {
+@@ -482,6 +497,21 @@ int TransferPipeBody(const DescriptorSnapshotPtr& snapshot, void* bytes, unsigne
+       } else {
+         result = NativePipeTransfer(snapshot->handle, bytes, amount, writing, immediate, canceled,
+                                     interrupted);
++        if (!writing && amount < count && result == static_cast<int>(amount)) {
++          // The capped wait above was filled: take what else the pipe holds
++          // now, with the admission still held (no other reader can take it,
++          // and a read of available bytes completes at once).
++          FILE_PIPE_LOCAL_INFORMATION info{};
++          if (QueryPipe(snapshot->handle, &info, sizeof(info), FilePipeLocalInformation) == 0 &&
++              info.ReadDataAvailable != 0) {
++            const unsigned more = std::min(count - amount, static_cast<unsigned>(info.ReadDataAvailable));
++            const int saved = errno;
++            const int extra = NativePipeTransfer(snapshot->handle, static_cast<char*>(bytes) + amount,
++                                                 more, false, true, nullptr, nullptr);
++            if (extra > 0) result += extra;
++            errno = saved;
++          }
++        }
+       }
+     }
+     if (result != kPipeTransferRestart) return result;
+@@ -605,4 +635,26 @@ int PipeBytesAvailable(const DescriptorSnapshotPtr& snapshot, int* bytes) {
+   *bytes = static_cast<int>(std::min<ULONG>(info.ReadDataAvailable, 0x7fffffffu));
+   return 0;
+ }
++
++// F_SETPIPE_SZ (Linux pipe_set_size). Linux reads the size as an unsigned
++// int, rounds it up to a power-of-two number of pages (at least one) and may
++// use a larger capacity than asked for. A Gesher pipe's buffer (the Windows
++// pipe's quota, or a FIFO's ring) is fixed when the pipe is created and holds
++// 64 KiB: a size it covers is granted with that capacity, which is returned
++// and which F_GETPIPE_SZ and writes keep meeting; a larger one cannot be
++// provided and fails with EPERM, as an unprivileged Linux caller's request
++// beyond its pipe size limit does. No capacity is reported that writes do not
++// get.
++int SetPipeCapacity(const DescriptorSnapshotPtr& snapshot, int size) {
++  constexpr uint64_t kPage = 4096;
++  const unsigned requested = static_cast<unsigned>(size);
++  if (requested > (1u << 31)) return errno = EINVAL, -1;
++  uint64_t pages = (std::max<uint64_t>(requested, kPage) + kPage - 1) / kPage;
++  uint64_t rounded = 1;
++  while (rounded < pages) rounded <<= 1;
++  const int capacity = PipeCapacity(snapshot);
++  if (capacity < 0) return -1;
++  if (rounded * kPage > static_cast<uint64_t>(capacity)) return errno = EPERM, -1;
++  return capacity;
++}
+ }
+diff --git a/compat/posix/src/pipe_io.h b/compat/posix/src/pipe_io.h
+index 04b62c661c9aa8b651a4ac5cd2076b3979c9ae17..4f75fc5614cc55c99bab462359637f13abc36e4d 100644
+--- a/compat/posix/src/pipe_io.h
++++ b/compat/posix/src/pipe_io.h
+@@ -8,5 +8,6 @@ int SetPipeNonBlocking(HANDLE file, bool nonblocking);
+ int TransferPipe(const DescriptorSnapshotPtr& snapshot, void* bytes, unsigned count, bool writing);
+ int PollPipeHandle(const DescriptorSnapshotPtr& snapshot, short events, short* ready);
+ int PipeCapacity(const DescriptorSnapshotPtr& snapshot);
++int SetPipeCapacity(const DescriptorSnapshotPtr& snapshot, int size);
+ int PipeBytesAvailable(const DescriptorSnapshotPtr& snapshot, int* bytes);
+ }
+diff --git a/compat/posix/src/system.cc b/compat/posix/src/system.cc
+index db25feccc647fc9b18251ef3a0461632c4140f90..de9b974c2085db443fbcaafac579895f39b9a307 100644
+--- a/compat/posix/src/system.cc
++++ b/compat/posix/src/system.cc
+@@ -445,7 +445,7 @@ int fcntl(int fd, int cmd, ...) {
+   int arg = 0;
+   // Getter commands have no third argument; other supported commands take an int.
+   if (cmd == F_SETFD || cmd == F_SETFL || cmd == F_DUPFD ||
+-      cmd == F_DUPFD_CLOEXEC || cmd == F_ADD_SEALS) {
++      cmd == F_DUPFD_CLOEXEC || cmd == F_ADD_SEALS || cmd == F_SETPIPE_SZ) {
+     va_list args;
+     va_start(args, cmd);
+     arg = va_arg(args, int);
+@@ -485,6 +485,7 @@ int fcntl(int fd, int cmd, ...) {
+         case F_SETFD:
+           return 0;
+         case F_GETPIPE_SZ:
++        case F_SETPIPE_SZ:
+           return errno = EBADF, -1;  // Linux: not a pipe (a socket handle is a pipe to Win32)
+         default:
+           break;  // F_DUPFD and the rest below
+@@ -510,6 +511,7 @@ int fcntl(int fd, int cmd, ...) {
+         }
+         return 0;
+       case F_GETPIPE_SZ:
++      case F_SETPIPE_SZ:
+         if (GetFileType(h) != FILE_TYPE_PIPE) return errno = EBADF, -1;
+         [[fallthrough]];
+       case F_GETFL:
+@@ -534,6 +536,7 @@ int fcntl(int fd, int cmd, ...) {
+   // The snapshot retains the selected object and description across concurrent
+   // close/dup2. Native mode operations must not hold the publication lock.
+   if (cmd == F_GETPIPE_SZ) return gesher::PipeCapacity(status_snapshot);
++  if (cmd == F_SETPIPE_SZ) return gesher::SetPipeCapacity(status_snapshot, arg);
+   return cmd == F_GETFL ? gesher::FileDescriptionFlags(status_snapshot)
+                        : gesher::SetFileDescriptionFlags(status_snapshot, arg);
+ }

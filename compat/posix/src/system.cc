@@ -445,7 +445,7 @@ int fcntl(int fd, int cmd, ...) {
   int arg = 0;
   // Getter commands have no third argument; other supported commands take an int.
   if (cmd == F_SETFD || cmd == F_SETFL || cmd == F_DUPFD ||
-      cmd == F_DUPFD_CLOEXEC || cmd == F_ADD_SEALS) {
+      cmd == F_DUPFD_CLOEXEC || cmd == F_ADD_SEALS || cmd == F_SETPIPE_SZ) {
     va_list args;
     va_start(args, cmd);
     arg = va_arg(args, int);
@@ -485,6 +485,7 @@ int fcntl(int fd, int cmd, ...) {
         case F_SETFD:
           return 0;
         case F_GETPIPE_SZ:
+        case F_SETPIPE_SZ:
           return errno = EBADF, -1;  // Linux: not a pipe (a socket handle is a pipe to Win32)
         default:
           break;  // F_DUPFD and the rest below
@@ -510,6 +511,7 @@ int fcntl(int fd, int cmd, ...) {
         }
         return 0;
       case F_GETPIPE_SZ:
+      case F_SETPIPE_SZ:
         if (GetFileType(h) != FILE_TYPE_PIPE) return errno = EBADF, -1;
         [[fallthrough]];
       case F_GETFL:
@@ -534,6 +536,7 @@ int fcntl(int fd, int cmd, ...) {
   // The snapshot retains the selected object and description across concurrent
   // close/dup2. Native mode operations must not hold the publication lock.
   if (cmd == F_GETPIPE_SZ) return gesher::PipeCapacity(status_snapshot);
+  if (cmd == F_SETPIPE_SZ) return gesher::SetPipeCapacity(status_snapshot, arg);
   return cmd == F_GETFL ? gesher::FileDescriptionFlags(status_snapshot)
                        : gesher::SetFileDescriptionFlags(status_snapshot, arg);
 }
