@@ -56,9 +56,37 @@ uses the same table for numbers it had no case for (it returned ENOSYS).
 **Self-unpacking objects are rewritten as they run.** An object is
 self-unpacking when its `.eh_frame_hdr` is not in its file bytes, when at
 least a quarter of its FDEs describe code outside its executable file bytes,
-or when it carries UPX's `$Info:` string. Nothing in it is rewritten at load;
-after the loader's final `mprotect`, its executable pages are made readable
-but not executable (`DeferUnpackedCode`).
+when it carries UPX's `$Info:` string, or when its code is encrypted in place
+(below). Nothing in it is rewritten at load; after the loader's final
+`mprotect`, its executable pages are made readable but not executable
+(`DeferUnpackedCode`).
+
+**Code encrypted in place is self-unpacking too** (issue #510). IBM
+Trusteer's `libtaz_full.so` (Discount Bank) keeps `.text` and `.rodata`
+AES-256-CCM encrypted at their own size and place, so its FDEs describe its
+executable file bytes and none of the criteria above holds. Its
+`init_array[0]` is a plaintext stub in a small section of its own
+(`.tsotext`): it makes `.text` (up to its own page) read-write-execute,
+decrypts into a heap buffer, copies the plaintext back only if the CCM tag
+verifies (silently leaving the ciphertext otherwise) and makes it read-execute.
+Rewriting `%fs` accesses that the decoder found in the ciphertext failed the
+tag, and the next initializer jumped into ciphertext (SIGSEGV at
+`+0x1a3e25`). The bytes the FDEs cover are now read as one stream in 4 KiB
+windows (at most 256, evenly spaced); with at least two windows and at least
+half of them at 7.5 bits of entropy per byte or more, the object is
+self-unpacking ("code encrypted in place"). Compiled x86-64 code measures 5.5
+to 6.6 bits per byte in such windows, ciphertext 7.9 to 8 (4096 random bytes
+average 7.95): over 148 x86-64 libraries with at least two windows (installed
+apps' and the NDK's, 19,768 windows) no window reached 7.1, while 255 of 256
+windows of `libtaz_full.so` (its arm64 build, the same scheme) reached 7.5.
+Code without FDEs (Flutter's `libapp.so`) is never measured.
+
+Such a stub's `mprotect` makes its own page read-write-execute while the end
+of the ciphertext is still in it. The FDEs of a pending page are therefore
+used only when it was made executable again after the load *and not
+writable*; in a page made writable and executable only the code that executes
+(the stub) is decoded. When the stub makes the range read-execute, the
+decrypted code is rewritten as it first runs, FDEs included.
 
 **Code made executable after the load waits for its first execution.** The
 shim's `mmap`/`mprotect`/`munmap` go through the loader
@@ -125,6 +153,15 @@ Android section header table past EOF, which Android's linker rejects).
 ## Consequences
 - The UPX stub of `libexec_x86.so` unpacks itself; its `munmap` stub, reached
   only by `ret` but the first code to run in its page, is rewritten then.
+- An object whose FDE-covered code is encrypted in place is detected by
+  entropy alone: an object whose FDEs mostly cover random-looking bytes that
+  are not encrypted code (none was found) would be rewritten as it runs
+  instead of at load, which is slower but correct. Encrypted code smaller
+  than 8 KiB of FDE coverage is not detected.
+- In a self-unpacking object's page that is writable and executable, code
+  reached only indirectly is not rewritten until the page is made executable
+  again without write access (its `mov` loads are still recovered when they
+  fault, 0014).
 - Code in a page that already ran, reached only indirectly (a function
   pointer, a `ret`) and not described by an FDE, is not rewritten. Its
   `%fs:0`/`%fs:0x28` `mov` loads are still recovered when they fault

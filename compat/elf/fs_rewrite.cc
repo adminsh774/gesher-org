@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1160,7 +1161,7 @@ std::vector<Region> ReadableRegions(const LazyObject* o) {
 // a pending page faulted at, along direct control flow, and from the starts of
 // the FDEs in that page once its code is regenerated. Decoding stays in the
 // object's pending and rewritten pages. With g_lazy_lock held exclusively.
-bool RewriteOnExecution(LazyObject* o, uintptr_t entry, bool regenerated,
+bool RewriteOnExecution(LazyObject* o, uintptr_t entry, bool regenerated, int prot,
                         std::map<uintptr_t, int>* restore) {
   auto& pending = Pending();
   // A packed object's .eh_frame_hdr may exist only once it is unpacked.
@@ -1175,12 +1176,19 @@ bool RewriteOnExecution(LazyObject* o, uintptr_t entry, bool regenerated,
     if (it != pending.end()) return it->second.object == o;
     return o->done.count(page) != 0;
   };
-  // FDEs describe a self-unpacking object's code only where it was unpacked.
+  // FDEs describe a self-unpacking object's code only where it was unpacked:
+  // in a page made executable again after the load, and not writable. A page
+  // made writable and executable may still be unpacked into (the unpacker's
+  // own page, when its mprotect also covers the encrypted code there): in it
+  // only what executes is code.
+  auto unpacked = [](int page_prot, bool page_regenerated) {
+    return page_regenerated && (page_prot & PROT_WRITE) == 0;
+  };
   auto fde_page = [&](uintptr_t page) {
     if (!walkable_page(page)) return false;
     if (!o->unpacking) return true;
     auto it = pending.find(page);
-    return it != pending.end() ? it->second.regenerated : true;
+    return it != pending.end() ? unpacked(it->second.prot, it->second.regenerated) : true;
   };
   auto limit = [&](uintptr_t address) {
     uintptr_t page = PageOf(address);
@@ -1189,7 +1197,7 @@ bool RewriteOnExecution(LazyObject* o, uintptr_t entry, bool regenerated,
   };
 
   std::vector<uintptr_t> roots{entry};
-  if (regenerated || !o->unpacking) {
+  if (!o->unpacking || unpacked(prot, regenerated)) {
     const uintptr_t page = PageOf(entry);
     for (const Region& r : o->fdes) {
       const uintptr_t start = o->bias + r.start, end = o->bias + r.end;
@@ -1253,7 +1261,7 @@ bool HandleExecuteFault(uintptr_t addr) {
   } else {
     const PendingPage p = it->second;
     std::map<uintptr_t, int> restore;
-    bool rewritten = RewriteOnExecution(p.object, addr, p.regenerated, &restore);
+    bool rewritten = RewriteOnExecution(p.object, addr, p.regenerated, p.prot, &restore);
     for (const auto& r : restore) {
       if (mprotect(reinterpret_cast<void*>(r.first), kPage, r.second) != 0) rewritten = false;
     }
@@ -1304,6 +1312,64 @@ bool HandleSyscallTrap(EXCEPTION_POINTERS* info) {
   (void)info;
   return false;
 #endif
+}
+
+// True if the code that `fdes` describe in the executable file bytes `exec` is
+// encrypted in place (issue #510: IBM Trusteer's libtaz keeps its .text and
+// .rodata encrypted at their own size, and a plaintext initializer in a small
+// section of its own decrypts them; the FDEs describe the plaintext). The
+// bytes FDEs cover are read as one stream in 4 KiB windows: compiled code has
+// 5.5 to 6.6 bits of entropy per byte in such a window, ciphertext 7.9 to 8
+// (4096 random bytes average 7.95). Encrypted if there are at least two
+// windows and at least half of them reach 7.5 bits per byte. At most
+// kMaxWindows evenly spaced windows are read (1 MiB for a large library).
+bool EncryptedInPlace(const std::vector<Region>& fdes, const std::vector<Region>& exec,
+                      const uint8_t* load_bias) {
+  constexpr uint64_t kWindow = 4096, kMaxWindows = 256;
+  constexpr double kRandomBits = 7.5;
+  std::vector<Region> covered;
+  for (const Region& r : fdes) {
+    for (const Region& e : exec) {
+      const uint64_t s = std::max(r.start, e.start), t = std::min(r.end, e.end);
+      if (s < t) covered.push_back({s, t});
+    }
+  }
+  std::sort(covered.begin(), covered.end(),
+            [](const Region& a, const Region& b) { return a.start < b.start; });
+  std::vector<Region> runs;
+  for (const Region& r : covered) {
+    if (!runs.empty() && r.start <= runs.back().end) {
+      runs.back().end = std::max(runs.back().end, r.end);
+    } else {
+      runs.push_back(r);
+    }
+  }
+  std::vector<uint64_t> offsets;  // where each run starts in the stream
+  uint64_t total = 0;
+  for (const Region& r : runs) {
+    offsets.push_back(total);
+    total += r.end - r.start;
+  }
+  const uint64_t windows = total / kWindow;
+  if (windows < 2) return false;
+  const uint64_t read = std::min(windows, kMaxWindows);
+  uint64_t random = 0;
+  for (uint64_t k = 0; k < read; ++k) {
+    uint64_t at = k * windows / read * kWindow;
+    size_t run = static_cast<size_t>(
+        std::upper_bound(offsets.begin(), offsets.end(), at) - offsets.begin() - 1);
+    uint32_t counts[256] = {};
+    for (uint64_t n = 0; n < kWindow; ++n, ++at) {
+      while (at >= offsets[run] + (runs[run].end - runs[run].start)) ++run;
+      ++counts[load_bias[runs[run].start + (at - offsets[run])]];
+    }
+    double bits = 0;
+    for (uint32_t c : counts) {
+      if (c != 0) bits -= c * std::log2(static_cast<double>(c) / kWindow);
+    }
+    if (bits / kWindow >= kRandomBits) ++random;
+  }
+  return random * 2 >= read;
 }
 
 }  // namespace
@@ -1411,9 +1477,10 @@ bool RewriteFsAccesses(const char* name, const uint8_t* file, size_t file_size,
   object->fdes = regions;
 
   // A self-unpacking object: its unwind information describes code that is
-  // not in its executable file bytes (or is itself not in the file), or UPX
-  // packed it. Its file bytes there are compressed data: nothing is rewritten
-  // now; DeferUnpackedCode makes the code wait for its first execution.
+  // not in its executable file bytes (or is itself not in the file), UPX
+  // packed it, or the code its FDEs describe is encrypted in place. Its file
+  // bytes there are compressed or encrypted data: nothing is rewritten now;
+  // DeferUnpackedCode makes the code wait for its first execution.
   size_t outside = 0;
   for (const Region& r : regions) {
     bool in_exec = false;
@@ -1429,12 +1496,16 @@ bool RewriteFsAccesses(const char* name, const uint8_t* file, size_t file_size,
     const uint8_t* end = begin + phdr[i].p_filesz;
     upx = std::search(begin, end, kUpxInfo, kUpxInfo + sizeof(kUpxInfo) - 1) != end;
   }
-  if (eh_frame_hdr_outside || upx || (outside > 0 && outside * 4 >= regions.size())) {
+  const bool outside_code = outside > 0 && outside * 4 >= regions.size();
+  const bool encrypted = !eh_frame_hdr_outside && !upx && !outside_code &&
+                         EncryptedInPlace(regions, exec, load_bias);
+  if (eh_frame_hdr_outside || upx || outside_code || encrypted) {
     stats->self_unpacking = true;
     object->unpacking = true;
     std::fprintf(stderr,
                  "gesher elf: %s unpacks its code at run time (%s); it is rewritten as it runs\n",
                  name, upx ? "UPX" : eh_frame_hdr_outside ? ".eh_frame_hdr outside its file bytes"
+                                   : encrypted            ? "code encrypted in place"
                                                           : "unwind information outside its code");
     // The whole reservation, for the handler's diagnostics and recovery.
     Rewriter rewriter(object, false, stats, error, executable_tls_size, object->lo, object->hi,

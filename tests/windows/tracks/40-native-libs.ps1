@@ -151,6 +151,8 @@ Check 'native libs: partial unwind covers hidden code and preserves executable d
 Check 'ELF loader: raw syscalls emulated; code made executable at run time rewritten when it runs (hand-assembled)' {
   & "$Dir/elf_deferred_code_test.exe"
 } @('unpacking: a syscall stub reached only by `ret` is emulated',
+    'encrypted: the ciphertext in the unpacker''s page is not rewritten',
+    'encrypted: decrypted code reads the TEB (rewritten as it runs)',
     'elf_deferred_code_test all passed')
 
 Check 'native libs: raw syscalls, syscall(2), ptrace and regex from a .so; code it patches into itself is rewritten' {
@@ -288,6 +290,15 @@ Check 'native libs: a UPX-packed .so unpacks itself with raw syscalls and runs i
   & "$Dir/elf_load_test.exe" (NoDrive "$Dir/raw_syscall_upx.so")
 } @('unpacks its code at run time (UPX)', 'code unpacked at run time: yes',
     'raw_syscall: all passed', 'elf_load_test all passed')
+
+# Issue #510: a library whose .text is encrypted in place (IBM Trusteer's
+# libtaz_full.so): nothing is rewritten at load, its initializer's checksum
+# over the ciphertext verifies, and the decrypted code is rewritten as it runs.
+Check 'native libs: a .so whose code is encrypted in place decrypts itself and runs' {
+  & "$Dir/elf_load_test.exe" (NoDrive "$Dir/encrypted_text.so")
+} @('unpacks its code at run time (code encrypted in place)', 'code unpacked at run time: yes',
+    'encrypted_text: init_array[0] decrypted .text and its checksum verified PASS',
+    'encrypted_text: all passed', 'elf_load_test all passed')
 
 # A memfd whose size ends inside a page: what a shared mapping writes past EOF
 # in that last page is seen by the next mapping (as on Linux, where UPX 5

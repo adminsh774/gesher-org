@@ -111,6 +111,11 @@ jobs:
           # Raw Linux system calls (`syscall` instructions) and code written
           # into the library's own pages at run time (ADR 0084).
           "$cc29" -shared -fPIC -O2 -fstack-protector-strong -Wall -Wextra -Werror -Wl,-soname,libraw_syscall_test.so -o dist-native/raw_syscall_test.so tests/native/raw_syscall_test.c
+          # Code encrypted in place after linking (issue #510, as IBM Trusteer's
+          # libtaz_full.so): a plaintext init_array[0] in .tsotext decrypts .text
+          # and copies it back only if its checksum verifies.
+          "$cc29" -shared -fPIC -O2 -fstack-protector-strong -Wall -Wextra -Werror -Wl,-soname,libencrypted_text.so -o "$RUNNER_TEMP/encrypted_text.plain.so" tests/native/encrypted_text_test.c
+          python3 tests/native/encrypt_text.py "$RUNNER_TEMP/encrypted_text.plain.so" dist-native/encrypted_text.so
           # AF_UNIX socketpair credentials (ADR 0088).
           "$cc29" -shared -fPIC -O2 -fno-stack-protector -Wall -Wextra -Werror -Wl,-soname,libunix_credentials_test.so -o dist-native/unix_credentials_test.so tests/native/unix_credentials_test.c
           # SCM_RIGHTS through binderd's descriptor broker (ADR 0088 phase 2).
