@@ -29,6 +29,8 @@ STUBS = {
 'android/util/Size.java': '''package android.util; public class Size {
  final int w,h; public Size(int w,int h){this.w=w;this.h=h;} public int getWidth(){return w;} public int getHeight(){return h;}
  public boolean equals(Object o){return o instanceof Size&&((Size)o).w==w&&((Size)o).h==h;} public int hashCode(){return w*31+h;} }''',
+'android/util/Range.java': '''package android.util; public final class Range<T> {
+ final T lower,upper; public Range(T l,T u){lower=l;upper=u;} public T getLower(){return lower;} public T getUpper(){return upper;} }''',
 'android/view/Surface.java': 'package android.view; public class Surface { public final int width, height; public Surface(){this(16,16);} public Surface(int width,int height){this.width=width;this.height=height;} }',
 'android/hardware/common/fmq/MQDescriptor.java': 'package android.hardware.common.fmq; public class MQDescriptor {}',
 'android/hardware/camera2/params/SessionConfiguration.java': '''package android.hardware.camera2.params; public class SessionConfiguration {
@@ -58,7 +60,7 @@ STUBS = {
 'android/hardware/camera2/CaptureResult.java': '''package android.hardware.camera2; public class CaptureResult {
  public static final Object SENSOR_TIMESTAMP=new Object(),SENSOR_EXPOSURE_TIME=new Object(),SENSOR_FRAME_DURATION=new Object(),REQUEST_PIPELINE_DEPTH=new Object(),CONTROL_AE_STATE=new Object(),CONTROL_AF_STATE=new Object(),CONTROL_AWB_STATE=new Object(),FLASH_STATE=new Object(),LENS_STATE=new Object(); }''',
 'android/hardware/camera2/CaptureRequest.java': '''package android.hardware.camera2; import android.hardware.camera2.impl.CameraMetadataNative;
- public class CaptureRequest { public static final Object JPEG_QUALITY=new Object(),CONTROL_AF_MODE=new Object(),CONTROL_AF_TRIGGER=new Object(); public long bytes=128; public int[] streams=new int[0],surfaces=new int[0];
+ public class CaptureRequest { public static final Object JPEG_QUALITY=new Object(),CONTROL_AF_MODE=new Object(),CONTROL_AF_TRIGGER=new Object(),CONTROL_AE_TARGET_FPS_RANGE=new Object(); public long bytes=128; public int[] streams=new int[0],surfaces=new int[0];
  public CameraMetadataNative getNativeCopy(){CameraMetadataNative.copies++;return new CameraMetadataNative(bytes);}
  public int[] getStreamIds(){return streams;} public int[] getSurfaceIds(){return surfaces;} }''',
 'android/hardware/camera2/impl/CameraMetadataNative.java': '''package android.hardware.camera2.impl;
@@ -128,7 +130,7 @@ STUBS = {
  boolean offers(android.util.Size s){return false;}}
  static final class OpenException extends Exception{} static volatile boolean failRead;static volatile int reads,closes;
  static volatile java.util.concurrent.CountDownLatch readEntered,readRelease;
- static final class Capture{final int width=16,height=16;final long frameDurationNs=0;boolean isFrame(){return false;}int read(byte[] b){synchronized(WindowsCamera.class){reads++;}
+ static final class Capture{final int width=16,height=16;final long frameDurationNs=0;int setFrameRate(int f){return 0;}boolean isFrame(){return false;}int read(byte[] b){synchronized(WindowsCamera.class){reads++;}
  java.util.concurrent.CountDownLatch gate=readRelease;if(gate!=null){readEntered.countDown();try{gate.await();}catch(InterruptedException e){throw new RuntimeException(e);}}
  return failRead?-1:0;}
  void close(){synchronized(WindowsCamera.class){closes++;}}}

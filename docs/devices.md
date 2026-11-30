@@ -221,11 +221,19 @@ Tests: `tools/test_captioning_contracts.py`, `tests/captioning/caption_windows_t
   webcam whose 1080p runs at 5 fps has a 5 fps 1080p profile. The preview and
   still templates default to `[F/2, F]`, the record and video-snapshot ones to
   `[F, F]`.
-  Like AOSP's external camera HAL, a session runs at the mode of its largest
-  configured stream (JPEG included) and that mode's rate: `endConfigure` opens
-  it once, and the other streams get its frames scaled. Results report that
-  mode's frame duration as SENSOR_FRAME_DURATION and no SENSOR_EXPOSURE_TIME
-  (Windows reports none). A JPEG's stall duration is the larger of its size's
+  Like AOSP's external camera HAL, a session runs at the size of its largest
+  configured stream (JPEG included): `endConfigure` opens it once at that size's
+  fastest rate, and the other streams get its frames scaled. When a request's
+  CONTROL_AE_TARGET_FPS_RANGE maximum changes, the capture thread (between
+  frames) switches to that size's native type whose rate is the fastest not
+  above the maximum, an uncompressed type at equal rates (`applyRequestedRate`,
+  `SetRate` in camera_mf.cc; the device line keeps every rate of a size,
+  `WxH@D1/D2...`); a size with no rate that low uses its slowest and logs it.
+  Only a range change switches, never a still capture. So `[x, x]` for a
+  profile is reached when recording at the profile's size; at another session
+  size only if that size has a type that slow, the same limit as AOSP's
+  external cameras. Results report the selected rate's frame duration as
+  SENSOR_FRAME_DURATION and no SENSOR_EXPOSURE_TIME (Windows reports none). A JPEG's stall duration is the larger of its size's
   frame duration and an encode bound of 25 ms per megapixel (an assumed upper
   bound, not a measurement): the capture thread encodes it with YuvImage before
   the next frame, so a 4K JPEG holds the stream for about 207 ms. Only uncompressed and MJPG progressive types

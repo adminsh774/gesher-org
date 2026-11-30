@@ -22,6 +22,7 @@ import android.hardware.camera2.utils.SurfaceUtils;
 import android.hardware.common.fmq.MQDescriptor;
 import android.os.ServiceSpecificException;
 import android.os.SystemClock;
+import android.util.Range;
 import android.util.Size;
 import android.view.Surface;
 
@@ -215,6 +216,11 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
     private final CameraImageSource.Choice mSourceChoice = new CameraImageSource.Choice();
     /** The size {@link #mCapture} was opened for (the largest stream's then). */
     private Size mCaptureFor;
+    /**
+     * The AE target FPS range maximum {@link #mCapture}'s rate was last chosen for (0: none
+     * yet, the open size's fastest rate); the capture thread's.
+     */
+    private int mRateRequested;
     /**
      * The AF state machine over {@link #mCapture}'s focus control, for a camera with real
      * autofocus (null for a fixed-focus one); the capture thread's alone.
@@ -838,6 +844,7 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
                         continue;
                     }
                 }
+                applyRequestedRate(f);
                 if (nv12 == null || nv12.length < mCapture.width * mCapture.height * 3 / 2) {
                     nv12 = new byte[mCapture.width * mCapture.height * 3 / 2];
                 }
@@ -1015,11 +1022,36 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
         }
         mCapture = capture;
         mCaptureFor = size;
+        mRateRequested = 0;
         startAutoFocus(capture);
         CameraService.log("camera " + mCameraId + " (" + mDevice.name + ") capturing at "
                 + capture.width + "x" + capture.height + ", frame duration "
                 + (capture.frameDurationNs > 0 ? capture.frameDurationNs + " ns" : "unknown")
                 + " (opened in " + (SystemClock.elapsedRealtime() - start) + " ms)");
+    }
+
+    /**
+     * Follows the request's CONTROL_AE_TARGET_FPS_RANGE as AOSP's external camera HAL does:
+     * when its maximum changes, the device switches, at the session's size, to the native
+     * type whose rate is the fastest not above it (frames in flight were already delivered:
+     * this runs between reads on the capture thread). Only a change of the range switches;
+     * a rate the size cannot reach is logged and the slowest one is used.
+     */
+    private void applyRequestedRate(Frame f) {
+        Range<Integer> range = f.request.settings.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE);
+        if (range == null || range.getUpper() == null) return;
+        int max = range.getUpper();
+        if (max <= 0 || max == mRateRequested) return;
+        mRateRequested = max;
+        int hr = mCapture.setFrameRate(max);
+        if (hr < 0) {
+            CameraService.log(String.format("camera %s: selecting %d fps: HRESULT 0x%08X",
+                    mCameraId, max, hr));
+        } else if (hr == 1) {
+            CameraService.log("camera " + mCameraId + ": no rate at or below " + max
+                    + " fps at " + mCapture.width + "x" + mCapture.height + "; frame duration "
+                    + mCapture.frameDurationNs + " ns");
+        }
     }
 
     private static int captureFailure(Frame frame) {

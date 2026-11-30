@@ -290,9 +290,9 @@ bool Preferred(const Mode& m, const Mode& o) {
   return o.compressed && !m.compressed;
 }
 
-// The device's native modes, largest first.
-std::vector<Mode> NativeModes(IMFSourceReader* reader) {
-  std::vector<Mode> modes;
+// Every usable native type (UsableType, an even size), in the device's order.
+std::vector<Mode> NativeTypes(IMFSourceReader* reader) {
+  std::vector<Mode> types;
   for (DWORD i = 0;; ++i) {
     IMFMediaType* type = nullptr;
     if (FAILED(reader->GetNativeMediaType(kFirstVideoStream, i, &type))) break;
@@ -310,17 +310,26 @@ std::vector<Mode> NativeModes(IMFSourceReader* reader) {
         if (m.rate_num == 0 || m.rate_den == 0) m.rate_num = m.rate_den = 0;
       }
       if (usable && m.width > 0 && m.height > 0 && m.width % 2 == 0 && m.height % 2 == 0) {
-        auto same = std::find_if(modes.begin(), modes.end(), [&](const Mode& o) {
-          return o.width == m.width && o.height == m.height;
-        });
-        if (same == modes.end()) {
-          modes.push_back(m);
-        } else if (Preferred(m, *same)) {
-          *same = m;
-        }
+        types.push_back(m);
       }
     }
     SafeRelease(type);
+  }
+  return types;
+}
+
+// The device's native modes (each size at its fastest usable type), largest first.
+std::vector<Mode> NativeModes(IMFSourceReader* reader) {
+  std::vector<Mode> modes;
+  for (const Mode& m : NativeTypes(reader)) {
+    auto same = std::find_if(modes.begin(), modes.end(), [&](const Mode& o) {
+      return o.width == m.width && o.height == m.height;
+    });
+    if (same == modes.end()) {
+      modes.push_back(m);
+    } else if (Preferred(m, *same)) {
+      *same = m;
+    }
   }
   std::stable_sort(modes.begin(), modes.end(), [](const Mode& a, const Mode& b) {
     return static_cast<int64_t>(a.width) * a.height > static_cast<int64_t>(b.width) * b.height;
@@ -336,13 +345,62 @@ int64_t FrameDurationNs(const Mode& m) {
       (static_cast<UINT64>(m.rate_den) * 1000000000ull + m.rate_num - 1) / m.rate_num);
 }
 
-void SetModes(Device* d, const std::vector<Mode>& modes) {
+// `m`'s rate as whole frames a second: rounded down, within 0.05 counted as the next
+// (29.97 is 30, 7.5 is 7), as CameraService's wholeFps; 0 when no rate is stated.
+int WholeFps(const Mode& m) {
+  if (m.rate_num == 0 || m.rate_den == 0) return 0;
+  return static_cast<int>(static_cast<double>(m.rate_num) / m.rate_den + 0.05);
+}
+
+void SetModes(Device* d, IMFSourceReader* reader) {
+  const std::vector<Mode> types = NativeTypes(reader);
   d->sizes.clear();
   d->min_frame_durations_ns.clear();
-  for (const Mode& m : modes) {
+  d->frame_durations_ns.clear();
+  for (const Mode& m : NativeModes(reader)) {
     d->sizes.emplace_back(m.width, m.height);
     d->min_frame_durations_ns.push_back(FrameDurationNs(m));
+    // Every rate the size is offered at, fastest first.
+    std::vector<int64_t> durations;
+    for (const Mode& t : types) {
+      if (t.width != m.width || t.height != m.height) continue;
+      int64_t duration = FrameDurationNs(t);
+      if (duration > 0 &&
+          std::find(durations.begin(), durations.end(), duration) == durations.end()) {
+        durations.push_back(duration);
+      }
+    }
+    std::sort(durations.begin(), durations.end());
+    d->frame_durations_ns.push_back(durations);
   }
+}
+
+// Of the usable types of `size`, the one for a request whose AE target FPS range
+// tops at `max_fps` (AOSP's external camera HAL): the fastest whose whole rate is at
+// most `max_fps`, an uncompressed one at equal rates; when every type is faster, the
+// slowest (*reachable false). Returns false when the size has no usable type.
+bool ChooseRate(const std::vector<Mode>& types, int width, int height, int max_fps,
+                Mode* out, bool* reachable) {
+  bool found = false, found_slow = false;
+  Mode best, slowest;
+  for (const Mode& t : types) {
+    if (t.width != width || t.height != height) continue;
+    if (!found_slow || FasterRate(slowest.rate_num, slowest.rate_den, t.rate_num, t.rate_den) ||
+        (!FasterRate(t.rate_num, t.rate_den, slowest.rate_num, slowest.rate_den) &&
+         slowest.compressed && !t.compressed)) {
+      slowest = t;
+      found_slow = true;
+    }
+    if (WholeFps(t) > max_fps && max_fps > 0) continue;
+    if (!found || Preferred(t, best)) {
+      best = t;
+      found = true;
+    }
+  }
+  if (!found_slow) return false;
+  *reachable = found;
+  *out = found ? best : slowest;
+  return true;
 }
 
 bool TestCameraWanted() {
@@ -786,7 +844,7 @@ std::vector<Device> FindDevices(std::string* status) {
       IMFMediaSource* source = nullptr;
       IMFSourceReader* reader = nullptr;
       if (SUCCEEDED(NewReader(devices[i], &source, &reader))) {
-        SetModes(&d, NativeModes(reader));
+        SetModes(&d, reader);
         d.autofocus = HasAutofocus(source);
         SafeRelease(reader);
         source->Shutdown();
@@ -809,7 +867,7 @@ std::vector<Device> FindDevices(std::string* status) {
     HRESULT thr = NewTestReader(&source, &reader);
     if (SUCCEEDED(thr)) {
       // Its sizes as the source reader reads them from the media source.
-      SetModes(&t, NativeModes(reader));
+      SetModes(&t, reader);
       SafeRelease(reader);
       source->Shutdown();
       SafeRelease(source);
@@ -818,6 +876,7 @@ std::vector<Device> FindDevices(std::string* status) {
     } else {
       t.sizes = {{640, 480}, {320, 240}};
       t.min_frame_durations_ns = {kTestFrameDurationNs, kTestFrameDurationNs};
+      t.frame_durations_ns = {{kTestFrameDurationNs}, {kTestFrameDurationNs}};
       *status += "; test camera (GESHER_CAMERA_TEST) without Media Foundation (" + Hr(thr) +
                  "): frames made below it";
     }
@@ -941,12 +1000,39 @@ class MfCapture : public Capture {
     if (FAILED(hr)) return hr;
     width = best.width;
     height = best.height;
+    type_index_ = selected ? static_cast<int64_t>(best.type_index) : -1;
     // The rate frames really come at: the source's current native type's (the output
     // type's only where the source does not say).
     frame_duration_ns = SourceFrameDurationNs();
     if (frame_duration_ns == 0) frame_duration_ns = TypeFrameDurationNs(nullptr);
     return S_OK;
   }
+
+ public:
+  HRESULT SetRate(int max_fps, bool* reachable) override {
+    *reachable = true;
+    Mode chosen;
+    if (!ChooseRate(NativeTypes(reader_), width, height, max_fps, &chosen, reachable)) {
+      return E_NOTIMPL;
+    }
+    if (static_cast<int64_t>(chosen.type_index) == type_index_) return S_OK;
+    // Between reads on the capture thread: no frame is in flight.
+    IMFMediaType* native = nullptr;
+    HRESULT hr = reader_->GetNativeMediaType(kFirstVideoStream, chosen.type_index, &native);
+    if (SUCCEEDED(hr)) hr = reader_->SetCurrentMediaType(kFirstVideoStream, nullptr, native);
+    SafeRelease(native);
+    if (SUCCEEDED(hr)) {
+      hr = SetOutput(chosen, true);
+      if (FAILED(hr)) hr = SetOutput(chosen, false);
+    }
+    if (FAILED(hr)) return hr;
+    type_index_ = chosen.type_index;
+    frame_duration_ns = SourceFrameDurationNs();
+    if (frame_duration_ns == 0) frame_duration_ns = TypeFrameDurationNs(nullptr);
+    return S_OK;
+  }
+
+ private:
 
   // The frame duration of `type`'s rate (the reader's current output type when null).
   int64_t TypeFrameDurationNs(IMFMediaType* type) {
@@ -1079,6 +1165,7 @@ class MfCapture : public Capture {
   LONG initial_focus_ = 0;
   LONG initial_focus_flags_ = 0;
   std::mutex focus_mutex_;
+  int64_t type_index_ = -1;  // the selected native type, -1 when the reader chose one
   bool paced_ = false;  // the test camera's source makes frames at once: 30 a second here
   ULONGLONG next_ = 0;
   TraceStats read_trace_{"MF read", {"pace", "ReadSample", "contiguous buffer", "copy frame"}};

@@ -209,29 +209,50 @@ public final class CameraService extends ICameraService.Default {
     }
 
     /**
-     * The sizes CamcorderProfile can resolve a quality to (camcorder_profile.cc): the
-     * largest (HIGH), the smallest (LOW) and the named qualities' sizes the camera offers.
+     * The sizes CamcorderProfile resolves its qualities to, as ResolveCamcorderProfile in
+     * compat/media/camcorder_profile.cc does: the largest (HIGH) and smallest (LOW), equal
+     * areas decided by width; for QUALITY_480P the first of 720x480, 704x480 and 640x480
+     * the camera offers; and each other named quality's size the camera offers.
      */
     static List<Size> camcorderProfileSizeList(WindowsCamera.Device d) {
         List<Size> out = new ArrayList<>();
         Size largest = null, smallest = null;
         for (Size s : d.sizes) {
-            long a = (long) s.getWidth() * s.getHeight();
-            if (largest == null || a > (long) largest.getWidth() * largest.getHeight()) largest = s;
-            if (smallest == null || a < (long) smallest.getWidth() * smallest.getHeight()) smallest = s;
-            if (NAMED_PROFILE_SIZES.contains(s)) out.add(s);
+            if (s.getWidth() <= 0 || s.getHeight() <= 0) continue;
+            if (largest == null || compareArea(s, largest) > 0) largest = s;
+            if (smallest == null || compareArea(s, smallest) < 0) smallest = s;
         }
-        if (largest != null && !out.contains(largest)) out.add(largest);
-        if (smallest != null && !out.contains(smallest)) out.add(smallest);
+        if (largest == null) return out;
+        out.add(largest);
+        if (!out.contains(smallest)) out.add(smallest);
+        for (Size s : PROFILE_480P_SIZES) {
+            if (d.offers(s)) {
+                if (!out.contains(s)) out.add(s);
+                break;
+            }
+        }
+        for (Size s : NAMED_PROFILE_SIZES) {
+            if (d.offers(s) && !out.contains(s)) out.add(s);
+        }
         return out;
     }
 
-    /** The sizes of CamcorderProfile's named qualities (QCIF ... 8KUHD, 480p's three). */
+    /** By area, then by width (camcorder_profile.cc's LOW/HIGH tie-break). */
+    private static int compareArea(Size a, Size b) {
+        int c = Long.compare((long) a.getWidth() * a.getHeight(),
+                (long) b.getWidth() * b.getHeight());
+        return c != 0 ? c : Integer.compare(a.getWidth(), b.getWidth());
+    }
+
+    /** QUALITY_480P's candidates, in camcorder_profile.cc's order. */
+    private static final List<Size> PROFILE_480P_SIZES = List.of(new Size(720, 480),
+            new Size(704, 480), new Size(640, 480));
+
+    /** The sizes of CamcorderProfile's other named qualities (QCIF ... 8KUHD). */
     private static final List<Size> NAMED_PROFILE_SIZES = List.of(new Size(176, 144),
-            new Size(352, 288), new Size(720, 480), new Size(704, 480), new Size(640, 480),
-            new Size(1280, 720), new Size(1920, 1080), new Size(320, 240), new Size(3840, 2160),
-            new Size(4096, 2160), new Size(2560, 1440), new Size(2048, 1080),
-            new Size(7680, 4320));
+            new Size(352, 288), new Size(1280, 720), new Size(1920, 1080), new Size(320, 240),
+            new Size(3840, 2160), new Size(640, 480), new Size(4096, 2160),
+            new Size(2560, 1440), new Size(2048, 1080), new Size(7680, 4320));
 
     // --- the device list -------------------------------------------------------------------
 
@@ -494,10 +515,12 @@ public final class CameraService extends ICameraService.Default {
      * and {@code [F, F]} for its fastest rate F, and {@code [x, x]} for each CamcorderProfile
      * videoFrameRate x (the camera's real rate at a profile's size), as Android requires of
      * LEGACY and better cameras. A session runs at the mode of its largest configured
-     * stream and that mode's rate, as AOSP's external camera HAL configures a webcam
-     * (CameraDeviceUser), so recording at a profile's size runs at its x, and a session
-     * with a slower large stream runs slower than F. Gesher does not lower a mode's rate on
-     * request.
+     * stream, as AOSP's external camera HAL configures a webcam, and a request's range
+     * selects that size's native type whose rate is the fastest not above the range's
+     * maximum (CameraDeviceUser.applyRequestedRate). Each [x, x] is reachable at its
+     * profile's size, where x is a native rate; a session of another size reaches x only if
+     * that size has a type at or below it (else its slowest rate is used and logged), the
+     * same limit as AOSP's external cameras.
      */
     @SuppressWarnings("unchecked")
     static Range<Integer>[] aeTargetFpsRanges(WindowsCamera.Device d) {

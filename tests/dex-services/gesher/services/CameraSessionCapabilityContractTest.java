@@ -114,6 +114,33 @@ public final class CameraSessionCapabilityContractTest {
         check(duration(d, new Size(800, 600)) == 0, "a size the device does not offer has none");
         Object old = device("old\tOld natives\t640x480,320x240\t");
         check(duration(old, new Size(640, 480)) == 33_333_334L, "a line without rates parses");
+
+        // Every rate a size is offered at (the natives' "@D1/D2..."), fastest first.
+        Object multi = device("multi\tMulti-rate\t640x480@33333334/16666667/66666667\t");
+        long[] all = (long[]) invoke(method(deviceClass, "frameDurationsNs", Size.class), multi,
+                new Size(640, 480));
+        check(Arrays.equals(all, new long[] {16_666_667L, 33_333_334L, 66_666_667L}),
+                "all of a size's rates are kept, fastest first: " + Arrays.toString(all));
+        check(duration(multi, new Size(640, 480)) == 16_666_667L,
+                "the minimum frame duration is the fastest rate's");
+    }
+
+    // --- CamcorderProfile sizes --------------------------------------------------------------
+
+    @SuppressWarnings("unchecked")
+    private static void profileSizes() throws Exception {
+        Method list = method(Class.forName("com.gesher.server.CameraService"),
+                "camcorderProfileSizeList", deviceClass);
+        Object d = device("p\tProfiles\t1280x720,720x480,704x480,640x480,320x240\t");
+        List<Size> sizes = (List<Size>) invoke(list, null, d);
+        check(sizes.contains(new Size(720, 480)) && !sizes.contains(new Size(704, 480)),
+                "QUALITY_480P is only the first of 720x480, 704x480, 640x480 offered: " + sizes);
+        check(sizes.containsAll(List.of(new Size(1280, 720), new Size(640, 480),
+                        new Size(320, 240))), "HIGH, LOW and the named sizes offered: " + sizes);
+        Object tie = device("t\tTie\t800x600,960x500,400x300\t");
+        sizes = (List<Size>) invoke(list, null, tie);
+        check(sizes.get(0).equals(new Size(960, 500)),
+                "HIGH among equal areas is the wider, as camcorder_profile.cc: " + sizes);
     }
 
     // --- characteristics -------------------------------------------------------------------
@@ -431,6 +458,7 @@ public final class CameraSessionCapabilityContractTest {
         cameraConstructor.setAccessible(true);
 
         deviceLines();
+        profileSizes();
         advertised();
         mandatoryCombinations();
         eachAdvertisedOutput();
