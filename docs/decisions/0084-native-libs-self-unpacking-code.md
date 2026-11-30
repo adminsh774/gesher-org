@@ -156,8 +156,15 @@ Android section header table past EOF, which Android's linker rejects).
 - An object whose FDE-covered code is encrypted in place is detected by
   entropy alone: an object whose FDEs mostly cover random-looking bytes that
   are not encrypted code (none was found) would be rewritten as it runs
-  instead of at load, which is slower but correct. Encrypted code smaller
-  than 8 KiB of FDE coverage is not detected.
+  instead of at load. That is not only slower: its pages are never made
+  executable again, so its FDEs are never used and only code reached by
+  direct control flow from where it first executes in a page is rewritten;
+  code reached only indirectly in a page that already ran keeps its `%fs`
+  accesses (its `mov` loads recovered at each execution, 0014; other forms
+  and raw system calls not). Encrypted code smaller than 8 KiB of FDE
+  coverage, an object without `.eh_frame_hdr`, and one whose FDE-covered
+  bytes are less than half encrypted are not detected: their ciphertext is
+  still rewritten at load.
 - In a self-unpacking object's page that is writable and executable, code
   reached only indirectly is not rewritten until the page is made executable
   again without write access (its `mov` loads are still recovered when they
