@@ -415,6 +415,7 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
                 if (host != null) host.authReady(false);
                 GesherWebView.log("HTTP authentication bridge unavailable: " + reason);
             }
+            @Override public void diagnostic(String message) { GesherWebView.log(message); }
         }, new WebViewAuthBridge.Scheduler() {
             @Override public void post(Runnable work) { mUi.post(work); }
             @Override public void later(Runnable work, long milliseconds) { mUi.postDelayed(work, milliseconds); }

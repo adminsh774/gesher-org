@@ -148,6 +148,56 @@ public final class WebViewAuthBridgeTest {
    check(f.a.ready.contains(true),"Woken worker with worker.js origin did not become ready");
   }
  }
+ // WebView2 131 can withhold ServiceWorker.startWorker's answer while the worker installs:
+ // the target listing alone must carry the handshake forward.
+ static void unansweredWake()throws Exception {
+  try(Fixture f=new Fixture()){
+   f.a.endpoint.installed(0,WebViewAuthBridge.EXTENSION);f.queue.pump();
+   f.answer(f.take("Target.getTargetInfo"),object("targetInfo",object("targetId","target-A")));
+   f.answer(f.take("Target.setDiscoverTargets"),object());
+   f.answer(f.take("Target.getTargets"),object("targetInfos",new JSONArray()));
+   f.take("ServiceWorker.enable");f.take("ServiceWorker.startWorker");
+   check(f.queue.deadlines.size()==2,"Discovery waited for the wake answer");
+   f.queue.deadlines.remove(1).run();f.queue.pump();
+   f.answer(f.take("Target.getTargets"),object("targetInfos",new JSONArray().put(object("targetId","worker","type","service_worker","url",WebViewAuthBridge.WORKER))));
+   f.answer(f.take("Target.attachToTarget"),object("sessionId",f.session));
+   f.event(f.a,"Runtime.executionContextCreated",object("context",object("id",f.context,"origin",WebViewAuthBridge.WORKER)),f.session);
+   f.answer(f.take("Runtime.enable"),object());
+   Call add=f.take("Runtime.addBinding");f.binding=add.params.getString("name");f.answer(add,object());
+   Call hello=f.take("Runtime.evaluate");JSONObject command=hello.dispatch();
+   f.epoch=command.getString("epoch");f.channel=command.optString("channel");f.answer(hello,object("result",object("type","boolean","value",true)));
+   f.message("ready",null,null);f.acknowledgeEvaluations();f.message("registered","target-A",null);
+   check(f.a.ready.contains(true)&&f.a.reasons.isEmpty(),"Unanswered wake request stalled the worker handshake");
+  }
+ }
+ // A handshake that times out is tried again while views remain; until then challenges are
+ // not offered to the app, and a later worker handshake registers every view again.
+ static void timeoutRetry()throws Exception {
+  try(Fixture f=new Fixture()){
+   f.a.endpoint.installed(0,WebViewAuthBridge.EXTENSION);f.queue.pump();
+   f.answer(f.take("Target.getTargetInfo"),object("targetInfo",object("targetId","target-A")));
+   f.answer(f.take("Target.setDiscoverTargets"),object());
+   f.answer(f.take("Target.getTargets"),object("targetInfos",new JSONArray()));
+   Runnable timeout=f.queue.deadlines.remove(0);f.queue.deadlines.clear();timeout.run();f.queue.pump();
+   check(f.a.reasons.size()==1&&f.a.reasons.get(0).startsWith("extension worker not ready within 10 s (stage discovery")
+       &&f.a.reasons.get(0).endsWith("; retrying"),"Timeout reported as "+f.a.reasons);
+   check(f.queue.deadlines.size()==1,"Timed-out handshake was not scheduled again");
+   for(Call c:f.calls)c.taken=true;
+   f.queue.deadlines.remove(0).run();f.queue.pump();
+   f.handshake();
+   check(f.a.ready.get(f.a.ready.size()-1)==Boolean.TRUE,"Retried handshake did not register the view");
+   check(f.a.replies.isEmpty()&&f.responses()==0,"Retry answered or offered a challenge");
+  }
+  try(Fixture f=new Fixture()){
+   f.a.endpoint.installed(0,WebViewAuthBridge.EXTENSION);f.queue.pump();
+   f.answer(f.take("Target.getTargetInfo"),object("targetInfo",object("targetId","target-A")));
+   for(int i=0;i<6;i++){
+    Runnable timeout=f.queue.deadlines.remove(0);f.queue.deadlines.clear();timeout.run();f.queue.pump();
+    if(i<5){check(f.queue.deadlines.size()==1,"Retry "+i+" missing");f.queue.deadlines.remove(0).run();f.queue.pump();}
+   }
+   check(f.queue.deadlines.isEmpty()&&!f.a.reasons.get(f.a.reasons.size()-1).endsWith("; retrying"),"Retries are not bounded");
+  }
+ }
  // Diagnostics name the failed stage; they never carry protocol or authentication data.
  static void unavailableReasons()throws Exception {
   try(Fixture f=new Fixture()){
@@ -167,7 +217,7 @@ public final class WebViewAuthBridgeTest {
   }
  }
  public static void main(String[] args)throws Exception {
-  unavailableReasons();identity();retirement();restart();delayedStopEvent();repeatedWorkerRestart();addingViewDuringRestart();wakeAndWorkerOrigin();
+  unavailableReasons();identity();retirement();restart();delayedStopEvent();repeatedWorkerRestart();addingViewDuringRestart();wakeAndWorkerOrigin();unansweredWake();timeoutRetry();
   // A last view's owner can be destroyed and recreated without leaking the singleton.
   for(int i=0;i<3;i++)try(Fixture f=new Fixture()){f.start();}
   System.out.println("WebViewAuthBridgeTest passed: "+checks+" checks");
