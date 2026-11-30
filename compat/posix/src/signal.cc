@@ -41,6 +41,7 @@ typedef void* pthread_t;
 #include <mutex>
 #include <new>
 #include <gesher/fork.h>
+#include <gesher/robust_futex.h>
 
 #include "internal.h"
 
@@ -265,6 +266,7 @@ int Send(pid_t pid, int signum, int code, const union sigval* value, bool to_thr
   // SIGKILL ends this process without waiting for a signal consumer or
   // running exit handlers. Keep the status encoding used by the parent.
   if (signum == SIGKILL) {
+    gesher::RobustListProcessExit();  // as the kernel's exit walks them
     TerminateProcess(GetCurrentProcess(), gesher::SignalExitCode(signum));
     return gesher::FailWithLastError();
   }
@@ -554,6 +556,7 @@ int sigsuspend(const sigset_t* mask) {
         PopSignalLocked(queue, candidate, &delivered_info);
         local.mask = old_mask;
         guard.unlock();
+        gesher::RobustListProcessExit();
         // A forked child ends as a signal kills it (gesher/fork.h).
         if (gesher::InForkedChild()) TerminateProcess(GetCurrentProcess(), gesher::SignalExitCode(candidate));
         ExitProcess(128 + static_cast<UINT>(candidate));

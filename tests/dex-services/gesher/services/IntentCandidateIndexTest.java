@@ -645,7 +645,9 @@ public final class IntentCandidateIndexTest {
             int measured = reads.get();
             System.out.println("COMPONENT_METADATA_WORK kind=" + kind + " components=" + count
                     + " queries=" + queries + " component_list_reads=" + measured);
-            check(measured <= queries * (count + 2), "Query repeated full-family metadata generation: " + measured);
+            // One more read per package lifetime: the activities' requireContentUriPermissionFromCaller
+            // values (the ApkPackage constructor caches them; this constructor-less fixture reads them once).
+            check(measured <= queries * (count + 2) + 1, "Query repeated full-family metadata generation: " + measured);
         }
     }
 

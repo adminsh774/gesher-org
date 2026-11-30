@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -12,7 +13,9 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
+#include <unistd.h>
 
 // <gesher/perf_trace.h>'s timing sites as production runs them without
 // GESHER_PERF_TRACE (docs/media.md, "Measuring playback"): off.
@@ -24,6 +27,18 @@ struct Site {
   void Add(int64_t, int64_t = 0) {}
 };
 }  // namespace gesher::perf
+
+// <gesher/native_fence.h> (compat/posix): no descriptor is a native fence on
+// the host. The Windows fixture (surface_buffer_queue_contract_test.cc) passes
+// real native fences.
+namespace gesher {
+enum class FenceStatus { kPending, kSignaled, kFailed };
+class NativeFence {};
+inline std::shared_ptr<NativeFence> LookupNativeFence(int) { return nullptr; }
+inline FenceStatus WaitNativeFence(const std::shared_ptr<NativeFence>&, uint64_t) {
+  return FenceStatus::kSignaled;
+}
+}  // namespace gesher
 
 @CONSTANTS@
 constexpr int ANDROID_NATIVE_WINDOW_MAGIC = 0x574e444f;

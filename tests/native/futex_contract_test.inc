@@ -14,6 +14,8 @@
 typedef long (*FutexApi)(volatile int*, int, int, const struct timespec*, volatile int*, int);
 static int futex_checks, futex_failures;
 static FutexApi futex_wait_api, futex_wake_api;
+// Further checks an includer runs before the summary (futex_pi_contract_test.inc).
+static void (*futex_extra_run)(void);
 static void futex_check(const char* label, int ok) {
   ++futex_checks; if (!ok) { ++futex_failures; printf("FAIL futex: %s (errno=%d)\n", label, errno); fflush(stdout); }
 }
@@ -213,6 +215,7 @@ static int futex_run(FutexApi wait_api, FutexApi wake_api, int concurrency) {
   futex_wait_api = wait_api; futex_wake_api = wake_api;
   futex_inputs(); futex_selection(0); futex_selection(FUTEX_PRIVATE_FLAG);
   if (concurrency) futex_concurrency();
+  if (futex_extra_run) futex_extra_run();
   printf("futex_contract: %d checks, %d failures\n",futex_checks,futex_failures);
   if (!futex_failures) puts("futex_contract: all passed");
   return futex_failures;

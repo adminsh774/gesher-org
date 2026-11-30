@@ -3,6 +3,7 @@
 
 foreach ($fixture in @(
   @{ Exe = 'futex_test.exe'; Args = @(); End = 'futex_contract: all passed'; Label = 'host POSIX' },
+  @{ Exe = 'futex_process_test.exe'; Args = @(); End = 'futex_process: all passed'; Label = 'process-shared PI and robust futexes' },
   @{ Exe = 'futex_owner_link_test.exe'; Args = @(); End = 'futex_owner_link_test all passed'; Label = 'DLL-only executable owner' },
   @{ Exe = 'futex_bridge_test.exe'; Args = @(); End = 'futex_bridge_test all passed'; Label = 'mixed host, guest and PE DLL queues' },
   @{ Exe = 'elf_load_test.exe'; Args = @("$Dir/futex_contract.so"); End = 'elf_load_test all passed'; Label = 'x86_64 Android guest' },

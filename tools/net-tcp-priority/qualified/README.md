@@ -8,6 +8,19 @@ digests of both endpoints, and the policy reverses the patch before it runs
 every older check on the bytes that check reviewed. These files are source
 identity only; none of them qualifies native or Windows execution.
 
+## Process-shared futex transition (`pshared-futex-source.*`)
+
+Issue #56 N29 changes four pinned sources: `posix.cmake` builds
+`robust_list.cc`, and the bionic exit paths in `shim.cc`, `extra_bionic.cc`
+and `process_bionic.cc` walk the robust futex lists (and `shim.cc` restarts
+an interrupted `FUTEX_LOCK_PI`). It is the newest transition, listed and
+reversed first. After a reviewed change to these sources run
+
+    python3 tools/net-tcp-priority/qualified/regenerate-pshared-futex-source.py
+    python3 tools/net-tcp-priority/test-selected-policy.py --selftest
+
+with the same baseline rules as the native P0 transition below.
+
 ## Native P0 transition (`native-p0-source.*`)
 
 The sources listed in `native-p0-source.json` differ from their baseline on

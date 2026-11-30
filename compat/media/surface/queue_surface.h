@@ -12,6 +12,7 @@
 
 #include <stdint.h>
 
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -117,7 +118,21 @@ class QueueSurface : public android::Surface {
   bool SingleBufferOccupied() const;  // with mutex_ held
   size_t WritableBuffersInUse() const;  // with mutex_ held
   int WritableSlotError() const;  // with mutex_ held
+  // Whether a dequeue (or CPU lock) waits for a slot instead of returning
+  // WOULD_BLOCK, as BufferQueue decides it. With mutex_ held.
+  bool DequeueCanBlock() const;
+  // With `lock` (on mutex_) held: 0 once a writable slot is free for a
+  // dequeue, or a CPU lock when `cpu_lock`, else the error Surface reports,
+  // after waiting for a slot as long as the queue's blocking mode says.
+  int WaitForWritableSlot(std::unique_lock<std::mutex>& lock, bool cpu_lock);
+  // A slot or the single buffer came back; waiting producers look again. With mutex_ held.
+  void WakeProducers();
   android::sp<Buffer> TakeDequeued(ANativeWindowBuffer* buffer);  // with mutex_ held
+  // Removes `buffer` from disconnected_; whether it was there. With mutex_ held.
+  bool TakeDisconnected(ANativeWindowBuffer* buffer);
+  // A dequeued or CPU-locked buffer whose producer could not write it (its
+  // release fence failed) goes back as a cancelled slot. With mutex_ held.
+  void ReturnUnwritten(android::sp<Buffer> buffer);
   int UnlockAndPost(std::optional<int64_t> timestamp_ns, int video_scaling_mode = 1);
   // Copies buffer_ as the latest frame with mutex_ held. Notify after unlocking.
   Publication PublishLocked(std::optional<int64_t> timestamp_ns, int video_scaling_mode = 1);
@@ -130,9 +145,13 @@ class QueueSurface : public android::Surface {
   // frame has its own immutable copy and does not use a writable slot.
   static constexpr size_t kMaxWritableBuffers = 2;
   mutable std::mutex mutex_;
+  std::condition_variable slot_returned_;  // WakeProducers
   android::sp<Buffer> buffer_;  // available storage for the next producer
   android::sp<Buffer> locked_buffer_;
   std::vector<android::sp<Buffer>> dequeued_;
+  // Buffers a producer still held when it disconnected: no longer slots, kept
+  // alive until it returns them (refused) or the queue goes.
+  std::vector<android::sp<Buffer>> disconnected_;
   size_t max_dequeued_buffers_ = 1;
   int format_ = 1;  // PIXEL_FORMAT_RGBA_8888
   int requested_width_ = 0, requested_height_ = 0;
@@ -143,6 +162,14 @@ class QueueSurface : public android::Surface {
   bool buffer_contents_valid_ = false;
   bool abandoned_ = false;
   bool queues_to_composer_ = false;
+  // NATIVE_WINDOW_SET_DEQUEUE_TIMEOUT: a timeout that is not negative makes a
+  // dequeue wait for a slot (BufferQueue's mDequeueBufferCannotBlock = false),
+  // up to that long each time it waits. A negative timeout means no limit
+  // where a dequeue waits, and leaves WOULD_BLOCK where it does not. Swap
+  // interval 0 (async mode) never waits.
+  bool dequeue_timeout_set_ = false;
+  int64_t dequeue_timeout_ns_ = -1;
+  bool async_mode_ = false;
   const bool single_buffer_mode_;
   std::shared_ptr<FramePool> frame_pool_;
   std::shared_ptr<const SurfaceFrame> latest_;

@@ -2,6 +2,7 @@
 #include <gesher/clocks.h>
 #define FUTEX_TEST_CLOCK_GETTIME gesher::AndroidClockGettime
 #include "futex_contract_test.inc"
+#include "futex_pi_contract_test.inc"
 #include "futex_contention_benchmark.h"
 #include <atomic>
 #include <fcntl.h>
@@ -77,5 +78,6 @@ int main(int argc, char** argv) {
   if (argc == 2 && !std::strcmp(argv[1],"--benchmark")) return futex_contention_benchmark(invoke);
   if (argc != 1) return 2;
   if (SharedQueueOverflow() != 0) return 1;
+  futex_extra_run = futex_pi_robust_run;
   return futex_run(invoke,invoke,1);
 }

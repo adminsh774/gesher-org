@@ -325,11 +325,6 @@ int BIONIC_SYSV PthreadGetnameNp(uint64_t thread, char* buf, size_t size) {
 int BIONIC_SYSV PthreadGetcpuclockid(uint64_t thread, int* clock) {
   return PthreadCpuClock(thread, clock);
 }
-int BIONIC_SYSV PthreadMutexattrSetprotocol(int64_t*, int) { return 0; }
-int BIONIC_SYSV PthreadMutexattrGetprotocol(const int64_t*, int* v) {
-  *v = 0;
-  return 0;
-}
 int BIONIC_SYSV PthreadRwlockattrSetkind(void*, int) { return 0; }
 int BIONIC_SYSV PthreadRwlockattrGetkind(const int64_t*, int* v) {
   *v = 0;
@@ -1195,8 +1190,6 @@ void RegisterExtraSys(SymbolTable& t) {
   E("pthread_attr_setstack", PthreadAttrSetstack);
   E("pthread_getname_np", PthreadGetnameNp);
   E("pthread_getcpuclockid", PthreadGetcpuclockid);
-  E("pthread_mutexattr_setprotocol", PthreadMutexattrSetprotocol);
-  E("pthread_mutexattr_getprotocol", PthreadMutexattrGetprotocol);
   E("pthread_rwlockattr_getkind_np", PthreadRwlockattrGetkind);
   E("pthread_rwlockattr_setkind_np", PthreadRwlockattrSetkind);
   E("pthread_spin_init", SpinInit);

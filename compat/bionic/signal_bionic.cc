@@ -68,6 +68,7 @@
 #include <gesher/fork.h>
 #include <gesher/futex_interrupt.h>
 #include <gesher/pending_signals.h>
+#include <gesher/robust_futex.h>
 #include <gesher/signal_stack.h>
 #include <unistd.h>
 #include <gesher/clocks.h>
@@ -480,6 +481,8 @@ size_t MinSigstksz() {
   std::fprintf(stderr, "gesher bionic: signal %d (SIG%s) with its default action: terminating\n",
                sig, sig < 32 && kNames[sig] ? kNames[sig] : "RT");
   if (DefaultDumpsCore(sig)) PrintGuestState();
+  // The kernel walks every thread's robust futex list as the signal ends it.
+  gesher::RobustListProcessExit();
   // A forked child ends as Linux ends a process a signal kills: no stdio
   // flush (its buffers are copies of the parent's), no exit work, and an exit
   // code its parent reads as that signal (ADR 0092).

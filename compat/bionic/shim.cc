@@ -21,6 +21,7 @@
 #include <gesher/clocks.h>
 #include <gesher/environment.h>
 #include <gesher/fork.h>
+#include <gesher/robust_futex.h>
 
 #include <windows.h>
 // bcrypt.h needs windows.h first.
@@ -577,6 +578,8 @@ void BIONIC_SYSV CxaFinalize(void* dso);
     CxaFinalize(nullptr);
     std::fflush(nullptr);
   }
+  // Linux's exit_group walks every thread's robust futex list.
+  gesher::RobustListProcessExit();
   TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code) & 0xff);
   for (;;) Sleep(INFINITE);
 }
@@ -589,6 +592,7 @@ void BIONIC_SYSV CxaFinalize(void* dso);
   if (gesher::InForkedChild()) EndForkedChild(code, false);
   std::fflush(stdout);
   std::fflush(stderr);
+  gesher::RobustListProcessExit();
   ExitProcess(static_cast<UINT>(code));
 }
 
@@ -1381,9 +1385,12 @@ int64_t BIONIC_SYSV Syscall(int64_t nr, int64_t a1, int64_t a2, int64_t a3, int6
   }
   int op = static_cast<int>(a2);
   int command = op & FUTEX_CMD_MASK;
+  // FUTEX_LOCK_PI/LOCK_PI2 block like a wait (absolute timeout) and Linux
+  // restarts them after any signal handler.
+  const bool pi_lock = command == FUTEX_LOCK_PI || command == FUTEX_LOCK_PI2;
   const timespec* host_timeout = reinterpret_cast<const timespec*>(a4);
   timespec converted{};
-  if ((command == FUTEX_WAIT || command == FUTEX_WAIT_BITSET) && a4 != 0) {
+  if ((command == FUTEX_WAIT || command == FUTEX_WAIT_BITSET || pi_lock) && a4 != 0) {
     auto* guest = reinterpret_cast<const LinuxTimespec*>(a4);
     // Validate while nanoseconds are still 64-bit; narrowing first accepts
     // values such as 2^32 and changes Android's error/expected-value ordering.
@@ -1393,7 +1400,7 @@ int64_t BIONIC_SYSV Syscall(int64_t nr, int64_t a1, int64_t a2, int64_t a3, int6
     converted.tv_nsec = static_cast<long>(guest->tv_nsec);
     host_timeout = &converted;
   }
-  if (command != FUTEX_WAIT && command != FUTEX_WAIT_BITSET) {
+  if (command != FUTEX_WAIT && command != FUTEX_WAIT_BITSET && !pi_lock) {
     return ::syscall(SYS_futex, reinterpret_cast<volatile int*>(a1), op,
                      static_cast<int>(a3), host_timeout,
                      reinterpret_cast<volatile int*>(a5), static_cast<int>(a6));
@@ -1424,6 +1431,7 @@ int64_t BIONIC_SYSV Syscall(int64_t nr, int64_t a1, int64_t a2, int64_t a3, int6
       errno = error;
       return r;
     }
+    if (pi_lock) continue;
     if (ran == kHandlersWithoutRestart || (ran != kNoHandler && host_timeout != nullptr)) {
       return errno = kEINTR, -1;
     }

@@ -69,6 +69,8 @@ class QueueSurface {
   int UnlockAndPostWithTimestamp(int64_t timestamp_ns, int video_scaling_mode = 1);
   int UnlockAndPost(std::optional<int64_t> timestamp_ns, int video_scaling_mode = 1);
 @PUBLISH_MEMBERS@
+  // Producers waiting for a slot (QueueSurface::WakeProducers) are outside this boundary.
+  void WakeProducers() {}
   void MarkLocked() {
 #if SEPARATE_CPU_LOCK
     locked_buffer_ = std::move(buffer_);
