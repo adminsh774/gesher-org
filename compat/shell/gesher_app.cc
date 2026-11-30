@@ -507,7 +507,8 @@ bool FileBytesEqual(const std::wstring& src, const std::wstring& dst,
 }
 
 bool SyncRuntimeFile(const std::wstring& src, const std::wstring& dst,
-                     const RuntimeSyncState& state, std::wstring* error) {
+                     const RuntimeSyncState& state, std::wstring* error,
+                     bool read_only = false) {
   WIN32_FILE_ATTRIBUTE_DATA s_attr = {};
   if (!GetFileAttributesExW(src.c_str(), GetFileExInfoStandard, &s_attr) ||
       (s_attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
@@ -543,8 +544,24 @@ bool SyncRuntimeFile(const std::wstring& src, const std::wstring& dst,
     }
   }
   if (need_copy) {
+    // A read-only destination (published code, below) refuses CopyFileW.
+    if (d_attr.dwFileAttributes != 0 && (d_attr.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
+      SetFileAttributesW(dst.c_str(), d_attr.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
+    }
     if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
       *error = L"Failed to copy runtime file " + src + L" -> " + dst + L" (error " +
+               std::to_wstring(GetLastError()) + L")";
+      return false;
+    }
+  }
+  if (read_only) {
+    // Code the runtime publishes as /system/framework is read-only, as Android's
+    // writable-DEX rule (patches/art/0810) requires; gesher-app.ps1 does the same.
+    DWORD attributes = GetFileAttributesW(dst.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES ||
+        ((attributes & FILE_ATTRIBUTE_READONLY) == 0 &&
+         !SetFileAttributesW(dst.c_str(), attributes | FILE_ATTRIBUTE_READONLY))) {
+      *error = L"Failed to make runtime code read-only: " + dst + L" (error " +
                std::to_wstring(GetLastError()) + L")";
       return false;
     }
@@ -602,7 +619,7 @@ bool SyncAllRuntimeFiles(const std::wstring& here, const std::wstring& root,
     if (!FileExists(JoinPath(here, jar))) return true;
     CreateDirRecursive(JoinPath(root, L"system\\etc\\permissions"));
     return SyncRuntimeFile(JoinPath(here, jar), JoinPath(root, L"system\\framework\\" + jar),
-                           state, error) &&
+                           state, error, /*read_only=*/true) &&
            SyncRuntimeFile(JoinPath(here, xml), JoinPath(root, L"system\\" + xml), state, error);
   };
   if (!sync_optional_lib(L"org.apache.http.legacy.jar",

@@ -14,17 +14,20 @@ New-Item -ItemType Directory -Force $dynamicRoot | Out-Null
 
 # A fresh VM per target SDK: writable DEX is refused from 34 (Android's default
 # DexFile.ENFORCE_READ_ONLY_JAVA_DCL threshold) and loaded at 33; read-only and in-memory
-# code load at both.
+# code load at both. The boot jars above are writable build outputs: they are the runtime's
+# read-only system image (patches/art/0812, issue 769) and reopen at every target, while a
+# writable copy of one is refused like any other app file.
 foreach ($dynamicTarget in 33, 34, 36) {
   $dynamicOut = RunTimed "$Dir/dalvikvm.exe" ($dvmDynamic + @('gesher.services.DynamicCodeAdmissionTest', "$dynamicTarget",
     (NoDrive "$Dir/services-tests.dex"), (NoDrive (Join-Path $dynamicRoot 'admission')))) 120
   $dynamicCode = $LASTEXITCODE
   $dynamicExpect = if ($dynamicTarget -ge 34) { "target $dynamicTarget rejected: Writable dex file '" } else { "target $dynamicTarget loaded the writable file" }
-  Check "dynamic code: target $dynamicTarget writable/read-only/in-memory DEX on the real ART rule" {
+  Check "dynamic code: target $dynamicTarget writable/read-only/in-memory/boot-jar DEX on the real ART rule" {
     if ($dynamicCode -ne 0) { throw "Dynamic-code admission failed: $dynamicOut" }
     $global:LASTEXITCODE = 0
     $dynamicOut
-  } @($dynamicExpect, "DynamicCodeAdmissionTest all passed: target $dynamicTarget")
+  } @($dynamicExpect, "DynamicCodeAdmissionTest: target $dynamicTarget reopened 5 boot jars",
+    "DynamicCodeAdmissionTest all passed: target $dynamicTarget")
 }
 
 # The standalone launch's code selection on real files in a scratch profile.

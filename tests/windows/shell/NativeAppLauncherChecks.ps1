@@ -5,10 +5,11 @@
 # installation next to a stand-in dalvikvm.exe that records its arguments and
 # environment, so this runs without a runtime. It checks the script's contract:
 # every gesher-app.ps1 command reaches com.gesher.app.Launcher, the runtime
-# files and their version stamp reach the profile, ANDROID_* and the profile
-# variables, GESHER_LAUNCH_ERROR_FILE moved to --launch-error-file, exit codes,
-# --single-process, cameras, portable layout, and that a VM which cannot start
-# fails. With -LauncherPath, gesher-launch.exe runs that gesher-app.exe.
+# files and their version stamp reach the profile (shared-library code read-only),
+# ANDROID_* and the profile variables, GESHER_LAUNCH_ERROR_FILE moved to
+# --launch-error-file, exit codes, --single-process, cameras, portable layout,
+# and that a VM which cannot start fails. With -LauncherPath, gesher-launch.exe
+# runs that gesher-app.exe.
 param(
     [Parameter(Mandatory = $true)][string] $AppPath,
     [string] $LauncherPath = '',
@@ -69,6 +70,10 @@ function New-Installation([string] $Directory) {
     [IO.File]::WriteAllText((Join-Path $Directory 'framework-res.apk'), 'framework-res')
     [IO.File]::WriteAllText((Join-Path $Directory 'build.prop'), "ro.build.version.sdk=36`n")
     [IO.File]::WriteAllText((Join-Path $Directory 'gesher-version.ini'), "[Gesher]`r`nVersion=1.2.3`r`n")
+    # A shared library apps name in <uses-library>, published as /system/framework code.
+    New-Item -ItemType Directory -Force (Join-Path $Directory 'etc\permissions') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $Directory 'org.apache.http.legacy.jar'), 'legacy-1')
+    [IO.File]::WriteAllText((Join-Path $Directory 'etc\permissions\org.apache.http.legacy.xml'), '<permissions/>')
 }
 New-Installation $install
 
@@ -161,12 +166,22 @@ try {
     }
     $stamp = [IO.File]::ReadAllText((Join-Path $profileDir 'system\.gesher-runtime-app.version'))
     Assert-NativeApp ($stamp -eq ([IO.Path]::GetFullPath($install) + "`n1.2.3")) "the runtime version stamp: $stamp"
+    # Shared-library code is published read-only, as Android's writable-DEX rule requires for
+    # apps targeting API 34 (patches/art/0810); a writable copy from an older launcher is repaired.
+    $legacy = Join-Path $profileDir 'system\framework\org.apache.http.legacy.jar'
+    Assert-NativeApp (Get-Item -LiteralPath $legacy).IsReadOnly 'shared-library code reached the profile read-only'
+    (Get-Item -LiteralPath $legacy).IsReadOnly = $false
+    $r = Invoke-NativeApp $exe @('list')
+    Assert-NativeApp (Get-Item -LiteralPath $legacy).IsReadOnly 'a writable shared-library copy is made read-only'
     # A changed runtime file with the same size and stamp is refreshed after an upgrade.
     [IO.File]::WriteAllText((Join-Path $install 'build.prop'), "ro.build.version.sdk=37`n")
     (Get-Item (Join-Path $install 'build.prop')).LastWriteTimeUtc = (Get-Item (Join-Path $profileDir 'system\build.prop')).LastWriteTimeUtc
+    [IO.File]::WriteAllText((Join-Path $install 'org.apache.http.legacy.jar'), 'legacy-2')
     [IO.File]::WriteAllText((Join-Path $install 'gesher-version.ini'), "[Gesher]`r`nVersion=1.2.4`r`n")
     $r = Invoke-NativeApp $exe @('list')
     Assert-NativeApp ([IO.File]::ReadAllText((Join-Path $profileDir 'system\build.prop')) -eq "ro.build.version.sdk=37`n") 'an upgrade refreshes an equal-size runtime file'
+    Assert-NativeApp ($r.Code -eq 0 -and [IO.File]::ReadAllText($legacy) -eq 'legacy-2') "an upgrade replaces read-only shared-library code: $($r.Code) $($r.Output)"
+    Assert-NativeApp (Get-Item -LiteralPath $legacy).IsReadOnly 'replaced shared-library code stays read-only'
 
     # The caller's launch error file goes to the Launcher as an argument, not the environment.
     $env:GESHER_LAUNCH_ERROR_FILE = Join-Path $work 'launch error.txt'

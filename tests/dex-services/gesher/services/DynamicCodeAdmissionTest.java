@@ -2,7 +2,9 @@
 package gesher.services;
 
 import dalvik.system.DexClassLoader;
+import dalvik.system.DexFile;
 import dalvik.system.InMemoryDexClassLoader;
+import dalvik.system.PathClassLoader;
 import java.io.File;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -13,7 +15,10 @@ import java.nio.file.StandardCopyOption;
  * The real ART read-only dynamic-code rule on Windows (patches/art/0810): arguments are the
  * target SDK, the raw DEX file to load (this test's own DEX) and a scratch directory.
  * Target 34 and later get Android's SecurityException for a writable file; target 33 loads
- * it; a read-only file loads on both; in-memory loaders never depend on a file.
+ * it; a read-only file loads on both; in-memory loaders never depend on a file. The runtime's
+ * own boot class path jars, plain writable files in Gesher's install directory, are its
+ * read-only system image (patches/art/0812, issue 769): they reopen at every target, while a
+ * writable copy of one in app storage is still refused.
  */
 public final class DynamicCodeAdmissionTest {
     private static final String NAME = "gesher.services.DynamicCodeAdmissionTest";
@@ -78,6 +83,49 @@ public final class DynamicCodeAdmissionTest {
         } else {
             load(writable.getPath(), optimized, parent);
             System.out.println("DynamicCodeAdmissionTest: target " + target + " loaded the writable file");
+        }
+
+        // The runtime's boot jars reopen by path at every target, as HiddenApiBypass does:
+        // new PathClassLoader(System.getProperty("java.boot.class.path"), null).
+        String bootPath = System.getProperty("java.boot.class.path");
+        check(bootPath != null && !bootPath.isEmpty(), "No java.boot.class.path");
+        String[] bootJars = bootPath.split(":");
+        int writableBootJars = 0;
+        for (String jar : bootJars) {
+            if (new File(jar).canWrite()) writableBootJars++;
+            DexFile dex = new DexFile(jar);
+            try {
+                check(dex.entries().hasMoreElements(), "Boot jar has no classes: " + jar);
+            } finally {
+                dex.close();
+            }
+        }
+        // Otherwise the exemption would not be exercised: Gesher installs them writable.
+        check(writableBootJars > 0, "Every boot jar is read-only; the fixture must keep them writable");
+        PathClassLoader bootLoader = new PathClassLoader(bootPath, null);
+        check(bootLoader.loadClass("java.lang.String") == String.class, "Boot class identity changed");
+        System.out.println("DynamicCodeAdmissionTest: target " + target + " reopened " + bootJars.length
+                + " boot jars (" + writableBootJars + " writable) through a new PathClassLoader");
+
+        // The exemption is the runtime's files, not their name or bytes: a writable copy of a
+        // boot jar in app storage is app code like any other.
+        File bootJar = new File(bootJars[0]);
+        File bootCopy = new File(work, "boot-" + target + "/" + bootJar.getName());
+        check(bootCopy.getParentFile().isDirectory() || bootCopy.getParentFile().mkdirs(), "Cannot create " + bootCopy);
+        Files.copy(bootJar.toPath(), bootCopy.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        check(bootCopy.setWritable(true) && bootCopy.canWrite(), "Boot copy is not writable");
+        Throwable copyFailure = null;
+        try {
+            new PathClassLoader(bootCopy.getPath(), null);
+        } catch (Throwable t) {
+            copyFailure = securityCause(t);
+            if (copyFailure == null) throw t;
+        }
+        if (target >= 34) {
+            check(copyFailure != null, "Target " + target + " loaded a writable copy of a boot jar");
+            System.out.println("DynamicCodeAdmissionTest: target " + target + " rejected the writable boot jar copy");
+        } else {
+            check(copyFailure == null, "Target " + target + " refused a writable copy of a boot jar");
         }
 
         // In-memory code has no file to be writable, so the target does not matter.

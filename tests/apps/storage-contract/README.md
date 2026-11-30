@@ -158,6 +158,22 @@ that copy is reused by later launches of the same content after its content is h
 again. Every launch that stages a writable source removes the copies no live process
 leases (a shared lock held for the life of the launching process).
 
+The runtime's own code is Gesher's read-only system image, as `/apex` and `/system`
+are on Android, so apps reopen it as they do there (issue 769: Aurora Store's
+HiddenApiBypass builds `new PathClassLoader(System.getProperty("java.boot.class.path"), null)`
+at startup). The boot class path jars stay ordinary files in the installation
+directory: `patches/art/0812` exempts from the rule a DEX path whose `realpath()`
+(the final Windows path of the open file, so `..`, links, junctions, 8.3 names and
+letter case cannot make another file match) equals the `realpath()` of an entry of the
+running VM's boot class path. Whoever can write those files already controls every
+process's boot code, so the exemption adds no injection path. Nothing else is exempt:
+a writable copy of a boot jar in app storage is refused like any other app file, and
+the installation directory's other files are not covered. The shared libraries apps
+name in `<uses-library>` (`org.apache.http.legacy` and the others) load from the
+profile's `system/framework` copies, not from the installation directory: both
+launchers (`gesher-app.ps1` and `gesher-app.exe`) publish those copies read-only and
+make a writable copy read-only again at the next launch.
+
 What the read-only state and the digests guarantee: the read-only state is the Windows
 attribute, checked when a file is opened. It stops ART and other programs that honour it
 from writing the file. It is not a security boundary: any process of the Windows user,

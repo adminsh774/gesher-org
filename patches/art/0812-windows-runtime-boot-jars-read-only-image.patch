@@ -1,0 +1,60 @@
+diff --git a/runtime/native/dalvik_system_DexFile.cc b/runtime/native/dalvik_system_DexFile.cc
+--- a/runtime/native/dalvik_system_DexFile.cc
++++ b/runtime/native/dalvik_system_DexFile.cc
+@@ -16,6 +16,10 @@
+ 
+ #include "dalvik_system_DexFile.h"
+ 
++#include <stdlib.h>
++
++#include <algorithm>
++#include <memory>
+ #include <sstream>
+ 
+ #include "android-base/file.h"
+@@ -374,6 +378,32 @@ static bool isReadOnlyJavaDclChecked() {
+   return uid != 0 && uid != 1000 && uid != 2000;
+ }
+ 
++#if defined(_WIN32)
++// Gesher keeps the runtime's boot class path jars (core-oj.jar, framework.jar, ...) as ordinary
++// files in its install directory, its equivalent of the read-only /apex and /system partitions
++// where Android keeps them. Code that reopens them by path, such as
++// new PathClassLoader(System.getProperty("java.boot.class.path"), null), must load as it does
++// on Android. Whoever can write those files already controls the boot code of every process,
++// so treating them as part of the system image adds no injection path. Only the exact entries
++// of this runtime's boot class path qualify: both sides are resolved with realpath() (the
++// final Windows path of the open file, so "..", links, junctions, 8.3 names and letter case
++// cannot make another file match), and every other location stays subject to the rule.
++static bool IsRuntimeBootClassPathFile(const char* path) {
++  using CPath = std::unique_ptr<char, decltype(&free)>;
++  static const std::vector<std::string>* const boot_files = [] {
++    auto* files = new std::vector<std::string>();
++    for (const std::string& entry : Runtime::Current()->GetBootClassPath()) {
++      CPath real(realpath(entry.c_str(), nullptr), &free);
++      if (real != nullptr) files->push_back(real.get());
++    }
++    return files;
++  }();
++  CPath real(realpath(path, nullptr), &free);
++  return real != nullptr &&
++         std::find(boot_files->begin(), boot_files->end(), real.get()) != boot_files->end();
++}
++#endif
++
+ // TODO(calin): clean up the unused parameters (here and in libcore).
+ static jobject DexFile_openDexFileNative(JNIEnv* env,
+                                          jclass,
+@@ -387,7 +417,11 @@ static jobject DexFile_openDexFileNative(JNIEnv* env,
+     return nullptr;
+   }
+ 
+-  if (isReadOnlyJavaDclChecked() && access(sourceName.c_str(), W_OK) == 0) {
++  if (isReadOnlyJavaDclChecked() && access(sourceName.c_str(), W_OK) == 0
++#if defined(_WIN32)
++      && !IsRuntimeBootClassPathFile(sourceName.c_str())
++#endif
++  ) {
+     LOG(ERROR) << "Attempt to load writable dex file: " << sourceName.c_str();
+     if (isReadOnlyJavaDclEnforced(env)) {
+       ScopedLocalRef<jclass> se(env, env->FindClass("java/lang/SecurityException"));
