@@ -1677,6 +1677,7 @@ struct RightsGroup {
   uint64_t position = 0;  // a queued group's: where its bytes begin
   uint64_t length = 0;  // a queued group's: how many bytes were sent with it
   uint64_t sender = 0;  // the depositing connection, whose quota the group counts against
+  uint64_t deposit = 0;  // its number among deposits (SweepDeadQueues)
   std::vector<RightsEntry> entries;
 };
 
@@ -1721,6 +1722,7 @@ struct BrokerWinsock {
   int (WINAPI* sockname)(uintptr_t, void*, int*) = nullptr;
   int (WINAPI* peername)(uintptr_t, void*, int*) = nullptr;
   int (WINAPI* getopt)(uintptr_t, int, int, char*, int*) = nullptr;
+  int (WINAPI* setopt)(uintptr_t, int, int, const char*, int) = nullptr;
   int (WINAPI* close)(uintptr_t) = nullptr;
 };
 
@@ -1737,11 +1739,14 @@ const BrokerWinsock& Winsock() {
         reinterpret_cast<void*>(GetProcAddress(module, "getpeername")));
     w.getopt = reinterpret_cast<decltype(w.getopt)>(
         reinterpret_cast<void*>(GetProcAddress(module, "getsockopt")));
+    w.setopt = reinterpret_cast<decltype(w.setopt)>(
+        reinterpret_cast<void*>(GetProcAddress(module, "setsockopt")));
     w.close = reinterpret_cast<decltype(w.close)>(
         reinterpret_cast<void*>(GetProcAddress(module, "closesocket")));
     alignas(8) uint8_t data[1024] = {};  // WSADATA is smaller
     if (w.startup == nullptr || w.sockname == nullptr || w.peername == nullptr ||
-        w.getopt == nullptr || w.close == nullptr || w.startup(MAKEWORD(2, 2), data) != 0) {
+        w.getopt == nullptr || w.setopt == nullptr || w.close == nullptr ||
+        w.startup(MAKEWORD(2, 2), data) != 0) {
       Log("rights: Winsock unavailable; stream pairs carry no descriptors");
       w.sockname = nullptr;
     }
@@ -1772,15 +1777,24 @@ int32_t CheckStreamEnd(HANDLE client, uint64_t handle, uint16_t local, uint16_t 
   // The copy goes with closesocket, so that Winsock forgets the handle it
   // just learned; only this handle closes. A socket with SO_LINGER on would
   // linger, or reset the connection (linger 0), in that closesocket even
-  // with other handles open: such a copy is closed as a handle instead.
-  // Gesher keeps an AF_UNIX pair's SO_LINGER in its description, never on
-  // the native socket (socket.cc), so pairs never have it.
+  // with other handles open. Gesher keeps an AF_UNIX pair's SO_LINGER in its
+  // description, never on the native socket (socket.cc), so a pair end never
+  // has it: a socket that does is not the end it was presented as (refused
+  // below), and its linger is turned off before the copy closes. That
+  // changes only the presenting caller's own socket, never a pair's.
   struct { uint16_t onoff, seconds; } linger = {1, 0};
   int linger_len = sizeof(linger);
   constexpr int kSolSocket = 0xffff, kSoLinger = 0x0080;
-  const bool lingers = api.getopt(s, kSolSocket, kSoLinger, reinterpret_cast<char*>(&linger), &linger_len) != 0 ||
-                       linger.onoff != 0;
+  bool lingers = api.getopt(s, kSolSocket, kSoLinger, reinterpret_cast<char*>(&linger), &linger_len) != 0 ||
+                 linger.onoff != 0;
+  if (lingers) {
+    const decltype(linger) off = {0, 0};
+    lingers = api.setopt(s, kSolSocket, kSoLinger, reinterpret_cast<const char*>(&off), sizeof(off)) != 0;
+  }
+  // Only if linger could not be turned off: the plain handle (Winsock keeps
+  // its record of the value; nothing it records is trusted past this call).
   if (lingers || api.close(s) != 0) CloseHandle(own);
+  if (lingers) return -EPERM;
   constexpr uint16_t kInet = 2;  // AF_INET
   const uint8_t loopback[4] = {127, 0, 0, 1};
   auto port = [](const BrokerInetAddress& a) { return static_cast<uint16_t>(a.port[0] << 8 | a.port[1]); };
@@ -1810,14 +1824,31 @@ GetTcpTableFn TcpTable() {
 void CloseRightsGroup(RightsGroup* group);
 void RefreshDoorbell(uint64_t queue);
 
+// Every deposit is numbered; a sweep releases only groups numbered before
+// its table snapshot began (g_rights_lock held for both).
+uint64_t g_rights_deposits = 0;
+ULONGLONG g_rights_last_sweep = 0;  // GetTickCount64 of the last rate-limited sweep
+
 // Stream queues whose receiving end is gone without a close that retired
-// them (its last holder was killed): no connection from its port to the
-// sender's is left in Windows' TCP table, or only its TIME_WAIT. Their
-// groups can never be taken; they are closed here, so that they stop
-// counting against their senders. g_rights_lock held. An end that only
-// closed its sending side stays (FIN_WAIT_2 is a live connection).
-void SweepDeadQueues() {
-  if (g_rights_queues.empty()) return;
+// them (its last holder was killed): Windows' TCP table has no row at all
+// from its port to the sender's. A queue's groups wait behind unread bytes,
+// so a killed receiver's connection was reset and left the table. Any row
+// counts as alive, TIME_WAIT included: an end that is still open reaches it
+// after both sides' shutdown(SHUT_WR), its bytes and descriptors readable.
+// Their groups can never be taken; they are closed here, so that they stop
+// counting against their senders. Called without g_rights_lock: the table
+// is read outside it, then applied under it to the groups deposited before
+// the read began (a connection is made before anything is deposited for it).
+void SweepDeadQueues(bool rate_limited) {
+  uint64_t before;
+  {
+    std::lock_guard<std::mutex> lock(g_rights_lock);
+    if (g_rights_queues.empty()) return;
+    const ULONGLONG now = GetTickCount64();
+    if (rate_limited && now - g_rights_last_sweep < 1000) return;
+    if (rate_limited) g_rights_last_sweep = now;
+    before = g_rights_deposits;
+  }
   const GetTcpTableFn get = TcpTable();
   if (get == nullptr) return;
   std::vector<uint8_t> table(64 * 1024);
@@ -1836,15 +1867,16 @@ void SweepDeadQueues() {
     BrokerTcpRow row;
     const size_t offset = sizeof(DWORD) + static_cast<size_t>(i) * sizeof(BrokerTcpRow);
     memcpy(&row, &table[offset], sizeof(row));
-    constexpr DWORD kClosed = 1, kTimeWait = 11;
-    if (row.state == kClosed || row.state == kTimeWait) continue;
     const uint16_t local = static_cast<uint16_t>((row.local_port & 0xff) << 8 | (row.local_port >> 8 & 0xff));
     const uint16_t remote = static_cast<uint16_t>((row.remote_port & 0xff) << 8 | (row.remote_port >> 8 & 0xff));
     alive.insert(static_cast<uint32_t>(local) << 16 | remote);
   }
+  std::lock_guard<std::mutex> lock(g_rights_lock);
   for (auto it = g_rights_queues.begin(); it != g_rights_queues.end();) {
     const uint64_t queue = it->first;
-    if (alive.count(static_cast<uint32_t>(queue & 0xffffffffu)) != 0) {
+    bool old = true;
+    for (const auto& group : it->second) old = old && group->deposit < before;
+    if (!old || alive.count(static_cast<uint32_t>(queue & 0xffffffffu)) != 0) {
       ++it;
       continue;
     }
@@ -1996,7 +2028,6 @@ void ServeRights(HANDLE pipe, In in) {
         status = -EIO;
       }
       {
-        std::lock_guard<std::mutex> lock(g_rights_lock);
         // Linux refuses a sender that already has more than its RLIMIT_NOFILE
         // descriptors in flight (too_many_unix_fds), before adding these.
         // Groups for receivers that died count no more (SweepDeadQueues).
@@ -2004,10 +2035,15 @@ void ServeRights(HANDLE pipe, In in) {
           auto sender = g_rights_sender_in_flight.find(sender_id);
           return sender != g_rights_sender_in_flight.end() && sender->second > limit;
         };
-        if (status == 0 && over()) {
-          SweepDeadQueues();
-          if (over()) status = -ETOOMANYREFS;
+        bool sweep;
+        {
+          std::lock_guard<std::mutex> lock(g_rights_lock);
+          sweep = status == 0 && over();
         }
+        if (sweep) SweepDeadQueues(false);
+        std::lock_guard<std::mutex> lock(g_rights_lock);
+        group->deposit = g_rights_deposits++;
+        if (status == 0 && over()) status = -ETOOMANYREFS;
         if (status == 0 && QueueRetired(queue)) status = -EPIPE;
         g_rights_in_flight += static_cast<uint32_t>(group->entries.size());
         if (!group->entries.empty()) g_rights_sender_in_flight[sender_id] += group->entries.size();
@@ -2137,9 +2173,11 @@ void ServeRights(HANDLE pipe, In in) {
   CloseHandle(client);
   // The process is gone (or reconnects as a new sender): its count goes,
   // and its exit may have left queues without a receiver.
-  std::lock_guard<std::mutex> lock(g_rights_lock);
-  g_rights_sender_in_flight.erase(sender_id);
-  SweepDeadQueues();
+  {
+    std::lock_guard<std::mutex> lock(g_rights_lock);
+    g_rights_sender_in_flight.erase(sender_id);
+  }
+  SweepDeadQueues(true);
 }
 
 int DoIoctl(Proc* proc, Thread* thread, uint32_t request, In in, Out* out) {

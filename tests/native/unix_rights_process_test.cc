@@ -317,6 +317,46 @@ void ReceiverKilled() {
   close(sv[0]);
 }
 
+// Both ends shut down their sending side, the receiver's first: its
+// connection is in TIME_WAIT while the end is open, its byte and descriptor
+// still readable. A sweep for dead receivers (this sender over its quota)
+// must leave its queue alone.
+void ReceiverHalfClosed() {
+  int sv[2], pipefd[2], other[2], spare[2];
+  Check("half-closed receiver: stream pair, pipes and a datagram pair",
+        socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe2(pipefd, O_NONBLOCK) == 0 &&
+            pipe(spare) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, other) == 0);
+  Check("half-closed receiver: a writer is queued", SendFd(sv[0], 'w', pipefd[1]) == 1);
+  close(pipefd[1]);
+  bool shut = shutdown(sv[1], SHUT_WR) == 0;
+  Sleep(100);
+  shut = shut && shutdown(sv[0], SHUT_WR) == 0;
+  Check("half-closed receiver: both ends shut down writing, the receiver first", shut);
+  Sleep(200);
+  rlimit saved = {};
+  getrlimit(RLIMIT_NOFILE, &saved);
+  rlimit none = {0, saved.rlim_max};
+  setrlimit(RLIMIT_NOFILE, &none);
+  errno = 0;
+  const bool refused = SendFd(other[0], 'q', spare[1]) < 0 && errno == ETOOMANYREFS;
+  setrlimit(RLIMIT_NOFILE, &saved);
+  Check("half-closed receiver: its queue still counts (the sweep left it)", refused);
+  char byte = 0;
+  int fd = -1;
+  Check("half-closed receiver: it still gets the byte and its descriptor",
+        ReceiveFd(sv[1], &byte, &fd) == 1 && byte == 'w' && fd >= 0);
+  if (fd >= 0) close(fd);
+  Check("half-closed receiver: then end of file", recv(sv[1], &byte, 1, 0) == 0);
+  Check("half-closed receiver: and the writer is released", ReadPipe(pipefd[0]) == 0);
+  close(pipefd[0]);
+  close(spare[0]);
+  close(spare[1]);
+  close(other[0]);
+  close(other[1]);
+  close(sv[0]);
+  close(sv[1]);
+}
+
 void QuotaPerSender() {
   int sv[2], pipefd[2];
   Check("quota: datagram pair and pipe", socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0 && pipe(pipefd) == 0);
@@ -390,6 +430,7 @@ int main(int argc, char** argv) {
   ReceiverClosedInChild(SOCK_SEQPACKET, "SOCK_SEQPACKET");
   QuotaPerSender();
   QueueAuthenticated();
+  ReceiverHalfClosed();
   ReceiverKilled();
   std::printf("unix rights processes: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;

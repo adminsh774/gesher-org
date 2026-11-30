@@ -292,9 +292,13 @@ Each phase is a PR with contract tests:
   only writer waited for a closed receiver therefore reaches end of file
   (`tools/unix-rights-retirement`, #639). An end whose last holder exits
   without closing it releases nothing itself; the broker then releases the
-  stream queues whose receiving connection is gone from Windows' TCP table
-  (or only in `TIME_WAIT`), when a rights connection ends and before it
-  refuses a sender over its quota. Not released: such queues' sockets in
+  stream queues whose receiving connection has no row at all left in
+  Windows' TCP table (a queue waits behind unread bytes, so a killed
+  receiver's connection was reset; any row, `TIME_WAIT` included, counts as
+  alive, as an open end reaches it after both sides' `shutdown(SHUT_WR)`).
+  It does so when a rights connection ends (at most once a second) and
+  before it refuses a sender over its quota; the table is read outside the
+  broker's lock and applied only to groups deposited before the read. Not released: such queues' sockets in
   flight do not release their own queues in turn (the broker closes their
   handles), the groups of datagrams queued for an end whose holder died,
   and a datagram that arrives between a datagram end's drain and its native
@@ -310,8 +314,10 @@ Each phase is a PR with contract tests:
   neither lingers nor resets. Gesher keeps it in the open description, never
   on the loopback socket: there the close of any one handle of the end (in
   another process, or the broker's while it checks a stream end) would
-  linger, or reset the connection for every holder with linger 0. The
-  broker closes a checked copy as a plain handle if it finds linger on.
+  linger, or reset the connection for every holder with linger 0. A socket
+  presented to the broker as a stream end with linger on is not a pair end:
+  it is refused, and its linger is turned off before the broker's copy
+  closes.
 - **Authenticated stream queues (N43).** A deposit into, take from, bound or
   retire of a stream connection's queue names the caller's handle of its end
   of that connection; the broker duplicates it and checks its loopback ports
