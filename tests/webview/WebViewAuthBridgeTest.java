@@ -9,8 +9,8 @@ public final class WebViewAuthBridgeTest {
  static void check(boolean value,String reason){checks++;if(!value)throw new AssertionError(reason);}
  static JSONObject object(Object... values)throws Exception {JSONObject x=new JSONObject();for(int i=0;i<values.length;i+=2)x.put((String)values[i],values[i+1]);return x;}
  static final class Queue implements WebViewAuthBridge.Scheduler {
-  ArrayDeque<Runnable> work=new ArrayDeque<>(); ArrayList<Runnable> deadlines=new ArrayList<>();
-  public void post(Runnable r){work.add(r);} public void later(Runnable r,long delay){deadlines.add(r);}
+  ArrayDeque<Runnable> work=new ArrayDeque<>(); ArrayList<Runnable> deadlines=new ArrayList<>(); ArrayList<Long> delays=new ArrayList<>();
+  public void post(Runnable r){work.add(r);} public void later(Runnable r,long delay){deadlines.add(r);delays.add(delay);}
   void pump(){int limit=1000;while(!work.isEmpty()){check(--limit>0,"Coordinator scheduling loop");work.remove().run();}}
  }
  static final class Call {
@@ -64,6 +64,8 @@ public final class WebViewAuthBridgeTest {
    JSONObject value=object("version",1,"channel",channel,"epoch",epoch,"event",kind);if(target!=null)value.put("targetId",target);if(ticket!=null)value.put("ticket",ticket);
    binding(a,value,session,context,binding);
   }
+  long count(String method){long n=0;for(Call c:calls)if(c.method.equals(method))n++;return n;}
+  List<Call> detaches(String session){List<Call> found=new ArrayList<>();for(Call c:calls)if(c.method.equals("Target.detachFromTarget")&&c.params.optString("sessionId").equals(session))found.add(c);return found;}
   long responses()throws Exception {long n=0;for(Call c:calls){JSONObject d=c.dispatch();if(d!=null&&d.optString("op").equals("respond"))n++;}return n;}
   public void close(){a.endpoint.close();b.endpoint.close();queue.pump();}
  }
@@ -216,8 +218,83 @@ public final class WebViewAuthBridgeTest {
        &&port.ready.get(port.ready.size()-1)==Boolean.FALSE,"Worker unavailability reported as "+port.reasons);
   }
  }
+
+ // Each retry of a failed handshake waits twice as long as the one before: 1, 2, 4, 8, 16 s.
+ static void backoffDelays()throws Exception {
+  try(Fixture f=new Fixture()){
+   f.a.endpoint.installed(0,WebViewAuthBridge.EXTENSION);f.queue.pump();
+   f.answer(f.take("Target.getTargetInfo"),object("targetInfo",object("targetId","target-A")));
+   List<Long> retries=new ArrayList<>();
+   for(int i=0;i<6;i++){
+    check(f.queue.delays.get(f.queue.delays.size()-1)==10000L,"Handshake "+i+" has no 10 s deadline");
+    Runnable timeout=f.queue.deadlines.remove(0);f.queue.deadlines.clear();int before=f.queue.delays.size();timeout.run();f.queue.pump();
+    if(f.queue.delays.size()>before){retries.add(f.queue.delays.get(before));f.queue.deadlines.remove(0).run();f.queue.pump();}
+   }
+   check(retries.equals(List.of(1000L,2000L,4000L,8000L,16000L)),"Retry delays were "+retries);
+  }
+ }
+ // A retry scheduled while views remained does nothing once the last view has closed.
+ static void retriesStopWithLastView()throws Exception {
+  try(Fixture f=new Fixture()){
+   f.a.endpoint.installed(0,WebViewAuthBridge.EXTENSION);f.queue.pump();
+   f.answer(f.take("Target.getTargetInfo"),object("targetInfo",object("targetId","target-A")));
+   Runnable timeout=f.queue.deadlines.remove(0);f.queue.deadlines.clear();timeout.run();f.queue.pump();
+   check(f.queue.deadlines.size()==1&&f.a.reasons.get(0).endsWith("; retrying"),"No retry was scheduled");
+   f.a.endpoint.close();f.queue.pump();
+   long discovery=f.count("Target.setDiscoverTargets"),commands=f.calls.size();
+   f.queue.deadlines.remove(0).run();f.queue.pump();
+   check(f.count("Target.setDiscoverTargets")==discovery&&f.calls.size()==commands&&f.queue.deadlines.isEmpty(),
+       "A retry ran after the last WebView closed");
+   check(f.a.reasons.size()==1,"A closed view was told about a retry");
+  }
+  // A view installed after the last one closed starts a fresh broker with its own retry budget.
+  try(Fixture f=new Fixture()){f.start();}
+ }
+ // An attach answered after its round was abandoned is detached, never kept or used.
+ static void lateAttachDetached()throws Exception {
+  try(Fixture f=new Fixture()){
+   f.a.endpoint.installed(0,WebViewAuthBridge.EXTENSION);f.queue.pump();
+   f.answer(f.take("Target.getTargetInfo"),object("targetInfo",object("targetId","target-A")));
+   f.answer(f.take("Target.setDiscoverTargets"),object());
+   f.answer(f.take("Target.getTargets"),object("targetInfos",new JSONArray().put(object("targetId","worker","type","service_worker","url",WebViewAuthBridge.WORKER))));
+   Call attach=f.take("Target.attachToTarget");
+   // The native side reports the bridge unavailable: generation bumped, round abandoned.
+   f.a.endpoint.unavailable("native auth setup failed");f.queue.pump();
+   f.answer(attach,object("sessionId","late-1"));
+   List<Call> detached=f.detaches("late-1");
+   check(detached.size()==1&&detached.get(0).token==0&&detached.get(0).session.isEmpty(),"Late attach after unavailable() leaked its session");
+   check(!f.sessions.contains("late-1:worker")&&!f.a.nativeSessions.containsKey("late-1"),"Late attach session was registered");
+   check(f.count("Runtime.enable")==0,"Late attach session was used");
+  }
+  try(Fixture f=new Fixture()){
+   f.a.endpoint.installed(0,WebViewAuthBridge.EXTENSION);f.queue.pump();
+   f.answer(f.take("Target.getTargetInfo"),object("targetInfo",object("targetId","target-A")));
+   f.answer(f.take("Target.setDiscoverTargets"),object());
+   f.answer(f.take("Target.getTargets"),object("targetInfos",new JSONArray().put(object("targetId","worker","type","service_worker","url",WebViewAuthBridge.WORKER))));
+   Call attach=f.take("Target.attachToTarget");
+   // The handshake times out; its retry is under way when the old attach finally answers.
+   Runnable timeout=f.queue.deadlines.remove(0);f.queue.deadlines.clear();timeout.run();f.queue.pump();
+   f.queue.deadlines.remove(0).run();f.queue.pump();
+   f.answer(attach,object("sessionId","late-2"));
+   check(f.detaches("late-2").size()==1,"Late attach after a timeout leaked its session");
+   // Chromium reports that detach with the worker's target id: it must not restart this round.
+   long rounds=f.count("Target.setDiscoverTargets");
+   f.event(f.a,"Target.detachedFromTarget",object("sessionId","late-2","targetId","worker"),"");
+   check(f.count("Target.setDiscoverTargets")==rounds,"Detaching a late session restarted the retried handshake");
+   f.handshake();
+   f.event(f.a,"Target.detachedFromTarget",object("sessionId","late-2","targetId","worker"),"");
+   check(f.count("Target.setDiscoverTargets")==rounds&&f.a.ready.get(f.a.ready.size()-1)==Boolean.TRUE,
+       "Detaching a late session restarted a ready bridge");
+   // The current session detaching still restarts the handshake.
+   f.event(f.a,"Target.detachedFromTarget",object("sessionId",f.session,"targetId","worker"),"");
+   check(f.count("Target.setDiscoverTargets")==rounds+1,"Detaching the current worker session did not restart");
+   f.session="session-3";f.handshake();
+   check(f.a.ready.get(f.a.ready.size()-1)==Boolean.TRUE&&f.detaches(f.session).isEmpty(),"The retried handshake was disturbed by the late attach");
+   check(f.a.nativeSessions.keySet().equals(Set.of(f.session)),"Native sessions were "+f.a.nativeSessions);
+  }
+ }
  public static void main(String[] args)throws Exception {
-  unavailableReasons();identity();retirement();restart();delayedStopEvent();repeatedWorkerRestart();addingViewDuringRestart();wakeAndWorkerOrigin();unansweredWake();timeoutRetry();
+  unavailableReasons();identity();retirement();restart();delayedStopEvent();repeatedWorkerRestart();addingViewDuringRestart();wakeAndWorkerOrigin();unansweredWake();timeoutRetry();backoffDelays();retriesStopWithLastView();lateAttachDetached();
   // A last view's owner can be destroyed and recreated without leaking the singleton.
   for(int i=0;i<3;i++)try(Fixture f=new Fixture()){f.start();}
   System.out.println("WebViewAuthBridgeTest passed: "+checks+" checks");

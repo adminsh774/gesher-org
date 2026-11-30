@@ -201,6 +201,8 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
         final String packageName;
         final int hostId;
         IAppWidgetHost callbacks;
+        /** The death recipient linked to {@link #callbacks}' binder; one at a time. */
+        IBinder.DeathRecipient death;
         final List<Widget> widgets = new ArrayList<>();
         long lastSequence;
 
@@ -454,21 +456,25 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
         synchronized (mLock) {
             ensureLoadedLocked();
             Host host = lookupOrAddHostLocked(uidOf(caller), callingPackage, hostId);
-            host.callbacks = callbacks;
+            // The callbacks this replaces stop being watched: one recipient per host.
+            clearCallbacksLocked(host);
+            IBinder.DeathRecipient death = () -> {
+                synchronized (mLock) {
+                    if (host.callbacks == callbacks) {
+                        host.callbacks = null;
+                        host.death = null;
+                        pruneHostLocked(host);
+                    }
+                }
+            };
             try {
                 // A host process that dies stops listening; its widgets stay.
-                callbacks.asBinder().linkToDeath(() -> {
-                    synchronized (mLock) {
-                        if (host.callbacks == callbacks) {
-                            host.callbacks = null;
-                            pruneHostLocked(host);
-                        }
-                    }
-                }, 0);
+                callbacks.asBinder().linkToDeath(death, 0);
             } catch (RemoteException dead) {
-                host.callbacks = null;
                 return ParceledListSlice.emptyList();
             }
+            host.callbacks = callbacks;
+            host.death = death;
             long sequence = ++mSequence;
             List<PendingHostUpdate> updates = new ArrayList<>();
             for (int id : appWidgetIds == null ? new int[0] : appWidgetIds) {
@@ -511,7 +517,7 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
             ensureLoadedLocked();
             Host host = hostLocked(uidOf(caller), callingPackage, hostId);
             if (host != null) {
-                host.callbacks = null;
+                clearCallbacksLocked(host);
                 pruneHostLocked(host);
             }
         }
@@ -1294,7 +1300,7 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
             } catch (RemoteException | RuntimeException failure) {
                 // The host is gone: it gets what it missed with its next startListening.
                 synchronized (mLock) {
-                    if (host.callbacks == callbacks) host.callbacks = null;
+                    if (host.callbacks == callbacks) clearCallbacksLocked(host);
                 }
             }
         });
@@ -1380,7 +1386,20 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
     private void deleteHostLocked(Host host) {
         for (Widget widget : new ArrayList<>(host.widgets)) deleteWidgetLocked(widget, false);
         mHosts.remove(host);
+        clearCallbacksLocked(host);
+    }
+
+    /** The host stops listening: its callbacks are dropped and no longer watched for death. */
+    private static void clearCallbacksLocked(Host host) {
+        if (host.callbacks != null && host.death != null) {
+            try {
+                host.callbacks.asBinder().unlinkToDeath(host.death, 0);
+            } catch (java.util.NoSuchElementException alreadyGone) {
+                // The binder already dropped the link (it died): nothing is left to unlink.
+            }
+        }
         host.callbacks = null;
+        host.death = null;
     }
 
     private void pruneHostLocked(Host host) {

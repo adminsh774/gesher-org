@@ -125,7 +125,7 @@ public final class AppWidgetServiceRuntimeTest {
     }
 
     /** What a host hears. */
-    static final class HostCallbacks extends IAppWidgetHost.Stub {
+    static class HostCallbacks extends IAppWidgetHost.Stub {
         final List<String> events = Collections.synchronizedList(new ArrayList<>());
         volatile RemoteViews lastViews;
         @Override public void updateAppWidget(int id, RemoteViews views) { lastViews = views; events.add("update " + id + (views == null ? " null" : "")); }
@@ -135,6 +135,24 @@ public final class AppWidgetServiceRuntimeTest {
         @Override public void viewDataChanged(int id, int viewId) { events.add("data " + id + " " + viewId); }
         @Override public void appWidgetRemoved(int id) { events.add("removed " + id); }
         boolean has(String event) { return events.contains(event); }
+    }
+
+    /** A host whose binder records its death links and can die. */
+    static final class MortalHost extends HostCallbacks {
+        final List<IBinder.DeathRecipient> linked = Collections.synchronizedList(new ArrayList<>());
+        volatile int strayUnlinks;
+        @Override public void linkToDeath(IBinder.DeathRecipient recipient, int flags) { linked.add(recipient); }
+        @Override public boolean unlinkToDeath(IBinder.DeathRecipient recipient, int flags) {
+            if (linked.remove(recipient)) return true;
+            strayUnlinks++;
+            return false;
+        }
+        int die() {
+            List<IBinder.DeathRecipient> now = new ArrayList<>(linked);
+            linked.clear();
+            for (IBinder.DeathRecipient recipient : now) recipient.binderDied();
+            return now.size();
+        }
     }
 
     static Object field(Object target, Class<?> type, String name) throws Exception {
@@ -383,6 +401,33 @@ public final class AppWidgetServiceRuntimeTest {
         check((int) type.get(pending.get(0)) == 0 && (int) id.get(pending.get(0)) == idA
                 && (int) type.get(pending.get(1)) == 3 && (int) id.get(pending.get(1)) == 999999,
                 "a views update for the widget and removal of an unknown id");
+
+        // --- one death link per listening host (the service is called directly, so the
+        // host's own binder object receives the links) ---
+        MortalHost mortal = new MortalHost();
+        for (int round = 0; round < 3; round++) {
+            service.startListening(mortal, H, 99, new int[0]);
+            check(mortal.linked.size() == 1, "startListening linked " + mortal.linked.size() + " recipients");
+            service.stopListening(H, 99);
+            check(mortal.linked.isEmpty(), "stopListening left " + mortal.linked.size() + " death links");
+        }
+        service.startListening(mortal, H, 99, new int[0]);
+        service.startListening(mortal, H, 99, new int[0]);
+        check(mortal.linked.size() == 1, "listening again linked another recipient: " + mortal.linked.size());
+        MortalHost successor = new MortalHost();
+        service.startListening(successor, H, 99, new int[0]);
+        check(mortal.linked.isEmpty() && successor.linked.size() == 1,
+                "replaced callbacks are still watched: " + mortal.linked.size());
+        check(successor.die() == 1, "host death ran more than one recipient");
+        check(mortal.strayUnlinks == 0 && successor.strayUnlinks == 0, "a recipient was unlinked that was not linked");
+        boolean stillListed = false;
+        synchronized (field(service, AppWidgetService.class, "mLock")) {
+            for (Object listed : (List<?>) field(service, AppWidgetService.class, "mHosts")) {
+                stillListed |= ((AppWidgetService.Host) listed).hostId == 99;
+            }
+        }
+        check(!stillListed, "a dead host without widgets stayed listening");
+        service.stopListening(H, 99);
 
         // --- first configuration ---
         int idB = api.allocateAppWidgetId(H, 7);

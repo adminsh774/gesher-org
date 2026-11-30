@@ -3,11 +3,14 @@ package com.gesher.app;
 
 import android.system.ErrnoException;
 import android.system.Os;
+import android.system.StructStat;
 import com.gesher.server.Device;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
@@ -18,7 +21,6 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HashMap;
@@ -100,25 +102,19 @@ public final class ApkCode {
     private static synchronized void lease(Path root, String name) throws IOException {
         if (LEASED.containsKey(name)) return;
         Path lockPath = root.resolve(name + ".lock");
-        // A sweep may delete an empty lock file it locked exclusively. Reopen the path on
-        // every attempt and require it to still name the opened file once the lock is held
-        // (same file identity where the file system reports one, else that it exists), so the
-        // lease is on the file a later sweep will find, not on one that was just removed.
+        // A sweep may delete an empty lock file it locked exclusively, and a later open may
+        // create a new one at the path. Reopen the path on every attempt and, once the lock is
+        // held, require the path to still name the file the descriptor has open, so the lease
+        // is on the file a later sweep will find, not on one that was just removed.
         for (int attempt = 0; attempt < 200; attempt++) {
-            FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE,
-                    StandardOpenOption.READ, StandardOpenOption.WRITE);
+            RandomAccessFile file = new RandomAccessFile(lockPath.toFile(), "rw");
+            FileChannel channel = file.getChannel();
             try {
-                Object openedKey = fileKey(lockPath);
                 FileLock lease = channel.tryLock(0, Long.MAX_VALUE, true);
-                if (lease != null) {
-                    Object heldKey = fileKey(lockPath);
-                    boolean same = openedKey != null ? openedKey.equals(heldKey)
-                            : Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS);
-                    if (same) {
-                        LEASED.put(name, channel);
-                        LEASES.put(name, lease);
-                        return;
-                    }
+                if (lease != null && namesOpenedFile(file.getFD(), lockPath)) {
+                    LEASED.put(name, channel);
+                    LEASES.put(name, lease);
+                    return;
                 }
             } catch (IOException | RuntimeException failure) {
                 channel.close();
@@ -130,11 +126,19 @@ public final class ApkCode {
         throw new IOException("APK snapshot is being removed: " + name);
     }
 
-    private static Object fileKey(Path path) {
+    /**
+     * Whether {@code path} names the file {@code fd} has open: the identity of the open
+     * descriptor (fstat) against the file the path names now (lstat), so a file removed and
+     * created again at the path is told apart from the one opened. A path that names nothing
+     * (or a link) is not the opened file.
+     */
+    public static boolean namesOpenedFile(FileDescriptor fd, Path path) {
         try {
-            return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).fileKey();
-        } catch (IOException missing) {
-            return null;
+            StructStat opened = Os.fstat(fd);
+            StructStat named = Os.lstat(path.toString());
+            return opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
+        } catch (ErrnoException missing) {
+            return false;
         }
     }
 
