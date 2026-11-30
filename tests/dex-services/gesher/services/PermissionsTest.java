@@ -47,6 +47,10 @@ public final class PermissionsTest {
                     "framework permission group missing: " + groupName);
             require(group.icon != 0 && group.labelRes != 0,
                     "framework permission group icon/labelRes missing: " + groupName);
+            // The ID is framework-res's own drawable, resolvable through any app's Resources.
+            String iconName = android.content.res.Resources.getSystem().getResourceName(group.icon);
+            require(iconName.startsWith("android:drawable/"),
+                    "framework permission group icon is not a framework drawable: " + groupName + " " + iconName);
         }
         @SuppressWarnings("unchecked")
         List<PermissionGroupInfo> groups = ((ParceledListSlice<PermissionGroupInfo>) allGroups.invoke(policy, 0)).getList();

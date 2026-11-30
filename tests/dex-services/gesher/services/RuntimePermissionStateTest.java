@@ -1423,6 +1423,11 @@ public final class RuntimePermissionStateTest {
         reservedPerm.setName("android.permission.RESERVED_TEST"); reservedPerm.setPackageName("fixture.meta.one");
         oneParsed.addPermission(reservedPerm);
 
+        ParsedPermissionImpl plainPerm = new ParsedPermissionImpl();
+        plainPerm.setName("fixture.meta.PLAIN"); plainPerm.setPackageName("fixture.meta.one");
+        plainPerm.setProtectionLevel(PermissionInfo.PROTECTION_NORMAL);
+        oneParsed.addPermission(plainPerm);
+
         ParsedIntentInfoImpl intentInfo = new ParsedIntentInfoImpl();
         intentInfo.setNonLocalizedLabel("Filter Label");
         intentInfo.setLabelRes(101);
@@ -1523,6 +1528,12 @@ public final class RuntimePermissionStateTest {
                         PackageManager.GET_META_DATA)).getList().stream()
                         .anyMatch(g -> "fixture.meta.GROUP".equals(g.name) && g.metaData != null),
                 "getAllPermissionGroups did not respect GET_META_DATA");
+        // A declaration without <meta-data> reports null, not an empty Bundle (PackageInfoUtils).
+        check(api.getPermissionInfo("fixture.meta.PLAIN", "fixture.meta.one",
+                        PackageManager.GET_META_DATA).metaData == null
+                && api.getPermissionGroupInfo("fixture.meta.SHARED_GROUP",
+                        PackageManager.GET_META_DATA).metaData == null,
+                "Declaration without meta-data reported an empty metaData Bundle");
         permWithMeta.metaData.putString("k", "mutated");
         check("perm-v".equals(localPolicy.getPermissionInfo("fixture.meta.PERM", "fixture.meta.one",
                 PackageManager.GET_META_DATA).metaData.getString("k")),

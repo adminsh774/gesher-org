@@ -115,6 +115,15 @@ final class PermissionCatalog {
         return label != null && !label.startsWith("@") && !label.startsWith("?") ? label : null;
     }
 
+    /**
+     * A private copy of a parsed component's meta-data. Parsed components report
+     * Bundle.EMPTY when the manifest has none; PackageInfoUtils coerces that to
+     * null, as PackageItemInfo.metaData was before the parsed-component API.
+     */
+    private static Bundle metaData(Bundle parsed) {
+        return parsed == null || parsed.isEmpty() ? null : new Bundle(parsed);
+    }
+
     private static PermissionInfo copyPermission(PermissionInfo info) {
         PermissionInfo copy = new PermissionInfo(info);
         if (copy.metaData != null) copy.metaData = new Bundle(copy.metaData);
@@ -255,8 +264,7 @@ final class PermissionCatalog {
         info.nonLocalizedLabel = parsed.getNonLocalizedLabel();
         info.descriptionRes = parsed.getDescriptionRes();
         info.requestRes = parsed.getRequestRes();
-        Bundle meta = parsed.getMetaData();
-        if (meta != null) info.metaData = new Bundle(meta);
+        info.metaData = metaData(parsed.getMetaData());
         return info;
     }
 
@@ -276,8 +284,7 @@ final class PermissionCatalog {
         info.priority = parsed.getPriority();
         info.flags = parsed.getFlags();
         info.requestRes = parsed.getRequestRes();
-        Bundle meta = parsed.getMetaData();
-        if (meta != null) info.metaData = new Bundle(meta);
+        info.metaData = metaData(parsed.getMetaData());
         return info;
     }
 
