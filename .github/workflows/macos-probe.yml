@@ -24,7 +24,15 @@ permissions:
 
 jobs:
   probe:
-    runs-on: macos-15
+    # Matrix over both Apple Silicon labels: three single-label attempts
+    # (1 Dec 2026) died in the hosted arm64 queue without acquiring a
+    # runner. Two queue entries double the chance one lands; whichever
+    # lands first gives the Phase 0 baseline.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-14, macos-15]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -82,7 +90,7 @@ jobs:
           {
             echo "## macOS probe — baseline (expected to fail)"
             echo ""
-            echo "- Runner: macos-15 (Apple Silicon, arm64)"
+            echo "- Runner: ${{ matrix.runner }} (Apple Silicon, arm64)"
             echo "- Branch: mac-apple-silicon"
             echo "- fetch-aosp.sh exit code: ${fetch_exit:-unknown}"
             echo "- cmake configure exit code: ${configure_exit:-unknown}"
@@ -101,6 +109,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: macos-probe-logs
+          name: macos-probe-logs-${{ matrix.runner }}
           path: ${{ runner.temp }}/probe-logs
           if-no-files-found: error
