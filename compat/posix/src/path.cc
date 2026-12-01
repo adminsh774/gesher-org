@@ -599,9 +599,9 @@ int CurrentDrive() {
   return 0;
 }
 
-std::string LinuxPath(const wchar_t* windows) {
+std::string LinuxPath(const HostPath& host) {
   // Decode only names under the native root, before UNC namespace conversion.
-  std::wstring path = windows;
+  std::wstring path = host;
   reserved_names::DecodePath(&path);
   std::wstring unc;
   if (unc_paths::FromWindows(path, &unc)) return Narrow(unc.c_str());

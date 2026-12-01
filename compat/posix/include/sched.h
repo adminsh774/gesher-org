@@ -17,6 +17,9 @@ extern "C" {
 #define CLONE_THREAD  0x00010000
 #define CLONE_NEWNS   0x00020000
 
+#if defined(_WIN32) || defined(__APPLE__)
+// The host has no cpu_set_t (mingw, Darwin); gesher-base provides Linux's.
+// (glibc provides its own, so the block is off there.)
 #define CPU_SETSIZE 1024
 typedef struct {
   unsigned long long __bits[CPU_SETSIZE / 64];
@@ -45,6 +48,7 @@ int sched_getaffinity(pid_t pid, size_t size, cpu_set_t* set);
 int unshare(int flags);
 int sched_getparam(pid_t pid, struct sched_param* param);
 int sched_setparam(pid_t pid, const struct sched_param* param);
+#endif
 
 #ifdef __cplusplus
 }

@@ -65,6 +65,9 @@
 #define ENOSYS          38
 #define ENOTEMPTY       39
 #define ELOOP           40
+// Darwin's EAGAIN is 35; Linux's (and the CRT's) is 11.
+#undef EAGAIN
+#define EAGAIN          11
 #define EWOULDBLOCK     EAGAIN
 #define ENOMSG          42
 #define EIDRM           43

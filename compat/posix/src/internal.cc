@@ -5,7 +5,7 @@
 
 namespace gesher {
 
-std::wstring Widen(const char* utf8) {
+HostPath Widen(const char* utf8) {
   if (utf8 == nullptr || *utf8 == '\0') return std::wstring();
   int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
   std::wstring out(n > 0 ? n - 1 : 0, L'\0');
@@ -13,12 +13,17 @@ std::wstring Widen(const char* utf8) {
   return out;
 }
 
-std::string Narrow(const wchar_t* utf16) {
-  if (utf16 == nullptr || *utf16 == L'\0') return std::string();
+std::string Narrow(const HostPath& host) {
+  const wchar_t* utf16 = host.c_str();
+  if (*utf16 == L'\0') return std::string();
   int n = WideCharToMultiByte(CP_UTF8, 0, utf16, -1, nullptr, 0, nullptr, nullptr);
   std::string out(n > 0 ? n - 1 : 0, '\0');
   if (n > 0) WideCharToMultiByte(CP_UTF8, 0, utf16, -1, out.data(), n, nullptr, nullptr);
   return out;
+}
+
+int ErrnoFromHost(unsigned long host_error) {
+  return ErrnoFromWin32(static_cast<DWORD>(host_error));
 }
 
 int ErrnoFromWin32(DWORD error) {

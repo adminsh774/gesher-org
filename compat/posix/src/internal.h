@@ -3,7 +3,9 @@
 
 #include <errno.h>
 #include <stdint.h>
+#if defined(_WIN32)
 #include <windows.h>
+#endif
 
 #include <memory>
 #include <string>
@@ -11,28 +13,54 @@
 
 namespace gesher {
 
-// POSIX paths are UTF-8; Windows APIs take UTF-16.
-std::wstring Widen(const char* utf8);
-std::string Narrow(const wchar_t* utf16);
+// The host object behind a descriptor: a Win32 HANDLE, or on Darwin the
+// host fd itself (pinning against fd reuse is a dup()).
+#if defined(_WIN32)
+using gesher_handle = HANDLE;
+inline constexpr gesher_handle kInvalidHandle = INVALID_HANDLE_VALUE;
+#else
+using gesher_handle = int;
+inline constexpr gesher_handle kInvalidHandle = -1;
+#endif
 
+// A path in the host's form: UTF-16 on Windows, UTF-8 on Darwin.
+#if defined(_WIN32)
+using HostPath = std::wstring;
+#else
+using HostPath = std::string;
+#endif
+
+// POSIX paths are UTF-8; Windows APIs take UTF-16 (on Darwin, identity).
+HostPath Widen(const char* utf8);
+std::string Narrow(const HostPath& host);
+
+#if defined(_WIN32)
 // Maps a Win32 error code to the closest errno value.
 int ErrnoFromWin32(DWORD error);
+#endif
+// Maps a host error (Win32 code, or Darwin errno) to Linux's numbering.
+int ErrnoFromHost(unsigned long host_error);
 
-// Sets errno from GetLastError() and returns -1.
+// Sets errno from the host's last error and returns -1.
 inline int FailWithLastError() {
+#if defined(_WIN32)
   errno = ErrnoFromWin32(GetLastError());
+#else
+  errno = ErrnoFromHost(static_cast<unsigned long>(errno));
+#endif
   return -1;
 }
 
-// Passes on a CRT call's result, translating the errno it set on failure
-// to Linux's numbering (see <errno.h>).
+// Passes on a host libc call's result, translating the errno it set on
+// failure to Linux's numbering (see <errno.h>).
 inline int CrtResult(int result) {
   if (result < 0) errno = gesher_errno_from_crt(errno);
   return result;
 }
 
-// The Win32 handle behind a CRT file descriptor, or INVALID_HANDLE_VALUE.
-HANDLE HandleFromFd(int fd);
+// The host object behind a descriptor, pinned against reuse (on Darwin a
+// dup the caller closes), or kInvalidHandle.
+gesher_handle HandleFromFd(int fd);
 
 // Make invalid CRT descriptors report their documented errors instead of
 // terminating the process. Lazy OFD import can run before C++ initializers.
@@ -45,7 +73,7 @@ void InitializeCrtDescriptorErrors();
 // when no inotify instance exists.
 void InotifyNoteWrite(int fd);
 // An already pinned file object, for I/O that can outlive close/reuse of fd.
-void InotifyNoteWrite(HANDLE file);
+void InotifyNoteWrite(gesher_handle file);
 
 // The bottom of the current thread's stack that Windows keeps for itself:
 // the lowest page, never committed, and the stack guarantee above it (two
@@ -62,16 +90,16 @@ size_t StackBottomReserve();
 // Waits until no madvise of that page is in flight; true when the page now
 // allows the access, so the faulting instruction can be retried
 // (fault_signals.cc).
-bool RetryAfterMadvise(uintptr_t addr, ULONG_PTR access);
+bool RetryAfterMadvise(uintptr_t addr, uintptr_t access);
 
 // Microseconds on the Android monotonic clock (excludes system suspend). Timeouts keep
 // their deadline on it: GetTickCount64 moves in 15.6 ms steps, and a wait
 // that ends a step early would return before Linux's would.
-ULONGLONG MonotonicMicros();
+uint64_t MonotonicMicros();
 // A deadline `timeout_ms` from now, or ~0 for a negative (infinite) timeout.
-ULONGLONG DeadlineAfter(int timeout_ms);
+uint64_t DeadlineAfter(int timeout_ms);
 // Milliseconds left until `deadline`, rounded up; 0 once it has passed.
-int MillisUntil(ULONGLONG deadline);
+int MillisUntil(uint64_t deadline);
 
 // Where a Linux path leads on Windows (path.cc,
 // docs/decisions/0010-paths.md, 0045-posix-paths-tz-procfs.md).
@@ -85,20 +113,20 @@ enum class PathKind {
   kBinder,   // /dev/binder, when a binderd serves $GESHER_BINDER (binder.cc)
   kMissing,  // any other name under /dev or /sys
 };
-PathKind MapPath(const char* path, std::wstring* windows);
+PathKind MapPath(const char* path, HostPath* host);
 
 // A Windows path as Linux code sees it: '/' separators, no drive when it is
 // the current one, /mnt/<drive>/... when it is another (getcwd, realpath).
-std::string LinuxPath(const wchar_t* windows);
+std::string LinuxPath(const HostPath& host);
 
 // A Linux path's file on disk, for the calls that take one (stat, open,
 // rename, ...): MapPath for kFile, with errno set otherwise: ENOENT for a
 // missing or empty name, `special` for a device or virtual file. Returns false
 // with errno set when there is no file.
-bool DiskPath(const char* path, std::wstring* windows, int special);
+bool DiskPath(const char* path, HostPath* host, int special);
 
 // unlink (directory false) and rmdir (true) of a mapped path (path.cc).
-int PosixDelete(const std::wstring& windows, bool directory);
+int PosixDelete(const HostPath& host, bool directory);
 
 // The *at calls' path: one relative to directory fd `dirfd` joined onto its
 // path; absolute paths and AT_FDCWD unchanged. False (errno set) if dirfd is
@@ -114,22 +142,22 @@ extern "C" const char* gesher_auxv_execfn(void);
 
 namespace procfs {
 // S_IFREG, S_IFDIR or S_IFLNK, or 0 when there is no such name.
-unsigned Type(const std::wstring& name);
+unsigned Type(const HostPath& name);
 // open(): an fd on a snapshot of the file's content; -1 with errno set.
-int Open(const std::wstring& name, int flags);
+int Open(const HostPath& name, int flags);
 // opendir(): the directory's entries (name, d_type); false with errno set.
 struct Entry {
   std::string name;
   unsigned char type;
 };
-bool List(const std::wstring& name, std::vector<Entry>* entries);
+bool List(const HostPath& name, std::vector<Entry>* entries);
 // readlink(): the link's target as a Linux path; false with errno set.
-bool ReadLink(const std::wstring& name, std::string* target);
+bool ReadLink(const HostPath& name, std::string* target);
 // n for /proc/self/fd/<n> when fd n is open, else -1.
-int FdOfLink(const std::wstring& name);
+int FdOfLink(const HostPath& name);
 // The name's Linux path, as an fd open on it reports it: "/proc/<pid>/maps"
 // for proc/self/maps.
-std::string LinuxName(const std::wstring& name);
+std::string LinuxName(const HostPath& name);
 // The inode number stat and fstat report for that Linux path.
 unsigned long long Inode(const std::string& linux_path);
 // What stat and lstat need of a name, from one lookup: its type (as Type()),
@@ -143,7 +171,7 @@ struct NameStatus {
   int follow_error = 0;
   int fd = -1;
 };
-NameStatus Describe(const std::wstring& name);
+NameStatus Describe(const HostPath& name);
 // The times (100 ns units since 1601, FILETIME's) stat and fstat report for
 // that Linux path: the process's start for /proc/<pid>/..., boot otherwise.
 long long Time(const std::string& linux_path);
@@ -153,12 +181,12 @@ long long Time(const std::string& linux_path);
 // the permission bits stat gave the name when it was opened. Such an fd
 // stays a /proc file for fstat, fstatfs, getdents64, readlink of
 // /proc/self/fd/<n> and the *at calls, as Linux's does.
-bool DescribeHandle(HANDLE file, unsigned* type, std::string* linux_path,
+bool DescribeHandle(gesher_handle file, unsigned* type, std::string* linux_path,
                     unsigned* mode = nullptr);
 // As DescribeHandle, for a file the caller already knows is
 // FILE_ATTRIBUTE_TEMPORARY (only those can be one): one query, of the
 // attribute.
-bool DescribeTemporaryFile(HANDLE file, unsigned* type, std::string* linux_path,
+bool DescribeTemporaryFile(gesher_handle file, unsigned* type, std::string* linux_path,
                            unsigned* mode = nullptr);
 }  // namespace procfs
 
@@ -176,8 +204,8 @@ int MappedViewPrivate(const void* address);
 // Symbolic links on disk (links.cc): whether a handle opened with
 // FILE_FLAG_OPEN_REPARSE_POINT is a symbolic link or junction, and its target
 // as a Linux path (relative targets stay relative).
-bool IsSymlinkHandle(HANDLE h);
-bool ReadSymlinkHandle(HANDLE h, std::string* target);
+bool IsSymlinkHandle(gesher_handle h);
+bool ReadSymlinkHandle(gesher_handle h, std::string* target);
 
 // The IANA id of Windows' time zone (windows_zones.cc), as /etc/timezone holds
 // it; "Etc/UTC" if it has none.
@@ -214,13 +242,13 @@ bool IsAppendMode(int fd);
 bool IsNonBlockingMode(int fd);
 // memfd seals (memfd_seals.cc): stored on the file, so every descriptor of it,
 // in any process, shares them. Descriptors known to be memfds are registered.
-bool InitMemfdSeals(HANDLE file, bool allow_sealing);
+bool InitMemfdSeals(gesher_handle file, bool allow_sealing);
 void RegisterMemfd(int fd);
 void ForgetMemfd(int fd);
 bool IsRegisteredMemfd(int fd);
 // After receiving a descriptor from another process (Binder): registers it if
 // its file carries seals.
-void RegisterMemfdIfSealed(int fd, HANDLE file);
+void RegisterMemfdIfSealed(int fd, gesher_handle file);
 // Sockets in Binder transactions (socket.cc; ADR 0088 phase 3). A socket fd
 // travels as its SOCKET handle, which binderd duplicates like any other handle,
 // with its open description's state as metadata (in the fd object's
@@ -253,12 +281,12 @@ int MemfdGrowError(int fd, uint64_t end);
 int MemfdSharedMapError(int fd, bool writable, bool* deny_write,
                         std::shared_ptr<void>* write_lease);
 // Snapshot I/O must check the pinned object, never a recycled descriptor.
-bool FileHasMemfdSeals(HANDLE file);
-int MemfdWriteHandleError(HANDLE file, bool at_position, uint64_t offset,
+bool FileHasMemfdSeals(gesher_handle file);
+int MemfdWriteHandleError(gesher_handle file, bool at_position, uint64_t offset,
                           uint64_t length, bool append);
-int MemfdResizeHandleError(HANDLE file, uint64_t new_size);
-int MemfdGrowHandleError(HANDLE file, uint64_t end);
-int MemfdSharedMapHandleError(HANDLE file, bool writable, bool* deny_write,
+int MemfdResizeHandleError(gesher_handle file, uint64_t new_size);
+int MemfdGrowHandleError(gesher_handle file, uint64_t end);
+int MemfdSharedMapHandleError(gesher_handle file, bool writable, bool* deny_write,
                                std::shared_ptr<void>* write_lease);
 // In a forked child (ADR 0092): a write lease the child inherited with its
 // mapping becomes the child's own (its byte-range lock was the parent's).

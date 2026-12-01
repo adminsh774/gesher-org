@@ -154,8 +154,11 @@ if(WIN32)
   set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/src/revocable_file.cc PROPERTIES
     COMPILE_OPTIONS "-fexceptions")
 else()
-  # Darwin: the common sources only, until the native backend slices land.
-  add_library(gesher_posix STATIC ${_gesher_posix_common})
+  # Darwin: the common sources plus the native backend slices landed so far.
+  set(_gesher_posix_darwin
+    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/errno_darwin.cc
+    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/internal_darwin.cc)
+  add_library(gesher_posix STATIC ${_gesher_posix_common} ${_gesher_posix_darwin})
   target_link_libraries(gesher_posix PUBLIC pthread)
 endif()
 
