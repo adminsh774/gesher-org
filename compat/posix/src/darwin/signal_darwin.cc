@@ -59,11 +59,6 @@ struct GuestAction {
   int flags = 0;
 };
 
-struct PendingSignal {
-  int signo = 0;
-  siginfo_t info{};
-};
-
 struct ThreadState {
   pthread_t thread{};
   int32_t tid = 0;
@@ -397,7 +392,7 @@ PendingSignal MakeKillSignal(int sig, int code, const union sigval* value) {
   return pending;
 }
 
-int EnqueueProcess(const PendingSignal& pending) {
+int EnqueueProcessImpl(const PendingSignal& pending) {
   std::shared_ptr<ThreadState> target;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -525,6 +520,8 @@ int ProcessKill(int pid, int sig) {
   if (fn(pid, host_sig) < 0) return FailWithLastError();
   return 0;
 }
+
+int EnqueueProcess(const PendingSignal& pending) { return EnqueueProcessImpl(pending); }
 
 void DeliverPendingSignals() {
   EnsureInitialized();

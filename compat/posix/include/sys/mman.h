@@ -38,6 +38,7 @@ extern "C" {
 #define MAP_POPULATE        0x8000
 #define MAP_FIXED_NOREPLACE 0x100000
 
+#undef MAP_FAILED
 #define MAP_FAILED ((void*)-1)
 
 #undef MADV_NORMAL

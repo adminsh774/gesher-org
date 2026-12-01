@@ -174,7 +174,14 @@ else()
     ${CMAKE_CURRENT_LIST_DIR}/src/darwin/futex_darwin.cc
     ${CMAKE_CURRENT_LIST_DIR}/src/darwin/syscall_darwin.cc
     ${CMAKE_CURRENT_LIST_DIR}/src/darwin/signal_darwin.cc
-    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/pthread_darwin.cc)
+    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/pthread_darwin.cc
+    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/time_darwin.cc
+    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/procfs_darwin.cc
+    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/inotify_darwin.cc
+    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/ioctl_darwin.cc
+    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/misc_darwin.cc
+    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/system_darwin.cc
+    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/termios_darwin.cc)
   add_library(gesher_posix STATIC ${_gesher_posix_common} ${_gesher_posix_darwin})
   target_link_libraries(gesher_posix PUBLIC pthread)
 endif()

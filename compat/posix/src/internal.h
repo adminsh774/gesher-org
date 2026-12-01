@@ -228,6 +228,12 @@ struct OpenFileDescription;
 int ThreadKill(int tid, int sig);
 void DeliverPendingSignals();
 bool LastDeliveryRestart();
+
+struct PendingSignal {
+  int signo = 0;
+  siginfo_t info{};
+};
+int EnqueueProcess(const PendingSignal& pending);
 int ProcessKill(int pid, int sig);
 long Prctl(int option, va_list args);
 

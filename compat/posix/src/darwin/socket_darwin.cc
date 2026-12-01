@@ -10,6 +10,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -887,6 +888,157 @@ const OptMap* FindOpt(int level, int name) {
 }
 
 }  // namespace
+
+struct HostIfaddrs {
+  HostIfaddrs* ifa_next;
+  char* ifa_name;
+  unsigned int ifa_flags;
+  struct sockaddr* ifa_addr;
+  struct sockaddr* ifa_netmask;
+  struct sockaddr* ifa_dstaddr;
+  void* ifa_data;
+};
+
+HostIfaddrs* HostGetIfAddrs() {
+  using Fn = int (*)(HostIfaddrs**);
+  static Fn fn = host::Resolve<Fn>("getifaddrs");
+  HostIfaddrs* list = nullptr;
+  if (fn(&list) < 0) return nullptr;
+  return list;
+}
+
+void HostFreeIfAddrs(HostIfaddrs* list) {
+  using Fn = void (*)(HostIfaddrs*);
+  static Fn fn = host::Resolve<Fn>("freeifaddrs");
+  fn(list);
+}
+
+int IoctlSocket(int fd, unsigned long request, void* arg) {
+  if (IsNetlink(fd)) {
+    errno = ENOTTY;
+    return -1;
+  }
+  switch (request) {
+    case FIONREAD: {
+      using Fn = int (*)(int, unsigned long, ...);
+      static Fn fn = host::Resolve<Fn>("ioctl");
+      int available = 0;
+      if (fn(fd, 0x4004667ful /* FIONREAD */, &available) < 0) return FailWithLastError();
+      *static_cast<int*>(arg) = available;
+      return 0;
+    }
+    case SIOCATMARK: {
+      using Fn = int (*)(int, unsigned long, ...);
+      static Fn fn = host::Resolve<Fn>("ioctl");
+      int at_mark = 0;
+      if (fn(fd, 0x40047307ul /* SIOCATMARK */, &at_mark) < 0) return FailWithLastError();
+      *static_cast<int*>(arg) = at_mark;
+      return 0;
+    }
+    case SIOCGIFCONF: {
+      auto* conf = static_cast<struct ifconf*>(arg);
+      HostIfaddrs* list = HostGetIfAddrs();
+      if (list == nullptr) return FailWithLastError();
+      size_t capacity = static_cast<size_t>(conf->ifc_len);
+      size_t used = 0;
+      for (HostIfaddrs* entry = list; entry != nullptr; entry = entry->ifa_next) {
+        if (entry->ifa_addr == nullptr) continue;
+        unsigned char family = reinterpret_cast<const unsigned char*>(entry->ifa_addr)[1];
+        if (family != AF_INET) continue;
+        if (used + sizeof(struct ifreq) > capacity) break;
+        auto* req = reinterpret_cast<struct ifreq*>(conf->ifc_buf + used);
+        memset(req, 0, sizeof(*req));
+        strncpy(req->ifr_name, entry->ifa_name, IFNAMSIZ - 1);
+        socklen_t addr_len = sizeof(req->ifr_addr);
+        FromHostAddress(reinterpret_cast<const unsigned char*>(entry->ifa_addr),
+                        sizeof(struct sockaddr_in),
+                        reinterpret_cast<struct sockaddr*>(&req->ifr_addr), &addr_len,
+                        nullptr);
+        used += sizeof(struct ifreq);
+      }
+      HostFreeIfAddrs(list);
+      conf->ifc_len = static_cast<int>(used);
+      return 0;
+    }
+    case SIOCGIFADDR:
+    case SIOCGIFNETMASK:
+    case SIOCGIFBRDADDR:
+    case SIOCGIFDSTADDR:
+    case SIOCGIFFLAGS:
+    case SIOCGIFMTU:
+    case SIOCGIFHWADDR:
+    case SIOCGIFINDEX: {
+      auto* req = static_cast<struct ifreq*>(arg);
+      HostIfaddrs* list = HostGetIfAddrs();
+      if (list == nullptr) return FailWithLastError();
+      int result = -1;
+      for (HostIfaddrs* entry = list; entry != nullptr; entry = entry->ifa_next) {
+        if (strcmp(entry->ifa_name, req->ifr_name) != 0) continue;
+        if (request == SIOCGIFFLAGS) {
+          req->ifr_flags = static_cast<short>(entry->ifa_flags);
+          result = 0;
+          break;
+        }
+        if (request == SIOCGIFINDEX) {
+          using Fn = unsigned int (*)(const char*);
+          static Fn fn = host::Resolve<Fn>("if_nametoindex");
+          req->ifr_ifindex = static_cast<int>(fn(entry->ifa_name));
+          result = 0;
+          break;
+        }
+        if (request == SIOCGIFMTU) {
+          req->ifr_mtu = 1500;
+          if (entry->ifa_addr != nullptr &&
+              reinterpret_cast<const unsigned char*>(entry->ifa_addr)[1] == 18 /* AF_LINK */ &&
+              entry->ifa_data != nullptr) {
+            uint32_t mtu = 0;
+            memcpy(&mtu, static_cast<const unsigned char*>(entry->ifa_data) + 8, sizeof(mtu));
+            req->ifr_mtu = static_cast<int>(mtu);
+          }
+          result = 0;
+          break;
+        }
+        if (request == SIOCGIFHWADDR) {
+          if (entry->ifa_addr == nullptr ||
+              reinterpret_cast<const unsigned char*>(entry->ifa_addr)[1] != 18) {
+            continue;
+          }
+          const auto* dl = reinterpret_cast<const unsigned char*>(entry->ifa_addr);
+          unsigned char nlen = dl[5];
+          unsigned char alen = dl[6];
+          memset(&req->ifr_hwaddr, 0, sizeof(req->ifr_hwaddr));
+          req->ifr_hwaddr.sa_family = ARPHRD_ETHER;
+          memcpy(req->ifr_hwaddr.sa_data, dl + 8 + nlen, alen < 6 ? alen : 6);
+          result = 0;
+          break;
+        }
+        const struct sockaddr* source = nullptr;
+        if (request == SIOCGIFADDR) source = entry->ifa_addr;
+        if (request == SIOCGIFNETMASK) source = entry->ifa_netmask;
+        if (request == SIOCGIFBRDADDR) source = entry->ifa_dstaddr;
+        if (request == SIOCGIFDSTADDR) source = entry->ifa_dstaddr;
+        if (source == nullptr ||
+            reinterpret_cast<const unsigned char*>(source)[1] != AF_INET) {
+          continue;
+        }
+        socklen_t addr_len = sizeof(req->ifr_addr);
+        FromHostAddress(reinterpret_cast<const unsigned char*>(source),
+                        sizeof(struct sockaddr_in),
+                        reinterpret_cast<struct sockaddr*>(&req->ifr_addr), &addr_len,
+                        nullptr);
+        result = 0;
+        break;
+      }
+      HostFreeIfAddrs(list);
+      if (result < 0) errno = ENODEV;
+      return result;
+    }
+    default:
+      errno = ENOTTY;
+      return -1;
+  }
+}
+
 }  // namespace gesher
 
 extern "C" {

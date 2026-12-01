@@ -124,10 +124,13 @@ extern "C" {
 #define SI_ASYNCIO (-4)
 #define SI_SIGIO   (-5)
 
+#ifndef GESHER_SIGVAL_DEFINED
+#define GESHER_SIGVAL_DEFINED
 union sigval {
   int sival_int;
   void* sival_ptr;
 };
+#endif
 
 // Linux x86-64 layout (128 bytes).
 typedef struct {
