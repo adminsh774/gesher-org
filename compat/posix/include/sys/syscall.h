@@ -15,6 +15,8 @@ extern "C" {
 #define __NR_madvise         28
 #define __NR_getpid          39
 #define __NR_clone           56
+#define __NR_clone3          435
+#define SYS_clone3           __NR_clone3
 #define __NR_kill            62
 #define __NR_prctl           157
 #define __NR_arch_prctl      158

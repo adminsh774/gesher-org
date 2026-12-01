@@ -37,6 +37,8 @@ struct StartContext {
   sigset_t inherited_mask{};
 };
 
+thread_local int* g_clear_tid = nullptr;
+
 void* ThreadMain(void* raw) {
   auto* context = static_cast<StartContext*>(raw);
   RegisterThread(pthread_self(), context->inherited_mask);
@@ -44,6 +46,11 @@ void* ThreadMain(void* raw) {
   void* argument = context->argument;
   delete context;
   void* result = start(argument);
+  if (g_clear_tid != nullptr) {
+    __atomic_store_n(g_clear_tid, 0, __ATOMIC_RELEASE);
+    FutexWake(g_clear_tid, 1);
+    g_clear_tid = nullptr;
+  }
   OnThreadExit();
   {
     std::lock_guard<std::mutex> lock(g_names_mutex);
@@ -54,6 +61,9 @@ void* ThreadMain(void* raw) {
 }
 
 }  // namespace
+
+void SetClearTid(int* tid_address) { g_clear_tid = tid_address; }
+
 }  // namespace gesher
 
 extern "C" {
@@ -157,3 +167,16 @@ int pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(vo
 }
 
 }  // extern "C"
+
+namespace gesher {
+void PthreadForkLock() { g_names_mutex.lock(); }
+void PthreadForkUnlock() { g_names_mutex.unlock(); }
+// Only the calling thread exists in the child; its name carries over.
+void PthreadAfterFork() {
+  std::string mine;
+  auto it = g_names.find(pthread_self());
+  if (it != g_names.end()) mine = it->second;
+  g_names.clear();
+  if (!mine.empty()) g_names[pthread_self()] = mine;
+}
+}  // namespace gesher

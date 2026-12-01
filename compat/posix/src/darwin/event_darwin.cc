@@ -614,3 +614,53 @@ int eventfd_write(int fd, eventfd_t value) {
 }
 
 }  // extern "C"
+
+namespace gesher {
+void EventForkLock() {
+  g_epoll_mutex.lock();
+  g_eventfd_mutex.lock();
+  g_timerfd_mutex.lock();
+}
+void EventForkUnlock() {
+  g_timerfd_mutex.unlock();
+  g_eventfd_mutex.unlock();
+  g_epoll_mutex.unlock();
+}
+// kqueue descriptors are not inherited across fork: rebuild every epoll
+// and timerfd kqueue in the child and re-register its interests.
+void EventAfterFork() {
+  for (auto& [fd, state] : g_epolls) {
+    int fresh = Kqueue();
+    if (fresh < 0) continue;
+    if (fresh != fd) {
+      host::dup2()(fresh, fd);
+      host::close()(fresh);
+    }
+    for (auto& [target, reg] : state->registrations) {
+      ApplyRegistration(fd, target, reg, false);
+    }
+  }
+  for (auto& [fd, state] : g_timerfds) {
+    int fresh = Kqueue();
+    if (fresh < 0) continue;
+    if (fresh != fd) {
+      host::dup2()(fresh, fd);
+      host::close()(fresh);
+    }
+    if (state->armed) {
+      int64_t delay_ns = state->deadline_mono_ns - NowMonoNs();
+      if (delay_ns < 0) delay_ns = 0;
+      HostKevent change;
+      memset(&change, 0, sizeof(change));
+      change.ident = 1;
+      change.filter = kHostEvfiltTimer;
+      change.flags = kHostEvAdd | kHostEvEnable;
+      if (state->interval_ns == 0) change.flags |= kHostEvOneshot;
+      change.fflags = kHostNoteNseconds;
+      change.data = state->interval_ns > 0 ? state->interval_ns : delay_ns;
+      HostKevent out[1];
+      Kevent(fd, &change, 1, out, 1, nullptr);
+    }
+  }
+}
+}  // namespace gesher

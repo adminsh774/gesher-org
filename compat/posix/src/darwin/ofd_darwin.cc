@@ -308,3 +308,8 @@ int InitializeInheritedFileDescriptions() {
 }
 
 }  // namespace gesher
+
+namespace gesher {
+void OfdForkLock() { g_registry_mutex.lock(); }
+void OfdForkUnlock() { g_registry_mutex.unlock(); }
+}  // namespace gesher

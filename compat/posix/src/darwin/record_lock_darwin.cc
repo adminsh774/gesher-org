@@ -344,3 +344,17 @@ extern "C" int gesher_fcntl_lock(int fd, int cmd, struct flock* flock) {
   bool ofd = cmd == F_OFD_GETLK || cmd == F_OFD_SETLK || cmd == F_OFD_SETLKW;
   return gesher::DoLock(fd, cmd, flock, ofd);
 }
+
+namespace gesher {
+void RecordLockForkLock() { g_mutex.lock(); }
+void RecordLockForkUnlock() { g_mutex.unlock(); }
+// POSIX locks are not inherited: the child starts with no locks, and the
+// anchor fds holding the parent's native mirrors are closed (the parent
+// keeps its own).
+void RecordLockAfterFork() {
+  for (auto& [key, entry] : g_files) {
+    if (entry.anchor_fd >= 0) host::close()(entry.anchor_fd);
+  }
+  g_files.clear();
+}
+}  // namespace gesher

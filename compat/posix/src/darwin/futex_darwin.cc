@@ -461,4 +461,21 @@ int GetRobustList(int pid, void** head, size_t* length) {
 
 void OnThreadExit() { ProcessRobustList(); }
 
+void FutexWake(const volatile void* addr, int count) {
+  Futex(static_cast<volatile int*>(const_cast<void*>(addr)), FUTEX_WAKE, count, nullptr, nullptr,
+        0);
+}
+
+}  // namespace gesher
+
+namespace gesher {
+void FutexForkLock() { g_queues_mutex.lock(); }
+void FutexForkUnlock() { g_queues_mutex.unlock(); }
+// The child has one thread and no robust list; waiters belonged to
+// threads the child does not have.
+void FutexAfterFork() {
+  g_queues.clear();
+  g_robust_head = RobustListHead{};
+  g_robust_registered = false;
+}
 }  // namespace gesher

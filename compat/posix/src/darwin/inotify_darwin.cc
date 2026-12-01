@@ -332,3 +332,36 @@ int inotify_rm_watch(int fd, int wd) {
 }
 
 }  // extern "C"
+
+namespace gesher {
+void InotifyForkLock() { g_mutex.lock(); }
+void InotifyForkUnlock() { g_mutex.unlock(); }
+// The inotify kqueue is not inherited: rebuild it and re-register every
+// watch (the watched file descriptors are inherited).
+void InotifyAfterFork() {
+  using KqueueFn = int (*)();
+  static KqueueFn kqueue_fn = host::Resolve<KqueueFn>("kqueue");
+  using KeventFn = int (*)(int, const HostKevent*, int, HostKevent*, int, const struct timespec*);
+  static KeventFn kevent_fn = host::Resolve<KeventFn>("kevent");
+  for (auto& [fd, state] : g_instances) {
+    int fresh = kqueue_fn();
+    if (fresh < 0) continue;
+    if (fresh != fd) {
+      host::dup2()(fresh, fd);
+      host::close()(fresh);
+    }
+    state->kqueue_fd = fd;
+    state->pending.clear();
+    for (auto& [wd, watch] : state->watches) {
+      HostKevent change{};
+      change.ident = static_cast<uintptr_t>(watch->file_fd);
+      change.filter = kHostEvfiltVnode;
+      change.flags = kHostEvAdd | kHostEvEnable | kHostEvClear;
+      change.fflags = kNoteDelete | kNoteWrite | kNoteExtend | kNoteAttrib | kNoteLink |
+                      kNoteRename | kNoteRevoke;
+      HostKevent out[1];
+      kevent_fn(fd, &change, 1, out, 1, nullptr);
+    }
+  }
+}
+}  // namespace gesher

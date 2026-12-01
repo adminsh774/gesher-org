@@ -338,3 +338,8 @@ void* mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...
 }
 
 }  // extern "C"
+
+namespace gesher {
+void MmanForkLock() { g_mutex.lock(); }
+void MmanForkUnlock() { g_mutex.unlock(); }
+}  // namespace gesher

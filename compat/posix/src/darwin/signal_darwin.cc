@@ -74,6 +74,16 @@ std::deque<PendingSignal> g_process_pending;
 std::map<pthread_t, std::shared_ptr<ThreadState>> g_threads;
 std::condition_variable g_process_cv;
 std::atomic<bool> g_initialized{false};
+std::atomic<int32_t> g_next_tid{0};
+
+int32_t AssignLinuxTid() {
+  using Fn = int (*)();
+  static Fn main_np = host::Resolve<Fn>("pthread_main_np");
+  if (main_np() != 0) return static_cast<int32_t>(getpid());
+  int32_t expected = 0;
+  g_next_tid.compare_exchange_strong(expected, static_cast<int32_t>(getpid()) + 1);
+  return g_next_tid.fetch_add(1);
+}
 
 thread_local ThreadState* g_self = nullptr;
 thread_local bool g_last_restart = false;
@@ -89,9 +99,7 @@ ThreadState* Self() {
   }
   auto state = std::make_shared<ThreadState>();
   state->thread = self;
-  uint64_t tid = 0;
-  pthread_threadid_np(nullptr, &tid);
-  state->tid = static_cast<int32_t>(tid);
+  state->tid = AssignLinuxTid();
   state->registered = true;
   g_threads[self] = state;
   g_self = state.get();
@@ -109,6 +117,9 @@ void Nudge(const std::shared_ptr<ThreadState>& thread) {
 }
 
 void DeliverOne(ThreadState* thread, const PendingSignal& pending);
+extern "C" void AsyncSignalHandler(int host_sig, siginfo_t* host_info, void* context);
+int HostToGuestSignal(int host_sig);
+int EnqueueProcessImpl(const PendingSignal& pending);
 void DeliverPending(ThreadState* thread);
 
 struct HostSigaction {
@@ -165,6 +176,9 @@ void DeliverOne(ThreadState* thread, const PendingSignal& pending) {
         using RaiseFn = int (*)(int);
         static RaiseFn raise_fn = host::Resolve<RaiseFn>("raise");
         raise_fn(host_sig);
+        // Resumed by SIGCONT: restore the async handler so the next stop
+        // signal reaches the guest disposition again.
+        HostSigactionSet(host_sig, AsyncSignalHandler, 0x0040);
       }
       return;
     }
@@ -226,6 +240,79 @@ void DeliverPending(ThreadState* thread) {
 
 thread_local bool g_delivery_deferred = false;
 
+struct HostSiginfo {
+  int h_signo;
+  int h_errno;
+  int h_code;
+  int h_pid;
+  unsigned int h_uid;
+  int h_status;
+  void* h_addr;
+  union {
+    int sival_int;
+    void* sival_ptr;
+  } h_value;
+  long h_band;
+  int h_fd;
+};
+
+struct AsyncSlot {
+  std::atomic<bool> filled{false};
+  PendingSignal pending;
+};
+
+AsyncSlot g_async_slots[65];
+std::atomic<uint64_t> g_async_pending{0};
+
+void DrainAsync() {
+  uint64_t bits = g_async_pending.exchange(0);
+  for (int sig = 1; sig < 65; ++sig) {
+    if (!(bits & (1ULL << (sig - 1)))) continue;
+    AsyncSlot& slot = g_async_slots[sig];
+    if (!slot.filled.exchange(false)) continue;
+    EnqueueProcessImpl(slot.pending);
+  }
+}
+
+extern "C" void AsyncSignalHandler(int host_sig, siginfo_t* host_info_raw, void*) {
+  int sig = HostToGuestSignal(host_sig);
+  if (sig <= 0 || sig >= 65) return;
+  AsyncSlot& slot = g_async_slots[sig];
+  PendingSignal pending{};
+  pending.signo = sig;
+  pending.info.si_signo = sig;
+  pending.info.si_errno = 0;
+  const auto* host_info = reinterpret_cast<const HostSiginfo*>(host_info_raw);
+  if (host_info != nullptr) {
+    pending.info.si_code = host_info->h_code;
+    pending.info.si_pid = host_info->h_pid;
+    pending.info.si_uid = host_info->h_uid;
+    pending.info.si_status = host_info->h_status;
+    pending.info.si_addr = host_info->h_addr;
+    pending.info.si_value.sival_ptr = host_info->h_value.sival_ptr;
+  } else {
+    pending.info.si_code = SI_USER;
+  }
+  if (sig == SIGCHLD && host_info != nullptr) {
+    // si_status carries the exit code, or the host signal number for
+    // CLD_KILLED/CLD_DUMPED/CLD_STOPPED: translate the signal form.
+    if (host_info->h_code == 2 || host_info->h_code == 3 || host_info->h_code == 5) {
+      pending.info.si_status = HostToGuestSignal(host_info->h_status);
+    }
+  }
+  slot.pending = pending;
+  slot.filled.store(true, std::memory_order_release);
+  g_async_pending.fetch_or(1ULL << (sig - 1), std::memory_order_release);
+  if (g_self != nullptr) {
+    if (g_mutex.try_lock()) {
+      g_mutex.unlock();
+      DeliverPending(g_self);
+    } else {
+      g_delivery_deferred = true;
+    }
+  }
+}
+
 extern "C" void NudgeHandler(int, siginfo_t*, void*) {
   if (g_self == nullptr) return;  // not registered yet; registration delivers
   if (!g_mutex.try_lock()) {
@@ -233,6 +320,7 @@ extern "C" void NudgeHandler(int, siginfo_t*, void*) {
     return;
   }
   g_mutex.unlock();
+  DrainAsync();
   DeliverPending(g_self);
 }
 
@@ -371,6 +459,19 @@ void InstallHostHandlers() {
   for (int guest : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP}) {
     HostSigactionSet(kGuestToHost[guest], FaultHandler, 0x0040 | 0x0001);
   }
+  // Every other translatable signal gets an async handler so a host kill
+  // from another process reaches the guest disposition instead of the
+  // host default. SIGKILL/SIGSTOP keep kernel semantics; SIGCONT's
+  // handler runs after the kernel resumes the process.
+  for (int guest = 1; guest < 65; ++guest) {
+    int host_sig = kGuestToHost[guest];
+    if (host_sig == 0 || guest == SIGKILL || guest == SIGSTOP) continue;
+    if (guest == SIGSEGV || guest == SIGBUS || guest == SIGILL || guest == SIGFPE ||
+        guest == SIGTRAP) {
+      continue;
+    }
+    HostSigactionSet(host_sig, AsyncSignalHandler, 0x0040);
+  }
 }
 
 void EnsureInitialized() {
@@ -437,9 +538,7 @@ void RegisterThread(pthread_t thread, sigset_t inherited_mask) {
   std::lock_guard<std::mutex> lock(g_mutex);
   auto state = std::make_shared<ThreadState>();
   state->thread = thread;
-  uint64_t tid = 0;
-  pthread_threadid_np(reinterpret_cast<void*>(thread), &tid);
-  state->tid = static_cast<int32_t>(tid);
+  state->tid = AssignLinuxTid();
   state->mask = inherited_mask;
   state->registered = true;
   g_threads[thread] = state;
@@ -526,10 +625,47 @@ int EnqueueProcess(const PendingSignal& pending) { return EnqueueProcessImpl(pen
 void DeliverPendingSignals() {
   EnsureInitialized();
   g_delivery_deferred = false;
+  DrainAsync();
   DeliverPending(Self());
 }
 
 bool DeliveryDeferred() { return g_delivery_deferred; }
+
+pid_t LinuxTid() { return Self()->tid; }
+
+std::vector<pid_t> ListLinuxTids() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  std::vector<pid_t> tids;
+  for (const auto& [thread, state] : g_threads) {
+    (void)thread;
+    tids.push_back(state->tid);
+  }
+  return tids;
+}
+
+void SignalForkLock() { g_mutex.lock(); }
+void SignalForkUnlock() { g_mutex.unlock(); }
+
+// In the child after fork: only the calling thread exists. Its mask and
+// the dispositions carry over; pending signals do not (Linux clears the
+// child's pending set).
+void SignalAfterFork() {
+  pthread_t self = pthread_self();
+  std::shared_ptr<ThreadState> mine;
+  auto it = g_threads.find(self);
+  if (it != g_threads.end()) mine = it->second;
+  g_threads.clear();
+  g_process_pending.clear();
+  g_next_tid.store(0);
+  if (mine != nullptr) {
+    mine->pending.clear();
+    mine->tid = AssignLinuxTid();
+    g_threads[self] = mine;
+    g_self = mine.get();
+  } else {
+    g_self = nullptr;
+  }
+}
 
 }  // namespace gesher
 

@@ -32,11 +32,7 @@ int GetRobustList(int pid, void** head, size_t* length);
 
 extern "C" {
 
-pid_t gettid(void) {
-  uint64_t tid = 0;
-  pthread_threadid_np(nullptr, &tid);
-  return static_cast<pid_t>(tid);
-}
+pid_t gettid(void) { return gesher::LinuxTid(); }
 
 long syscall(long number, ...) {
   va_list args;
@@ -159,8 +155,35 @@ long syscall(long number, ...) {
       break;
     }
     case SYS_clone: {
-      // Thread creation goes through pthread_create (gesher_pthread_create);
-      // raw clone is not part of the supported surface.
+      unsigned long flags = va_arg(args, unsigned long);
+      void* stack = va_arg(args, void*);
+      auto parent_tid = va_arg(args, int*);
+      auto child_tid = va_arg(args, int*);
+      (void)stack;
+      if (flags & CLONE_THREAD) {
+        // Threads go through gesher_pthread_create.
+        errno = ENOSYS;
+        result = -1;
+        break;
+      }
+      pid_t pid = fork();
+      if (pid < 0) {
+        result = -1;
+        break;
+      }
+      if (pid == 0) {
+        if ((flags & CLONE_CHILD_SETTID) && child_tid != nullptr) *child_tid = getpid();
+        if ((flags & CLONE_CHILD_CLEARTID) && child_tid != nullptr) {
+          gesher::SetClearTid(child_tid);
+        }
+        result = 0;
+        break;
+      }
+      if ((flags & CLONE_PARENT_SETTID) && parent_tid != nullptr) *parent_tid = pid;
+      result = pid;
+      break;
+    }
+    case SYS_clone3: {
       errno = ENOSYS;
       result = -1;
       break;

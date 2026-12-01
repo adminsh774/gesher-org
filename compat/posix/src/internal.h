@@ -227,6 +227,7 @@ struct OpenFileDescription;
 // Darwin signals/process (signal_darwin.cc, process_darwin.cc).
 int ThreadKill(int tid, int sig);
 void DeliverPendingSignals();
+sigset_t CurrentMask();
 bool LastDeliveryRestart();
 
 struct PendingSignal {
@@ -248,6 +249,58 @@ int NetlinkGetName(int fd, struct sockaddr* addr, socklen_t* len, bool peer);
 ssize_t NetlinkSend(int fd, const struct msghdr* msg, int flags);
 int NetlinkSetSockOpt(int fd, int level, int name, const void* value, socklen_t len);
 int NetlinkGetSockOpt(int fd, int level, int name, void* value, socklen_t* len);
+
+// Darwin inotify (inotify_darwin.cc).
+bool IsInotify(int fd);
+ssize_t InotifyRead(int fd, void* buf, size_t count);
+void ForgetInotify(int fd);
+void CopyInotifyRegistration(int from, int to);
+
+// Linux-visible thread ids (signal_darwin.cc): the main thread's tid is
+// the pid; other threads get sequential tids, as Linux assigns.
+pid_t LinuxTid();
+void SetClearTid(int* tid_address);
+void FutexWake(const volatile void* addr, int count);
+std::vector<pid_t> ListLinuxTids();
+
+// Fork support (process_darwin.cc): every subsystem with process-local
+// state exposes a lock pair for the fork set and, where the child's
+// state must differ, an AfterFork reset.
+void SignalForkLock();
+void SignalForkUnlock();
+void SignalAfterFork();
+void OfdForkLock();
+void OfdForkUnlock();
+void RecordLockForkLock();
+void RecordLockForkUnlock();
+void RecordLockAfterFork();
+void FutexForkLock();
+void FutexForkUnlock();
+void FutexAfterFork();
+void TimerForkLock();
+void TimerForkUnlock();
+void TimerAfterFork();
+void EventForkLock();
+void EventForkUnlock();
+void EventAfterFork();
+void InotifyForkLock();
+void InotifyForkUnlock();
+void InotifyAfterFork();
+void SocketForkLock();
+void SocketForkUnlock();
+void SocketAfterFork();
+void NetlinkForkLock();
+void NetlinkForkUnlock();
+void NetlinkAfterFork();
+void MemfdForkLock();
+void MemfdForkUnlock();
+void MmanForkLock();
+void MmanForkUnlock();
+void ProcfsForkLock();
+void ProcfsForkUnlock();
+void PthreadForkLock();
+void PthreadForkUnlock();
+void PthreadAfterFork();
 
 // Darwin event objects (event_darwin.cc).
 void ForgetEventObjects(int fd);

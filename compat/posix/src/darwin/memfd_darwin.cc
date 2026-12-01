@@ -328,3 +328,8 @@ int memfd_create(const char* name, unsigned int flags) {
 }
 
 }  // extern "C"
+
+namespace gesher {
+void MemfdForkLock() { g_local_mutex.lock(); }
+void MemfdForkUnlock() { g_local_mutex.unlock(); }
+}  // namespace gesher

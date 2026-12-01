@@ -500,3 +500,18 @@ int getitimer(int which, struct itimerval* value) {
 }
 
 }  // extern "C"
+
+namespace gesher {
+void TimerForkLock() { g_timers_mutex.lock(); }
+void TimerForkUnlock() { g_timers_mutex.unlock(); }
+// POSIX timers and interval timers are not inherited; their threads do
+// not exist in the child.
+void TimerAfterFork() {
+  g_timers.clear();
+  g_itimer_real.interval_ns = 0;
+  g_itimer_real.deadline_ns = 0;
+  g_itimer_real.stop.store(true);
+  if (g_itimer_real.thread.joinable()) g_itimer_real.thread.detach();
+  new (&g_itimer_once) std::once_flag();
+}
+}  // namespace gesher

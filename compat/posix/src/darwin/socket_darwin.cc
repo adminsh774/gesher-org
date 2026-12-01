@@ -47,6 +47,9 @@ constexpr int kHostScmCreds = 0x03;
 constexpr int kHostScmTimestamp = 0x02;
 constexpr int kHostSoNosigpipe = 0x1022;
 
+void AbstractReleaseRef(const std::string& path);
+void AbstractAddRef(const std::string& path);
+
 struct SocketState {
   int domain = 0;
   int type = 0;
@@ -54,7 +57,7 @@ struct SocketState {
   std::string abstract_name;   // guest abstract name (without leading NUL), if bound
   std::string abstract_path;   // host file for it, unlinked at last close
   ~SocketState() {
-    if (!abstract_path.empty()) host::unlink()(abstract_path.c_str());
+    if (!abstract_path.empty()) AbstractReleaseRef(abstract_path);
   }
 };
 
@@ -110,6 +113,52 @@ std::string AbstractPath(const std::string& name) {
            static_cast<unsigned long long>(fnv(name, 1469598103934665603ULL)),
            static_cast<unsigned long long>(fnv(name, 1099511628211ULL)));
   return AbstractDir() + "/" + hex;
+}
+
+std::string AbstractRefPath(const std::string& path) {
+  return path + ".ref-" + std::to_string(getpid());
+}
+
+void AbstractAddRef(const std::string& path) {
+  std::string ref = AbstractRefPath(path);
+  int fd = host::open()(ref.c_str(), O_WRONLY | O_CREAT, 0600);
+  if (fd >= 0) host::close()(fd);
+}
+
+void AbstractReleaseRef(const std::string& path) {
+  host::unlink()(AbstractRefPath(path).c_str());
+  // Unlink the socket file only when no process holds a reference.
+  std::string dir = AbstractDir();
+  std::string base = path.substr(path.rfind('/') + 1);
+  std::string prefix = base + ".ref-";
+  using OpendirFn = void* (*)(const char*);
+  using ReaddirFn = void* (*)(void*);
+  using ClosedirFn = int (*)(void*);
+  static OpendirFn opendir_fn = host::Resolve<OpendirFn>("opendir");
+  static ReaddirFn readdir_fn = host::Resolve<ReaddirFn>("readdir");
+  static ClosedirFn closedir_fn = host::Resolve<ClosedirFn>("closedir");
+  void* handle = opendir_fn(dir.c_str());
+  bool any_ref = false;
+  if (handle != nullptr) {
+    struct HostDirent {
+      uint64_t d_ino;
+      uint64_t d_seekoff;
+      uint16_t d_reclen;
+      uint16_t d_namlen;
+      uint8_t d_type;
+      char d_name[1024];
+    };
+    while (void* raw = readdir_fn(handle)) {
+      const auto* entry = static_cast<const HostDirent*>(raw);
+      std::string name(entry->d_name, entry->d_namlen);
+      if (name.rfind(prefix, 0) == 0) {
+        any_ref = true;
+        break;
+      }
+    }
+    closedir_fn(handle);
+  }
+  if (!any_ref) host::unlink()(path.c_str());
 }
 
 struct HostAddress {
@@ -435,6 +484,7 @@ int bind(int fd, const struct sockaddr* addr, socklen_t len) {
   if (!abstract_name.empty()) {
     state->abstract_name = abstract_name;
     state->abstract_path = gesher::AbstractPath(abstract_name);
+    gesher::AbstractAddRef(state->abstract_path);
   }
   return 0;
 }
@@ -1174,3 +1224,17 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
 }
 
 }  // extern "C"
+
+namespace gesher {
+void SocketForkLock() { g_mutex.lock(); }
+void SocketForkUnlock() { g_mutex.unlock(); }
+// Abstract-name sockets are files: the child takes its own reference so
+// the name survives until the last holder closes.
+void SocketAfterFork() {
+  for (auto& [fd, state] : g_sockets) {
+    if (!state->abstract_path.empty()) {
+      AbstractAddRef(state->abstract_path);
+    }
+  }
+}
+}  // namespace gesher

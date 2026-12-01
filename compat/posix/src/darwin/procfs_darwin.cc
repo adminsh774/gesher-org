@@ -712,11 +712,12 @@ std::vector<Entry> ListDir(const Parsed& parsed) {
         }
       }
     } else if (parsed.rest == "task") {
-      uint64_t threads[256];
-      int bytes = proc_pidinfo(parsed.pid, PROC_PIDLISTTHREADS, 0, threads, sizeof(threads));
-      int count = bytes > 0 ? bytes / static_cast<int>(sizeof(uint64_t)) : 0;
-      for (int i = 0; i < count; ++i) {
-        entries.push_back(Entry{std::to_string(threads[i]), DT_DIR});
+      if (parsed.pid == getpid()) {
+        for (pid_t tid : gesher::ListLinuxTids()) {
+          entries.push_back(Entry{std::to_string(tid), DT_DIR});
+        }
+      } else {
+        entries.push_back(Entry{std::to_string(parsed.pid), DT_DIR});
       }
     } else if (parsed.rest == "net") {
       add("dev", DT_REG);
@@ -1183,3 +1184,12 @@ const char* gesher_auxv_execfn(void) {
 }
 
 }  // extern "C"
+
+namespace gesher {
+namespace procfs {
+void ProcfsForkLockImpl() { g_mutex.lock(); }
+void ProcfsForkUnlockImpl() { g_mutex.unlock(); }
+}  // namespace procfs
+void ProcfsForkLock() { procfs::ProcfsForkLockImpl(); }
+void ProcfsForkUnlock() { procfs::ProcfsForkUnlockImpl(); }
+}  // namespace gesher

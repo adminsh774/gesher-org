@@ -805,3 +805,22 @@ int NetlinkGetSockOpt(int fd, int level, int name, void* value, socklen_t* len) 
 }
 
 }  // namespace gesher
+
+namespace gesher {
+void NetlinkForkLock() { g_mutex.lock(); }
+void NetlinkForkUnlock() { g_mutex.unlock(); }
+// The route-forwarding threads do not exist in the child: restart them
+// for instances with bound groups. The route socket itself is inherited
+// but its thread is gone, so reopen it.
+void NetlinkAfterFork() {
+  for (auto& [fd, state] : g_netlinks) {
+    if (state->route_thread.joinable()) state->route_thread.detach();
+    if (state->route_fd >= 0) {
+      host::close()(state->route_fd);
+      state->route_fd = -1;
+    }
+    state->stop.store(false);
+    if (state->groups != 0) StartRouteThread(state);
+  }
+}
+}  // namespace gesher
