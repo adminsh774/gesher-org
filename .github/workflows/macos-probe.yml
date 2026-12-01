@@ -26,12 +26,13 @@ jobs:
   probe:
     # Matrix over both Apple Silicon labels: three single-label attempts
     # (1 Dec 2026) died in the hosted arm64 queue without acquiring a
-    # runner. Two queue entries double the chance one lands; whichever
-    # lands first gives the Phase 0 baseline.
+    # runner, and macos-14 was retired by GitHub on 2 Nov 2026. Two
+    # queue entries double the chance one lands; whichever lands first
+    # gives the Phase 0 baseline.
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-14, macos-15]
+        runner: [macos-15, macos-26]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
