@@ -12,6 +12,11 @@
 #include <sys/types.h>
 #include <time.h>
 
+#if defined(_WIN32)
+// The Linux signal additions below are implemented by src/signal.cc on
+// Win32. Darwin has native signals with its own numbering and siginfo
+// layout; the Darwin signal slice adds its translation layer deliberately,
+// so until then this header is include_next only off Windows.
 #if !defined(__MINGW32__) && !defined(_SIGSET_T_)
 typedef unsigned long long sigset_t;
 #define _SIGSET_T_
@@ -236,3 +241,4 @@ typedef sigset_t sigset64_t;
 
 // Like bionic, <signal.h> provides ucontext_t.
 #include <sys/ucontext.h>
+#endif  // defined(_WIN32)

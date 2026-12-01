@@ -10,6 +10,7 @@
 // names are the same struct and functions.
 #pragma once
 
+#if defined(_WIN32)
 #include <io.h>
 #include <direct.h>
 #include <sys/types.h>
@@ -117,4 +118,19 @@ static inline int gesher_mkdir_mode(const char* path, mode_t mode) {
   return mkdir(path);
 }
 #define mkdir(path, mode) gesher_mkdir_mode(path, mode)
+#endif
+#else
+// Darwin's struct stat already carries nanosecond timespecs, a 64-bit inode
+// and st_blksize/st_blocks; only the timespec field names differ from
+// Linux's (st_atimespec, not st_atim).
+#include_next <sys/stat.h>
+#ifdef __APPLE__
+#define st_atim st_atimespec
+#define st_mtim st_mtimespec
+#define st_ctim st_ctimespec
+#endif
+#ifndef UTIME_NOW
+#define UTIME_NOW  ((1l << 30) - 1l)
+#define UTIME_OMIT ((1l << 30) - 2l)
+#endif
 #endif

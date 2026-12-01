@@ -7,7 +7,12 @@
 // docs/decisions/0008-linux-abi.md.
 #pragma once
 
+// The host's struct flock has its own field order (Darwin's differs from
+// Linux's); rename it out of the way so the Linux-layout one below is what
+// AOSP code sees. Gesher's fcntl implementation translates (ADR 0008).
+#define flock gesher_host_flock
 #include_next <fcntl.h>
+#undef flock
 
 #include <sys/types.h>
 
@@ -27,6 +32,21 @@
 #undef O_SHORT_LIVED
 #undef O_SEQUENTIAL
 #undef O_RANDOM
+#undef O_NOCTTY
+#undef O_NONBLOCK
+#undef O_NDELAY
+#undef O_DSYNC
+#undef O_ASYNC
+#undef O_DIRECT
+#undef O_LARGEFILE
+#undef O_DIRECTORY
+#undef O_NOFOLLOW
+#undef O_NOATIME
+#undef O_CLOEXEC
+#undef O_SYNC
+#undef O_RSYNC
+#undef O_PATH
+#undef O_TMPFILE
 
 #define O_ACCMODE   00000003
 #define O_RDONLY    00000000
@@ -55,6 +75,53 @@
 // explicitly still compiles.
 #define O_BINARY    0
 #define O_NOINHERIT O_CLOEXEC
+
+// Linux values again (ADR 0008); the host's differ (Darwin's AT_FDCWD is
+// -2, its F_DUPFD_CLOEXEC is 67, its lock types are 1/2/3), so undef first.
+#undef F_DUPFD
+#undef F_GETFD
+#undef F_SETFD
+#undef F_GETFL
+#undef F_SETFL
+#undef F_GETLK
+#undef F_SETLK
+#undef F_SETLKW
+#undef F_GETLK64
+#undef F_SETLK64
+#undef F_SETLKW64
+#undef F_SETOWN
+#undef F_GETOWN
+#undef F_OFD_GETLK
+#undef F_OFD_SETLK
+#undef F_OFD_SETLKW
+#undef F_DUPFD_CLOEXEC
+#undef F_SETPIPE_SZ
+#undef F_GETPIPE_SZ
+#undef F_ADD_SEALS
+#undef F_GET_SEALS
+#undef FD_CLOEXEC
+#undef F_RDLCK
+#undef F_WRLCK
+#undef F_UNLCK
+#undef AT_FDCWD
+#undef AT_SYMLINK_NOFOLLOW
+#undef AT_REMOVEDIR
+#undef AT_EACCESS
+#undef AT_SYMLINK_FOLLOW
+#undef AT_EMPTY_PATH
+#undef F_SEAL_SEAL
+#undef F_SEAL_SHRINK
+#undef F_SEAL_GROW
+#undef F_SEAL_WRITE
+#undef F_SEAL_FUTURE_WRITE
+#undef POSIX_FADV_NORMAL
+#undef POSIX_FADV_RANDOM
+#undef POSIX_FADV_SEQUENTIAL
+#undef POSIX_FADV_WILLNEED
+#undef POSIX_FADV_DONTNEED
+#undef POSIX_FADV_NOREUSE
+#undef SPLICE_F_MOVE
+#undef SPLICE_F_NONBLOCK
 
 #define F_DUPFD         0
 #define F_GETFD         1

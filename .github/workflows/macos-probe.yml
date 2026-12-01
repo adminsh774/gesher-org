@@ -1,15 +1,14 @@
-# Phase 0 probe for the macOS Apple Silicon port (branch mac-apple-silicon).
+# Phase 0/1 probe for the macOS Apple Silicon port (branch mac-apple-silicon).
 #
-# EXPECTED TO FAIL. Gesher is Windows-only: the root CMakeLists.txt refuses
-# any non-Windows configure, and tools/fetch-aosp.sh was written for GNU
-# userland. This job's purpose is to capture the exact baseline, not to pass:
+# The job stays green by design: each step records its real exit code and
+# reports it in the summary, and the logs land in the uploaded artifact.
+# What it measures, as the port slices land:
 #   * runner + toolchain versions on a GitHub-hosted Apple Silicon runner
-#   * whether tools/fetch-aosp.sh can run on macOS at all, and how far it gets
-#   * the exact cmake configure failure
-# The job stays green by design (each step records its real exit code and
-# reports it in the summary); the failures are recorded in the logs and in
-# the uploaded artifact, not hidden. Nothing here touches main, releases,
-# or any other workflow.
+#   * whether tools/fetch-aosp.sh can run on macOS, and how far it gets
+#   * how far cmake configure gets (Darwin configure returns early at the
+#     current blocker; the log names it)
+#   * whether the targets configure defined so far (gesher_posix) compile
+# Nothing here touches main, releases, or any other workflow.
 name: macos-probe
 
 on:
@@ -17,6 +16,11 @@ on:
     branches: [mac-apple-silicon]
     paths:
       - .github/workflows/macos-probe.yml
+      - CMakeLists.txt
+      - compat/posix/**
+      - compat/elf/**
+      - tools/fetch-aosp.sh
+      - aosp.lock
   workflow_dispatch:
 
 permissions:
@@ -77,7 +81,7 @@ jobs:
           ls third_party/aosp 2>/dev/null | tee "$RUNNER_TEMP/probe-logs/aosp-present.log" || true
           exit 0
 
-      - name: Attempt cmake configure (expected to fail)
+      - name: Attempt cmake configure
         run: |
           set +e
           cmake -S . -B out-macos-probe -G Ninja 2>&1 | tee "$RUNNER_TEMP/probe-logs/cmake-configure.log"
@@ -86,15 +90,25 @@ jobs:
           echo "configure_exit=${configure_exit}" >> "$GITHUB_ENV"
           exit 0
 
+      - name: Build gesher_posix (compile-verify the port slices)
+        run: |
+          set +e
+          cmake --build out-macos-probe --target gesher_posix 2>&1 | tee "$RUNNER_TEMP/probe-logs/build-gesher-posix.log"
+          build_exit=${PIPESTATUS[0]}
+          echo "gesher_posix build exit code: ${build_exit}"
+          echo "build_exit=${build_exit}" >> "$GITHUB_ENV"
+          exit 0
+
       - name: Write probe summary
         run: |
           {
-            echo "## macOS probe — baseline (expected to fail)"
+            echo "## macOS probe — baseline"
             echo ""
             echo "- Runner: ${{ matrix.runner }} (Apple Silicon, arm64)"
             echo "- Branch: mac-apple-silicon"
             echo "- fetch-aosp.sh exit code: ${fetch_exit:-unknown}"
             echo "- cmake configure exit code: ${configure_exit:-unknown}"
+            echo "- gesher_posix build exit code: ${build_exit:-unknown}"
             echo ""
             echo "### Toolchain (from versions.log)"
             echo '```'
@@ -104,6 +118,11 @@ jobs:
             echo "### cmake configure log (tail)"
             echo '```'
             tail -n 30 "$RUNNER_TEMP/probe-logs/cmake-configure.log"
+            echo '```'
+            echo ""
+            echo "### gesher_posix build log (tail)"
+            echo '```'
+            tail -n 30 "$RUNNER_TEMP/probe-logs/build-gesher-posix.log"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           echo "probe summary written"

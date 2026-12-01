@@ -60,20 +60,30 @@ if(GESHER_PLATFORM STREQUAL "darwin")
   # Phase 1 blockers, in the order configure meets them:
   #  1. compat/posix implements POSIX on Win32; Darwin is POSIX natively and
   #     needs its own backend (no futex; ART code cache via MAP_JIT per the
-  #     2026-12-01 JIT research).
-  #  2. Windows-only includes and links below (compat/windows, compat/camera
-  #     Media Foundation, compat/print, ole32/shell32/user32, WebView2).
+  #     2026-12-01 JIT research). Lifted slice by slice: posix.cmake now
+  #     splits common sources from the Win32 backend, and Darwin builds the
+  #     common set while the backend slices land.
+  #  2. compat/bionic and the modules below it have not had their Darwin
+  #     audit yet (Windows-only includes and links: compat/windows,
+  #     compat/camera Media Foundation, compat/print, ole32/shell32/user32,
+  #     WebView2).
   #  3. The Windows test/probe targets at the end of this file.
-  # Each blocker gets lifted by its own patch; this stop moves forward as
-  # they land.
-  message(FATAL_ERROR "Gesher macOS port: Darwin configure reached the platform seam; next blocker is the Win32 POSIX backend in compat/posix (see mac-port-status.md)")
+  # Each blocker gets lifted by its own patch; the early return below moves
+  # forward as they land. It returns (not FATAL_ERROR) so configure succeeds
+  # with the targets defined so far and CI can compile-verify them.
 endif()
 
-# gesher-base: POSIX/Linux interfaces implemented on Win32.
+# gesher-base: POSIX/Linux interfaces implemented on Win32; on Darwin, the
+# common sources plus the native backend as its slices land.
 include(compat/posix/posix.cmake)
 
 # gesher: the ELF loader for x86-64 Android .so files (Phase 6).
 include(compat/elf/elf.cmake)
+
+if(GESHER_PLATFORM STREQUAL "darwin")
+  message(STATUS "Gesher macOS port: Darwin configure stops after compat/elf; next blocker is the compat/bionic Darwin audit (see mac-port-status.md)")
+  return()
+endif()
 # gesher: the bionic shim the loaded .so files link against (Phase 6).
 include(compat/bionic/bionic.cmake)
 
