@@ -222,6 +222,16 @@ int ReserveFd();
 bool DirentRewind(int fd);
 
 struct OpenFileDescription;
+// Darwin event objects (event_darwin.cc).
+void ForgetEventObjects(int fd);
+void CopyEventRegistration(int from, int to);
+void EpollOnClose(int fd);
+bool IsEventfd(int fd);
+bool IsTimerfd(int fd);
+ssize_t EventfdRead(int fd, void* buf, size_t count);
+ssize_t EventfdWrite(int fd, const void* buf, size_t count);
+ssize_t TimerfdRead(int fd, void* buf, size_t count);
+
 // Darwin sockets (socket_darwin.cc).
 void RegisterSocket(int fd, int domain, int type, int protocol);
 void ForgetSocket(int fd);

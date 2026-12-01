@@ -41,6 +41,7 @@ int DupTo(int old_fd, int new_fd, bool cloexec) {
   DupOfd(old_fd, new_fd);
   CopyMemfdRegistration(old_fd, new_fd);
   CopySocketRegistration(old_fd, new_fd);
+  CopyEventRegistration(old_fd, new_fd);
   return result;
 }
 
@@ -85,12 +86,16 @@ int close(int fd) {
   gesher::ForgetOfd(fd);
   gesher::ForgetMemfd(fd);
   gesher::ForgetSocket(fd);
+  gesher::ForgetEventObjects(fd);
+  gesher::EpollOnClose(fd);
   if (gesher::host::close()(fd) < 0) return gesher::FailWithLastError();
   return 0;
 }
 
 ssize_t read(int fd, void* buf, size_t count) {
   if (gesher::RefuseIo(fd)) return -1;
+  if (gesher::IsEventfd(fd)) return gesher::EventfdRead(fd, buf, count);
+  if (gesher::IsTimerfd(fd)) return gesher::TimerfdRead(fd, buf, count);
   ssize_t n = gesher::host::read()(fd, buf, count);
   if (n < 0) return gesher::FailWithLastError();
   return n;
@@ -98,6 +103,7 @@ ssize_t read(int fd, void* buf, size_t count) {
 
 ssize_t write(int fd, const void* buf, size_t count) {
   if (gesher::RefuseIo(fd)) return -1;
+  if (gesher::IsEventfd(fd)) return gesher::EventfdWrite(fd, buf, count);
   int seal_error = gesher::MemfdWriteError(fd, true, 0, count);
   if (seal_error != 0) {
     errno = seal_error;
@@ -146,6 +152,7 @@ int dup(int old_fd) {
   gesher::DupOfd(old_fd, fd);
   gesher::CopyMemfdRegistration(old_fd, fd);
   gesher::CopySocketRegistration(old_fd, fd);
+  gesher::CopyEventRegistration(old_fd, fd);
   return fd;
 }
 
