@@ -7,8 +7,17 @@ if(NOT EXISTS "${AOSP_DIR}/art/libartbase")
   message(FATAL_ERROR "AOSP sources not found in ${AOSP_DIR}; run tools/fetch-aosp.sh")
 endif()
 
-if(NOT WIN32)
-  message(FATAL_ERROR "Gesher targets Windows; configure with -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-llvm-mingw.cmake")
+# Platform seam (macOS port, Phase 1): Windows is the shipping platform and
+# its configure path below is unchanged. Darwin is recognised so the port can
+# lift blockers one at a time; until the Darwin backend exists, configure
+# stops at the first blocker with a precise message instead of the generic
+# Windows-only refusal.
+if(WIN32)
+  set(GESHER_PLATFORM windows)
+elseif(APPLE)
+  set(GESHER_PLATFORM darwin)
+else()
+  message(FATAL_ERROR "Gesher targets Windows (macOS port in progress); configure with -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-llvm-mingw.cmake")
 endif()
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -21,21 +30,43 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 
-# Flags Soong applies to every Windows host module.
+# Flags Soong applies to every host module. The portable set applies on
+# every platform; the Windows set only has meaning on Windows.
 add_compile_definitions(
-  GESHER USE_MINGW WIN32_LEAN_AND_MEAN NOMINMAX NOGDI _USE_MATH_DEFINES
+  GESHER _USE_MATH_DEFINES
   __STDC_FORMAT_MACROS __STDC_CONSTANT_MACROS __STDC_LIMIT_MACROS
-  _WIN32_WINNT=0x0A00 WINVER=0x0A00 _FILE_OFFSET_BITS=64
+  _FILE_OFFSET_BITS=64
   _POSIX_THREAD_SAFE_FUNCTIONS)
-add_compile_options(-mno-ms-bitfields -fno-exceptions
+add_compile_options(-fno-exceptions
   $<$<COMPILE_LANGUAGE:CXX>:-fsized-deallocation>)
+if(WIN32)
+  add_compile_definitions(
+    USE_MINGW WIN32_LEAN_AND_MEAN NOMINMAX NOGDI
+    _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+  add_compile_options(-mno-ms-bitfields)
+endif()
 # Everything links statically: one self-contained .exe per tool. Executables
 # are stripped by default; objects keep their debug info. Local builds that
 # need symbols (addr2line on crash reports) turn GESHER_STRIP off.
 option(GESHER_STRIP "Strip executables" ON)
-add_link_options(-static)
-if(GESHER_STRIP)
-  add_link_options(-s)
+if(WIN32)
+  add_link_options(-static)
+  if(GESHER_STRIP)
+    add_link_options(-s)
+  endif()
+endif()
+
+if(GESHER_PLATFORM STREQUAL "darwin")
+  # Phase 1 blockers, in the order configure meets them:
+  #  1. compat/posix implements POSIX on Win32; Darwin is POSIX natively and
+  #     needs its own backend (no futex; ART code cache via MAP_JIT per the
+  #     2026-12-01 JIT research).
+  #  2. Windows-only includes and links below (compat/windows, compat/camera
+  #     Media Foundation, compat/print, ole32/shell32/user32, WebView2).
+  #  3. The Windows test/probe targets at the end of this file.
+  # Each blocker gets lifted by its own patch; this stop moves forward as
+  # they land.
+  message(FATAL_ERROR "Gesher macOS port: Darwin configure reached the platform seam; next blocker is the Win32 POSIX backend in compat/posix (see mac-port-status.md)")
 endif()
 
 # gesher-base: POSIX/Linux interfaces implemented on Win32.
