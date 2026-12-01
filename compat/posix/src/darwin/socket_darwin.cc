@@ -30,6 +30,7 @@
 
 extern "C" {
 #include <gesher/inet.h>
+#include <linux/netlink.h>
 }
 
 namespace gesher {
@@ -357,10 +358,21 @@ uint32_t gesher_process_interface(void) { return 0; }
 
 int socket(int domain, int type, int protocol) {
   if (domain == AF_NETLINK) {
-    // Netlink emulation arrives with the netlink slice; until then the
-    // family is honestly unsupported.
-    errno = EAFNOSUPPORT;
-    return -1;
+    int base_type = type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (base_type != SOCK_RAW && base_type != SOCK_DGRAM) {
+      errno = (base_type == SOCK_STREAM || base_type == SOCK_SEQPACKET || base_type == SOCK_RDM ||
+               base_type == SOCK_PACKET)
+                  ? ESOCKTNOSUPPORT
+                  : EINVAL;
+      return -1;
+    }
+    if (protocol != NETLINK_ROUTE) {
+      errno = EPROTONOSUPPORT;
+      return -1;
+    }
+    int fd = gesher::CreateNetlinkSocket(base_type, (type & SOCK_NONBLOCK) != 0);
+    if (fd >= 0 && (type & SOCK_CLOEXEC)) gesher::host::fcntl()(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
   }
   int host_family = gesher::HostFamily(domain);
   if (host_family < 0) {
@@ -405,6 +417,7 @@ int socketpair(int domain, int type, int protocol, int fds[2]) {
 }
 
 int bind(int fd, const struct sockaddr* addr, socklen_t len) {
+  if (gesher::IsNetlink(fd)) return gesher::NetlinkBind(fd, addr, len);
   auto state = gesher::LookupSocket(fd);
   if (state == nullptr) {
     errno = EBADF;
@@ -426,6 +439,7 @@ int bind(int fd, const struct sockaddr* addr, socklen_t len) {
 }
 
 int connect(int fd, const struct sockaddr* addr, socklen_t len) {
+  if (gesher::IsNetlink(fd)) return gesher::NetlinkConnect(fd, addr, len);
   auto state = gesher::LookupSocket(fd);
   if (state == nullptr) {
     errno = EBADF;
@@ -469,6 +483,7 @@ int accept4(int fd, struct sockaddr* addr, socklen_t* len, int flags) {
 int accept(int fd, struct sockaddr* addr, socklen_t* len) { return accept4(fd, addr, len, 0); }
 
 int getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
+  if (gesher::IsNetlink(fd)) return gesher::NetlinkGetName(fd, addr, len, false);
   using Fn = int (*)(int, struct sockaddr*, socklen_t*);
   static Fn fn = gesher::host::Resolve<Fn>("getsockname");
   unsigned char host_addr[128];
@@ -482,6 +497,7 @@ int getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
 }
 
 int getpeername(int fd, struct sockaddr* addr, socklen_t* len) {
+  if (gesher::IsNetlink(fd)) return gesher::NetlinkGetName(fd, addr, len, true);
   using Fn = int (*)(int, struct sockaddr*, socklen_t*);
   static Fn fn = gesher::host::Resolve<Fn>("getpeername");
   unsigned char host_addr[128];
@@ -654,6 +670,7 @@ struct cmsghdr* __cmsg_nxthdr(struct msghdr* mhdr, struct cmsghdr* cmsg) {
 }
 
 ssize_t sendmsg(int fd, const struct msghdr* msg, int flags) {
+  if (gesher::IsNetlink(fd)) return gesher::NetlinkSend(fd, msg, flags);
   if (flags & MSG_ERRQUEUE) {
     errno = EINVAL;
     return -1;
@@ -681,6 +698,24 @@ ssize_t sendmsg(int fd, const struct msghdr* msg, int flags) {
 }
 
 ssize_t recvmsg(int fd, struct msghdr* msg, int flags) {
+  if (gesher::IsNetlink(fd)) {
+    // The guest end is a datagram socketpair; read it and report the
+    // kernel as the sender.
+    struct msghdr host_msg{};
+    host_msg.msg_iov = msg->msg_iov;
+    host_msg.msg_iovlen = msg->msg_iovlen;
+    using Fn = ssize_t (*)(int, struct msghdr*, int);
+    static Fn fn = gesher::host::Resolve<Fn>("recvmsg");
+    ssize_t n = fn(fd, &host_msg, gesher::HostMsgFlags(flags));
+    if (n < 0) return gesher::FailWithLastError();
+    msg->msg_flags = gesher::GuestMsgFlags(host_msg.msg_flags);
+    msg->msg_controllen = 0;
+    if (msg->msg_name != nullptr && msg->msg_namelen > 0) {
+      gesher::NetlinkGetName(fd, static_cast<struct sockaddr*>(msg->msg_name), &msg->msg_namelen,
+                             true);
+    }
+    return n;
+  }
   if (flags & MSG_ERRQUEUE) {
     errno = EAGAIN;  // no error queue on Darwin: it is always empty
     return -1;
@@ -857,6 +892,9 @@ const OptMap* FindOpt(int level, int name) {
 extern "C" {
 
 int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
+  if (gesher::IsNetlink(fd) && level == SOL_NETLINK) {
+    return gesher::NetlinkSetSockOpt(fd, level, name, value, len);
+  }
   auto state = gesher::LookupSocket(fd);
   if (state == nullptr) {
     errno = EBADF;
@@ -910,6 +948,9 @@ int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
 }
 
 int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
+  if (gesher::IsNetlink(fd) && level == SOL_NETLINK) {
+    return gesher::NetlinkGetSockOpt(fd, level, name, value, len);
+  }
   auto state = gesher::LookupSocket(fd);
   if (state == nullptr) {
     errno = EBADF;

@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -42,6 +43,7 @@ int DupTo(int old_fd, int new_fd, bool cloexec) {
   CopyMemfdRegistration(old_fd, new_fd);
   CopySocketRegistration(old_fd, new_fd);
   CopyEventRegistration(old_fd, new_fd);
+  CopyNetlinkRegistration(old_fd, new_fd);
   return result;
 }
 
@@ -87,6 +89,7 @@ int close(int fd) {
   gesher::ForgetMemfd(fd);
   gesher::ForgetSocket(fd);
   gesher::ForgetEventObjects(fd);
+  gesher::ForgetNetlink(fd);
   gesher::EpollOnClose(fd);
   if (gesher::host::close()(fd) < 0) return gesher::FailWithLastError();
   return 0;
@@ -104,6 +107,13 @@ ssize_t read(int fd, void* buf, size_t count) {
 ssize_t write(int fd, const void* buf, size_t count) {
   if (gesher::RefuseIo(fd)) return -1;
   if (gesher::IsEventfd(fd)) return gesher::EventfdWrite(fd, buf, count);
+  if (gesher::IsNetlink(fd)) {
+    struct iovec iov{const_cast<void*>(buf), count};
+    struct msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    return gesher::NetlinkSend(fd, &msg, 0);
+  }
   int seal_error = gesher::MemfdWriteError(fd, true, 0, count);
   if (seal_error != 0) {
     errno = seal_error;
@@ -153,6 +163,7 @@ int dup(int old_fd) {
   gesher::CopyMemfdRegistration(old_fd, fd);
   gesher::CopySocketRegistration(old_fd, fd);
   gesher::CopyEventRegistration(old_fd, fd);
+  gesher::CopyNetlinkRegistration(old_fd, fd);
   return fd;
 }
 

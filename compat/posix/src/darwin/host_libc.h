@@ -211,3 +211,15 @@ inline GetsockoptFn getsockopt() { static GetsockoptFn fn = Resolve<GetsockoptFn
 
 }  // namespace host
 }  // namespace gesher
+
+namespace gesher {
+namespace host {
+
+using SocketFn = int (*)(int, int, int);
+using SocketpairFn = int (*)(int, int, int, int*);
+
+inline SocketFn socket() { static SocketFn fn = Resolve<SocketFn>("socket"); return fn; }
+inline SocketpairFn socketpair() { static SocketpairFn fn = Resolve<SocketpairFn>("socketpair"); return fn; }
+
+}  // namespace host
+}  // namespace gesher

@@ -222,6 +222,18 @@ int ReserveFd();
 bool DirentRewind(int fd);
 
 struct OpenFileDescription;
+// Darwin netlink (netlink_darwin.cc).
+bool IsNetlink(int fd);
+int CreateNetlinkSocket(int sock_type, bool nonblocking);
+void ForgetNetlink(int fd);
+void CopyNetlinkRegistration(int from, int to);
+int NetlinkBind(int fd, const struct sockaddr* addr, socklen_t len);
+int NetlinkConnect(int fd, const struct sockaddr* addr, socklen_t len);
+int NetlinkGetName(int fd, struct sockaddr* addr, socklen_t* len, bool peer);
+ssize_t NetlinkSend(int fd, const struct msghdr* msg, int flags);
+int NetlinkSetSockOpt(int fd, int level, int name, const void* value, socklen_t len);
+int NetlinkGetSockOpt(int fd, int level, int name, void* value, socklen_t* len);
+
 // Darwin event objects (event_darwin.cc).
 void ForgetEventObjects(int fd);
 void CopyEventRegistration(int from, int to);
