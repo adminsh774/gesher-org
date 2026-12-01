@@ -19,6 +19,100 @@ extern "C" {
 
 // sysconf names, with glibc's values. libcore reads them through
 // OsConstantsHolder, so they only need to match sysconf (src/unistd.cc).
+#undef _SC_2_CHAR_TERM
+#undef _SC_2_C_BIND
+#undef _SC_2_C_DEV
+#undef _SC_2_C_VERSION
+#undef _SC_2_FORT_DEV
+#undef _SC_2_FORT_RUN
+#undef _SC_2_LOCALEDEF
+#undef _SC_2_SW_DEV
+#undef _SC_2_UPE
+#undef _SC_2_VERSION
+#undef _SC_AIO_LISTIO_MAX
+#undef _SC_AIO_MAX
+#undef _SC_AIO_PRIO_DELTA_MAX
+#undef _SC_ARG_MAX
+#undef _SC_ASYNCHRONOUS_IO
+#undef _SC_ATEXIT_MAX
+#undef _SC_AVPHYS_PAGES
+#undef _SC_BC_BASE_MAX
+#undef _SC_BC_DIM_MAX
+#undef _SC_BC_SCALE_MAX
+#undef _SC_BC_STRING_MAX
+#undef _SC_CHILD_MAX
+#undef _SC_CLK_TCK
+#undef _SC_COLL_WEIGHTS_MAX
+#undef _SC_DELAYTIMER_MAX
+#undef _SC_EXPR_NEST_MAX
+#undef _SC_FSYNC
+#undef _SC_GETGR_R_SIZE_MAX
+#undef _SC_GETPW_R_SIZE_MAX
+#undef _SC_HOST_NAME_MAX
+#undef _SC_IOV_MAX
+#undef _SC_JOB_CONTROL
+#undef _SC_LINE_MAX
+#undef _SC_LOGIN_NAME_MAX
+#undef _SC_MAPPED_FILES
+#undef _SC_MEMLOCK
+#undef _SC_MEMLOCK_RANGE
+#undef _SC_MEMORY_PROTECTION
+#undef _SC_MESSAGE_PASSING
+#undef _SC_MONOTONIC_CLOCK
+#undef _SC_MQ_OPEN_MAX
+#undef _SC_MQ_PRIO_MAX
+#undef _SC_NGROUPS_MAX
+#undef _SC_NPROCESSORS_CONF
+#undef _SC_NPROCESSORS_ONLN
+#undef _SC_OPEN_MAX
+#undef _SC_PAGESIZE
+#undef _SC_PAGE_SIZE
+#undef _SC_PASS_MAX
+#undef _SC_PHYS_PAGES
+#undef _SC_PRIORITIZED_IO
+#undef _SC_PRIORITY_SCHEDULING
+#undef _SC_REALTIME_SIGNALS
+#undef _SC_RE_DUP_MAX
+#undef _SC_RTSIG_MAX
+#undef _SC_SAVED_IDS
+#undef _SC_SEMAPHORES
+#undef _SC_SEM_NSEMS_MAX
+#undef _SC_SEM_VALUE_MAX
+#undef _SC_SHARED_MEMORY_OBJECTS
+#undef _SC_SIGQUEUE_MAX
+#undef _SC_STREAM_MAX
+#undef _SC_SYNCHRONIZED_IO
+#undef _SC_THREADS
+#undef _SC_THREAD_ATTR_STACKADDR
+#undef _SC_THREAD_ATTR_STACKSIZE
+#undef _SC_THREAD_DESTRUCTOR_ITERATIONS
+#undef _SC_THREAD_KEYS_MAX
+#undef _SC_THREAD_PRIORITY_SCHEDULING
+#undef _SC_THREAD_PRIO_INHERIT
+#undef _SC_THREAD_PRIO_PROTECT
+#undef _SC_THREAD_PROCESS_SHARED
+#undef _SC_THREAD_SAFE_FUNCTIONS
+#undef _SC_THREAD_STACK_MIN
+#undef _SC_THREAD_THREADS_MAX
+#undef _SC_TIMERS
+#undef _SC_TIMER_MAX
+#undef _SC_TTY_NAME_MAX
+#undef _SC_TZNAME_MAX
+#undef _SC_UIO_MAXIOV
+#undef _SC_VERSION
+#undef _SC_XBS5_ILP32_OFF32
+#undef _SC_XBS5_ILP32_OFFBIG
+#undef _SC_XBS5_LP64_OFF64
+#undef _SC_XBS5_LPBIG_OFFBIG
+#undef _SC_XOPEN_CRYPT
+#undef _SC_XOPEN_ENH_I18N
+#undef _SC_XOPEN_LEGACY
+#undef _SC_XOPEN_REALTIME
+#undef _SC_XOPEN_REALTIME_THREADS
+#undef _SC_XOPEN_SHM
+#undef _SC_XOPEN_UNIX
+#undef _SC_XOPEN_VERSION
+#undef _SC_XOPEN_XCU_VERSION
 #define _SC_ARG_MAX                      0
 #define _SC_CHILD_MAX                    1
 #define _SC_CLK_TCK                      2
@@ -115,6 +209,26 @@ extern "C" {
 #define _SC_MONOTONIC_CLOCK              149
 
 // pathconf names, with glibc's values.
+#undef _PC_2_SYMLINKS
+#undef _PC_ALLOC_SIZE_MIN
+#undef _PC_ASYNC_IO
+#undef _PC_CHOWN_RESTRICTED
+#undef _PC_FILESIZEBITS
+#undef _PC_LINK_MAX
+#undef _PC_MAX_CANON
+#undef _PC_MAX_INPUT
+#undef _PC_NAME_MAX
+#undef _PC_NO_TRUNC
+#undef _PC_PATH_MAX
+#undef _PC_PIPE_BUF
+#undef _PC_PRIO_IO
+#undef _PC_REC_INCR_XFER_SIZE
+#undef _PC_REC_MAX_XFER_SIZE
+#undef _PC_REC_MIN_XFER_SIZE
+#undef _PC_REC_XFER_ALIGN
+#undef _PC_SYMLINK_MAX
+#undef _PC_SYNC_IO
+#undef _PC_VDISABLE
 #define _PC_LINK_MAX           0
 #define _PC_MAX_CANON          1
 #define _PC_MAX_INPUT          2

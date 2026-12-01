@@ -53,17 +53,16 @@ int poll(struct pollfd* fds, nfds_t nfds, int timeout) {
 }
 
 int ppoll(struct pollfd* fds, nfds_t nfds, const struct timespec* timeout, const void* sigmask) {
-  sigset_t old_mask;
+  sigset_t old_mask{};
   bool swapped = false;
   if (sigmask != nullptr) {
-    sigset_t new_mask;
-    memcpy(&new_mask, sigmask, sizeof(new_mask) < 128 ? sizeof(new_mask) : 128);
-    pthread_sigmask(SIG_SETMASK, &new_mask, &old_mask);
+    sigset_t new_mask = *reinterpret_cast<const sigset_t*>(sigmask);
+    sigprocmask(SIG_SETMASK, &new_mask, &old_mask);
     swapped = true;
   }
   int result = gesher::DoPoll(fds, nfds, gesher::TimeoutMs(timeout));
   int saved = errno;
-  if (swapped) pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+  if (swapped) sigprocmask(SIG_SETMASK, &old_mask, nullptr);
   errno = saved;
   return result;
 }
@@ -78,12 +77,11 @@ int select(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
 
 int pselect(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
             const struct timespec* timeout, const sigset_t* sigmask) {
-  sigset_t old_mask;
+  sigset_t old_mask{};
   bool swapped = false;
   if (sigmask != nullptr) {
-    sigset_t new_mask;
-    memcpy(&new_mask, sigmask, sizeof(new_mask) < 128 ? sizeof(new_mask) : 128);
-    pthread_sigmask(SIG_SETMASK, &new_mask, &old_mask);
+    sigset_t new_mask = *reinterpret_cast<const sigset_t*>(sigmask);
+    sigprocmask(SIG_SETMASK, &new_mask, &old_mask);
     swapped = true;
   }
   struct timeval tv;
@@ -95,7 +93,7 @@ int pselect(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
   }
   int result = select(nfds, readfds, writefds, exceptfds, tv_ptr);
   int saved = errno;
-  if (swapped) pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+  if (swapped) sigprocmask(SIG_SETMASK, &old_mask, nullptr);
   errno = saved;
   return result;
 }

@@ -222,6 +222,15 @@ int ReserveFd();
 bool DirentRewind(int fd);
 
 struct OpenFileDescription;
+#include <sys/socket.h>
+
+// Darwin signals/process (signal_darwin.cc, process_darwin.cc).
+int ThreadKill(int tid, int sig);
+void DeliverPendingSignals();
+bool LastDeliveryRestart();
+int ProcessKill(int pid, int sig);
+long Prctl(int option, va_list args);
+
 // Darwin netlink (netlink_darwin.cc).
 bool IsNetlink(int fd);
 int CreateNetlinkSocket(int sock_type, bool nonblocking);

@@ -563,15 +563,15 @@ int epoll_wait(int epfd, struct epoll_event* events, int maxevents, int timeout)
 
 int epoll_pwait(int epfd, struct epoll_event* events, int maxevents, int timeout,
                 const sigset_t* sigmask) {
-  sigset_t old_mask;
+  sigset_t old_mask{};
   bool swapped = false;
   if (sigmask != nullptr) {
-    pthread_sigmask(SIG_SETMASK, sigmask, &old_mask);
+    sigprocmask(SIG_SETMASK, sigmask, &old_mask);
     swapped = true;
   }
   int result = epoll_wait(epfd, events, maxevents, timeout);
   int saved = errno;
-  if (swapped) pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+  if (swapped) sigprocmask(SIG_SETMASK, &old_mask, nullptr);
   errno = saved;
   return result;
 }

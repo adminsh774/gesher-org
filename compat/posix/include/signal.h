@@ -5,18 +5,21 @@
 // Linux-layout siginfo_t and ucontext_t (see <sys/ucontext.h>).
 #pragma once
 
+#if !defined(__APPLE__)
 #include_next <signal.h>
+#endif
 
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
 #include <time.h>
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
 // The Linux signal additions below are implemented by src/signal.cc on
-// Win32. Darwin has native signals with its own numbering and siginfo
-// layout; the Darwin signal slice adds its translation layer deliberately,
-// so until then this header is include_next only off Windows.
+// Win32 and by src/darwin/signal_darwin.cc on Darwin (which translates
+// Darwin's numbering and siginfo layout to Linux's). On Darwin this header
+// stands alone: Darwin's own <signal.h> would define conflicting types and
+// numbers, so it is not included.
 #if !defined(__MINGW32__) && !defined(_SIGSET_T_)
 typedef unsigned long long sigset_t;
 #define _SIGSET_T_
@@ -29,8 +32,20 @@ typedef unsigned long long sigset_t;
 extern "C" {
 #endif
 
-// Signal numbers mingw lacks, with their Linux values. mingw keeps its own
-// SIGABRT (22) and SIGBREAK (21).
+// Signal numbers with their Linux values. mingw keeps its own SIGABRT (22)
+// and SIGBREAK (21); Darwin's header is not included at all.
+#if defined(__APPLE__)
+#define SIGINT    2
+#define SIGILL    4
+#define SIGABRT   6
+#define SIGIOT    SIGABRT
+#define SIGFPE    8
+#define SIGSEGV   11
+#define SIGTERM   15
+#define SIGTTIN   21
+#define SIGTTOU   22
+#define SIGLOST   SIGPWR
+#endif
 #define SIGHUP    1
 #define SIGQUIT   3
 #define SIGTRAP   5
@@ -241,4 +256,4 @@ typedef sigset_t sigset64_t;
 
 // Like bionic, <signal.h> provides ucontext_t.
 #include <sys/ucontext.h>
-#endif  // defined(_WIN32)
+#endif  // defined(_WIN32) || defined(__APPLE__)
