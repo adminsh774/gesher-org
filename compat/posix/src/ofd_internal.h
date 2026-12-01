@@ -7,13 +7,19 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#if defined(_WIN32)
 #include <windows.h>
+#endif
 
 namespace gesher {
 
 struct RevocableFileGroup;
 struct FifoEndpoint;
 struct OpenFileDescription {
+#if defined(_WIN32)
+  // Cross-process shared state (Win32 has no OFDs, so status flags and pipe
+  // gates live in a shared section). Darwin OFDs are kernel objects; the
+  // registry below is process-local and needs no shared section.
   struct Shared {
     uint64_t magic;
     uint32_t version;
@@ -27,6 +33,7 @@ struct OpenFileDescription {
     // Empty for ordinary descriptors; otherwise a shared revocation group ID.
     char revocation[33];
   };
+#endif
   std::atomic<DescriptorKind> kind{DescriptorKind::kFile};
   std::atomic<int> local_flags{0};
   // Native handles discovered through the CRT are initialized only after the
@@ -36,9 +43,11 @@ struct OpenFileDescription {
   // lookup so ordinary snapshot writes do not query an EA on every call.
   std::atomic<bool> memfd_known{false};
   std::atomic<bool> memfd{false};
+#if defined(_WIN32)
   std::atomic<Shared*> shared{nullptr};
   HANDLE mapping = nullptr;
   HANDLE pipe_mutex = nullptr;
+#endif
   // F_GETPIPE_SZ (pipe_io.cc): the pipe's allocation as the kernel reported
   // it, 0 until first read. It never changes; later queries need no admission.
   std::atomic<int> pipe_capacity{0};
@@ -63,8 +72,10 @@ struct OpenFileDescription {
   ~OpenFileDescription();
   int Flags() const;
   void SetFlags(int flags);
+#if defined(_WIN32)
   HANDLE Share();  // caller holds mutex; borrowed handle, nullptr on error
   bool Adopt(HANDLE inherited);  // takes ownership only on success
+#endif
   bool OwnedPipe() const;
   bool KnownPipeStatus() const;
   void ExposePipe(bool exposed);

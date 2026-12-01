@@ -1,7 +1,9 @@
 // File-description ownership shared by descriptor I/O and process launch.
 #pragma once
 
+#if defined(_WIN32)
 #include <windows.h>
+#endif
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -20,7 +22,12 @@ struct OpenFileDescription;
 // An exact kernel-object reference captured before its descriptor can be
 // closed or replaced. The status description remains shared with all aliases.
 struct DescriptorSnapshot {
+#if defined(_WIN32)
   HANDLE handle = nullptr;
+#else
+  // A pinned dup of the host fd, owned by the snapshot (-1 when none).
+  int handle = -1;
+#endif
   int descriptor_flags = 0;
   DescriptorKind kind = DescriptorKind::kFile;
   std::shared_ptr<OpenFileDescription> description;
@@ -29,7 +36,11 @@ struct DescriptorSnapshot {
 
 using DescriptorSnapshotPtr = std::shared_ptr<DescriptorSnapshot>;
 DescriptorSnapshotPtr CaptureDescriptor(int fd);
+#if defined(_WIN32)
 DescriptorSnapshotPtr CaptureFileHandle(HANDLE file);
+#else
+DescriptorSnapshotPtr CaptureFileHandle(int file);
+#endif
 // A new descriptor alias with independent descriptor flags. The snapshot
 // retains its reference; the new slot owns an explicit native duplicate.
 int AttachFileDescription(const DescriptorSnapshotPtr& snapshot, bool close_on_exec);
@@ -45,9 +56,11 @@ int FileDescriptionIoFlags(const DescriptorSnapshotPtr& snapshot);
 int InitializePipeDescription(const DescriptorSnapshotPtr& snapshot, int flags);
 bool FileDescriptionIsRevocable(const DescriptorSnapshotPtr& snapshot);
 bool FileDescriptionIsMemfd(const DescriptorSnapshotPtr& snapshot);
+#if defined(_WIN32)
 // Consumes both owned handles on every outcome. Used after a broker has
 // transferred the file and its exact shared description as one capability.
 int AdoptFileDescription(HANDLE file, HANDLE shared, DescriptorKind kind, bool close_on_exec);
+#endif
 // Native Windows programs do not import Gesher metadata. Reject descriptions
 // whose current behavior cannot be supplied by the inherited kernel handle.
 int ValidateNativeFileDescription(const DescriptorSnapshotPtr& snapshot);
@@ -71,8 +84,10 @@ int ReadFileDescription(const DescriptorSnapshotPtr& snapshot, void* bytes, unsi
 // Real pipe input with an additional borrowed manual-reset interruption event.
 // The event remains alive until this call returns; native cancellation retires
 // before returning EINTR, so the caller may run its handler on its own thread.
+#if defined(_WIN32)
 int ReadPipeDescriptionInterruptible(const DescriptorSnapshotPtr& snapshot, void* bytes,
                                      unsigned count, HANDLE interrupted);
+#endif
 int WriteFileDescription(const DescriptorSnapshotPtr& snapshot, const void* bytes, unsigned count);
 // Validate an empty preadv/pwritev through the positioned I/O admission path.
 int CheckEmptyPositionedVector(int fd, int64_t offset, bool writing);
@@ -87,6 +102,7 @@ int CaptureDescriptors(std::vector<std::pair<int, DescriptorSnapshotPtr>>* out,
 int SetDescriptorKind(int fd, DescriptorKind kind);
 DescriptorKind GetDescriptorKind(int fd);
 
+#if defined(_WIN32)
 // A FIFO description's ring section (fifo.cc), borrowed while the snapshot
 // lives. A launcher passes an inheritable duplicate with the description so
 // that the FIFO's buffered bytes outlive its exporter until the child binds.
@@ -95,11 +111,13 @@ HANDLE FifoRingSection(const DescriptorSnapshotPtr& snapshot);
 // Returns a borrowed, noninherited shared-state handle. The snapshot keeps it
 // alive; a launcher duplicates it explicitly into its child's handle list.
 HANDLE ShareFileDescription(const DescriptorSnapshotPtr& snapshot);
+#endif
 
 // Initialize before guest or host application code can recycle inherited fds.
 // The executable owns the process-wide table, including calls from DLLs.
 int InitializeInheritedFileDescriptions();
 
+#if defined(_WIN32)
 namespace ofd_transfer {
 inline constexpr uint64_t kMagic = 0x3144464f52485347ull;  // GSHROFD1
 // Version 3 combines pipe admission metadata and revocation identity. Neither
@@ -127,4 +145,5 @@ struct Startup {
   uint64_t manifest_size;
 };
 }  // namespace ofd_transfer
+#endif
 }  // namespace gesher

@@ -1,6 +1,8 @@
 // gesher-base: <sys/uio.h>.
 #pragma once
 
+#include_next <sys/uio.h>
+
 #include <stddef.h>
 #include <sys/types.h>
 
@@ -8,12 +10,17 @@
 extern "C" {
 #endif
 
+#if defined(_WIN32)
+// mingw has no <sys/uio.h>; Darwin's provides struct iovec natively.
 struct iovec {
   void* iov_base;
   size_t iov_len;
 };
+#endif
 
+#ifndef IOV_MAX
 #define IOV_MAX 1024
+#endif
 
 ssize_t readv(int fd, const struct iovec* iov, int iovcnt);
 ssize_t writev(int fd, const struct iovec* iov, int iovcnt);

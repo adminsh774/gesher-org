@@ -72,8 +72,11 @@ void InitializeCrtDescriptorErrors();
 // updates the directory entry, often at close (inotify.cc, ADR 0057). Cheap
 // when no inotify instance exists.
 void InotifyNoteWrite(int fd);
+#if defined(_WIN32)
 // An already pinned file object, for I/O that can outlive close/reuse of fd.
+// (On Darwin the pinned object is an fd; the int form covers it.)
 void InotifyNoteWrite(gesher_handle file);
+#endif
 
 // The bottom of the current thread's stack that Windows keeps for itself:
 // the lowest page, never committed, and the stack guarantee above it (two
@@ -214,6 +217,9 @@ std::string WindowsZoneId();
 // A new CRT fd open on NUL (fd.cc), which reserves a number for an fd that
 // gesher-base serves itself: a socket, eventfd or epoll.
 int ReserveFd();
+
+// Rewinds fd's directory stream (dirent_darwin.cc); false when fd has none.
+bool DirentRewind(int fd);
 
 // Roll back a private, unpublished duplication while another guarded user
 // alias survives. Retires actual virtual resources/bookkeeping without
