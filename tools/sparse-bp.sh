@@ -21,9 +21,13 @@ if [[ ${1:-} == --hash ]]; then
 fi
 aosp=${1:-${AOSP_DIR:-$root/third_party/aosp}}
 
+# sha256sum is GNU coreutils; macOS ships shasum (perl) instead.
+sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; }
+
 projects() {
-  find "$aosp" -mindepth 2 -maxdepth 5 -name .git -type d -prune -printf '%h
-' | sort
+  # BSD find has no -printf: print the .git dirs and strip the suffix.
+  find "$aosp" -mindepth 2 -maxdepth 5 -name .git -type d -prune -print \
+    | sed 's|/\.git$||' | LC_ALL=C sort
 }
 
 if [[ -n $hash ]]; then
@@ -32,7 +36,7 @@ if [[ -n $hash ]]; then
     if [[ $(git -C "$dir" config --bool core.sparseCheckout || true) == true ]]; then
       git -C "$dir" sparse-checkout list
     fi
-  done | sha256sum | cut -c1-16
+  done | sha256 | cut -c1-16
   exit 0
 fi
 
@@ -54,5 +58,5 @@ widen() {
 export -f widen
 export aosp
 
-projects | xargs -P "${FETCH_JOBS:-8}" -I{} bash -c 'widen {}'
+projects | tr '\n' '\0' | xargs -0 -n 1 -P "${FETCH_JOBS:-8}" bash -c 'widen "$1"' _
 echo "*.bp files: $(find "$aosp" -name '*.bp' -not -path '*/.git/*' | wc -l)"

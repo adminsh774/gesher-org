@@ -65,6 +65,15 @@ clone() {  # clone <repository> <dir> [sparse dirs...]
   fi
 }
 
+sync_line() {  # sync_line "<entry> [sparse dirs...]"  (one aosp.lock line)
+  # Split on whitespace without globbing (sparse patterns such as *.bp).
+  set -f
+  # shellcheck disable=SC2086
+  set -- $1
+  set +f
+  sync_project "$@"
+}
+
 sync_project() {  # sync_project <entry> [sparse dirs...]
   set -euo pipefail
   # <path>[=<repository>]; the repository defaults to platform/<path>.
@@ -78,8 +87,10 @@ sync_project() {  # sync_project <entry> [sparse dirs...]
   local stamp=$dir/.gesher-tag
   local patches=("$root/patches/$project"/*.patch)
   [[ -e ${patches[0]} ]] || patches=()
+  # bash 3.2 (macOS /bin/bash) treats "${empty[@]}" as unbound under set -u;
+  # the ${a[@]+"${a[@]}"} form expands to nothing there and works everywhere.
   local want have
-  want="$tag $({ echo "$sparse"; cat "${patches[@]}" /dev/null; } | git hash-object --stdin)"
+  want="$tag $({ echo "$sparse"; cat ${patches[@]+"${patches[@]}"} /dev/null; } | git hash-object --stdin)"
   have=$(cat "$stamp" 2>/dev/null || true)
 
   if [[ $have == "$want" ]]; then
@@ -96,16 +107,19 @@ sync_project() {  # sync_project <entry> [sparse dirs...]
   fi
 
   local patch
-  for patch in "${patches[@]}"; do
+  for patch in ${patches[@]+"${patches[@]}"}; do
     echo "  applying ${patch#"$root"/}"
     git -C "$dir" apply --whitespace=nowarn "$patch"
   done
   echo "$want" > "$stamp"
 }
 
-export -f clone retry_git_transport sync_project
+export -f clone retry_git_transport sync_project sync_line
 export root dest tag
 
-grep -vE '^\s*(#|$|tag )' "$lock" | xargs -P "$jobs" -d '\n' -I{} bash -c 'sync_project {}'
+# One NUL-terminated lock line per bash: portable across GNU and BSD xargs (no
+# -d, and no -I: BSD xargs caps -I substitutions at 255 bytes and aborts).
+grep -vE '^[[:space:]]*(#|$|tag )' "$lock" | tr '\n' '\0' \
+  | xargs -0 -n 1 -P "$jobs" bash -c 'sync_line "$1"' _
 
 echo "AOSP sources ready in $dest"

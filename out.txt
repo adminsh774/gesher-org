@@ -1,0 +1,125 @@
+ARGS: art
+ARGS: libnativehelper
+ARGS: system/libbase
+ARGS: system/logging
+ARGS: system/libziparchive
+ARGS: system/core libcutils/ libutils/ libsystem/include/ libprocessgroup/include/ property_service/
+ARGS: system/media camera/include/ camera/src/ private/camera/include/ /audio/include/ /audio_utils/
+ARGS: external/zlib
+ARGS: external/tinyxml2
+ARGS: external/fmtlib
+ARGS: external/dlmalloc
+ARGS: external/lz4
+ARGS: external/lzma C/
+ARGS: external/libpng
+ARGS: external/cpu_features
+ARGS: libcore libcore.aconfig NativeCode.bp JavaLibrary.bp openjdk_java_files.bp non_openjdk_java_files.bp ojluni/src/main/ ojluni/src/lambda/ luni/src/main/ luni/src/module/ dalvik/src/main/ libart/src/main/ json/src/main/ xml/src/main/
+ARGS: system/unwinding libunwindstack/include/
+ARGS: external/icu icu.aconfig android_icu4j/src/main/java/ android_icu4j/libcore_bridge/src/java/ android_icu4j/libcore_bridge/src/native/ android_icu4j/resources/ android_icu4c/include/ libicu/ndk_headers/ libicu/src/ libandroidicuinit/ icu4c/source/common/ icu4c/source/i18n/ icu4c/source/stubdata/ icu4c/source/data/misc/windowsZones.txt
+ARGS: external/okhttp Android.bp repackaged/ /LICENSE
+ARGS: external/brotli c/common/ c/dec/ c/enc/ c/include/ /LICENSE
+ARGS: external/boringssl /NOTICE android-sources.cmake src/crypto/ src/ssl/ src/include/ src/gen/ src/third_party/fiat/
+ARGS: system/timezone output_data/
+ARGS: external/fdlibm
+ARGS: external/expat Android.bp expat_config.h expat/lib/
+ARGS: external/sqlite android/ dist/sqlite-autoconf-3500400/
+ARGS: frameworks/libs/modules-utils java/android/annotation/
+ARGS: tools/platform-compat=tools/platform-compat java/android/compat/annotation/
+ARGS: build/release release_configs/ aconfig/
+ARGS: frameworks/base location/lib/ core/res/ core/jni/ rs/jni/ libs/androidfw/ tools/streaming_proto/ libs/hwui/ libs/hostgraphics/ data/fonts/ core/java/android/net/Proxy.java core/java/android/os/Looper.java core/java/android/os/Handler.java core/java/android/os/Message.java core/java/android/os/HandlerThread.java core/java/android/os/MessageHeap.java core/java/android/os/MessageStack.java core/java/android/os/CombinedMessageQueue/ core/java/android/os/IStatsBootstrapAtomService.aidl core/java/android/os/StatsBootstrapAtom.aidl core/java/android/os/StatsBootstrapAtomValue.aidl core/java/android/speech/SpeechRecognizerImpl.java core/java/android/view/SurfaceView.java media/java/android/media/session/MediaSessionManager.java core/java/android/util/jar/StrictJarFile.java core/java/android/webkit/WebViewFactory.java core/java/com/android/internal/pm/split/DefaultSplitAssetLoader.java core/java/com/android/internal/pm/split/SplitAssetDependencyLoader.java core/java/com/android/internal/security/VerityUtils.java
+ARGS: external/skia /Android.bp /include/ /src/ /modules/skcms/ /client_utils/android/ /win/ /tools/SkSharingProc.cpp /tools/SkSharingProc.h
+ARGS: external/freetype
+ARGS: external/libjpeg-turbo
+ARGS: external/webp
+ARGS: external/wuffs-mirror-release-c
+ARGS: external/harfbuzz_ng /Android.bp /src/
+ARGS: external/vulkan-headers /include/
+ARGS: frameworks/minikin /Android.bp /include/ /libs/minikin/
+ARGS: external/roboto-fonts /Android.bp /font/ /NOTICE
+ARGS: external/noto-fonts /notosanshebrew/ /notoserif/ /notonaskharabic/ /notonaskharabicui/ /notosansthai/ /notosansthaiui/ /notosansdevanagari/ /notosansdevanagariui/
+ARGS: frameworks/rs /*.cpp /*.h /*.spec /*_rsg /driver/*.cpp /driver/*.h /cpu_ref/*.cpp /cpu_ref/*.h /cpu_ref/*.inc
+ARGS: build/make=platform/build *.bp
+ARGS: build/soong *.bp
+ARGS: external/abseil-cpp
+ARGS: external/apache-http *.bp
+ARGS: external/conscrypt *.bp /NOTICE common/src/jni/main/ repackaged/common/src/main/java/ repackaged/platform/src/main/java/ publicapi/src/main/java/ constants/src/gen/ conscrypt.aconfig networksecurity.aconfig apex/ca-certificates/files/
+ARGS: external/bouncycastle *.bp /NOTICE repackaged/bcprov/src/main/java/
+ARGS: external/cronet *.bp
+ARGS: external/error_prone *.bp
+ARGS: external/javapoet *.bp
+ARGS: external/googletest googletest/ googlemock/
+ARGS: external/gflags
+ARGS: external/jsoncpp
+ARGS: external/jsr305 *.bp
+ARGS: external/kotlinc *.bp
+ARGS: external/libphonenumber *.bp
+ARGS: external/libtextclassifier *.bp native/utils/hash/
+ARGS: external/mime-support *.bp
+ARGS: external/perfetto *.bp
+ARGS: external/protobuf
+ARGS: external/rappor *.bp
+ARGS: external/tagsoup *.bp
+ARGS: frameworks/av *.bp media/ndk/include/
+ARGS: frameworks/hardware/interfaces *.bp
+ARGS: frameworks/libs/systemui *.bp
+ARGS: frameworks/native *.bp include/android/ libs/binder/ libs/binderthreadstate/include/ cmds/servicemanager/ /include/ libs/ui/ libs/nativewindow/ libs/nativebase/ libs/nativedisplay/ libs/arect/ libs/input/ libs/math/ opengl/include/ opengl/libs/ETC1/ libs/attestation/ libs/gui/include/gui/TraceUtils.h libs/gui/include/gui/InputTransferToken.h libs/gui/include/private/gui/ParcelUtils.h
+ARGS: bionic libc/kernel/uapi/linux/android/ libc/upstream-openbsd/lib/libc/gdtoa/
+ARGS: frameworks/opt/telephony *.bp
+ARGS: frameworks/proto_logging
+ARGS: hardware/interfaces *.bp graphics/common/aidl/
+ARGS: packages/apps/EyeDropper *.bp
+ARGS: packages/modules/AdServices *.bp
+ARGS: packages/modules/AppSearch *.bp
+ARGS: packages/modules/Bluetooth *.bp
+ARGS: packages/modules/ConfigInfrastructure *.bp
+ARGS: packages/modules/Connectivity *.bp
+ARGS: packages/modules/CrashRecovery *.bp
+ARGS: packages/modules/DeviceLock *.bp
+ARGS: packages/modules/HealthFitness *.bp
+ARGS: packages/modules/IPsec *.bp
+ARGS: packages/modules/Media *.bp
+ARGS: packages/modules/NeuralNetworks *.bp
+ARGS: packages/modules/Nfc *.bp
+ARGS: packages/modules/OnDevicePersonalization *.bp
+ARGS: packages/modules/Permission *.bp
+ARGS: packages/modules/Profiling *.bp
+ARGS: packages/modules/Scheduling *.bp
+ARGS: packages/modules/SdkExtensions *.bp
+ARGS: packages/modules/StatsD *.bp
+ARGS: packages/modules/Telephony *.bp
+ARGS: packages/modules/Uwb *.bp
+ARGS: packages/modules/Virtualization *.bp
+ARGS: packages/modules/Wifi *.bp
+ARGS: packages/modules/common *.bp
+ARGS: packages/providers/MediaProvider *.bp
+ARGS: packages/services/Telecomm *.bp
+ARGS: prebuilts/sdk *.bp
+ARGS: system/apex *.bp
+ARGS: system/chre *.bp
+ARGS: system/connectivity/wificond *.bp
+ARGS: system/extras *.bp
+ARGS: system/gsid *.bp
+ARGS: system/hardware/interfaces *.bp
+ARGS: system/incremental_delivery *.bp incfs/util/
+ARGS: system/libhidl *.bp
+ARGS: system/libhwbinder include/ *.bp
+ARGS: system/libsysprop *.bp
+ARGS: system/security *.bp
+ARGS: system/server_configurable_flags *.bp
+ARGS: system/tools/aidl
+ARGS: system/tools/hidl
+ARGS: system/tools/sysprop
+ARGS: system/tools/xsdc
+ARGS: system/update_engine *.bp
+ARGS: system/vold *.bp
+ARGS: frameworks/av-media=platform/frameworks/av /include/ /media/module/extractors/ /media/module/foundation/ /media/module/id3/ /media/module/esds/ /media/module/metadatautils/ /media/module/codecs/mp3dec/ /media/module/codecs/m4v_h263/ /media/ndk/ /media/libstagefright/include/ /media/libmedia/include/ /media/libmedia/NdkMediaErrorPriv.cpp /media/libmedia/NdkMediaFormatPriv.cpp /media/libaudioclient/include/ /media/module/codecs/flac/
+ARGS: frameworks/native-media=platform/frameworks/native /headers/media_plugin/
+ARGS: external/tremolo
+ARGS: external/flac /include/ /src/libFLAC/ /src/share/ /config.h
+ARGS: external/libwebm
+ARGS: external/libopus /celt/ /silk/ /src/ /include/
+ARGS: external/libvpx /config/generic/ /vp8/ /vp9/ /vpx/ /vpx_dsp/ /vpx_mem/ /vpx_ports/ /vpx_scale/ /vpx_util/
+ARGS: external/libdav1d /config/x86_64/ /include/ /src/
+ARGS: external/libhevc /common/ /decoder/
+ARGS: external/aac
+ARGS: external/libavc /common/ /decoder/ /encoder/
