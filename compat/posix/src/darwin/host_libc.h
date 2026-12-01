@@ -199,3 +199,15 @@ inline MunlockallFn munlockall() { static MunlockallFn fn = Resolve<MunlockallFn
 
 }  // namespace host
 }  // namespace gesher
+
+namespace gesher {
+namespace host {
+
+using SetsockoptFn = int (*)(int, int, int, const void*, unsigned int);
+using GetsockoptFn = int (*)(int, int, int, void*, unsigned int*);
+
+inline SetsockoptFn setsockopt() { static SetsockoptFn fn = Resolve<SetsockoptFn>("setsockopt"); return fn; }
+inline GetsockoptFn getsockopt() { static GetsockoptFn fn = Resolve<GetsockoptFn>("getsockopt"); return fn; }
+
+}  // namespace host
+}  // namespace gesher

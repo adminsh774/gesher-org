@@ -222,6 +222,12 @@ int ReserveFd();
 bool DirentRewind(int fd);
 
 struct OpenFileDescription;
+// Darwin sockets (socket_darwin.cc).
+void RegisterSocket(int fd, int domain, int type, int protocol);
+void ForgetSocket(int fd);
+void CopySocketRegistration(int from, int to);
+bool IsSocket(int fd);
+
 // Record-lock close hooks (record_lock_darwin.cc): POSIX locks die with
 // any close of the file; OFD locks die at their description's last fd.
 void RecordLockOnClose(int fd, const std::shared_ptr<OpenFileDescription>& closing,

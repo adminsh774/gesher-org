@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -38,6 +39,8 @@ int DupTo(int old_fd, int new_fd, bool cloexec) {
   if (result < 0) return FailWithLastError();
   if (cloexec) host::fcntl()(new_fd, F_SETFD, FD_CLOEXEC);
   DupOfd(old_fd, new_fd);
+  CopyMemfdRegistration(old_fd, new_fd);
+  CopySocketRegistration(old_fd, new_fd);
   return result;
 }
 
@@ -57,6 +60,8 @@ int ReserveFd() {
 
 int CloseUnpublishedDuplicate(int fd) {
   ForgetOfd(fd);
+  ForgetMemfd(fd);
+  ForgetSocket(fd);
   if (host::close()(fd) < 0) return FailWithLastError();
   return 0;
 }
@@ -74,11 +79,12 @@ extern "C" int gesher_fcntl_lock(int fd, int cmd, struct flock* flock);
 
 extern "C" {
 
-int gesher_is_socket(int) { return 0; }  // the socket slice registers kinds
 int gesher_is_device_fd(int) { return 0; }  // Darwin devices are real fds
 
 int close(int fd) {
   gesher::ForgetOfd(fd);
+  gesher::ForgetMemfd(fd);
+  gesher::ForgetSocket(fd);
   if (gesher::host::close()(fd) < 0) return gesher::FailWithLastError();
   return 0;
 }
@@ -138,6 +144,8 @@ int dup(int old_fd) {
   int fd = gesher::host::dup()(old_fd);
   if (fd < 0) return gesher::FailWithLastError();
   gesher::DupOfd(old_fd, fd);
+  gesher::CopyMemfdRegistration(old_fd, fd);
+  gesher::CopySocketRegistration(old_fd, fd);
   return fd;
 }
 
@@ -301,6 +309,166 @@ int fcntl(int fd, int cmd, ...) {
       errno = EINVAL;
       return -1;
   }
+}
+
+}  // extern "C"
+
+namespace gesher {
+namespace {
+
+bool IsPipeFd(int fd) {
+  struct stat st;
+  return host::fstat()(fd, &st) == 0 && S_ISFIFO(st.st_mode);
+}
+
+}  // namespace
+
+int PipeCapacity() { return 65536; }  // Darwin's fixed pipe capacity
+
+}  // namespace gesher
+
+extern "C" {
+
+int pipe2(int fds[2], int flags) {
+  if (flags & ~(O_CLOEXEC | O_NONBLOCK | O_DIRECT)) {
+    errno = EINVAL;
+    return -1;
+  }
+  using Fn = int (*)(int*);
+  static Fn fn = gesher::host::Resolve<Fn>("pipe");
+  int pair[2];
+  if (fn(pair) < 0) return gesher::FailWithLastError();
+  for (int i = 0; i < 2; ++i) {
+    if (flags & O_CLOEXEC) gesher::host::fcntl()(pair[i], F_SETFD, FD_CLOEXEC);
+    if (flags & O_NONBLOCK) gesher::host::fcntl()(pair[i], F_SETFL, O_NONBLOCK);
+    gesher::RegisterOfd(pair[i], (i == 0 ? O_RDONLY : O_WRONLY) |
+                                     (flags & O_NONBLOCK ? O_NONBLOCK : 0));
+    fds[i] = pair[i];
+  }
+  return 0;
+}
+
+int pipe(int fds[2]) { return pipe2(fds, 0); }
+
+// splice/tee/sendfile: correct copy loops over the native I/O (Darwin has
+// no splice; its sendfile has a different signature and only sends files).
+ssize_t sendfile(int out_fd, int in_fd, off_t* offset, size_t count) {
+  char buffer[65536];
+  size_t total = 0;
+  while (total < count) {
+    size_t chunk = count - total < sizeof(buffer) ? count - total : sizeof(buffer);
+    ssize_t n;
+    if (offset != nullptr) {
+      n = pread(in_fd, buffer, chunk, *offset);
+    } else {
+      n = read(in_fd, buffer, chunk);
+    }
+    if (n < 0) {
+      if (total > 0) return static_cast<ssize_t>(total);
+      return -1;
+    }
+    if (n == 0) break;
+    ssize_t written = 0;
+    while (written < n) {
+      ssize_t w = write(out_fd, buffer + written, static_cast<size_t>(n - written));
+      if (w < 0) {
+        if (total > 0 || written > 0) {
+          if (offset != nullptr) *offset += written;
+          return static_cast<ssize_t>(total + written);
+        }
+        return -1;
+      }
+      written += w;
+    }
+    if (offset != nullptr) *offset += n;
+    total += static_cast<size_t>(n);
+  }
+  return static_cast<ssize_t>(total);
+}
+
+ssize_t splice(int fd_in, off_t* off_in, int fd_out, off_t* off_out, size_t len,
+               unsigned int flags) {
+  bool in_is_pipe = gesher::IsPipeFd(fd_in);
+  bool out_is_pipe = gesher::IsPipeFd(fd_out);
+  if (!in_is_pipe && !out_is_pipe) {
+    errno = EINVAL;  // Linux: at least one end must be a pipe
+    return -1;
+  }
+  if (in_is_pipe && off_in != nullptr) {
+    errno = ESPIPE;
+    return -1;
+  }
+  if (out_is_pipe && off_out != nullptr) {
+    errno = ESPIPE;
+    return -1;
+  }
+  (void)flags;
+  char buffer[65536];
+  size_t total = 0;
+  while (total < len) {
+    size_t chunk = len - total < sizeof(buffer) ? len - total : sizeof(buffer);
+    ssize_t n = off_in != nullptr ? pread(fd_in, buffer, chunk, *off_in) : read(fd_in, buffer, chunk);
+    if (n < 0) {
+      if (total > 0) return static_cast<ssize_t>(total);
+      return -1;
+    }
+    if (n == 0) break;
+    ssize_t written = 0;
+    while (written < n) {
+      ssize_t w = off_out != nullptr ? pwrite(fd_out, buffer + written,
+                                              static_cast<size_t>(n - written), *off_out)
+                                     : write(fd_out, buffer + written,
+                                             static_cast<size_t>(n - written));
+      if (w < 0) {
+        if (total > 0 || written > 0) return static_cast<ssize_t>(total + written);
+        return -1;
+      }
+      written += w;
+      if (off_out != nullptr) *off_out += w;
+    }
+    if (off_in != nullptr) *off_in += n;
+    total += static_cast<size_t>(n);
+    // A pipe read returns what is there; do not block for more.
+    if (in_is_pipe) break;
+  }
+  return static_cast<ssize_t>(total);
+}
+
+ssize_t tee(int fd_in, int fd_out, size_t len, unsigned int flags) {
+  if (!gesher::IsPipeFd(fd_in) || !gesher::IsPipeFd(fd_out)) {
+    errno = EINVAL;
+    return -1;
+  }
+  // Read the chunk, write it to the output, then write it back to the
+  // input pipe so the input keeps its data (single-reader assumption; a
+  // concurrent writer can interleave, which Linux's tee forbids).
+  char buffer[65536];
+  size_t chunk = len < sizeof(buffer) ? len : sizeof(buffer);
+  ssize_t n = read(fd_in, buffer, chunk);
+  if (n <= 0) return n;
+  ssize_t written = 0;
+  while (written < n) {
+    ssize_t w = write(fd_out, buffer + written, static_cast<size_t>(n - written));
+    if (w < 0) break;
+    written += w;
+  }
+  ssize_t back = 0;
+  while (back < n) {
+    ssize_t w = write(fd_in, buffer + back, static_cast<size_t>(n - back));
+    if (w < 0) break;
+    back += w;
+  }
+  (void)flags;
+  return written;
+}
+
+ssize_t vmsplice(int fd, const struct iovec* iov, size_t nr_segs, unsigned int flags) {
+  if (!gesher::IsPipeFd(fd)) {
+    errno = EBADF;
+    return -1;
+  }
+  (void)flags;
+  return writev(fd, iov, static_cast<int>(nr_segs));
 }
 
 }  // extern "C"
