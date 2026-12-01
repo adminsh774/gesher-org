@@ -1,0 +1,106 @@
+# Phase 0 probe for the macOS Apple Silicon port (branch mac-apple-silicon).
+#
+# EXPECTED TO FAIL. Gesher is Windows-only: the root CMakeLists.txt refuses
+# any non-Windows configure, and tools/fetch-aosp.sh was written for GNU
+# userland. This job's purpose is to capture the exact baseline, not to pass:
+#   * runner + toolchain versions on a GitHub-hosted Apple Silicon runner
+#   * whether tools/fetch-aosp.sh can run on macOS at all, and how far it gets
+#   * the exact cmake configure failure
+# The job stays green by design (each step records its real exit code and
+# reports it in the summary); the failures are recorded in the logs and in
+# the uploaded artifact, not hidden. Nothing here touches main, releases,
+# or any other workflow.
+name: macos-probe
+
+on:
+  push:
+    branches: [mac-apple-silicon]
+    paths:
+      - .github/workflows/macos-probe.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Record runner and toolchain versions
+        run: |
+          mkdir -p "$RUNNER_TEMP/probe-logs"
+          {
+            echo "uname: $(uname -a)"
+            echo "arch: $(uname -m)"
+            sw_vers
+            echo "--- xcodebuild ---"
+            xcodebuild -version || echo "xcodebuild: unavailable"
+            echo "--- clang ---"
+            clang --version | head -n 2
+            echo "--- cmake ---"
+            cmake --version | head -n 1
+            echo "--- ninja ---"
+            ninja --version || echo "ninja: unavailable"
+            echo "--- python3 ---"
+            python3 --version
+            echo "--- git ---"
+            git --version
+            echo "--- bash ---"
+            bash --version | head -n 1
+            echo "--- xargs ---"
+            xargs --version 2>&1 | head -n 1 || echo "xargs: no --version (BSD xargs)"
+            command -v gxargs || echo "gxargs: not installed"
+          } 2>&1 | tee "$RUNNER_TEMP/probe-logs/versions.log"
+
+      - name: Fetch pinned AOSP sources
+        timeout-minutes: 60
+        run: |
+          set +e
+          tools/fetch-aosp.sh 2>&1 | tee "$RUNNER_TEMP/probe-logs/fetch-aosp.log"
+          fetch_exit=${PIPESTATUS[0]}
+          echo "fetch-aosp exit code: ${fetch_exit}"
+          echo "fetch_exit=${fetch_exit}" >> "$GITHUB_ENV"
+          echo "aosp projects expected: $(grep -vE '^\s*(#|$|tag )' aosp.lock | wc -l | tr -d ' ')"
+          echo "aosp projects present: $(ls third_party/aosp 2>/dev/null | wc -l | tr -d ' ')"
+          ls third_party/aosp 2>/dev/null | tee "$RUNNER_TEMP/probe-logs/aosp-present.log" || true
+          exit 0
+
+      - name: Attempt cmake configure (expected to fail)
+        run: |
+          set +e
+          cmake -S . -B out-macos-probe -G Ninja 2>&1 | tee "$RUNNER_TEMP/probe-logs/cmake-configure.log"
+          configure_exit=${PIPESTATUS[0]}
+          echo "cmake configure exit code: ${configure_exit}"
+          echo "configure_exit=${configure_exit}" >> "$GITHUB_ENV"
+          exit 0
+
+      - name: Write probe summary
+        run: |
+          {
+            echo "## macOS probe — baseline (expected to fail)"
+            echo ""
+            echo "- Runner: macos-15 (Apple Silicon, arm64)"
+            echo "- Branch: mac-apple-silicon"
+            echo "- fetch-aosp.sh exit code: ${fetch_exit:-unknown}"
+            echo "- cmake configure exit code: ${configure_exit:-unknown}"
+            echo ""
+            echo "### Toolchain (from versions.log)"
+            echo '```'
+            head -n 20 "$RUNNER_TEMP/probe-logs/versions.log"
+            echo '```'
+            echo ""
+            echo "### cmake configure log (tail)"
+            echo '```'
+            tail -n 30 "$RUNNER_TEMP/probe-logs/cmake-configure.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "probe summary written"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-probe-logs
+          path: ${{ runner.temp }}/probe-logs
+          if-no-files-found: error
