@@ -428,6 +428,13 @@ int setenv(const char* name, const char* value, int overwrite) {
   return 0;
 }
 
+int putenv(char* assignment) {
+  using Fn = int (*)(char*);
+  static Fn fn = gesher::host::Resolve<Fn>("putenv");
+  if (fn(assignment) < 0) return gesher::FailWithLastError();
+  return 0;
+}
+
 int unsetenv(const char* name) {
   using Fn = int (*)(const char*);
   static Fn fn = gesher::host::Resolve<Fn>("unsetenv");

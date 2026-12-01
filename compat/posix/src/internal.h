@@ -312,6 +312,13 @@ ssize_t EventfdRead(int fd, void* buf, size_t count);
 ssize_t EventfdWrite(int fd, const void* buf, size_t count);
 ssize_t TimerfdRead(int fd, void* buf, size_t count);
 
+// Sockaddr conversion between guest (Linux) and host (Darwin) layouts
+// (socket_darwin.cc), for netdb.
+socklen_t ConvertHostSockaddr(const void* host, socklen_t host_len, struct sockaddr* guest,
+                              socklen_t guest_capacity);
+bool ConvertGuestSockaddr(const struct sockaddr* guest, socklen_t guest_len, void* host,
+                          socklen_t* host_len);
+
 // Darwin sockets (socket_darwin.cc).
 void RegisterSocket(int fd, int domain, int type, int protocol);
 void ForgetSocket(int fd);

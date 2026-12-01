@@ -963,6 +963,27 @@ void HostFreeIfAddrs(HostIfaddrs* list) {
   fn(list);
 }
 
+socklen_t ConvertHostSockaddr(const void* host, socklen_t host_len, struct sockaddr* guest,
+                              socklen_t guest_capacity) {
+  socklen_t len = guest_capacity;
+  FromHostAddress(static_cast<const unsigned char*>(host), host_len, guest, &len, nullptr);
+  return len;
+}
+
+bool ConvertGuestSockaddr(const struct sockaddr* guest, socklen_t guest_len, void* host,
+                          socklen_t* host_len) {
+  HostAddress converted;
+  std::string abstract_name;
+  if (!ToHostAddress(guest, guest_len, &converted, false, &abstract_name)) return false;
+  if (*host_len < converted.length) {
+    errno = EINVAL;
+    return false;
+  }
+  memcpy(host, converted.bytes, converted.length);
+  *host_len = converted.length;
+  return true;
+}
+
 int IoctlSocket(int fd, unsigned long request, void* arg) {
   if (IsNetlink(fd)) {
     errno = ENOTTY;
