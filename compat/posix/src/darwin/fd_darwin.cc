@@ -70,6 +70,8 @@ void InitializeCrtDescriptorErrors() {}
 
 }  // namespace gesher
 
+extern "C" int gesher_fcntl_lock(int fd, int cmd, struct flock* flock);
+
 extern "C" {
 
 int gesher_is_socket(int) { return 0; }  // the socket slice registers kinds
@@ -224,10 +226,11 @@ int fcntl(int fd, int cmd, ...) {
     case F_SETLKW:
     case F_OFD_GETLK:
     case F_OFD_SETLK:
-    case F_OFD_SETLKW:
+    case F_OFD_SETLKW: {
+      struct flock* flock = va_arg(ap, struct flock*);
       va_end(ap);
-      errno = ENOSYS;  // record locks land with the record-lock slice
-      return -1;
+      return gesher_fcntl_lock(fd, cmd, flock);
+    }
     default:
       va_end(ap);
       errno = EINVAL;

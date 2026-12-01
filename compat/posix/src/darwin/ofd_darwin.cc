@@ -88,8 +88,20 @@ int DupOfd(int old_fd, int new_fd) {
 }
 
 void ForgetOfd(int fd) {
-  std::lock_guard<std::mutex> lock(g_registry_mutex);
-  g_registry.erase(fd);
+  std::shared_ptr<OpenFileDescription> closing;
+  bool last_fd = true;
+  {
+    std::lock_guard<std::mutex> lock(g_registry_mutex);
+    auto it = g_registry.find(fd);
+    if (it != g_registry.end()) {
+      closing = it->second;
+      g_registry.erase(it);
+      for (const auto& [other_fd, ofd] : g_registry) {
+        if (ofd == closing) last_fd = false;
+      }
+    }
+  }
+  if (closing) RecordLockOnClose(fd, closing, last_fd);
 }
 
 bool LookupOfd(int fd, std::shared_ptr<OpenFileDescription>* ofd) {

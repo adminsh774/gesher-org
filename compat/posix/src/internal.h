@@ -221,6 +221,12 @@ int ReserveFd();
 // Rewinds fd's directory stream (dirent_darwin.cc); false when fd has none.
 bool DirentRewind(int fd);
 
+struct OpenFileDescription;
+// Record-lock close hooks (record_lock_darwin.cc): POSIX locks die with
+// any close of the file; OFD locks die at their description's last fd.
+void RecordLockOnClose(int fd, const std::shared_ptr<OpenFileDescription>& closing,
+                       bool last_fd);
+
 // Roll back a private, unpublished duplication while another guarded user
 // alias survives. Retires actual virtual resources/bookkeeping without
 // treating internal housekeeping as a user POSIX any-close operation.
