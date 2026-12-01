@@ -114,6 +114,7 @@
 #undef F_SEAL_GROW
 #undef F_SEAL_WRITE
 #undef F_SEAL_FUTURE_WRITE
+#undef F_SEAL_EXEC
 #undef POSIX_FADV_NORMAL
 #undef POSIX_FADV_RANDOM
 #undef POSIX_FADV_SEQUENTIAL
@@ -152,6 +153,7 @@
 #define F_SEAL_GROW   0x0004
 #define F_SEAL_WRITE  0x0008
 #define F_SEAL_FUTURE_WRITE 0x0010
+#define F_SEAL_EXEC   0x0020
 
 #define F_RDLCK 0
 #define F_WRLCK 1

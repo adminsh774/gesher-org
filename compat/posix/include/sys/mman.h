@@ -2,6 +2,10 @@
 // Constants use Linux values, since AOSP code and Android binaries assume them.
 #pragma once
 
+#if defined(__APPLE__)
+#include_next <sys/mman.h>
+#endif
+
 #include <stddef.h>
 #include <sys/types.h>
 
@@ -9,11 +13,21 @@
 extern "C" {
 #endif
 
+#undef PROT_NONE
+#undef PROT_READ
+#undef PROT_WRITE
+#undef PROT_EXEC
 #define PROT_NONE  0x0
 #define PROT_READ  0x1
 #define PROT_WRITE 0x2
 #define PROT_EXEC  0x4
 
+#undef MAP_SHARED
+#undef MAP_PRIVATE
+#undef MAP_FIXED
+#undef MAP_ANONYMOUS
+#undef MAP_ANON
+#undef MAP_NORESERVE
 #define MAP_SHARED          0x01
 #define MAP_PRIVATE         0x02
 #define MAP_SHARED_VALIDATE 0x03
@@ -26,6 +40,12 @@ extern "C" {
 
 #define MAP_FAILED ((void*)-1)
 
+#undef MADV_NORMAL
+#undef MADV_RANDOM
+#undef MADV_SEQUENTIAL
+#undef MADV_WILLNEED
+#undef MADV_DONTNEED
+#undef MADV_FREE
 #define MADV_NORMAL     0
 #define MADV_RANDOM     1
 #define MADV_SEQUENTIAL 2
@@ -38,6 +58,9 @@ extern "C" {
 #define MADV_HUGEPAGE   14
 #define MADV_NOHUGEPAGE 15
 
+#undef MS_ASYNC
+#undef MS_INVALIDATE
+#undef MS_SYNC
 #define MS_ASYNC      1
 #define MS_INVALIDATE 2
 #define MS_SYNC       4
@@ -69,6 +92,9 @@ int munlockall(void);
 int memfd_create(const char* name, unsigned int flags);
 
 void* mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
+
+int shm_open(const char* name, int oflag, ...);
+int shm_unlink(const char* name);
 
 #ifdef __cplusplus
 }

@@ -176,3 +176,26 @@ inline RewinddirFn rewinddir() { static RewinddirFn fn = Resolve<RewinddirFn>("r
 
 }  // namespace host
 }  // namespace gesher
+
+namespace gesher {
+namespace host {
+
+using MmapFn = void* (*)(void*, size_t, int, int, int, off_t);
+using MunmapFn = int (*)(void*, size_t);
+using MprotectFn = int (*)(void*, size_t, int);
+using MadviseFn = int (*)(void*, size_t, int);
+using MsyncFn = int (*)(void*, size_t, int);
+using MlockFn = int (*)(const void*, size_t);
+using MunlockallFn = int (*)();
+
+inline MmapFn mmap() { static MmapFn fn = Resolve<MmapFn>("mmap"); return fn; }
+inline MunmapFn munmap() { static MunmapFn fn = Resolve<MunmapFn>("munmap"); return fn; }
+inline MprotectFn mprotect() { static MprotectFn fn = Resolve<MprotectFn>("mprotect"); return fn; }
+inline MadviseFn madvise() { static MadviseFn fn = Resolve<MadviseFn>("madvise"); return fn; }
+inline MsyncFn msync() { static MsyncFn fn = Resolve<MsyncFn>("msync"); return fn; }
+inline MlockFn mlock() { static MlockFn fn = Resolve<MlockFn>("mlock"); return fn; }
+inline MlockFn munlock() { static MlockFn fn = Resolve<MlockFn>("munlock"); return fn; }
+inline MunlockallFn munlockall() { static MunlockallFn fn = Resolve<MunlockallFn>("munlockall"); return fn; }
+
+}  // namespace host
+}  // namespace gesher

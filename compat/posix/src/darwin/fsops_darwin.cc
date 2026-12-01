@@ -200,6 +200,15 @@ int chmod(const char* path, mode_t mode) {
 }
 
 int fchmod(int fd, mode_t mode) {
+  // F_SEAL_EXEC: exec bits cannot be added back.
+  if ((mode & 0111) && gesher::IsRegisteredMemfd(fd) &&
+      (gesher::GetMemfdSeals(fd) & F_SEAL_EXEC)) {
+    struct stat st;
+    if (gesher::host::fstat()(fd, &st) == 0 && !(st.st_mode & 0111)) {
+      errno = EPERM;
+      return -1;
+    }
+  }
   if (gesher::host::fchmod()(fd, mode) < 0) return gesher::FailWithLastError();
   return 0;
 }
@@ -332,6 +341,15 @@ int truncate(const char* path, off_t length) {
 }
 
 int ftruncate(int fd, off_t length) {
+  if (length < 0) {
+    errno = EINVAL;
+    return -1;
+  }
+  int seal_error = gesher::MemfdResizeError(fd, static_cast<uint64_t>(length));
+  if (seal_error != 0) {
+    errno = seal_error;
+    return -1;
+  }
   if (gesher::host::ftruncate()(fd, length) < 0) return gesher::FailWithLastError();
   return 0;
 }

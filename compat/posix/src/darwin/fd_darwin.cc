@@ -92,6 +92,11 @@ ssize_t read(int fd, void* buf, size_t count) {
 
 ssize_t write(int fd, const void* buf, size_t count) {
   if (gesher::RefuseIo(fd)) return -1;
+  int seal_error = gesher::MemfdWriteError(fd, true, 0, count);
+  if (seal_error != 0) {
+    errno = seal_error;
+    return -1;
+  }
   ssize_t n = gesher::host::write()(fd, buf, count);
   if (n < 0) return gesher::FailWithLastError();
   if (n > 0) gesher::InotifyNoteWrite(fd);
@@ -107,6 +112,11 @@ ssize_t pread(int fd, void* buf, size_t count, off_t offset) {
 
 ssize_t pwrite(int fd, const void* buf, size_t count, off_t offset) {
   if (gesher::RefuseIo(fd)) return -1;
+  int seal_error = gesher::MemfdWriteError(fd, false, static_cast<uint64_t>(offset), count);
+  if (seal_error != 0) {
+    errno = seal_error;
+    return -1;
+  }
   // Linux pwrite on an O_APPEND description writes at the end.
   if (gesher::IsAppendMode(fd)) return write(fd, buf, count);
   ssize_t n = gesher::host::pwrite()(fd, buf, count, offset);
@@ -154,6 +164,60 @@ int fdatasync(int fd) {
   // Darwin has no fdatasync; fsync is the honest superset.
   if (gesher::host::fsync()(fd) < 0) return gesher::FailWithLastError();
   return 0;
+}
+
+int fallocate(int fd, int mode, off_t offset, off_t len) {
+  // Linux modes: 0 (extend), FALLOC_FL_KEEP_SIZE 1, PUNCH_HOLE 2,
+  // COLLAPSE_RANGE 8, ZERO_RANGE 16, INSERT_RANGE 32, UNSHARE_RANGE 64.
+  if (offset < 0 || len <= 0) {
+    errno = EINVAL;
+    return -1;
+  }
+  uint64_t end = static_cast<uint64_t>(offset) + static_cast<uint64_t>(len);
+  int seal_error = gesher::MemfdGrowError(fd, end);
+  if (seal_error != 0) {
+    errno = seal_error;
+    return -1;
+  }
+  struct stat st;
+  if (gesher::host::fstat()(fd, &st) < 0) return gesher::FailWithLastError();
+  if (mode == 0 || mode == 1) {
+    // Preallocate with F_PREALLOCATE, then size the file (mode 0).
+    struct {
+      uint32_t fst_flags;
+      int fst_posmode;
+      off_t fst_offset;
+      off_t fst_length;
+      off_t fst_bytesalloc;
+    } prealloc{0x00000002 /* F_ALLOCATEALL */, 3 /* F_PEOFPOSMODE */, 0, static_cast<off_t>(end), 0};
+    gesher::host::fcntl()(fd, 42 /* F_PREALLOCATE */, &prealloc);
+    if (mode == 0 && end > static_cast<uint64_t>(st.st_size)) {
+      if (gesher::host::ftruncate()(fd, static_cast<off_t>(end)) < 0) {
+        return gesher::FailWithLastError();
+      }
+    }
+    return 0;
+  }
+  if (mode & 2) {  // PUNCH_HOLE (with KEEP_SIZE)
+    // Darwin has no hole punching; zero the range (same observable bytes,
+    // different block allocation).
+    char zeros[8192] = {};
+    uint64_t pos = static_cast<uint64_t>(offset);
+    while (pos < end && pos < static_cast<uint64_t>(st.st_size)) {
+      size_t chunk = end - pos < sizeof(zeros) ? static_cast<size_t>(end - pos) : sizeof(zeros);
+      ssize_t n = gesher::host::pwrite()(fd, zeros, chunk, static_cast<off_t>(pos));
+      if (n < 0) return gesher::FailWithLastError();
+      pos += static_cast<uint64_t>(n);
+    }
+    return 0;
+  }
+  errno = EOPNOTSUPP;
+  return -1;
+}
+
+int posix_fallocate(int fd, off_t offset, off_t len) {
+  int result = fallocate(fd, 0, offset, len);
+  return result < 0 ? errno : 0;
 }
 
 int isatty(int fd) {
@@ -210,12 +274,13 @@ int fcntl(int fd, int cmd, ...) {
       return 0;
     }
     case F_GET_SEALS:
-    case F_ADD_SEALS:
       va_end(ap);
-      // Linux: EINVAL on anything that is not a memfd. Memfds arrive with
-      // the mman slice; until then no fd is one.
-      errno = EINVAL;
-      return -1;
+      return gesher::GetMemfdSeals(fd);
+    case F_ADD_SEALS: {
+      unsigned seals = va_arg(ap, unsigned);
+      va_end(ap);
+      return gesher::AddMemfdSeals(fd, seals);
+    }
     case F_SETPIPE_SZ:
     case F_GETPIPE_SZ:
       va_end(ap);
