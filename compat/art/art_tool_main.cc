@@ -7,15 +7,25 @@
 // directory under its long name: for a Windows user with a Hebrew name and the
 // Hebrew code page, "--dex-file=/Users/<name>/..." arrived as code page 1255
 // bytes, the file was "non-existent", and dex2oat failed for every app.
-#include <windows.h>
-
 #include <cstdio>
 #include <cstdlib>
-#include <string>
-#include <vector>
 
 // The tool's own main(), renamed in its source (cmake/aosp/dex2oat.cmake).
 int gesher_art_tool_main(int argc, char** argv);
+
+#if !defined(_WIN32)
+// Darwin (and any non-Windows host): argv is already UTF-8, so the
+// entry point is a plain forwarder.
+int main(int argc, char** argv) {
+  if (argc < 1 || argv == nullptr) return EXIT_FAILURE;
+  return gesher_art_tool_main(argc, argv);
+}
+#else
+
+#include <windows.h>
+
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -54,3 +64,5 @@ extern "C" int wmain(int argc, wchar_t** wide_argv) {
   // The arguments stay alive for the whole call, also across the tool's FastExit.
   return gesher_art_tool_main(argc, argv.data());
 }
+
+#endif  // defined(_WIN32)
