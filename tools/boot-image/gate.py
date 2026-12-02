@@ -1,0 +1,761 @@
+#!/usr/bin/env python3
+"""arm64 boot-image CI gate (F25).
+
+The Windows dex2oat cross-compiles the macOS arm64 boot image.  "dex2oat
+exited 0" proves nothing about the image: a 4 KiB-aligned oat will not map on
+a 16 KiB Mac, a host-flavoured feature set can SIGILL on older Apple silicon,
+class initialisation can bake Windows state into the image, and a missing
+codegen backend can silently emit the wrong ISA.  This gate runs where the
+image is built and fails the job on any of those.  Python 3, stdlib only.
+
+  python tools/boot-image/gate.py --image-dir boot-image/framework/arm64 \
+      --jars-dir dist --oatdump dist/oatdump.exe \
+      --compare-classes boot-image/framework/x86_64 \
+      --compare-dir boot-image-b/framework/arm64
+
+Exit 0 = pass.  A failed check prints "GATE FAIL: <check>: <detail>" and
+exits 1 (checks run in the order a..h below and stop at the first failure).
+
+Format facts are hardcoded from ART android-16.0.0_r4 (aosp.lock's tag):
+  runtime/oat/oat.h        OatHeader: kOatMagic "oat\\n", kOatVersion "265",
+                           18 packed u32-sized fields, then the key/value store
+  runtime/oat/image.h      ImageHeader: kImageMagic "art\\n", kImageVersion "118"
+  runtime/vdex_file.h      kVdexMagic "vdex", kVdexVersion "027", 4 sections
+  runtime/gc/space/image_space.cc ValidateBootImageChecksum (chain rules)
+  runtime/arch/arm64/instruction_set_features_arm64.{h,cc} (bitmap, strings)
+Where r4 differs from the F25 letter, the check is adapted and says so below
+(NOT silently dropped):
+  b. The oat header stores the instruction-set features as a BITMAP
+     (instruction_set_features_bitmap_), not a string.  --expect-features is a
+     feature string ("default", or e.g. "a53,crc,-lse,-fp16,-dotprod,-sve");
+     the gate resolves it to the bitmap (default = variant "default" =
+     a53+crc) and also compares the string oatdump prints for the header.
+     OatHeader has no pointer_size field; pointer size is the ImageHeader's.
+     There is no "dex2oat-host" key and no "pic" key at r4 (provenance is the
+     dex2oat-cmdline key, which --avoid-storing-invocation leaves out); the
+     gate checks the keys that exist: bootclasspath, bootclasspath-checksums,
+     compiler-filter, debuggable, concurrent-copying.
+  c. oat_data_end is the end of the unpadded oat data, so it is checked for
+     order, not alignment; oat_file_begin/oat_data_begin/oat_file_end are
+     16 KiB aligned.  "oat_checksum == the oat file's checksum" compares the
+     image header's oat_checksum with the checksum stored in the paired oat's
+     header (what ImageSpace validates at load); dex2oat computes it.
+     Boot image checksum chain: ImageSpace XORs the image_checksum of the
+     first image of every preceding chunk; boot_image_size is the sum of
+     their image_reservation_size.
+  f. oatdump r4 has no interned-strings dump; the string scan reads the text
+     of `oatdump --image=...` (String objects print their value) or a dump
+     file passed with --strings-dump.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import zipfile
+
+PAGE = 16384
+EM_AARCH64 = 183
+OAT_MAGIC = b'oat\n'
+OAT_VERSION = b'265\0'          # runtime/oat/oat.h kOatVersion at r4
+IMAGE_MAGIC = b'art\n'
+IMAGE_VERSION = b'118\0'        # runtime/oat/image.cc kImageVersion at r4
+VDEX_MAGIC = b'vdex'
+VDEX_VERSION = b'027\0'         # runtime/vdex_file.h kVdexVersion at r4
+ISA_ARM64 = 2                   # libartbase/arch/instruction_set.h enum class InstructionSet
+EMPTY_MULTIDEX_CHECKSUM = 1     # DexFileLoader::kEmptyMultiDexChecksum
+NON_DETERMINISTIC_PAD = {b'dex2oat-cmdline': 2048, b'apex-versions': 1024}
+
+# Arm64InstructionSetFeatures::AsBitmap
+FEATURE_BITS = {'a53': 1, 'crc': 2, 'lse': 4, 'fp16': 8, 'dotprod': 16, 'sve': 32}
+# variant "default": needs the a53 fix and has crc (FromVariant lists), nothing else.
+DEFAULT_BITMAP = FEATURE_BITS['a53'] | FEATURE_BITS['crc']
+FEATURE_ORDER = ['a53', 'crc', 'lse', 'fp16', 'dotprod', 'sve']
+
+# image chunks: (oat/image stem of the first image, jars, expected compiler filter)
+DEFAULT_JARS = ['core-oj', 'core-libart', 'core-icu4j', 'framework', 'gesher-app']
+DEFAULT_CHUNKS = [3, 1, 1]      # jars per chunk: primary, framework, gesher-app
+CHUNK_STEMS = ['boot', 'boot-framework', 'boot-gesher-app']
+DEFAULT_FILTERS = ['speed-profile', 'speed-profile', 'speed']
+
+BAD_STRING_PATTERNS = [
+    ('Windows drive path', re.compile(r'[A-Za-z]:\\')),
+    ('".exe"', re.compile(r'\.exe', re.I)),
+    ('"windows"', re.compile(r'windows', re.I)),
+    ('"x86_64"', re.compile(r'x86_64', re.I)),
+]
+HOST_ARCH_NAMES = {'amd64', 'x86_64', 'x86', 'i386', 'i686', 'arm64', 'aarch64'}
+HOST_OS_NAMES = {'windows', 'windows 10', 'windows 11', 'win32', 'linux', 'mac os x', 'macos', 'darwin'}
+
+
+class GateFail(Exception):
+    def __init__(self, check, detail):
+        super().__init__('%s: %s' % (check, detail))
+        self.check = check
+        self.detail = detail
+
+
+def fail(check, detail):
+    raise GateFail(check, detail)
+
+
+def u(fmt, data, off):
+    return struct.unpack_from('<' + fmt, data, off)
+
+
+# ---------------------------------------------------------------- inputs
+
+def feature_string_to_bitmap(spec):
+    """"default" or a comma list ("a53,crc,-lse,..."); features not named keep the
+    default baseline, as AddFeaturesFromString applies them on top of the variant."""
+    bits = DEFAULT_BITMAP
+    spec = spec.strip()
+    if spec == 'default':
+        return bits
+    for feat in spec.split(','):
+        feat = feat.strip()
+        name = feat.lstrip('-')
+        if name not in FEATURE_BITS:
+            fail('features', 'unknown feature %r in --expect-features %r' % (feat, spec))
+        if feat.startswith('-'):
+            bits &= ~FEATURE_BITS[name]
+        else:
+            bits |= FEATURE_BITS[name]
+    return bits
+
+
+def bitmap_to_feature_string(bits):
+    """Arm64InstructionSetFeatures::GetFeatureString."""
+    return ','.join(('' if bits & FEATURE_BITS[n] else '-') + n for n in FEATURE_ORDER)
+
+
+def jar_dex_crcs(path):
+    """Per-dex zip CRC32 (DexFileLoader::GetMultiDexChecksums), classes.dex,
+    classes2.dex ... in order; a raw .dex uses the header checksum."""
+    with open(path, 'rb') as f:
+        head = f.read(8)
+    if head[:4] == b'dex\n':
+        with open(path, 'rb') as f:
+            return [struct.unpack_from('<I', f.read(12), 8)[0]]
+    with zipfile.ZipFile(path) as z:
+        names = [i for i in z.infolist() if re.fullmatch(r'classes\d*\.dex', i.filename)]
+        def key(i):
+            m = re.fullmatch(r'classes(\d*)\.dex', i.filename)
+            return int(m.group(1)) if m.group(1) else 1
+        names.sort(key=key)
+        if not names:
+            fail('jars', '%s holds no classes*.dex' % path)
+        return [i.CRC for i in names]
+
+
+def multidex_checksum(crcs):
+    c = EMPTY_MULTIDEX_CHECKSUM
+    for x in crcs:
+        c ^= x
+    return c
+
+
+class Elf:
+    def __init__(self, path):
+        self.path = path
+        with open(path, 'rb') as f:
+            self.data = f.read()
+        d = self.data
+        if len(d) < 64 or d[:4] != b'\x7fELF':
+            fail('elf', '%s is not an ELF file' % path)
+        if d[4] != 2 or d[5] != 1:
+            fail('elf', '%s is not ELF64 little-endian (class=%d data=%d)' % (path, d[4], d[5]))
+        self.machine = u('H', d, 18)[0]
+        phoff, shoff = u('Q', d, 32)[0], u('Q', d, 40)[0]
+        phentsize, phnum = u('HH', d, 54)
+        shentsize, shnum = u('HH', d, 58)
+        self.phdrs = []
+        for i in range(phnum):
+            o = phoff + i * phentsize
+            p_type, p_flags = u('II', d, o)
+            p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, p_align = u('QQQQQQ', d, o + 8)
+            self.phdrs.append(dict(type=p_type, offset=p_offset, vaddr=p_vaddr, filesz=p_filesz,
+                                   memsz=p_memsz, align=p_align))
+        self.shdrs = []
+        for i in range(shnum):
+            o = shoff + i * shentsize
+            name, typ = u('II', d, o)
+            _flags, addr, off, size = u('QQQQ', d, o + 8)
+            link, _info = u('II', d, o + 40)
+            self.shdrs.append(dict(type=typ, addr=addr, offset=off, size=size, link=link))
+
+    def symbol(self, wanted):
+        for sh in self.shdrs:
+            if sh['type'] not in (2, 11):       # SHT_SYMTAB, SHT_DYNSYM
+                continue
+            strtab = self.shdrs[sh['link']]
+            for o in range(sh['offset'], sh['offset'] + sh['size'], 24):
+                name_off = u('I', self.data, o)[0]
+                start = strtab['offset'] + name_off
+                end = self.data.index(b'\0', start)
+                if self.data[start:end] == wanted:
+                    return u('Q', self.data, o + 8)[0]
+        return None
+
+    def vaddr_to_offset(self, vaddr):
+        for p in self.phdrs:
+            if p['type'] == 1 and p['vaddr'] <= vaddr < p['vaddr'] + max(p['filesz'], 1):
+                return vaddr - p['vaddr'] + p['offset']
+        return None
+
+
+class OatFile:
+    def __init__(self, path):
+        self.path = path
+        self.name = os.path.basename(path)
+        self.elf = Elf(path)
+        addr = self.elf.symbol(b'oatdata')
+        if addr is None:
+            fail('oat', '%s has no oatdata symbol' % self.name)
+        off = self.elf.vaddr_to_offset(addr)
+        if off is None:
+            fail('oat', '%s: oatdata address 0x%x is in no PT_LOAD' % (self.name, addr))
+        self.header_offset = off
+        d = self.elf.data
+        if d[off:off + 4] != OAT_MAGIC:
+            fail('oat', '%s: oat magic %r, expected %r' % (self.name, d[off:off + 4], OAT_MAGIC))
+        self.version = d[off + 4:off + 8]
+        (self.checksum, self.isa, self.features, self.dex_count, self.oat_dex_files_offset,
+         self.bcp_bss_info_offset, self.base_oat_offset, self.executable_offset,
+         self.jni_dlsym, self.jni_dlsym_critical, self.generic_jni, self.imt_conflict,
+         self.resolution, self.to_interpreter, self.nterp, kv_size) = u('16I', d, off + 8)
+        kv_start = off + 72
+        if kv_start + kv_size > len(d):
+            fail('oat', '%s: key/value store (%d bytes) runs past the file' % (self.name, kv_size))
+        self.kv = {}
+        p, end = kv_start, kv_start + kv_size
+        while p < end:
+            ke = d.index(b'\0', p)
+            key = d[p:ke]
+            vs = ke + 1
+            ve = d.index(b'\0', vs)
+            self.kv[key.decode('latin-1')] = d[vs:ve].decode('latin-1')
+            pad = NON_DETERMINISTIC_PAD.get(key)
+            p = vs + pad + 1 if pad else ve + 1
+
+
+class ImageFile:
+    def __init__(self, path):
+        self.path = path
+        self.name = os.path.basename(path)
+        with open(path, 'rb') as f:
+            d = f.read(72)
+        if len(d) < 72:
+            fail('image', '%s is too short for an ImageHeader' % self.name)
+        self.magic, self.version = d[:4], d[4:8]
+        (self.reservation, self.components, self.image_begin, self.image_size, self.image_checksum,
+         self.oat_checksum, self.oat_file_begin, self.oat_data_begin, self.oat_data_end,
+         self.oat_file_end, self.boot_begin, self.boot_size, self.boot_components,
+         self.boot_checksum, self.image_roots, self.pointer_size) = u('16I', d, 8)
+
+
+class Vdex:
+    def __init__(self, path):
+        self.name = os.path.basename(path)
+        with open(path, 'rb') as f:
+            d = f.read()
+        if len(d) < 12:
+            fail('vdex', '%s is too short' % self.name)
+        self.magic, self.version = d[:4], d[4:8]
+        nsec = u('I', d, 8)[0]
+        self.checksums = []
+        if self.magic == VDEX_MAGIC and nsec >= 1 and len(d) >= 12 + nsec * 12:
+            kind, off, size = u('III', d, 12)           # kChecksumSection == 0
+            if kind == 0 and off + size <= len(d):
+                self.checksums = list(struct.unpack_from('<%dI' % (size // 4), d, off))
+        self.sections = nsec
+
+
+# ---------------------------------------------------------------- oatdump
+
+def run_oatdump(args, extra):
+    cmd = [args.oatdump, '--instruction-set=arm64'] + extra
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=args.oatdump_timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        fail('oatdump', 'cannot run %s: %s' % (' '.join(cmd[:3]), e))
+    return r, cmd
+
+
+# ---------------------------------------------------------------- checks
+
+class Layout:
+    """Which files the image dir must hold, from the chunk plan."""
+
+    def __init__(self, args):
+        self.jars = args.jars
+        self.chunks = []
+        pos = 0
+        for stem, n, flt in zip(CHUNK_STEMS, args.chunks, args.filters):
+            jars = self.jars[pos:pos + n]
+            images = []
+            for i, jar in enumerate(jars):
+                images.append(stem if i == 0 else 'boot-%s' % jar)
+            self.chunks.append(dict(stem=stem, jars=jars, images=images, first_jar=pos, filter=flt,
+                                    bcp=self.jars[:pos + n], prior=pos))
+            pos += n
+        self.all_files = sorted('%s.%s' % (img, ext) for c in self.chunks for img in c['images']
+                                for ext in ('art', 'oat', 'vdex'))
+
+
+def check_files(args, lay):
+    d = args.image_dir
+    for name in lay.all_files:
+        if not os.path.isfile(os.path.join(d, name)):
+            fail('files', 'missing %s in %s' % (name, d))
+
+
+def check_elf(args, lay, oats):
+    for name in lay.all_files:
+        if not name.endswith('.oat'):
+            continue
+        oat = oats[name]
+        e = oat.elf
+        if e.machine != EM_AARCH64:
+            fail('elf', '%s: e_machine=%d, expected %d (EM_AARCH64): wrong ISA' % (name, e.machine, EM_AARCH64))
+        loads = [p for p in e.phdrs if p['type'] == 1]
+        if not loads:
+            fail('elf', '%s has no PT_LOAD segment' % name)
+        for i, p in enumerate(loads):
+            if p['align'] != PAGE:
+                fail('elf', '%s: PT_LOAD[%d] p_align=%d, expected %d' % (name, i, p['align'], PAGE))
+            if p['offset'] % PAGE:
+                fail('elf', '%s: PT_LOAD[%d] p_offset=0x%x is not %d-aligned' % (name, i, p['offset'], PAGE))
+            if p['vaddr'] % PAGE:
+                fail('elf', '%s: PT_LOAD[%d] p_vaddr=0x%x is not %d-aligned' % (name, i, p['vaddr'], PAGE))
+
+
+def check_oat_headers(args, lay, oats, jar_crcs):
+    want_bitmap = feature_string_to_bitmap(args.expect_features)
+    for c in lay.chunks:
+        for i, img in enumerate(c['images']):
+            name = img + '.oat'
+            oat = oats[name]
+            if oat.version != OAT_VERSION:
+                fail('oat-header', '%s: version %r, expected %r' % (name, oat.version, OAT_VERSION))
+            if oat.isa != ISA_ARM64:
+                fail('oat-header', '%s: instruction_set=%d, expected %d (arm64)' % (name, oat.isa, ISA_ARM64))
+            if oat.features != want_bitmap:
+                fail('oat-header', '%s: instruction_set_features bitmap 0x%x (%s) != expected 0x%x (%s) for --expect-features %s'
+                     % (name, oat.features, bitmap_to_feature_string(oat.features), want_bitmap,
+                        bitmap_to_feature_string(want_bitmap), args.expect_features))
+            if oat.dex_count != 1:
+                fail('oat-header', '%s: dex_file_count=%d, expected 1' % (name, oat.dex_count))
+            if oat.base_oat_offset != oat.header_offset:
+                fail('oat-header', '%s: base_oat_offset=0x%x but oatdata is at file offset 0x%x'
+                     % (name, oat.base_oat_offset, oat.header_offset))
+            bcp = oat.kv.get('bootclasspath')
+            want_bcp = ':'.join(j + '.jar' for j in c['bcp'])
+            if bcp != want_bcp:
+                fail('oat-header', '%s: bootclasspath=%r, expected %r' % (name, bcp, want_bcp))
+            if oat.kv.get('compiler-filter') != c['filter']:
+                fail('oat-header', '%s: compiler-filter=%r, expected %r'
+                     % (name, oat.kv.get('compiler-filter'), c['filter']))
+            for key, want in (('debuggable', args.expect_debuggable),
+                              ('concurrent-copying', args.expect_concurrent_copying)):
+                if oat.kv.get(key) != want:
+                    fail('oat-header', '%s: %s=%r, expected %r (Mac runtime build)'
+                         % (name, key, oat.kv.get(key), want))
+            if args.oat_checks_extra:
+                pass
+
+
+def parse_bcp_checksums(text):
+    out = []
+    for part in text.split(':'):
+        m = re.fullmatch(r'i;(\d+)/([0-9a-f]{8})', part)
+        if m:
+            out.append(('i', int(m.group(1)), int(m.group(2), 16)))
+            continue
+        m = re.fullmatch(r'd/([0-9a-f]{8})', part)
+        if m:
+            out.append(('d', 0, int(m.group(1), 16)))
+            continue
+        fail('oat-header', 'unparseable bootclasspath-checksums entry %r in %r' % (part, text))
+    return out
+
+
+def check_image_headers(args, lay, oats, images, jar_crcs):
+    first_headers = []         # first image of every chunk processed so far
+    for ci, c in enumerate(lay.chunks):
+        prior_comps = sum(len(p['jars']) for p in lay.chunks[:ci])
+        for ii, img in enumerate(c['images']):
+            name = img + '.art'
+            h = images[name]
+            if h.magic != IMAGE_MAGIC:
+                fail('image-header', '%s: magic %r, expected %r' % (name, h.magic, IMAGE_MAGIC))
+            if h.version != IMAGE_VERSION:
+                fail('image-header', '%s: version %r, expected %r' % (name, h.version, IMAGE_VERSION))
+            if h.pointer_size != 8:
+                fail('image-header', '%s: pointer_size=%d, expected 8' % (name, h.pointer_size))
+            if h.image_begin >= 1 << 32 or h.image_begin % PAGE:
+                fail('image-header', '%s: image_begin=0x%x must be below 4 GiB and %d-aligned' % (name, h.image_begin, PAGE))
+            if h.image_size == 0:
+                fail('image-header', '%s: image_size=0' % name)
+            first = ii == 0
+            want_comps = len(c['jars']) if first else 0
+            if h.components != want_comps:
+                fail('image-header', '%s: component_count=%d, expected %d' % (name, h.components, want_comps))
+            if first:
+                if h.reservation == 0 or h.reservation % PAGE:
+                    fail('image-header', '%s: image_reservation_size=0x%x must be non-zero and %d-aligned'
+                         % (name, h.reservation, PAGE))
+            elif h.reservation != 0:
+                fail('image-header', '%s: secondary image has image_reservation_size=0x%x, expected 0' % (name, h.reservation))
+            for label, v in (('oat_file_begin', h.oat_file_begin), ('oat_data_begin', h.oat_data_begin),
+                             ('oat_file_end', h.oat_file_end)):
+                if v % PAGE:
+                    fail('image-header', '%s: %s=0x%x is not %d-aligned' % (name, label, v, PAGE))
+            if not (h.oat_file_begin <= h.oat_data_begin <= h.oat_data_end <= h.oat_file_end):
+                fail('image-header', '%s: oat addresses out of order: file_begin=0x%x data_begin=0x%x data_end=0x%x file_end=0x%x'
+                     % (name, h.oat_file_begin, h.oat_data_begin, h.oat_data_end, h.oat_file_end))
+            oat = oats[img + '.oat']
+            if h.oat_checksum != oat.checksum:
+                fail('image-header', '%s: oat_checksum=0x%08x != %s header checksum 0x%08x'
+                     % (name, h.oat_checksum, img + '.oat', oat.checksum))
+            if first:
+                if ci == 0:
+                    expect = (0, 0, 0, 0)
+                else:
+                    pri = images[lay.chunks[0]['images'][0] + '.art']
+                    chk = 0
+                    for f in first_headers:
+                        chk ^= f.image_checksum
+                    expect = (pri.image_begin, sum(f.reservation for f in first_headers), prior_comps, chk)
+                got = (h.boot_begin, h.boot_size, h.boot_components, h.boot_checksum)
+                if got != expect:
+                    fail('image-header', '%s: boot image chain (begin,size,components,checksum)=(0x%x,0x%x,%d,0x%08x), expected (0x%x,0x%x,%d,0x%08x)'
+                         % ((name,) + got + expect))
+                if ci > 0:
+                    prev = first_headers[-1]
+                    if h.image_begin < prev.image_begin + prev.reservation:
+                        fail('image-header', '%s: image_begin=0x%x overlaps the previous chunk (ends 0x%x)'
+                             % (name, h.image_begin, prev.image_begin + prev.reservation))
+        first_headers.append(images[c['images'][0] + '.art'])
+    # oat key bootclasspath-checksums against jars and the chain
+    first_headers = []
+    for ci, c in enumerate(lay.chunks):
+        for img in c['images']:
+            oat = oats[img + '.oat']
+            text = oat.kv.get('bootclasspath-checksums')
+            if text is None:
+                fail('oat-header', '%s: no bootclasspath-checksums key' % oat.name)
+            entries = parse_bcp_checksums(text)
+            want = []
+            for pi, p in enumerate(lay.chunks[:ci]):
+                want.append(('i', len(p['jars']), images[p['images'][0] + '.art'].image_checksum))
+            for j in c['bcp'][c['prior']:]:
+                want.append(('d', 0, multidex_checksum(jar_crcs[j])))
+            if entries != want:
+                fail('oat-header', '%s: bootclasspath-checksums %r != expected %r' % (oat.name, text, ':'.join(
+                    'i;%d/%08x' % (n, v) if k == 'i' else 'd/%08x' % v for k, n, v in want)))
+
+
+def check_vdex(args, lay, jar_crcs):
+    for c in lay.chunks:
+        for img, jar in zip(c['images'], c['jars']):
+            v = Vdex(os.path.join(args.image_dir, img + '.vdex'))
+            if v.magic != VDEX_MAGIC:
+                fail('vdex', '%s: magic %r, expected %r' % (v.name, v.magic, VDEX_MAGIC))
+            if v.version != VDEX_VERSION:
+                fail('vdex', '%s: version %r, expected %r' % (v.name, v.version, VDEX_VERSION))
+            if v.sections != 4:
+                fail('vdex', '%s: %d sections, expected 4' % (v.name, v.sections))
+            if v.checksums != jar_crcs[jar]:
+                fail('vdex', '%s: embedded dex checksums %s != %s.jar dex checksums %s'
+                     % (v.name, ['%08x' % x for x in v.checksums], jar, ['%08x' % x for x in jar_crcs[jar]]))
+
+
+def check_oatdump_header(args, lay):
+    """oatdump reads the header too: its feature string must be the pinned one."""
+    want = bitmap_to_feature_string(feature_string_to_bitmap(args.expect_features))
+    name = lay.chunks[0]['images'][0] + '.oat'
+    r, cmd = run_oatdump(args, ['--oat-file=' + os.path.join(args.image_dir, name), '--header-only', '--no-disassemble'])
+    if r.returncode != 0:
+        fail('oatdump', 'header dump of %s exited %d: %s' % (name, r.returncode, (r.stderr or r.stdout)[-400:]))
+    m = re.search(r'INSTRUCTION SET:\s*\n(\S+)', r.stdout)
+    if not m or m.group(1) != 'Arm64':
+        fail('oatdump', '%s: oatdump INSTRUCTION SET %r, expected Arm64' % (name, m and m.group(1)))
+    m = re.search(r'INSTRUCTION SET FEATURES:\s*\n(\S+)', r.stdout)
+    if not m or m.group(1) != want:
+        fail('oatdump', '%s: oatdump INSTRUCTION SET FEATURES %r, expected %r' % (name, m and m.group(1), want))
+
+
+CODE_RE = re.compile(r'CODE: (?:0x[0-9a-fA-F]+ )?\(code_offset=0x[0-9a-fA-F]+ size=(\d+)\)')
+INSN_RE = re.compile(r'^\s*0x[0-9a-fA-F]+:\s+[0-9a-fA-F]{8}\s+\S+', re.M)
+CLASS_RE = re.compile(r'^\d+: (L[^ ]+;) \(offset=0x[0-9a-fA-F]+\) \(type_idx=\d+\) \((\w+)\) \((\w+)\)', re.M)
+
+
+def list_classes(args, oat_path):
+    r, cmd = run_oatdump(args, ['--oat-file=' + oat_path, '--list-classes', '--no-disassemble', '--no-dump:vmap'])
+    if r.returncode != 0:
+        fail('classes', '%s --list-classes exited %d: %s' % (os.path.basename(oat_path), r.returncode, (r.stderr or r.stdout)[-400:]))
+    found = CLASS_RE.findall(r.stdout)
+    if not found:
+        fail('classes', '%s --list-classes printed no classes' % os.path.basename(oat_path))
+    return found
+
+
+def check_disassembly(args, lay):
+    primary = os.path.join(args.image_dir, lay.chunks[0]['images'][0] + '.oat')
+    classes = [c for c in list_classes(args, primary) if c[2] in ('AllCompiled', 'SomeCompiled')]
+    if not classes:
+        fail('disassembly', '%s has no compiled classes to sample (compiler filter produced no code?)' % os.path.basename(primary))
+    sampled, saw_tr = 0, False
+    for desc, _status, _kind in classes[:args.disasm_classes]:
+        dotted = desc[1:-1].replace('/', '.')
+        r, cmd = run_oatdump(args, ['--oat-file=' + primary, '--class-filter=' + dotted, '--no-dump:vmap'])
+        if r.returncode != 0:
+            fail('disassembly', 'oatdump of %s exited %d: %s' % (dotted, r.returncode, (r.stderr or r.stdout)[-400:]))
+        text = r.stdout
+        blocks = list(CODE_RE.finditer(text))
+        for i, m in enumerate(blocks):
+            if int(m.group(1)) == 0:
+                continue
+            end = blocks[i + 1].start() if i + 1 < len(blocks) else len(text)
+            seg = text[m.end():end]
+            if 'NO CODE!' in seg and not INSN_RE.search(seg):
+                fail('disassembly', '%s: method with code (size %s) printed NO CODE' % (dotted, m.group(1)))
+            if not INSN_RE.search(seg):
+                fail('disassembly', '%s: method with code (size %s) has no disassembly: oatdump cannot disassemble arm64 (F24)'
+                     % (dotted, m.group(1)))
+            if re.search(r'\b(x86|rax|rsp|rbp|push|pushq)\b', seg) and not re.search(r'\b(sp|x\d+|w\d+)\b', seg):
+                fail('disassembly', '%s: disassembly is not arm64' % dotted)
+            if re.search(r'\bx19\b', seg):
+                saw_tr = True
+            sampled += 1
+            if sampled >= args.disasm_methods:
+                break
+        if sampled >= args.disasm_methods:
+            break
+    if sampled < args.disasm_methods:
+        fail('disassembly', 'only %d methods with code could be sampled, need %d' % (sampled, args.disasm_methods))
+    # ART arm64 thread register is X19 (registers_arm64.h TR); a sanity assert, not a redesign trigger.
+    if not saw_tr:
+        fail('disassembly', 'no sampled method touches x19 (the ART thread register); code does not look like ART arm64')
+    return sampled
+
+
+def class_set(args, directory, lay):
+    out = set()
+    for name in lay.all_files:
+        if name.endswith('.oat'):
+            out.update(c[0] for c in list_classes(args, os.path.join(directory, name)))
+    return out
+
+
+def check_classes(args, lay):
+    own = class_set(args, args.image_dir, lay)
+    if args.compare_classes:
+        if os.path.isfile(args.compare_classes):
+            with open(args.compare_classes, encoding='utf-8', errors='replace') as f:
+                ref = set(m[0] for m in CLASS_RE.findall(f.read()))
+            if not ref:
+                fail('classes', '%s holds no --list-classes lines' % args.compare_classes)
+        else:
+            ref = class_set(args, args.compare_classes, Layout_for(args, args.compare_classes))
+        only_a, only_b = sorted(own - ref), sorted(ref - own)
+        if only_a or only_b:
+            fail('classes', 'class set differs from %s: %d only in arm64 (%s), %d only in reference (%s)'
+                 % (args.compare_classes, len(only_a), ', '.join(only_a[:5]), len(only_b), ', '.join(only_b[:5])))
+    return len(own)
+
+
+def Layout_for(args, directory):
+    """The compare dir holds the x86_64 image with the same file names."""
+    return Layout(args)
+
+
+def image_strings(args, lay):
+    if args.strings_dump:
+        with open(args.strings_dump, encoding='utf-8', errors='replace') as f:
+            return f.read()
+    imgs = ':'.join(os.path.join(args.image_dir, c['images'][0] + '.art') for c in lay.chunks)
+    r, cmd = run_oatdump(args, ['--image=' + imgs, '--no-disassemble', '--no-dump:vmap'])
+    if r.returncode != 0:
+        fail('strings', 'oatdump --image exited %d: %s' % (r.returncode, (r.stderr or r.stdout)[-400:]))
+    if not r.stdout.strip():
+        fail('strings', 'oatdump --image printed nothing')
+    return r.stdout
+
+
+def check_strings(args, lay):
+    text = image_strings(args, lay)
+    for lineno, line in enumerate(text.splitlines(), 1):
+        for label, rx in BAD_STRING_PATTERNS:
+            if rx.search(line):
+                fail('strings', 'host state in the image: %s at dump line %d: %s' % (label, lineno, line.strip()[:160]))
+        for m in re.finditer(r'"([^"]*)"', line):
+            v = m.group(1).strip().lower()
+            if v in HOST_ARCH_NAMES and v != args.expect_os_arch.lower():
+                fail('strings', 'os.arch-like value %r (expected %r) at dump line %d' % (m.group(1), args.expect_os_arch, lineno))
+            if args.expect_os_name and v in HOST_OS_NAMES and v != args.expect_os_name.lower():
+                fail('strings', 'os.name-like value %r (expected %r) at dump line %d' % (m.group(1), args.expect_os_name, lineno))
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_determinism(args, lay):
+    a, b = args.image_dir, args.compare_dir
+    for name in lay.all_files:
+        pa, pb = os.path.join(a, name), os.path.join(b, name)
+        if not os.path.isfile(pb):
+            fail('determinism', '%s missing from %s' % (name, b))
+        if sha256(pa) != sha256(pb):
+            fail('determinism', '%s differs between %s and %s (sha256 %s vs %s)' % (name, a, b, sha256(pa)[:16], sha256(pb)[:16]))
+    return len(lay.all_files)
+
+
+PARITY_FIELDS = ('art_commit', 'gc', 'read_barrier', 'page_size_agnostic')
+
+
+def check_parity(args):
+    docs = []
+    for p in (args.build_info_a, args.build_info_b):
+        try:
+            with open(p, encoding='utf-8') as f:
+                docs.append(json.load(f))
+        except (OSError, ValueError) as e:
+            fail('parity', 'cannot read build info %s: %s' % (p, e))
+    for k in PARITY_FIELDS:
+        if k not in docs[0] or k not in docs[1]:
+            fail('parity', 'field %s missing from %s' % (k, args.build_info_a if k not in docs[0] else args.build_info_b))
+        if docs[0][k] != docs[1][k]:
+            fail('parity', '%s differs: %r (%s) vs %r (%s)' % (k, docs[0][k], args.build_info_a, docs[1][k], args.build_info_b))
+
+
+def write_build_info(args):
+    info = {
+        'art_commit': args.art_commit,
+        'gc': args.gc,
+        'read_barrier': args.read_barrier,
+        'page_size_agnostic': args.page_size_agnostic,
+        'dex2oat_cmdline': args.dex2oat_cmdline,
+    }
+    with open(args.write_build_info, 'w', encoding='utf-8') as f:
+        json.dump(info, f, indent=2, sort_keys=True)
+        f.write('\n')
+
+
+# ---------------------------------------------------------------- main
+
+def build_parser():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--image-dir')
+    ap.add_argument('--jars-dir')
+    ap.add_argument('--oatdump')
+    ap.add_argument('--expect-features', default='default',
+                    help='pinned feature baseline (default: "default", what compile.ps1 passes)')
+    ap.add_argument('--compare-classes', help='x86_64 image dir, or a saved oatdump --list-classes output')
+    ap.add_argument('--compare-dir', help='second arm64 image dir for the determinism check')
+    ap.add_argument('--build-info-a')
+    ap.add_argument('--build-info-b')
+    ap.add_argument('--write-build-info', help='write {art_commit, gc, read_barrier, page_size_agnostic, dex2oat_cmdline} JSON here and exit')
+    ap.add_argument('--art-commit', default='')
+    ap.add_argument('--gc', default='CMC')
+    ap.add_argument('--read-barrier', default='false')
+    ap.add_argument('--page-size-agnostic', default='true')
+    ap.add_argument('--dex2oat-cmdline', default='')
+    ap.add_argument('--jars', default=','.join(DEFAULT_JARS), help='boot class path jar names (no .jar), in order')
+    ap.add_argument('--chunks', default=','.join(map(str, DEFAULT_CHUNKS)), help='jars per image chunk')
+    ap.add_argument('--filters', default=','.join(DEFAULT_FILTERS), help='expected compiler filter per chunk')
+    ap.add_argument('--expect-debuggable', default='false')
+    ap.add_argument('--expect-concurrent-copying', default='false', help='"true" if the Mac runtime uses read barriers (CMC does not)')
+    ap.add_argument('--expect-os-arch', default='aarch64')
+    ap.add_argument('--expect-os-name', default='', help='when set, other host OS names in the image strings fail')
+    ap.add_argument('--strings-dump', help='use this text instead of running oatdump --image (tests)')
+    ap.add_argument('--disasm-methods', type=int, default=8)
+    ap.add_argument('--disasm-classes', type=int, default=32)
+    ap.add_argument('--oatdump-timeout', type=int, default=900)
+    ap.add_argument('--oat-checks-extra', action='store_true', help=argparse.SUPPRESS)
+    return ap
+
+
+def run_gate(args):
+    log = []
+
+    def ok(msg):
+        print('GATE ok  : ' + msg)
+        log.append(msg)
+
+    if args.write_build_info:
+        write_build_info(args)
+        print('wrote ' + args.write_build_info)
+        return 0
+    for req in ('image_dir', 'jars_dir', 'oatdump'):
+        if not getattr(args, req):
+            fail('usage', '--%s is required' % req.replace('_', '-'))
+    args.jars = [j for j in args.jars.split(',') if j]
+    args.chunks = [int(x) for x in args.chunks.split(',')]
+    args.filters = args.filters.split(',')
+    if sum(args.chunks) != len(args.jars) or len(args.filters) != len(args.chunks) or len(args.chunks) != 3:
+        fail('usage', '--jars/--chunks/--filters do not describe the three image chunks')
+    lay = Layout(args)
+    jar_crcs = {}
+    for j in lay.jars:
+        p = os.path.join(args.jars_dir, j + '.jar')
+        if not os.path.isfile(p):
+            fail('jars', 'missing %s' % p)
+        jar_crcs[j] = jar_dex_crcs(p)
+    if not os.path.isfile(args.oatdump):
+        fail('oatdump', '%s not found' % args.oatdump)
+
+    check_files(args, lay)
+    oats = {n: OatFile(os.path.join(args.image_dir, n)) for n in lay.all_files if n.endswith('.oat')}
+    images = {n: ImageFile(os.path.join(args.image_dir, n)) for n in lay.all_files if n.endswith('.art')}
+    check_elf(args, lay, oats)
+    ok('a. ELF: %d oats are ELF64 LE EM_AARCH64, PT_LOAD align/offset %d' % (len(oats), PAGE))
+    check_oat_headers(args, lay, oats, jar_crcs)
+    check_image_headers(args, lay, oats, images, jar_crcs)   # also finishes the oat bootclasspath-checksums check
+    ok('b. OatHeader: magic/version/arm64/features bitmap/bootclasspath/checksums/filters/debuggable/concurrent-copying')
+    ok('c. ImageHeader: %d images, magic/version/ptr 8/alignment/components/oat checksums/boot chain' % len(images))
+    check_vdex(args, lay, jar_crcs)
+    ok('d. VDEX: magic/version, embedded dex checksums equal the jars')
+    check_oatdump_header(args, lay)
+    n = check_disassembly(args, lay)
+    ok('e. disassembly: %d compiled methods disassembled as arm64' % n)
+    n = check_classes(args, lay)
+    ok('f. content: %d classes listed%s' % (n, ', equal to the reference' if args.compare_classes else ''))
+    check_strings(args, lay)
+    ok('f. content: interned-string scan clean')
+    if args.compare_dir:
+        n = check_determinism(args, lay)
+        ok('g. determinism: %d files byte-identical between the two builds' % n)
+    else:
+        print('GATE skip: g. determinism (no --compare-dir)')
+    if args.build_info_a or args.build_info_b:
+        if not (args.build_info_a and args.build_info_b):
+            fail('parity', 'both --build-info-a and --build-info-b are needed')
+        check_parity(args)
+        ok('h. parity: ART commit, GC, read barrier, page-size-agnostic match')
+    else:
+        print('GATE skip: h. parity (no build-info files)')
+    print('GATE PASS')
+    return 0
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        return run_gate(args)
+    except GateFail as e:
+        print('GATE FAIL: %s: %s' % (e.check, e.detail))
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
