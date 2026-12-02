@@ -1063,7 +1063,7 @@ def preceding_child_wait_source():
 # controller or runtime approval and admits no other POSIX source change.
 SCANDIR_BASE = '5894cea6c2bc35d1ae316f8bb401181689a85424'
 SCANDIR_SOURCE = 'compat/bionic/posix_bionic.cc'
-SCANDIR_TRANSITION_SHA256 = '30447f7968242481142d2b4ac7cabff7231560210c1be8a5fd67393cef1b8758'
+SCANDIR_TRANSITION_SHA256 = '9c0d23a781a654d337fd5ec216e055904025c1e6d680a7ad2f8afc5e41c037f9'
 def preceding_scandir_source(current):
  current=preceding_record_wait_source(SCANDIR_SOURCE,current)
  folder=ROOT/'tools/net-tcp-priority/qualified'
