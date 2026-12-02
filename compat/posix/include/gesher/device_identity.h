@@ -239,4 +239,33 @@ inline std::string ComputerName() {
 }
 #endif
 
+#ifdef __APPLE__
+// The Mac's own identity: manufacturer Apple, model the sysctl hw.model
+// identifier ("MacBookPro18,3"), cleaned like an SMBIOS string. The
+// fallback stands when sysctl gives nothing usable.
+inline Identity Read() {
+  Identity id;
+  id.manufacturer = "Apple";
+  char model[128] = {};
+  size_t size = sizeof(model);
+  extern int sysctlbyname(const char*, void*, size_t*, void*, size_t);
+  if (sysctlbyname("hw.model", model, &size, nullptr, 0) == 0) {
+    id.model = Clean(model);
+  }
+  if (Placeholder(id.model)) id.model = kFallbackModel;
+  return id;
+}
+
+// The Mac's computer name: the host name up to its first dot.
+inline std::string ComputerName() {
+  char name[256] = {};
+  extern int gethostname(char*, size_t);
+  if (gethostname(name, sizeof(name) - 1) != 0) return {};
+  std::string host(name);
+  size_t dot = host.find('.');
+  if (dot != std::string::npos) host.resize(dot);
+  return Clean(host);
+}
+#endif
+
 }  // namespace gesher::device_identity
