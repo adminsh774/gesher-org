@@ -14,6 +14,10 @@ Exports:
   gesher_probe_ifunc_tls()    -> the counter value its resolver read via
                                  tpidr_el0 at resolve time (7); proves the
                                  TP rewrite happens before IFUNC resolution
+  gesher_probe_data_word()    -> 0xD53BD041, a literal-pool word whose
+                                 bytes match `mrs x1, tpidr_el0`; $d
+                                 mapping symbols in .symtab mark it as
+                                 data, so the TP scan must leave it alone
 """
 import struct
 import sys
@@ -69,6 +73,10 @@ IFUNC_TLS_TARGET = b"\x00" * 12
 #   adrp x0, target; add x0, x0, :lo12:target; ret
 IFUNC_TLS_RESOLVER = b"\x00" * 52
 
+# data word: ldr w0, [pc, #8]; ret; .word 0xd53bd041 (mrs x1, tpidr_el0
+# encoding as a literal; $d mapping symbols mark the literal as data)
+DATA_WORD = struct.pack("<III", 0x18000040, 0xD65F03C0, 0xD53BD041)
+
 
 def adrp(rd, pc, target):
     imm = ((target & ~0xFFF) - (pc & ~0xFFF)) >> 12
@@ -99,25 +107,28 @@ def main():
     msr_addr = tls_bump_addr + len(TLS_BUMP)
     ifunc_tls_target_addr = msr_addr + len(MSR_ROUNDTRIP)
     ifunc_tls_resolver_addr = ifunc_tls_target_addr + len(IFUNC_TLS_TARGET)
-    code_end = ifunc_tls_resolver_addr + len(IFUNC_TLS_RESOLVER)
+    data_word_addr = ifunc_tls_resolver_addr + len(IFUNC_TLS_RESOLVER)
+    literal_addr = data_word_addr + 8
+    code_end = data_word_addr + len(DATA_WORD)
 
     dynsym_off = (code_end + 7) & ~7
     # symbols: 0 null, 1 add, 2 tls_bump, 3 ifunc, 4 counter(TLS), 5 flag,
-    # 6 msr_roundtrip, 7 ifunc_tls, 8 ifunc_tls_seen
-    strtab_off = dynsym_off + 9 * 24
-    strtab = b"\x00gesher_probe_add\x00gesher_probe_tls_bump\x00gesher_probe_ifunc\x00counter\x00gesher_probe_init_flag\x00gesher_probe_msr_roundtrip\x00gesher_probe_ifunc_tls\x00gesher_probe_ifunc_tls_seen\x00"
+    # 6 msr_roundtrip, 7 ifunc_tls, 8 ifunc_tls_seen, 9 data_word
+    strtab_off = dynsym_off + 10 * 24
+    strtab = b"\x00gesher_probe_add\x00gesher_probe_tls_bump\x00gesher_probe_ifunc\x00counter\x00gesher_probe_init_flag\x00gesher_probe_msr_roundtrip\x00gesher_probe_ifunc_tls\x00gesher_probe_ifunc_tls_seen\x00gesher_probe_data_word\x00"
     name_off = {}
     pos = 1
     for name in (b"gesher_probe_add", b"gesher_probe_tls_bump", b"gesher_probe_ifunc",
                  b"counter", b"gesher_probe_init_flag", b"gesher_probe_msr_roundtrip",
-                 b"gesher_probe_ifunc_tls", b"gesher_probe_ifunc_tls_seen"):
+                 b"gesher_probe_ifunc_tls", b"gesher_probe_ifunc_tls_seen",
+                 b"gesher_probe_data_word"):
         name_off[name] = pos
         pos += len(name) + 1
 
     hash_off = (strtab_off + len(strtab) + 3) & ~3
-    # SysV hash: nbucket=1, nchain=9, bucket[0]=8, chain links 8->7->...->1->0
-    sysv_hash = struct.pack("<II", 1, 9) + struct.pack("<I", 8) + struct.pack(
-        "<9I", 0, 0, 1, 2, 3, 4, 5, 6, 7)
+    # SysV hash: nbucket=1, nchain=10, bucket[0]=9, chain links 9->8->...->1->0
+    sysv_hash = struct.pack("<II", 1, 10) + struct.pack("<I", 9) + struct.pack(
+        "<10I", 0, 0, 1, 2, 3, 4, 5, 6, 7, 8)
 
     rela_off = (hash_off + len(sysv_hash) + 7) & ~7
     tlsdesc_off = rela_off + 4 * 24
@@ -201,6 +212,7 @@ def main():
         sym(b"gesher_probe_msr_roundtrip", 1, 2, 1, msr_addr, len(MSR_ROUNDTRIP)),
         sym(b"gesher_probe_ifunc_tls", 1, 10, 1, ifunc_tls_target_addr, len(IFUNC_TLS_TARGET)),
         sym(b"gesher_probe_ifunc_tls_seen", 1, 1, 1, seen_addr, 4),
+        sym(b"gesher_probe_data_word", 1, 2, 1, data_word_addr, len(DATA_WORD)),
     ])
 
     # Relocations: IRELATIVE (ifunc GOT), TLSDESC (counter), RELATIVE (init array)
@@ -237,6 +249,34 @@ def main():
     rx_filesz = dynamic_off + len(dynamic)
     assert rx_filesz < RW_VADDR, rx_filesz
 
+    # .symtab with $x/$d mapping symbols (sections live past the loaded
+    # segments; only the loader's mapping-symbol scan reads them):
+    # $x at code start, $d at the literal, $x right after it.
+    sym_strtab = b"\x00$x\x00$d\x00"
+    shoff = (RW_VADDR + 16 + 7) & ~7
+    symtab_off = shoff + 3 * 64
+    sym_strtab_off = symtab_off + 4 * 24
+
+    def map_sym(name_off, value):
+        return struct.pack("<IBBHQQ", name_off, 0, 0, 1, value, 0)
+
+    symtab = b"".join([
+        struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0),
+        map_sym(1, code_off),        # $x
+        map_sym(4, literal_addr),    # $d
+        map_sym(1, literal_addr + 4),  # $x
+    ])
+
+    def shdr(typ, off, size, link, info, align, entsize):
+        return struct.pack("<IIQQQQIIQQ", 0, typ, 0, 0, off, size, link, info,
+                           align, entsize)
+
+    shdrs = b"".join([
+        b"\x00" * 64,
+        shdr(2, symtab_off, len(symtab), 2, 4, 8, 24),        # .symtab
+        shdr(3, sym_strtab_off, len(sym_strtab), 0, 0, 1, 0),  # .strtab
+    ])
+
     ehdr = struct.pack(
         "<16sHHIQQQIHHHHHH",
         b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 8,
@@ -245,12 +285,14 @@ def main():
         1,      # EV_CURRENT
         0,      # e_entry
         64,     # e_phoff
-        0,      # e_shoff
+        shoff,  # e_shoff
         0,      # e_flags
         64,     # e_ehsize
         56,     # e_phentsize
         4,      # e_phnum
-        0, 0, 0,
+        64,     # e_shentsize
+        3,      # e_shnum
+        0,      # e_shstrndx
     )
 
     def phdr(typ, flags, off, vaddr, filesz, memsz, align):
@@ -263,7 +305,7 @@ def main():
         phdr(2, 6, dynamic_off, dynamic_off, len(dynamic), len(dynamic), 8),  # PT_DYNAMIC
     ])
 
-    image = bytearray(RW_VADDR + 16)
+    image = bytearray(sym_strtab_off + len(sym_strtab))
     image[0:len(ehdr)] = ehdr
     image[64:64 + len(phdrs)] = phdrs
     image[add_addr:add_addr + len(ADD)] = ADD
@@ -274,6 +316,10 @@ def main():
     image[msr_addr:msr_addr + len(MSR_ROUNDTRIP)] = MSR_ROUNDTRIP
     image[ifunc_tls_target_addr:ifunc_tls_target_addr + 12] = ifunc_tls_target
     image[ifunc_tls_resolver_addr:ifunc_tls_resolver_addr + 52] = ifunc_tls_resolver
+    image[data_word_addr:data_word_addr + len(DATA_WORD)] = DATA_WORD
+    image[shoff:shoff + len(shdrs)] = shdrs
+    image[symtab_off:symtab_off + len(symtab)] = symtab
+    image[sym_strtab_off:sym_strtab_off + len(sym_strtab)] = sym_strtab
     image[dynsym_off:dynsym_off + len(dynsym)] = dynsym
     image[strtab_off:strtab_off + len(strtab_full)] = strtab_full
     image[hash_off:hash_off + len(sysv_hash)] = sysv_hash
