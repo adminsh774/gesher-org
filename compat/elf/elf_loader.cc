@@ -96,6 +96,15 @@ using Elf64_Relr = uint64_t;
 #ifndef R_AARCH64_RELATIVE
 #define R_AARCH64_RELATIVE 1027
 #endif
+#ifndef R_AARCH64_COPY
+#define R_AARCH64_COPY 1024
+#endif
+#ifndef R_AARCH64_TLS_DTPMOD64
+#define R_AARCH64_TLS_DTPMOD64 1028
+#endif
+#ifndef R_AARCH64_TLS_DTPOFF64
+#define R_AARCH64_TLS_DTPOFF64 1029
+#endif
 #ifndef R_AARCH64_TLS_TPREL64
 #define R_AARCH64_TLS_TPREL64 1030
 #endif
@@ -1825,6 +1834,57 @@ bool ApplyRelaAarch64(Library* lib, const Elf64_Rela& r, std::string* error) {
     case R_AARCH64_IRELATIVE: {
       // The resolver is guest code; it returns the resolved guest address.
       *where = guest_arm64::CallIfuncResolver(lib->load_bias + r.r_addend);
+      break;
+    }
+    case R_AARCH64_COPY: {
+      // A main executable's copy of a shared object's data symbol: copy the
+      // defining object's bytes (the smaller of the two symbol sizes, as
+      // the static linker sized the copy) into this object's slot.
+      const Elf64_Sym* sym = &lib->symtab[sym_index];
+      ResolvedSymbol rs = ResolveForReloc(lib, sym);
+      if (!rs.found) {
+        if (ELF64_ST_BIND(sym->st_info) == STB_WEAK) break;
+        Fail(error, lib->name + ": unresolved COPY symbol '" + (lib->strtab + sym->st_name) + "'");
+        return false;
+      }
+      // A shim symbol has no Elf64_Sym; the copy takes the reference's size.
+      size_t n = static_cast<size_t>(rs.sym != nullptr ? std::min(sym->st_size, rs.sym->st_size)
+                                                       : sym->st_size);
+      if (!EnsureWritable(lib, where, n)) {
+        Fail(error, lib->name + ": cannot make a COPY destination writable");
+        return false;
+      }
+      std::memcpy(where, rs.address, n);
+      break;
+    }
+    case R_AARCH64_TLS_DTPMOD64:
+    case R_AARCH64_TLS_DTPOFF64: {
+      // General-dynamic TLS: __tls_get_addr(module, offset) resolves the
+      // pair at runtime. DTPMOD64 is the defining module's id; DTPOFF64
+      // the symbol's offset within it.
+      const Library* def = lib;
+      uint64_t sym_value = 0;
+      if (sym_index != 0) {
+        const Elf64_Sym* sym = &lib->symtab[sym_index];
+        if (sym->st_shndx != SHN_UNDEF) {
+          sym_value = sym->st_value;
+        } else {
+          ResolvedSymbol rs = ResolveForReloc(lib, sym);
+          if (!rs.found || rs.lib == nullptr || rs.sym == nullptr) {
+            Fail(error, lib->name + ": unresolved TLS symbol '" + (lib->strtab + sym->st_name) + "'");
+            return false;
+          }
+          def = rs.lib;
+          sym_value = rs.sym->st_value;
+        }
+      }
+      if (!def->tls.present || def->tls.module_id == 0) {
+        Fail(error, lib->name + ": TLS relocation against a module without TLS");
+        return false;
+      }
+      *where = type == R_AARCH64_TLS_DTPMOD64
+                   ? static_cast<uint64_t>(def->tls.module_id)
+                   : sym_value + r.r_addend;
       break;
     }
     case R_AARCH64_TLS_TPREL64:
