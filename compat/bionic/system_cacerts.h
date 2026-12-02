@@ -27,8 +27,9 @@
 // device name; on Darwin those are ordinary file-name bytes and are passed on
 // (the Darwin build, B7 shadow root: $ANDROID_ROOT/etc/security/cacerts, then
 // cacerts/ next to the executable via _NSGetExecutablePath). A symlink inside
-// the directory is followed by the OS, as on Android; the mapping is lexical. Relative names and
-// *at() calls with a real dirfd are untouched: a dirfd opened on the mapped
+// the directory is followed by the OS, as on Android; the mapping is lexical.
+// Relative names and *at() calls with a real dirfd are untouched: a dirfd
+// opened on the mapped
 // directory already is the Windows directory.
 //
 // Included by process_bionic.cc only (RegisterProcess runs last and calls

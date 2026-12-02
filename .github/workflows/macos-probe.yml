@@ -114,9 +114,13 @@ jobs:
           set +e
           mkdir -p "$RUNNER_TEMP/probe-logs"
           clang++ -std=c++17 -Wall -Wextra -Werror -Icompat/bionic tests/mac/system_cacerts_test.cc -o "$RUNNER_TEMP/system_cacerts_test" 2>&1 | tee "$RUNNER_TEMP/probe-logs/system-cacerts-build.log"
-          echo "system_cacerts_test build exit: ${PIPESTATUS[0]}" | tee -a "$RUNNER_TEMP/probe-logs/system-cacerts-build.log"
+          cacerts_build_exit=${PIPESTATUS[0]}
+          echo "system_cacerts_test build exit: ${cacerts_build_exit}" | tee -a "$RUNNER_TEMP/probe-logs/system-cacerts-build.log"
+          echo "cacerts_build_exit=${cacerts_build_exit}" >> "$GITHUB_ENV"
           "$RUNNER_TEMP/system_cacerts_test" 2>&1 | tee "$RUNNER_TEMP/probe-logs/system-cacerts.log"
-          echo "system_cacerts_test exit: ${PIPESTATUS[0]}" | tee -a "$RUNNER_TEMP/probe-logs/system-cacerts.log"
+          cacerts_test_exit=${PIPESTATUS[0]}
+          echo "system_cacerts_test exit: ${cacerts_test_exit}" | tee -a "$RUNNER_TEMP/probe-logs/system-cacerts.log"
+          echo "cacerts_test_exit=${cacerts_test_exit}" >> "$GITHUB_ENV"
       - name: Build and run gesher-base smoke test
         run: |
           set +e
@@ -199,6 +203,12 @@ jobs:
             echo "### ELF loader probe"
             echo '```'
             cat "$RUNNER_TEMP/probe-logs/elf-probe.log" 2>/dev/null || echo "probe did not run"
+            echo '```'
+            echo ""
+            echo "### system_cacerts test (F33)"
+            echo "- build exit: ${cacerts_build_exit:-unknown}; test exit: ${cacerts_test_exit:-unknown}"
+            echo '```'
+            tail -n 20 "$RUNNER_TEMP/probe-logs/system-cacerts.log" 2>/dev/null || echo "test did not run"
             echo '```'
             echo ""
             echo "### gesher-base smoke test"
