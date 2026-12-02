@@ -65,8 +65,9 @@ extern "C" {
 // poll_darwin.cc converts.
 int select(int nfds, fd_set* __restrict readfds, fd_set* __restrict writefds,
            fd_set* __restrict exceptfds, struct timeval* __restrict timeout);
-int pselect(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
-            const struct timespec* timeout, const sigset_t* sigmask);
+int pselect(int nfds, fd_set* __restrict readfds, fd_set* __restrict writefds,
+            fd_set* __restrict exceptfds, const struct timespec* __restrict timeout,
+            const sigset_t* __restrict sigmask);
 
 #ifdef __cplusplus
 }
