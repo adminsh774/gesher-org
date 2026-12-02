@@ -1,5 +1,6 @@
-// Gesher: ART's command-line tools (dex2oat, profman) receive Windows argv as
-// UTF-16 and pass it on as UTF-8, as dalvikvm does (dalvikvm_main.cc).
+// Gesher: entry point for ART's command-line tools (dex2oat, profman). On
+// Windows it receives argv as UTF-16 and passes it on as UTF-8, as dalvikvm
+// does (dalvikvm_main.cc); elsewhere it forwards to the renamed main().
 //
 // The CRT's narrow main() gets the command line in the active code page, but
 // gesher-base reads every path as UTF-8 (docs/posix.md). The system server
