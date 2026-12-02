@@ -323,6 +323,10 @@ struct Library {
   size_t island_offset = 0;  // from base
   size_t island_size = 0;
   size_t tp_rewrites = 0;
+  // Vaddr ranges inside executable segments that $d mapping symbols mark
+  // as data; the TP-rewrite and SCS scans skip them. Empty when the
+  // object carries no usable .symtab mapping symbols.
+  std::vector<std::pair<uint64_t, uint64_t>> text_data_ranges;
 #endif
   // [base, base + map_size) is part of the caller's reservation
   // (LoadOptions::reserved_addr): given back PROT_NONE, never unmapped.
@@ -1136,8 +1140,9 @@ bool ProtectSegments(Library* lib, const uint8_t* data, std::string* error);
 // an island appended to the load reservation. A stub preserves every
 // register except the mrs destination (x16 is restored too) and calls
 // GesherThreadBlock / GesherSetThreadBlock. Data words inside .text that
-// happen to match the encoding are a false-positive risk (rare; mapping
-// symbols would refine this later).
+// happen to match the encoding are skipped where $d mapping symbols mark
+// them (CollectTextDataRanges); without mapping symbols the scan covers
+// the whole segment, as before.
 constexpr size_t kTpStubSlot = 208;     // code (<=176) + literal + padding
 constexpr size_t kTpStubLiteral = 192;  // helper address within the slot
 constexpr uint32_t kMrsTpidrEl0 = 0xD53BD040u;
@@ -1244,12 +1249,78 @@ void EmitTpStub(uint8_t* stub, const uint8_t* site, uint32_t rt, bool is_mrs) {
 constexpr uint32_t kScsPush = 0xF800865Eu;
 constexpr uint32_t kScsPop = 0xF85F8E5Eu;
 
+// Collects $d mapping-symbol ranges (ARM mapping symbols: $x code, $d
+// data; a mapping symbol covers bytes until the next one) from .symtab,
+// so the text scans can skip data words that happen to match an
+// instruction encoding. Best-effort: malformed or absent metadata
+// leaves the ranges empty and the scans cover the whole segment.
+void CollectTextDataRanges(Library* lib, const uint8_t* data, size_t size) {
+  const auto* ehdr = reinterpret_cast<const Elf64_Ehdr*>(data);
+  if (ehdr->e_shoff == 0 || ehdr->e_shnum == 0 || ehdr->e_shentsize < sizeof(Elf64_Shdr)) return;
+  if (ehdr->e_shoff > size || ehdr->e_shnum > (size - ehdr->e_shoff) / sizeof(Elf64_Shdr)) return;
+  const auto* shdr = reinterpret_cast<const Elf64_Shdr*>(data + ehdr->e_shoff);
+  const Elf64_Shdr* symtab = nullptr;
+  for (int i = 0; i < ehdr->e_shnum; ++i) {
+    if (shdr[i].sh_type == SHT_SYMTAB) {
+      symtab = &shdr[i];
+      break;
+    }
+  }
+  if (symtab == nullptr || symtab->sh_link >= ehdr->e_shnum) return;
+  const Elf64_Shdr& strtab = shdr[symtab->sh_link];
+  if (symtab->sh_offset > size || symtab->sh_size > size - symtab->sh_offset) return;
+  if (strtab.sh_offset > size || strtab.sh_size > size - strtab.sh_offset) return;
+  if (symtab->sh_entsize < sizeof(Elf64_Sym)) return;
+  const auto* syms = reinterpret_cast<const Elf64_Sym*>(data + symtab->sh_offset);
+  const char* strs = reinterpret_cast<const char*>(data + strtab.sh_offset);
+  const size_t count = symtab->sh_size / sizeof(Elf64_Sym);
+  // (address, is_data) for mapping symbols inside executable PT_LOADs.
+  std::vector<std::pair<uint64_t, bool>> marks;
+  for (size_t i = 0; i < count; ++i) {
+    const Elf64_Sym& s = syms[i];
+    if (s.st_name >= strtab.sh_size) continue;
+    const char* name = strs + s.st_name;
+    if (name[0] != '$' || (name[1] != 'd' && name[1] != 'x')) continue;
+    if (name[2] != '\0' && name[2] != '.') continue;
+    for (int j = 0; j < lib->file_phnum; ++j) {
+      const Elf64_Phdr& ph = lib->file_phdr[j];
+      if (ph.p_type == PT_LOAD && (ph.p_flags & PF_X) && s.st_value >= ph.p_vaddr &&
+          s.st_value < ph.p_vaddr + ph.p_filesz) {
+        marks.emplace_back(s.st_value, name[1] == 'd');
+        break;
+      }
+    }
+  }
+  if (marks.empty()) return;
+  std::sort(marks.begin(), marks.end());
+  for (size_t i = 0; i < marks.size(); ++i) {
+    if (!marks[i].second) continue;
+    uint64_t end = i + 1 < marks.size() ? marks[i + 1].first : UINT64_MAX;
+    for (int j = 0; j < lib->file_phnum; ++j) {
+      const Elf64_Phdr& ph = lib->file_phdr[j];
+      if (ph.p_type == PT_LOAD && (ph.p_flags & PF_X) && marks[i].first >= ph.p_vaddr &&
+          marks[i].first < ph.p_vaddr + ph.p_filesz) {
+        end = std::min(end, ph.p_vaddr + ph.p_filesz);
+        break;
+      }
+    }
+    if (end > marks[i].first) lib->text_data_ranges.emplace_back(marks[i].first, end);
+  }
+}
+
+bool InTextDataRange(const Library* lib, uint64_t vaddr) {
+  for (const auto& r : lib->text_data_ranges)
+    if (vaddr >= r.first && vaddr < r.second) return true;
+  return false;
+}
+
 bool RejectShadowCallStack(Library* lib, std::string* error) {
   for (uint16_t i = 0; i < lib->file_phnum; ++i) {
     const Elf64_Phdr& ph = lib->file_phdr[i];
     if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_X)) continue;
     const uint8_t* seg = lib->load_bias + ph.p_vaddr;
     for (uint64_t at = 0; at + 4 <= ph.p_filesz; at += 4) {
+      if (InTextDataRange(lib, ph.p_vaddr + at)) continue;
       uint32_t w;
       std::memcpy(&w, seg + at, 4);
       if (w == kScsPush || w == kScsPop) {
@@ -1279,6 +1350,7 @@ bool RewriteThreadPointerAccess(Library* lib, std::string* error) {
     if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_X)) continue;
     uint8_t* seg = lib->load_bias + ph.p_vaddr;
     for (uint64_t at = 0; at + 4 <= ph.p_filesz; at += 4) {
+      if (InTextDataRange(lib, ph.p_vaddr + at)) continue;
       uint8_t* site = seg + at;
       uint32_t w;
       std::memcpy(&w, site, 4);
@@ -1454,6 +1526,9 @@ bool MapSegments(Library* lib, const uint8_t* data, size_t size, int fd, uint64_
   const auto* phdr = reinterpret_cast<const Elf64_Phdr*>(data + ehdr->e_phoff);
   lib->file_phdr = phdr;
   lib->file_phnum = ehdr->e_phnum;
+#ifdef GESHER_ELF_NATIVE_ARM64
+  CollectTextDataRanges(lib, data, size);
+#endif
 
   // Span of all PT_LOAD segments, and whether their pages overlap (two
   // segments on one page cannot be two views).
