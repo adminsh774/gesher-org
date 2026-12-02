@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "../internal.h"
+#include "../revocable_internal.h"
 #include "../ofd_internal.h"
 #include "host_libc.h"
 
@@ -1022,6 +1023,15 @@ int Open(const HostPath& name, int flags) {
     // Follow: resolve the target as a procfs name when it stays inside.
     if (spec.link.rfind("/proc/", 0) == 0) {
       return Open(spec.link.substr(1), flags);
+    }
+    // /proc/self/fd/<n> reopens the file, retaining any revocation
+    // capability (procfs.cc on Win32).
+    int link_fd = FdOfLink(name);
+    if (link_fd >= 0) {
+      if (FdIsRevocable(link_fd)) return ReopenRevocableFileDescription(link_fd, flags);
+      if (!spec.link.empty() && spec.link[0] == '/') {
+        return OpenMapped(spec.link.c_str(), flags, 0);
+      }
     }
     errno = ENOENT;
     return -1;

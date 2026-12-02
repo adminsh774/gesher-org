@@ -59,6 +59,12 @@ struct OpenFileDescription {
   std::atomic<uint64_t> edge_short_writes{0};
   std::mutex mutex;
   std::shared_ptr<RevocableFileGroup> revocation;
+#if defined(__APPLE__)
+  // The revocation group ID attached to this description (empty for
+  // ordinary descriptors); the shared registry resolves aliases that
+  // arrive without it.
+  char revocation_id[33]{};
+#endif
   // A FIFO description's process-local view of its ring (fifo.cc), created
   // on first use and destroyed after the shared section above is released.
   std::shared_ptr<FifoEndpoint> fifo;

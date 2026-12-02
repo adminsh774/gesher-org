@@ -16,6 +16,7 @@
 #include <mutex>
 
 #include "../internal.h"
+#include "../revocable_internal.h"
 #include "../ofd_internal.h"
 #include "host_libc.h"
 
@@ -170,6 +171,15 @@ void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset)
     if (status < 0) return MAP_FAILED;
     if (shared && (prot & PROT_WRITE) && (status & O_ACCMODE) == O_RDONLY) {
       errno = EACCES;
+      return MAP_FAILED;
+    }
+    if (gesher::FdIsRevocable(fd) && shared && (prot & PROT_WRITE) != 0) {
+      errno = ENODEV;
+      return MAP_FAILED;
+    }
+    gesher::FileOperationLease revocable_lease(fd);
+    if (revocable_lease.Error()) {
+      errno = revocable_lease.Error();
       return MAP_FAILED;
     }
     if (shared) {

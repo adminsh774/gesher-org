@@ -127,6 +127,7 @@ std::string LinuxPath(const HostPath& host);
 // missing or empty name, `special` for a device or virtual file. Returns false
 // with errno set when there is no file.
 bool DiskPath(const char* path, HostPath* host, int special);
+int OpenMapped(const char* path, int linux_flags, mode_t mode);
 
 // unlink (directory false) and rmdir (true) of a mapped path (path.cc).
 int PosixDelete(const HostPath& host, bool directory);
@@ -259,6 +260,10 @@ bool IsSyncFence(int fd);
 void ForgetSyncFence(int fd);
 void CopySyncFenceRegistration(int from, int to);
 int SyncFenceIoctl(int fd, unsigned long request, void* arg);
+
+// Revocable file fork hooks (revocable_darwin.cc).
+void RevocableForkLock();
+void RevocableForkUnlock();
 
 // Stdio registry fork hooks (stdio_darwin.cc).
 namespace stdio {

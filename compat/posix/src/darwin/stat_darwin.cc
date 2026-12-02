@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "../internal.h"
+#include "../revocable_internal.h"
 #include "../ofd_internal.h"
 #include "../storage_policy.h"
 #include "host_libc.h"
@@ -95,6 +96,8 @@ int fstat(int fd, struct stat* buf) {
     buf->st_gid = getgid();
     return 0;
   }
+  gesher::FileOperationLease lease(fd);
+  if (lease.Error()) return errno = lease.Error(), -1;
   if (gesher::host::fstat()(fd, buf) < 0) return gesher::FailWithLastError();
   if (!gesher::CheckExternalStorageHandle(fd, gesher::AccessKind::kStat)) return -1;
   return 0;

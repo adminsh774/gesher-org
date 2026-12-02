@@ -12,6 +12,7 @@
 #include <string>
 
 #include "../internal.h"
+#include "../revocable_internal.h"
 #include "../ofd_internal.h"
 #include "../storage_policy.h"
 #include "host_libc.h"
@@ -222,6 +223,8 @@ int fchmod(int fd, mode_t mode) {
       return -1;
     }
   }
+  gesher::FileOperationLease lease(fd);
+  if (lease.Error()) return errno = lease.Error(), -1;
   if (!gesher::CheckExternalStorageHandle(fd, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::fchmod()(fd, mode) < 0) return gesher::FailWithLastError();
   return 0;
@@ -256,6 +259,8 @@ int lchown(const char* path, uid_t owner, gid_t group) {
 }
 
 int fchown(int fd, uid_t owner, gid_t group) {
+  gesher::FileOperationLease lease(fd);
+  if (lease.Error()) return errno = lease.Error(), -1;
   if (!gesher::CheckExternalStorageHandle(fd, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::fchown()(fd, owner, group) < 0) return gesher::FailWithLastError();
   return 0;
@@ -371,6 +376,8 @@ int ftruncate(int fd, off_t length) {
     errno = EINVAL;
     return -1;
   }
+  gesher::FileOperationLease lease(fd);
+  if (lease.Error()) return errno = lease.Error(), -1;
   if (!gesher::CheckExternalStorageHandle(fd, gesher::AccessKind::kWrite)) return -1;
   int seal_error = gesher::MemfdResizeError(fd, static_cast<uint64_t>(length));
   if (seal_error != 0) {
@@ -455,6 +462,8 @@ int futimens(int fd, const struct timespec times[2]) {
     }
     use = host_times;
   }
+  gesher::FileOperationLease lease(fd);
+  if (lease.Error()) return errno = lease.Error(), -1;
   if (!gesher::CheckExternalStorageHandle(fd, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::futimens()(fd, use) < 0) return gesher::FailWithLastError();
   return 0;

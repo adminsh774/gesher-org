@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "../internal.h"
+#include "../revocable_internal.h"
 #include "../ofd_internal.h"
 #include "flags_darwin.h"
 #include "host_libc.h"
@@ -101,6 +102,8 @@ int close(int fd) {
 
 ssize_t read(int fd, void* buf, size_t count) {
   if (gesher::RefuseIo(fd)) return -1;
+  gesher::FileOperationLease lease(fd);
+  if (lease.Error()) return errno = lease.Error(), -1;
   if (gesher::IsInotify(fd)) return gesher::InotifyRead(fd, buf, count);
   if (gesher::IsEventfd(fd)) return gesher::EventfdRead(fd, buf, count);
   if (gesher::IsTimerfd(fd)) return gesher::TimerfdRead(fd, buf, count);
@@ -111,6 +114,8 @@ ssize_t read(int fd, void* buf, size_t count) {
 
 ssize_t write(int fd, const void* buf, size_t count) {
   if (gesher::RefuseIo(fd)) return -1;
+  gesher::FileOperationLease lease(fd);
+  if (lease.Error()) return errno = lease.Error(), -1;
   if (gesher::IsEventfd(fd)) return gesher::EventfdWrite(fd, buf, count);
   if (gesher::IsNetlink(fd)) {
     struct iovec iov{const_cast<void*>(buf), count};
@@ -132,6 +137,8 @@ ssize_t write(int fd, const void* buf, size_t count) {
 
 ssize_t pread(int fd, void* buf, size_t count, off_t offset) {
   if (gesher::RefuseIo(fd)) return -1;
+  gesher::FileOperationLease lease(fd);
+  if (lease.Error()) return errno = lease.Error(), -1;
   ssize_t n = gesher::host::pread()(fd, buf, count, offset);
   if (n < 0) return gesher::FailWithLastError();
   return n;
@@ -139,6 +146,8 @@ ssize_t pread(int fd, void* buf, size_t count, off_t offset) {
 
 ssize_t pwrite(int fd, const void* buf, size_t count, off_t offset) {
   if (gesher::RefuseIo(fd)) return -1;
+  gesher::FileOperationLease lease(fd);
+  if (lease.Error()) return errno = lease.Error(), -1;
   int seal_error = gesher::MemfdWriteError(fd, false, static_cast<uint64_t>(offset), count);
   if (seal_error != 0) {
     errno = seal_error;
@@ -150,6 +159,84 @@ ssize_t pwrite(int fd, const void* buf, size_t count, off_t offset) {
   if (n < 0) return gesher::FailWithLastError();
   if (n > 0) gesher::InotifyNoteWrite(fd);
   return n;
+}
+
+ssize_t readv(int fd, const struct iovec* iov, int iovcnt) {
+  if (gesher::RefuseIo(fd)) return -1;
+  gesher::FileOperationLease lease(fd);
+  if (lease.Error()) return errno = lease.Error(), -1;
+  if (gesher::IsInotify(fd) || gesher::IsEventfd(fd) || gesher::IsTimerfd(fd)) {
+    size_t total = 0;
+    for (int i = 0; i < iovcnt; ++i) {
+      ssize_t n = read(fd, iov[i].iov_base, iov[i].iov_len);
+      if (n < 0) return total > 0 ? static_cast<ssize_t>(total) : -1;
+      total += static_cast<size_t>(n);
+      if (static_cast<size_t>(n) < iov[i].iov_len) break;
+    }
+    return static_cast<ssize_t>(total);
+  }
+  using Fn = ssize_t (*)(int, const struct iovec*, int);
+  static Fn fn = gesher::host::Resolve<Fn>("readv");
+  ssize_t n = fn(fd, iov, iovcnt);
+  if (n < 0) return gesher::FailWithLastError();
+  return n;
+}
+
+ssize_t writev(int fd, const struct iovec* iov, int iovcnt) {
+  if (gesher::RefuseIo(fd)) return -1;
+  gesher::FileOperationLease lease(fd);
+  if (lease.Error()) return errno = lease.Error(), -1;
+  size_t total_requested = 0;
+  for (int i = 0; i < iovcnt; ++i) total_requested += iov[i].iov_len;
+  int seal_error = gesher::MemfdWriteError(fd, true, 0, total_requested);
+  if (seal_error != 0) {
+    errno = seal_error;
+    return -1;
+  }
+  if (gesher::IsEventfd(fd) || gesher::IsNetlink(fd)) {
+    size_t total = 0;
+    for (int i = 0; i < iovcnt; ++i) {
+      ssize_t n = write(fd, iov[i].iov_base, iov[i].iov_len);
+      if (n < 0) return total > 0 ? static_cast<ssize_t>(total) : -1;
+      total += static_cast<size_t>(n);
+      if (static_cast<size_t>(n) < iov[i].iov_len) break;
+    }
+    return static_cast<ssize_t>(total);
+  }
+  using Fn = ssize_t (*)(int, const struct iovec*, int);
+  static Fn fn = gesher::host::Resolve<Fn>("writev");
+  ssize_t n = fn(fd, iov, iovcnt);
+  if (n < 0) return gesher::FailWithLastError();
+  if (n > 0) gesher::InotifyNoteWrite(fd);
+  return n;
+}
+
+ssize_t preadv(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
+  if (gesher::RefuseIo(fd)) return -1;
+  gesher::FileOperationLease lease(fd);
+  if (lease.Error()) return errno = lease.Error(), -1;
+  size_t total = 0;
+  for (int i = 0; i < iovcnt; ++i) {
+    ssize_t n = pread(fd, iov[i].iov_base, iov[i].iov_len, offset + static_cast<off_t>(total));
+    if (n < 0) return total > 0 ? static_cast<ssize_t>(total) : -1;
+    total += static_cast<size_t>(n);
+    if (static_cast<size_t>(n) < iov[i].iov_len) break;
+  }
+  return static_cast<ssize_t>(total);
+}
+
+ssize_t pwritev(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
+  if (gesher::RefuseIo(fd)) return -1;
+  gesher::FileOperationLease lease(fd);
+  if (lease.Error()) return errno = lease.Error(), -1;
+  size_t total = 0;
+  for (int i = 0; i < iovcnt; ++i) {
+    ssize_t n = pwrite(fd, iov[i].iov_base, iov[i].iov_len, offset + static_cast<off_t>(total));
+    if (n < 0) return total > 0 ? static_cast<ssize_t>(total) : -1;
+    total += static_cast<size_t>(n);
+    if (static_cast<size_t>(n) < iov[i].iov_len) break;
+  }
+  return static_cast<ssize_t>(total);
 }
 
 off_t lseek(int fd, off_t offset, int whence) {
