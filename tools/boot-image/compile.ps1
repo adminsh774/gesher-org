@@ -66,6 +66,11 @@ $env:ANDROID_DATA = NoDrive "$root/data"
 $env:ANDROID_I18N_ROOT = NoDrive "$root/i18n"
 $env:ANDROID_TZDATA_ROOT = NoDrive "$root/tzdata"
 
+# The dex2oat command lines this run actually executes, one per invocation:
+# the F25 parity check compares them across instruction sets (gate.py).
+$cmdlineFile = Join-Path $outDir "dex2oat-cmdlines-$InstructionSet.txt"
+Remove-Item -Force -ErrorAction SilentlyContinue $cmdlineFile
+
 $jars = 'core-oj', 'core-libart', 'core-icu4j', 'framework', 'gesher-app'
 $common = @(
   # A large object space of its own map per object: the free-list one is one
@@ -155,6 +160,7 @@ function Compile([int] $first, [int] $count, [string] $boot, [string] $filter) {
     $a += "--profile-file=$bootProfile"
   }
   if ($env:BOOT_IMAGE_VERBOSE) { $a += '--runtime-arg', "-verbose:$env:BOOT_IMAGE_VERBOSE", '--dump-timings' }
+  Add-Content -Path $cmdlineFile -Value ($a -join ' ')
   $what = "$($jars[$first..($first + $count - 1)] -join ', ') ($filter)"
   Write-Host "dex2oat: $what"
   $log = Join-Path $root "dex2oat-$first.log"

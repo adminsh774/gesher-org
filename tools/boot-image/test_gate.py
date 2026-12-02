@@ -319,10 +319,34 @@ def main():
         control('determinism: one differing file fails', 'determinism', base + ['--compare-dir', twin])
 
         a, b = os.path.join(root, 'bi-a.json'), os.path.join(root, 'bi-b.json')
-        run_gate('--write-build-info', a, '--art-commit', 'abc', '--gc', 'CMC')
-        run_gate('--write-build-info', b, '--art-commit', 'abc', '--gc', 'CMC')
-        control('parity: equal build info passes', None, base + ['--build-info-a', a, '--build-info-b', b], expect_pass=True)
-        run_gate('--write-build-info', b, '--art-commit', 'abc', '--gc', 'CC')
+        ca, cb = os.path.join(root, 'cmd-a.txt'), os.path.join(root, 'cmd-b.txt')
+
+        def write_cmds(path, lines):
+            with open(path, 'w') as f:
+                f.write('\n'.join(lines) + '\n')
+
+        def write_bi(path, cmds, gc='CMC'):
+            run_gate('--write-build-info', path, '--art-commit', 'abc', '--gc', gc,
+                     '--dex2oat-cmdlines-file', cmds)
+
+        x86 = ['--runtime-arg -Xms64m --instruction-set=x86_64 --image-format=lz4 --image=/out/framework/x86_64/boot.art --oat-file=/out/framework/x86_64/boot.oat --dex-file=/dist/core-oj.jar --base=0x60000000 --compiler-filter=speed-profile --profile-file=/out/root/boot.prof']
+        arm = ['--runtime-arg -Xms64m --instruction-set=arm64 --instruction-set-variant=default --instruction-set-features=default --image-format=lz4 --image=/out/framework/arm64/boot.art --oat-file=/out/framework/arm64/boot.oat --dex-file=/dist/core-oj.jar --base=0x60000000 --compiler-filter=speed-profile --profile-file=/out/root/boot.prof']
+        write_cmds(ca, x86)
+        write_cmds(cb, arm)
+        write_bi(a, ca)
+        write_bi(b, cb)
+        control('parity: instruction-set-only differences pass', None, base + ['--build-info-a', a, '--build-info-b', b], expect_pass=True)
+        write_cmds(cb, [arm[0].replace('--compiler-filter=speed-profile', '--compiler-filter=speed')])
+        write_bi(b, cb)
+        control('parity: a flipped shared flag in the arm64 command line fails', 'parity', base + ['--build-info-a', a, '--build-info-b', b])
+        write_cmds(cb, arm + arm)
+        write_bi(b, cb)
+        control('parity: invocation count differs', 'parity', base + ['--build-info-a', a, '--build-info-b', b])
+        write_cmds(cb, [])
+        write_bi(b, cb)
+        control('parity: no command lines recorded fails', 'parity', base + ['--build-info-a', a, '--build-info-b', b])
+        write_cmds(cb, arm)
+        write_bi(b, cb, gc='CC')
         control('parity: GC type differs', 'parity', base + ['--build-info-a', a, '--build-info-b', b])
     finally:
         shutil.rmtree(root, ignore_errors=True)
