@@ -38,6 +38,12 @@ def generated(source: str, header: str, win32: str) -> str:
                + 'ConnHandle AcceptConn();\n'
                + '#ifndef _WIN32\nusing LONG64 = int64_t;\n#endif\n'
                + 'namespace wire = gesher::binder_wire;\n')
+    # The dispatch slice never compares against the invalid-connection
+    # sentinel; annotate its prelude declaration the same way.
+    invalid_conn = 'constexpr ConnHandle kInvalidConn = -1;'
+    if prelude.count(invalid_conn) != 1:
+        raise RuntimeError('invalid-connection sentinel boundary is not unique')
+    prelude = prelude.replace(invalid_conn, '[[maybe_unused]] ' + invalid_conn)
     core = section(source, 'namespace {\n\nnamespace wire =', '// --- connections ')
     io_head = section(win32, 'HANDLE FromConn(ConnHandle conn)', 'uint64_t RandomKey() {')
     if io_head.count('}  // namespace\n') != 1:
@@ -54,10 +60,14 @@ def generated(source: str, header: str, win32: str) -> str:
     if io.count(sandbox_flag) != 1:
         raise RuntimeError('AppContainer admission flag boundary is not unique')
     io = io.replace(sandbox_flag, '[[maybe_unused]] ' + sandbox_flag)
-    # RefreshDoorbell, the only user of these two globals, sits past the io
-    # tail's end anchor; annotate them the same way as the sandbox flag.
+    # RefreshDoorbell and the rights-delivery helpers, the only users of
+    # these globals, sit past the io tail's end anchor; annotate them the
+    # same way as the sandbox flag.
     for unused_global in ('uint32_t g_rights_in_flight = 0;',
-                          'volatile LONG64* g_rights_doorbell = nullptr;'):
+                          'volatile LONG64* g_rights_doorbell = nullptr;',
+                          'std::mutex g_rights_lock;',
+                          'std::map<std::pair<uint64_t, uint64_t>, std::shared_ptr<RightsGroup>> g_rights_groups;',
+                          'std::map<uint64_t, std::deque<std::shared_ptr<RightsGroup>>> g_rights_queues;'):
         if io.count(unused_global) != 1:
             raise RuntimeError('win32 io unused-global boundary changed: ' + unused_global)
         io = io.replace(unused_global, '[[maybe_unused]] ' + unused_global)
