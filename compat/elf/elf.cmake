@@ -13,6 +13,12 @@ if(APPLE)
   target_include_directories(gesher_elf PRIVATE ${CMAKE_CURRENT_LIST_DIR})
   target_compile_options(gesher_elf PRIVATE -Wall -Wextra -Werror)
   target_link_libraries(gesher_elf PUBLIC gesher_posix)
+  # gesher-exec, the launcher for ELF executables (compat/elf/exec).
+  add_executable(gesher-exec
+    ${CMAKE_CURRENT_LIST_DIR}/exec/gesher_exec_darwin.cc)
+  target_include_directories(gesher-exec PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+  target_compile_options(gesher-exec PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(gesher-exec PRIVATE gesher_bionic gesher_elf)
 else()
   add_library(gesher_elf STATIC
     ${CMAKE_CURRENT_LIST_DIR}/elf_loader.cc
