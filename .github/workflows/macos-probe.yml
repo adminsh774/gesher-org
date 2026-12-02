@@ -135,6 +135,16 @@ jobs:
             tail -n 30 "$RUNNER_TEMP/probe-logs/cmake-configure.log"
             echo '```'
             echo ""
+            echo "### AOSP fetch log (tail)"
+            echo '```'
+            tail -n 30 "$RUNNER_TEMP/probe-logs/fetch-aosp.log" 2>/dev/null || echo "no fetch log"
+            echo '```'
+            echo ""
+            echo "### ELF loader probe"
+            echo '```'
+            cat "$RUNNER_TEMP/probe-logs/elf-probe.log" 2>/dev/null || echo "probe did not run"
+            echo '```'
+            echo ""
             echo "### low-4GiB probe"
             echo '```'
             cat "$RUNNER_TEMP/probe-logs/low4g-probe.log" 2>/dev/null || echo "probe did not run"
