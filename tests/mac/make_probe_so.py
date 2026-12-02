@@ -11,6 +11,9 @@ Exports:
   gesher_probe_tls_bump()     -> ++counter (a __thread int starting at 7)
   gesher_probe_ifunc()        -> 42 (via IRELATIVE)
   gesher_probe_init_flag      -> int, set to 99 by the init array
+  gesher_probe_ifunc_tls()    -> the counter value its resolver read via
+                                 tpidr_el0 at resolve time (7); proves the
+                                 TP rewrite happens before IFUNC resolution
 """
 import struct
 import sys
@@ -54,6 +57,18 @@ MSR_ROUNDTRIP = struct.pack(
     0xD65F03C0,  # ret
 )
 
+# ifunc_tls target: adrp x0, seen; ldr w0, [x0, :lo12:seen]; ret
+IFUNC_TLS_TARGET = b"\x00" * 12
+# ifunc_tls resolver: read counter via TLSDESC + mrs tpidr_el0 (the site
+# that must already be rewritten when resolvers run), store it to `seen`,
+# return the target address.
+#   adrp x0, :tlsdesc:counter; ldr x1, [x0, :tlsdesc_lo12:counter]
+#   add x0, x0, :tlsdesc_lo12:counter; blr x1
+#   mrs x1, tpidr_el0; add x0, x0, x1; ldr w0, [x0]
+#   adrp x1, seen; add x1, x1, :lo12:seen; str w0, [x1]
+#   adrp x0, target; add x0, x0, :lo12:target; ret
+IFUNC_TLS_RESOLVER = b"\x00" * 52
+
 
 def adrp(rd, pc, target):
     imm = ((target & ~0xFFF) - (pc & ~0xFFF)) >> 12
@@ -82,35 +97,40 @@ def main():
     init_addr = resolver_addr + len(RESOLVER)
     tls_bump_addr = init_addr + len(INIT)
     msr_addr = tls_bump_addr + len(TLS_BUMP)
-    code_end = msr_addr + len(MSR_ROUNDTRIP)
+    ifunc_tls_target_addr = msr_addr + len(MSR_ROUNDTRIP)
+    ifunc_tls_resolver_addr = ifunc_tls_target_addr + len(IFUNC_TLS_TARGET)
+    code_end = ifunc_tls_resolver_addr + len(IFUNC_TLS_RESOLVER)
 
     dynsym_off = (code_end + 7) & ~7
     # symbols: 0 null, 1 add, 2 tls_bump, 3 ifunc, 4 counter(TLS), 5 flag,
-    # 6 msr_roundtrip
-    strtab_off = dynsym_off + 7 * 24
-    strtab = b"\x00gesher_probe_add\x00gesher_probe_tls_bump\x00gesher_probe_ifunc\x00counter\x00gesher_probe_init_flag\x00gesher_probe_msr_roundtrip\x00"
+    # 6 msr_roundtrip, 7 ifunc_tls, 8 ifunc_tls_seen
+    strtab_off = dynsym_off + 9 * 24
+    strtab = b"\x00gesher_probe_add\x00gesher_probe_tls_bump\x00gesher_probe_ifunc\x00counter\x00gesher_probe_init_flag\x00gesher_probe_msr_roundtrip\x00gesher_probe_ifunc_tls\x00gesher_probe_ifunc_tls_seen\x00"
     name_off = {}
     pos = 1
     for name in (b"gesher_probe_add", b"gesher_probe_tls_bump", b"gesher_probe_ifunc",
-                 b"counter", b"gesher_probe_init_flag", b"gesher_probe_msr_roundtrip"):
+                 b"counter", b"gesher_probe_init_flag", b"gesher_probe_msr_roundtrip",
+                 b"gesher_probe_ifunc_tls", b"gesher_probe_ifunc_tls_seen"):
         name_off[name] = pos
         pos += len(name) + 1
 
     hash_off = (strtab_off + len(strtab) + 3) & ~3
-    # SysV hash: nbucket=1, nchain=7, bucket[0]=6, chain links 6->5->...->1->0
-    sysv_hash = struct.pack("<II", 1, 7) + struct.pack("<I", 6) + struct.pack(
-        "<7I", 0, 0, 1, 2, 3, 4, 5)
+    # SysV hash: nbucket=1, nchain=9, bucket[0]=8, chain links 8->7->...->1->0
+    sysv_hash = struct.pack("<II", 1, 9) + struct.pack("<I", 8) + struct.pack(
+        "<9I", 0, 0, 1, 2, 3, 4, 5, 6, 7)
 
     rela_off = (hash_off + len(sysv_hash) + 7) & ~7
-    tlsdesc_off = rela_off + 3 * 24
+    tlsdesc_off = rela_off + 4 * 24
     init_array_off = tlsdesc_off + 16
     ifunc_got_off = init_array_off + 8
-    dynamic_off = ifunc_got_off + 8
+    ifunc_tls_got_off = ifunc_got_off + 8
+    dynamic_off = ifunc_tls_got_off + 8
 
     # RW page: .data flag at RW_VADDR, .tdata counter right after (TLS
     # module image starts at RW_VADDR+8; PT_TLS p_vaddr points there).
     flag_addr = RW_VADDR
     counter_addr = RW_VADDR + 8
+    seen_addr = RW_VADDR + 12
 
     # Patch code now that addresses are known.
     resolver = struct.pack(
@@ -142,6 +162,30 @@ def main():
         0xD65F03C0,
     )
 
+    # ldr w0, [x0, #12]: 32-bit unsigned offset, scaled by 4
+    ifunc_tls_target = struct.pack(
+        "<III",
+        adrp(0, ifunc_tls_target_addr, seen_addr),
+        0xB9400000 | (((seen_addr & 0xFFF) >> 2) << 10),
+        0xD65F03C0,
+    )
+    ifunc_tls_resolver = struct.pack(
+        "<13I",
+        adrp(0, ifunc_tls_resolver_addr, tlsdesc_off),
+        ldr_imm(1, 0, (tlsdesc_off & 0xFFF) >> 3),
+        add_imm(0, 0, tlsdesc_off & 0xFFF),
+        0xD63F0020,  # blr x1
+        0xD53BD040,  # mrs x1, tpidr_el0
+        0x8B010000,  # add x0, x0, x1
+        0xB9400000,  # ldr w0, [x0]
+        adrp(1, ifunc_tls_resolver_addr + 28, seen_addr),
+        add_imm(1, 1, seen_addr & 0xFFF),
+        0xB9000020,  # str w0, [x1]
+        adrp(0, ifunc_tls_resolver_addr + 40, ifunc_tls_target_addr),
+        add_imm(0, 0, ifunc_tls_target_addr & 0xFFF),
+        0xD65F03C0,
+    )
+
     # Symbols: (name, info, other, shndx, value, size)
     def sym(name, bind, typ, shndx, value, size):
         return struct.pack("<IBBHQQ", name_off.get(name, 0), (bind << 4) | typ, 0,
@@ -155,6 +199,8 @@ def main():
         sym(b"counter", 1, 6, 1, 0, 4),  # TLS: st_value = offset in module
         sym(b"gesher_probe_init_flag", 1, 1, 1, flag_addr, 4),
         sym(b"gesher_probe_msr_roundtrip", 1, 2, 1, msr_addr, len(MSR_ROUNDTRIP)),
+        sym(b"gesher_probe_ifunc_tls", 1, 10, 1, ifunc_tls_target_addr, len(IFUNC_TLS_TARGET)),
+        sym(b"gesher_probe_ifunc_tls_seen", 1, 1, 1, seen_addr, 4),
     ])
 
     # Relocations: IRELATIVE (ifunc GOT), TLSDESC (counter), RELATIVE (init array)
@@ -162,8 +208,9 @@ def main():
         return struct.pack("<QQq", off, (sym_index << 32) | typ, addend)
 
     relas = b"".join([
-        rela(ifunc_got_off, 0, 1032, resolver_addr),      # R_AARCH64_IRELATIVE
         rela(tlsdesc_off, 4, 1031, 0),                    # R_AARCH64_TLSDESC counter
+        rela(ifunc_got_off, 0, 1032, resolver_addr),      # R_AARCH64_IRELATIVE
+        rela(ifunc_tls_got_off, 0, 1032, ifunc_tls_resolver_addr),
         rela(init_array_off, 0, 1027, init_addr),         # R_AARCH64_RELATIVE
     ])
 
@@ -211,12 +258,12 @@ def main():
 
     phdrs = b"".join([
         phdr(1, 5, 0, RX_VADDR, rx_filesz, rx_filesz, PAGE),          # PT_LOAD R+X
-        phdr(1, 6, RW_VADDR, RW_VADDR, 12, 12, PAGE),                 # PT_LOAD R+W
+        phdr(1, 6, RW_VADDR, RW_VADDR, 16, 16, PAGE),                 # PT_LOAD R+W
         phdr(7, 4, RW_VADDR + 8, counter_addr, 4, 4, 8),              # PT_TLS
         phdr(2, 6, dynamic_off, dynamic_off, len(dynamic), len(dynamic), 8),  # PT_DYNAMIC
     ])
 
-    image = bytearray(RW_VADDR + 12)
+    image = bytearray(RW_VADDR + 16)
     image[0:len(ehdr)] = ehdr
     image[64:64 + len(phdrs)] = phdrs
     image[add_addr:add_addr + len(ADD)] = ADD
@@ -225,6 +272,8 @@ def main():
     image[init_addr:init_addr + 20] = init
     image[tls_bump_addr:tls_bump_addr + 44] = tls_bump
     image[msr_addr:msr_addr + len(MSR_ROUNDTRIP)] = MSR_ROUNDTRIP
+    image[ifunc_tls_target_addr:ifunc_tls_target_addr + 12] = ifunc_tls_target
+    image[ifunc_tls_resolver_addr:ifunc_tls_resolver_addr + 52] = ifunc_tls_resolver
     image[dynsym_off:dynsym_off + len(dynsym)] = dynsym
     image[strtab_off:strtab_off + len(strtab_full)] = strtab_full
     image[hash_off:hash_off + len(sysv_hash)] = sysv_hash
@@ -232,6 +281,7 @@ def main():
     image[dynamic_off:dynamic_off + len(dynamic)] = dynamic
     struct.pack_into("<i", image, flag_addr, 0)
     struct.pack_into("<i", image, counter_addr, 7)
+    struct.pack_into("<i", image, seen_addr, -1)
 
     with open(out_path, "wb") as f:
         f.write(image)

@@ -1155,6 +1155,11 @@ void FlushInstructionCache(void* at, size_t n) {
 #endif
 }
 
+bool TpBranchInRange(const uint8_t* from, const uint8_t* to) {
+  const int64_t words = (reinterpret_cast<intptr_t>(to) - reinterpret_cast<intptr_t>(from)) / 4;
+  return words >= -(int64_t{1} << 25) && words < (int64_t{1} << 25);
+}
+
 uint32_t TpEncB(const uint8_t* from, const uint8_t* to) {
   int64_t off = (reinterpret_cast<intptr_t>(to) - reinterpret_cast<intptr_t>(from)) / 4;
   return 0x14000000u | static_cast<uint32_t>(off & 0x3FFFFFF);
@@ -1187,7 +1192,11 @@ void EmitTpStub(uint8_t* stub, const uint8_t* site, uint32_t rt, bool is_mrs) {
   code[n++] = TpEncStr(16, 248);
   size_t ldr_literal = n;
   code[n++] = 0x58000000u | (16u);  // ldr x16, literal (offset patched below)
-  if (!is_mrs) code[n++] = TpEncLdr(0, static_cast<int>(rt * 8));  // saved Xt -> x0
+  if (!is_mrs) {
+    // saved Xt -> x0. Rt==31 is xzr: x0 = 0 (frame offset 248 holds NZCV, not zero).
+    code[n++] = rt == 31 ? 0xAA1F03E0u /* mov x0, xzr */
+                         : TpEncLdr(0, static_cast<int>(rt * 8));
+  }
   code[n++] = 0xD63F0200u;                                       // blr x16
   if (is_mrs) {
     code[n++] = TpEncMov(16, 0);  // result survives the restores in x16
@@ -1255,14 +1264,20 @@ bool RewriteThreadPointerAccess(Library* lib, std::string* error) {
         Fail(error, lib->name + ": cannot make a thread-pointer site writable");
         return false;
       }
-      if (rt == 31) {  // mrs/msr with xzr: no observable effect
+      if (rt == 31 && is_mrs) {  // mrs xzr, tpidr_el0: no observable effect
         std::memcpy(site, &kNop, 4);
-      } else {
+      } else {  // includes msr tpidr_el0, xzr (clears the thread pointer)
         if (stub_at + kTpStubSlot > lib->island_size) {
           Fail(error, lib->name + ": thread-pointer stub island overflow");
           return false;
         }
         uint8_t* stub = island + stub_at;
+        // B imm26 reaches +-128 MiB; the island sits after the segments, so a
+        // large library could otherwise wrap the offset silently.
+        if (!TpBranchInRange(site, stub) || !TpBranchInRange(stub + kTpStubSlot, site + 4)) {
+          Fail(error, lib->name + ": thread-pointer stub island out of branch range");
+          return false;
+        }
         stub_at += kTpStubSlot;
         EmitTpStub(stub, site, rt, is_mrs);
         uint32_t b = TpEncB(site, stub);
@@ -2643,12 +2658,16 @@ class LoadTransaction {
       if (!Prepare(*node, error)) return nullptr;
     }
     CollectPendingGlobals(root);
+#ifdef GESHER_ELF_NATIVE_ARM64
+    // Before Link: IFUNC resolvers run during Link and may themselves execute
+    // mrs/msr tpidr_el0 (XNU owns that register, so unrewritten sites read garbage).
+    for (const auto& node : nodes_) {
+      if (!RewriteThreadPointerAccess(node->library.get(), error)) return nullptr;
+    }
+#endif
     if (!Link(root, error)) return nullptr;
     for (const auto& node : nodes_) {
       Library* lib = node->library.get();
-#ifdef GESHER_ELF_NATIVE_ARM64
-      if (!RewriteThreadPointerAccess(lib, error)) return nullptr;
-#endif
       if (!ProtectSegments(lib, node->data, error)) return nullptr;
 #ifndef GESHER_ELF_NATIVE_ARM64
       if (!lib->is_aarch64 && lib->fs.self_unpacking &&

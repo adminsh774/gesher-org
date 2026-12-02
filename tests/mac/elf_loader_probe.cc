@@ -140,6 +140,13 @@ int main(int argc, char** argv) {
     Check(bump() == 9, "tls_bump() == 9 (counter persists)");
   }
 
+  // The resolver read the TLS counter through tpidr_el0 while Link was
+  // running; 7 proves the TP rewrite happened before IFUNC resolution.
+  auto ifunc_tls = reinterpret_cast<IntFn>(elf::Lookup(lib, "gesher_probe_ifunc_tls"));
+  Check(ifunc_tls != nullptr, "Lookup gesher_probe_ifunc_tls");
+  if (ifunc_tls != nullptr)
+    Check(ifunc_tls() == 7, "ifunc resolver read TLS counter 7 at resolve time");
+
   auto roundtrip = reinterpret_cast<IntFn>(elf::Lookup(lib, "gesher_probe_msr_roundtrip"));
   Check(roundtrip != nullptr, "Lookup gesher_probe_msr_roundtrip");
   if (roundtrip != nullptr)
