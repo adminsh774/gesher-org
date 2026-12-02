@@ -19,6 +19,7 @@ on:
       - CMakeLists.txt
       - compat/posix/**
       - compat/elf/**
+      - tests/mac/**
       - tools/fetch-aosp.sh
       - aosp.lock
   workflow_dispatch:
@@ -106,6 +107,18 @@ jobs:
           python3 tests/mac/make_probe_so.py "$RUNNER_TEMP/libprobe.so" 2>&1 | tee "$RUNNER_TEMP/probe-logs/elf-probe.log"
           ./out-macos-probe/elf_loader_probe "$RUNNER_TEMP/libprobe.so" 2>&1 | tee -a "$RUNNER_TEMP/probe-logs/elf-probe.log"
           echo "elf_loader_probe exit: ${PIPESTATUS[0]}" | tee -a "$RUNNER_TEMP/probe-logs/elf-probe.log"
+      - name: Build and run gesher-base smoke test
+        run: |
+          set +e
+          cmake --build out-macos-probe --target base_smoke 2>&1 | tee "$RUNNER_TEMP/probe-logs/base-smoke-build.log"
+          echo "base_smoke build exit: ${PIPESTATUS[0]}" | tee -a "$RUNNER_TEMP/probe-logs/base-smoke-build.log"
+          if [ -x ./out-macos-probe/base_smoke ]; then
+            ./out-macos-probe/base_smoke 2>&1 | tee "$RUNNER_TEMP/probe-logs/base-smoke.log"
+            echo "base_smoke exit: ${PIPESTATUS[0]}" | tee -a "$RUNNER_TEMP/probe-logs/base-smoke.log"
+          else
+            echo "base_smoke did not build; see base-smoke-build.log" | tee "$RUNNER_TEMP/probe-logs/base-smoke.log"
+          fi
+          exit 0
       - name: Low-4GiB mapping probe (ART heap placement question)
         run: |
           set +e
@@ -143,6 +156,11 @@ jobs:
             echo "### ELF loader probe"
             echo '```'
             cat "$RUNNER_TEMP/probe-logs/elf-probe.log" 2>/dev/null || echo "probe did not run"
+            echo '```'
+            echo ""
+            echo "### gesher-base smoke test"
+            echo '```'
+            cat "$RUNNER_TEMP/probe-logs/base-smoke.log" 2>/dev/null || echo "smoke test did not run"
             echo '```'
             echo ""
             echo "### low-4GiB probe"

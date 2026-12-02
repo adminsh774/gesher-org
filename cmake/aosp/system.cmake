@@ -49,6 +49,15 @@ target_compile_definitions(ziparchive PRIVATE ZLIB_CONST)
 target_compile_options(ziparchive PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wno-missing-field-initializers -Wconversion -Wno-sign-conversion>)
 
+# gesher-base flag-translation smoke test (tests/mac/base_smoke.cc): open/fcntl/pipe/eventfd,
+# libbase file helpers, ziparchive writer+reader and the property area through the
+# Darwin backend. Built only on macOS; CI runs it in .github/workflows/macos-probe.yml.
+if(APPLE)
+  add_executable(base_smoke ${CMAKE_SOURCE_DIR}/tests/mac/base_smoke.cc)
+  target_compile_options(base_smoke PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(base_smoke PRIVATE ziparchive base log z gesher_posix)
+endif()
+
 # --- libcutils (system/core/libcutils/Android.bp) ----------------------------
 # Builds on Darwin too (Phase 4 A4: libicu_jni and libutils link it);
 # gesher-base provides the Linux interfaces its device sources use.
