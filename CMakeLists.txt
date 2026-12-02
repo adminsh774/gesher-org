@@ -83,6 +83,9 @@ include(compat/elf/elf.cmake)
 # gesher: the bionic shim the loaded .so files link against (Phase 6).
 include(compat/bionic/bionic.cmake)
 
+# binderd, the binder broker: platform-neutral core, Win32/Darwin layers.
+include(compat/binder/binderd.cmake)
+
 if(GESHER_PLATFORM STREQUAL "darwin")
   message(STATUS "Gesher macOS port: Darwin configure stops after compat/bionic; next blockers are the AOSP library Darwin builds (log/base/icu/ziparchive) and the arm64 ELF loader")
   return()
