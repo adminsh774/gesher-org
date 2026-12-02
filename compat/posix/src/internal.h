@@ -271,6 +271,12 @@ void LinkerForkUnlock();
 void FontEnvironmentForkLock();
 void FontEnvironmentForkUnlock();
 
+// Ptrace state fork hooks (ptrace_state_darwin.cc).
+namespace ptrace {
+void PtraceForkLock();
+void PtraceForkUnlock();
+}  // namespace ptrace
+
 // Revocable file fork hooks (revocable_darwin.cc).
 void RevocableForkLock();
 void RevocableForkUnlock();

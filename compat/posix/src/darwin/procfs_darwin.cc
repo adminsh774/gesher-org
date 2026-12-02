@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "../internal.h"
+#include <gesher/ptrace_state.h>
 #include "../system_linker.h"
 #include "../revocable_internal.h"
 #include "../ofd_internal.h"
@@ -205,6 +206,7 @@ std::string StatusContent(pid_t pid) {
   out += "Umask:\t0022\n";
   out += Format("State:\t%s\n", state.c_str());
   out += Format("Tgid:\t%d\nPid:\t%d\nPPid:\t%d\n", pid, pid, bsd.pbi_ppid);
+  out += Format("TracerPid:\t%d\n", pid == getpid() ? ptrace::TracerPid() : 0);
   out += Format("Uid:\t%d\t%d\t%d\t%d\n", bsd.pbi_uid, bsd.pbi_uid, bsd.pbi_uid, bsd.pbi_uid);
   out += Format("Gid:\t%d\t%d\t%d\t%d\n", bsd.pbi_gid, bsd.pbi_gid, bsd.pbi_gid, bsd.pbi_gid);
   out += Format("VmSize:\t%llu kB\n", task.pti_virtual_size / 1024);

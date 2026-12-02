@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "../internal.h"
+#include <gesher/ptrace_state.h>
 #include <gesher/storage_policy.h>
 #include "../ofd_internal.h"
 #include "host_libc.h"
@@ -208,15 +209,25 @@ long Prctl(int option, va_list args) {
       }
       return 0;
     }
-    case PR_GET_DUMPABLE:
-      return g_dumpable.load();
+    case PR_GET_DUMPABLE: {
+      int dumpable = ptrace::GetDumpable();
+      if (dumpable < 0) {
+        errno = -dumpable;
+        return -1;
+      }
+      return dumpable;
+    }
     case PR_SET_DUMPABLE: {
       int value = va_arg(args, int);
       if (value != 0 && value != 1 && value != 2) {
         errno = EINVAL;
         return -1;
       }
-      g_dumpable.store(value);
+      int result = ptrace::SetDumpable(value == 2 ? 1 : static_cast<uint64_t>(value));
+      if (result < 0) {
+        errno = -result;
+        return -1;
+      }
       return 0;
     }
     case PR_SET_NO_NEW_PRIVS: {
@@ -309,8 +320,15 @@ long Prctl(int option, va_list args) {
       *out = &g_clear_tid;
       return LinuxTid();
     }
-    case PR_SET_PTRACER:
+    case PR_SET_PTRACER: {
+      unsigned long value = va_arg(args, unsigned long);
+      int result = ptrace::SetPtracer(value);
+      if (result < 0) {
+        errno = -result;
+        return -1;
+      }
       return 0;
+    }
     case PR_SET_VMA:
       return 0;  // anonymous VMA naming is accepted, not recorded
     default:

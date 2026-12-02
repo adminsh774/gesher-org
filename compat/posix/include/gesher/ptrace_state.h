@@ -17,9 +17,18 @@
 // Windows user can open and write it, as it can open the process itself.
 #pragma once
 
+#if defined(__APPLE__)
+#include <cstdint>
+using LONG = int32_t;
+using LONG64 = int64_t;
+using DWORD = uint32_t;
+using HANDLE = int;
+struct OVERLAPPED;
+#else
 #include <windows.h>
 
 #include <cstdint>
+#endif
 
 namespace gesher::ptrace {
 
@@ -172,10 +181,17 @@ void WaitWhileStopping();
 
 // Another process's state, for a tracer.
 struct Remote {
+#if defined(__APPLE__)
+  int section = -1;          // the shared-memory descriptor
+  SharedState* state = nullptr;
+  void* request = nullptr;   // sem_t*: the guard's request semaphore
+  void* done = nullptr;      // sem_t*: the guard's answer
+#else
   HANDLE section = nullptr;
   SharedState* state = nullptr;
   HANDLE request = nullptr;  // the guard's request event
   HANDLE done = nullptr;     // the guard's answer
+#endif
 };
 // False when `pid` publishes no state (not a Gesher process, or gone), or,
 // with `start` (its creation time), a state an exited process with the same
