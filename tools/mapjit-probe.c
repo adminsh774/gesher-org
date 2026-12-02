@@ -52,7 +52,9 @@
 #define F28_REAL 1
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <pthread.h>
+#include <sys/sysctl.h>
 extern void pthread_jit_write_protect_np(int enabled);
 #else
 #define F28_REAL 0
