@@ -114,6 +114,7 @@ jobs:
           python3 tools/test_tls_register.py
           python3 tools/test_jit_toggle.py
           python3 tools/test_jit_arena.py
+          python3 tools/test-darwin-publication-order.py
   # The hosted Server images can expose NLM without its cost backend. Their
   # contracts below prove that absence independently and check failed-start
   # cleanup. This client job unconditionally requires the real subscription.
