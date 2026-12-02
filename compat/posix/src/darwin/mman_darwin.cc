@@ -46,6 +46,18 @@ struct Mapping {
 std::mutex g_mutex;
 std::map<uintptr_t, Mapping> g_mappings;  // base -> mapping (page-aligned)
 
+// Set only while mremap recreates a JIT mapping: that internal call is
+// exempt from mmap's MAP_JIT+MAP_FIXED rejection (it places by hint and
+// verifies the landing instead, since Darwin refuses the combination).
+thread_local bool t_jit_recreate = false;
+struct ScopedJitRecreate {
+  bool previous_;
+  explicit ScopedJitRecreate(bool active) : previous_(t_jit_recreate) {
+    t_jit_recreate = previous_ || active;
+  }
+  ~ScopedJitRecreate() { t_jit_recreate = previous_; }
+};
+
 size_t PageSize() {
   static size_t size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
   return size;
@@ -161,12 +173,17 @@ void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset)
   bool fixed = (flags & MAP_FIXED) != 0;
   bool noreplace = (flags & MAP_FIXED_NOREPLACE) != 0 && addr != nullptr;
   bool jit = anonymous && (prot & PROT_EXEC) && (prot & PROT_WRITE);
-  if (jit && fixed) {
+  if (jit && fixed && !gesher::t_jit_recreate) {
     // Darwin refuses MAP_JIT together with MAP_FIXED: reject explicitly
     // rather than let the host silently pick another address.
     errno = EINVAL;
     return MAP_FAILED;
   }
+  // The shim's own mremap recreation of a JIT mapping (t_jit_recreate):
+  // place by hint, without MAP_FIXED, and require an exact landing
+  // below — the same discipline as MAP_FIXED_NOREPLACE.
+  bool jit_recreate_exact = jit && fixed && gesher::t_jit_recreate;
+  if (jit_recreate_exact) fixed = false;
   if (noreplace) {
     // Linux: fail with EEXIST if ANY page of the range is occupied. The
     // registry catches this layer's mappings; the host check below (a
@@ -249,6 +266,14 @@ void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset)
   if (result == MAP_FAILED) {
     if (pinned_fd >= 0) gesher::host::close()(pinned_fd);
     gesher::FailWithLastError();
+    return MAP_FAILED;
+  }
+  if (jit_recreate_exact && result != addr) {
+    // The hinted recreation landed elsewhere: the requested range was
+    // occupied, and a fixed remap may not silently move.
+    gesher::host::munmap()(result, length);
+    if (pinned_fd >= 0) gesher::host::close()(pinned_fd);
+    errno = EINVAL;
     return MAP_FAILED;
   }
   if (noreplace && result != addr) {
@@ -432,8 +457,14 @@ void* mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...
   // A JIT mapping's recorded prot may be a toggle state (RX); recreate it as
   // the RWX request that makes mmap choose MAP_JIT again.
   int new_prot = snapshot.jit ? (PROT_READ | PROT_WRITE | PROT_EXEC) : snapshot.prot;
-  void* result = mmap(new_address, new_size, new_prot, map_flags,
-                      snapshot.fd >= 0 ? snapshot.fd : -1, 0);
+  void* result;
+  {
+    // Recreating a JIT mapping at a fixed address goes through mmap's
+    // recreation exemption (hint + exact-landing check).
+    gesher::ScopedJitRecreate recreate(snapshot.jit);
+    result = mmap(new_address, new_size, new_prot, map_flags,
+                  snapshot.fd >= 0 ? snapshot.fd : -1, 0);
+  }
   if (result == MAP_FAILED) return MAP_FAILED;
   size_t copy = old_size < new_size ? old_size : new_size;
   if (snapshot.jit) {
