@@ -435,3 +435,16 @@ void PtraceForkUnlock() {
 }
 
 }  // namespace gesher::ptrace
+
+void RecordExit(int status) {
+  SharedState* state = Self();
+  if (state == nullptr) return;
+  __atomic_store_n(&state->exit_status, status, __ATOMIC_RELAXED);
+  __atomic_store_n(&state->exited, 1, __ATOMIC_RELEASE);
+}
+
+int ExitStatus(const Remote& remote) {
+  if (remote.state == nullptr) return 0;
+  if (__atomic_load_n(&remote.state->exited, __ATOMIC_ACQUIRE) == 0) return 0;
+  return __atomic_load_n(&remote.state->exit_status, __ATOMIC_RELAXED);
+}

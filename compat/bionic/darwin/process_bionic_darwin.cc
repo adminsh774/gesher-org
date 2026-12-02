@@ -14,6 +14,7 @@
 #include <gesher/logging.h>
 #include <gesher/resource_limits.h>
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -228,12 +229,53 @@ asm(GESHER_VA_TRAMPOLINE("gesher_bionic_execle", "gesher_bionic_vexecle", "16", 
 
 // --- waitpid / wait / wait4 ----------------------------------------------------
 
-int BIONIC_SYSV Waitpid(int pid, int* status, int options) {
-  return waitpid(pid, status, options);
+bool IsChild(int pid) {
+  // A tracee whose exit is this process's to report through wait4.
+  struct BsdInfo {
+    uint32_t pbi_flags;
+    uint32_t pbi_status;
+    uint32_t pbi_xstatus;
+    uint32_t pbi_pid;
+    uint32_t pbi_ppid;
+    uint8_t rest[232];
+  };
+  using Fn = int (*)(int, int, uint64_t, void*, int);
+  static Fn proc_pidinfo = reinterpret_cast<Fn>(dlsym(RTLD_NEXT, "proc_pidinfo"));
+  if (proc_pidinfo == nullptr) return false;
+  BsdInfo info{};
+  if (proc_pidinfo(pid, 3 /* PROC_PIDTBSDINFO */, 0, &info, sizeof(info)) <= 0) return false;
+  return static_cast<int>(info.pbi_ppid) == getpid();
 }
-int BIONIC_SYSV Wait(int* status) { return waitpid(-1, status, 0); }
+
+std::atomic<bool> g_child_wait_changed{false};
+
+int WaitImpl(int pid, int* status, int options, void* rusage) {
+  // Ptrace stops and non-child tracee exits are reported alongside real
+  // children (PtraceWaitPoll); a blocking wait polls both.
+  while (true) {
+    bool traced = false;
+    if (int got = PtraceWaitPoll(pid, options, status, &traced, &IsChild); got != 0) {
+      return got;
+    }
+    const int result = wait4(pid, status, options | WNOHANG,
+                             static_cast<struct rusage*>(rusage));
+    if (result != 0) return result;
+    if (options & WNOHANG) return traced ? 0 : result;
+    if (!traced) {
+      // No tracees: a plain blocking wait (ECHILD and all).
+      return wait4(pid, status, options, static_cast<struct rusage*>(rusage));
+    }
+    struct timespec ts{0, 5 * 1000000};
+    nanosleep(&ts, nullptr);
+  }
+}
+
+int BIONIC_SYSV Waitpid(int pid, int* status, int options) {
+  return WaitImpl(pid, status, options, nullptr);
+}
+int BIONIC_SYSV Wait(int* status) { return WaitImpl(-1, status, 0, nullptr); }
 int BIONIC_SYSV Wait4(int pid, int* status, int options, void* rusage) {
-  return wait4(pid, status, options, static_cast<struct rusage*>(rusage));
+  return WaitImpl(pid, status, options, rusage);
 }
 
 // --- system / popen --------------------------------------------------------------
@@ -607,6 +649,7 @@ int BIONIC_SYSV GuestFork(int exit_signal, int run_atfork, const ForkHooks* hook
     TranslatorMapping(2);
     PthreadForkChild();
     SignalForkChild();
+    PtraceForkChild();
     {
       std::lock_guard<std::mutex> lock(g_popen_mutex);
       g_popen.clear();
@@ -638,6 +681,8 @@ unsigned BIONIC_SYSV SignalExitCodeForTranslator(int sig) {
 }  // namespace
 
 int KillOtherProcess(int pid, int sig) { return gesher_kill_other(pid, sig); }
+
+void ChildWaitStateChanged() { g_child_wait_changed.store(true); }
 
 void RegisterProcess(SymbolTable& t) {
   auto original = [&t](const char* name) -> void* {

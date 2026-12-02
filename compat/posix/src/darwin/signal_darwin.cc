@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "../internal.h"
+#include <gesher/ptrace_state.h>
 #include "host_libc.h"
 
 #include <sys/ucontext.h>
@@ -152,6 +153,7 @@ void TerminateWithSignal(int sig) {
   using RaiseFn = int (*)(int);
   static RaiseFn raise_fn = host::Resolve<RaiseFn>("raise");
   raise_fn(host_sig);
+  ptrace::RecordExit(sig);  // wait status: signaled by sig
   _exit(128 + sig);
 }
 

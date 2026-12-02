@@ -77,8 +77,12 @@ struct SharedState {
   // interrupts a blocked read(): the thread gives the mutex back, waits for
   // the stop to end outside it, and restarts its call.
   ParkedSlot parked[kParkedSlots];
+  // The process's exit status (Linux wait-status word), recorded on exit
+  // for a tracer that is not its parent (Darwin cannot wait4 a non-child).
+  volatile LONG exited;
+  volatile LONG exit_status;
 };
-constexpr LONG kStateVersion = 8;
+constexpr LONG kStateVersion = 9;
 constexpr LONG kOptExitkill = 0x100000;  // PTRACE_O_EXITKILL
 
 // A tracer's identity: its pid in the low half, the low 32 bits of its
@@ -197,6 +201,11 @@ struct Remote {
 // with `start` (its creation time), a state an exited process with the same
 // pid left (the new process has not published its own yet).
 bool OpenRemote(DWORD pid, Remote* out, int64_t start = 0);
+// Records this process's exit status for a non-parent tracer; called on
+// the terminating paths (signal defaults, _exit).
+void RecordExit(int status);
+// The exit status a remote process recorded (0 when none was).
+int ExitStatus(const Remote& remote);
 void CloseRemote(Remote* remote);
 // Wakes the guard after changing `want_stop`, `tracer` or `options`.
 void Notify(const Remote& remote);
