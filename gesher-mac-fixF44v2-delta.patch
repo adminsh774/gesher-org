@@ -1,0 +1,119 @@
+diff --git a/compat/posix/include/sys/select.h b/compat/posix/include/sys/select.h
+index c081a648f..65d3d3536 100644
+--- a/compat/posix/include/sys/select.h
++++ b/compat/posix/include/sys/select.h
+@@ -22,6 +22,16 @@ typedef struct fd_set {
+   int fds_bits[1024 / 32];
+ } fd_set;
+ #endif
++// Claim the host <sys/_select.h> guard as well: that header declares
++// select with a versioned asm label (_select$1050) which collides with
++// Gesher's declaration below and would propagate to poll_darwin.cc's
++// definition, emitting the wrong symbol. The host header is reached
++// through <sys/time.h> (and <unistd.h>), so claiming its guard keeps
++// the host declaration out in any include order; this header provides
++// fd_set and the declarations itself.
++#ifndef _SYS__SELECT_H_
++#define _SYS__SELECT_H_
++#endif
+ #undef FD_SETSIZE
+ #define FD_SETSIZE 1024
+ #undef FD_ZERO
+@@ -35,26 +45,33 @@ typedef struct fd_set {
+ #endif
+ 
+ #include <signal.h>
++#if defined(__APPLE__)
++// <sys/time.h> is not included on Darwin: the host's pulls in
++// <sys/_select.h> (the _SYS__SELECT_H_ claim above makes that a no-op,
++// but the include is dropped anyway so this header never depends on
++// it). The declarations below only take pointers, so forward
++// declarations suffice; translation units that need the complete types
++// include <time.h> or <sys/time.h> themselves.
++struct timeval;
++struct timespec;
++#else
+ #include <sys/time.h>
++#endif
+ #include <sys/types.h>
+ #include <time.h>
+ 
+ #if defined(__APPLE__)
+-// Adopt the host's select declaration instead of redeclaring it: the host
+-// header is reached anyway through <unistd.h>, and a second declaration
+-// with Gesher's types collides with it (different language linkage). The
+-// _FD_SET claim above suppresses the host fd_set typedef, so the host
+-// declaration takes Gesher's fd_set, whose layout is Darwin's.
+-#include_next <sys/select.h>
+-
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
+-// pselect keeps Gesher's declaration: the host's carries Darwin's 32-bit
+-// sigset_t, while guests pass the wide Linux sigset (poll_darwin.cc
+-// converts). The host pselect declaration is feature-guarded off in this
+-// build, so this declaration stands alone.
++// Gesher's own declarations stand alone: the _SYS__SELECT_H_ claim
++// above keeps the host's asm-labelled select out, and the host pselect
++// (Darwin's 32-bit sigset_t) is never declared because this header
++// shadows <sys/select.h>. pselect keeps the wide Linux sigset_t;
++// poll_darwin.cc converts.
++int select(int nfds, fd_set* __restrict readfds, fd_set* __restrict writefds,
++           fd_set* __restrict exceptfds, struct timeval* __restrict timeout);
+ int pselect(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
+             const struct timespec* timeout, const sigset_t* sigmask);
+ 
+diff --git a/compat/posix/include/sys/time.h b/compat/posix/include/sys/time.h
+index 9cc82039d..92ae65965 100644
+--- a/compat/posix/include/sys/time.h
++++ b/compat/posix/include/sys/time.h
+@@ -2,6 +2,17 @@
+ // (src/path.cc).
+ #pragma once
+ 
++#if defined(__APPLE__)
++// Keep the host select declaration out: host <sys/time.h> pulls in
++// <sys/_select.h>, whose select carries a versioned asm label that
++// collides with Gesher's <sys/select.h> declaration. Claiming the
++// header's guard makes the pull-in a no-op; Gesher's select.h provides
++// fd_set and the declarations.
++#ifndef _SYS__SELECT_H_
++#define _SYS__SELECT_H_
++#endif
++#endif
++
+ #include_next <sys/time.h>
+ 
+ #ifdef __cplusplus
+diff --git a/compat/posix/include/unistd.h b/compat/posix/include/unistd.h
+index e90c82461..fb9802365 100644
+--- a/compat/posix/include/unistd.h
++++ b/compat/posix/include/unistd.h
+@@ -7,6 +7,12 @@
+ // Rename the host declarations out of the way.
+ #define syscall gesher_host_syscall
+ #define setgroups gesher_host_setgroups
++// Keep the host select declaration out (see <sys/select.h>): claiming
++// <sys/_select.h>'s guard before the host headers load makes any
++// pull-in of it a no-op.
++#ifndef _SYS__SELECT_H_
++#define _SYS__SELECT_H_
++#endif
+ #endif
+ #include_next <unistd.h>
+ #if defined(__APPLE__)
+diff --git a/compat/posix/src/darwin/poll_darwin.cc b/compat/posix/src/darwin/poll_darwin.cc
+index ce75075bd..5d7588943 100644
+--- a/compat/posix/src/darwin/poll_darwin.cc
++++ b/compat/posix/src/darwin/poll_darwin.cc
+@@ -16,7 +16,8 @@ namespace gesher {
+ namespace {
+ 
+ using PollFn = int (*)(struct pollfd*, nfds_t, int);
+-using SelectFn = int (*)(int, fd_set*, fd_set*, fd_set*, struct timeval*);
++using SelectFn = int (*)(int, fd_set* __restrict, fd_set* __restrict, fd_set* __restrict,
++                         struct timeval* __restrict);
+ 
+ int DoPoll(struct pollfd* fds, nfds_t nfds, int timeout_ms) {
+   static PollFn fn = host::Resolve<PollFn>("poll");
