@@ -260,6 +260,12 @@ void ForgetSyncFence(int fd);
 void CopySyncFenceRegistration(int from, int to);
 int SyncFenceIoctl(int fd, unsigned long request, void* arg);
 
+// Stdio registry fork hooks (stdio_darwin.cc).
+namespace stdio {
+void StdioForkLock();
+void StdioForkUnlock();
+}  // namespace stdio
+
 // Storage policy fork hooks (storage_policy_darwin.cc).
 void StoragePolicyForkLock();
 void StoragePolicyForkUnlock();
