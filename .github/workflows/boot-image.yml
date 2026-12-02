@@ -203,11 +203,13 @@ jobs:
         run: |
           $tag = (Select-String -Path aosp.lock -Pattern '^tag\s+(\S+)').Matches[0].Groups[1].Value
           # Parity (check h): the x86_64 and arm64 images come from the same dex2oat
-          # build, so both build-info files describe that one build; a divergence
-          # in these fields means the two images were not built alike.
-          python tools/boot-image/gate.py --write-build-info boot-image/build-info-x86_64.json --art-commit $tag --gc CMC --read-barrier false --page-size-agnostic true
+          # build. The build-info fields describe that one build; the shared flags
+          # are not restated here but read from the command lines compile.ps1
+          # recorded for each image, so a divergence in how the two images were
+          # actually compiled fails the check.
+          python tools/boot-image/gate.py --write-build-info boot-image/build-info-x86_64.json --art-commit $tag --gc CMC --read-barrier false --page-size-agnostic true --dex2oat-cmdlines-file boot-image/dex2oat-cmdlines-x86_64.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/boot-image/gate.py --write-build-info boot-image/build-info-arm64.json --art-commit $tag --gc CMC --read-barrier false --page-size-agnostic true
+          python tools/boot-image/gate.py --write-build-info boot-image/build-info-arm64.json --art-commit $tag --gc CMC --read-barrier false --page-size-agnostic true --dex2oat-cmdlines-file boot-image/dex2oat-cmdlines-arm64.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/boot-image/gate.py --image-dir boot-image/framework/arm64 --jars-dir dist --oatdump dist/oatdump.exe `
             --expect-features default `

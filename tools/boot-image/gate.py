@@ -623,6 +623,45 @@ def check_determinism(args, lay):
 PARITY_FIELDS = ('art_commit', 'gc', 'read_barrier', 'page_size_agnostic')
 
 
+# Tokens that name the instruction set itself. --instruction-set must be
+# present on both sides (its value is the one legitimate difference);
+# variant/features exist only on the arm64 side by construction, and the
+# pinned feature baseline is asserted against the image header elsewhere,
+# so they drop out of the shared-flag comparison.
+ISA_VALUE_TOKENS = ('--instruction-set=',)
+ISA_DROPPED_TOKENS = ('--instruction-set-variant=', '--instruction-set-features=')
+
+
+def normalise_path_value(v):
+    # Paths differ by build layout (instruction-set directories, output
+    # roots); the file names are the substance. Class-path style values
+    # join entries with ':'.
+    parts = []
+    for entry in v.split(':'):
+        e = entry.replace('\\', '/')
+        parts.append(e.rsplit('/', 1)[-1] if '/' in e else e)
+    return ':'.join(parts)
+
+
+def normalise_cmdline(line):
+    out = []
+    for tok in line.split():
+        if tok.startswith(ISA_DROPPED_TOKENS):
+            continue
+        if tok.startswith(ISA_VALUE_TOKENS):
+            out.append('--instruction-set=<isa>')
+            continue
+        if '=' in tok:
+            k, v = tok.split('=', 1)
+            out.append(k + '=' + normalise_path_value(v))
+        elif tok.startswith('-Xbootclasspath'):
+            k, _, v = tok.partition(':')
+            out.append(k + ':' + normalise_path_value(v))
+        else:
+            out.append(tok)
+    return out
+
+
 def check_parity(args):
     docs = []
     for p in (args.build_info_a, args.build_info_b):
@@ -636,15 +675,36 @@ def check_parity(args):
             fail('parity', 'field %s missing from %s' % (k, args.build_info_a if k not in docs[0] else args.build_info_b))
         if docs[0][k] != docs[1][k]:
             fail('parity', '%s differs: %r (%s) vs %r (%s)' % (k, docs[0][k], args.build_info_a, docs[1][k], args.build_info_b))
+    # The shared flags come from the command lines dex2oat actually ran
+    # (recorded by compile.ps1), not from anything restated here: the two
+    # images are built alike exactly when their normalised command lines
+    # agree invocation by invocation.
+    lines = []
+    for doc, p in zip(docs, (args.build_info_a, args.build_info_b)):
+        cmds = doc.get('dex2oat_cmdlines')
+        if not cmds:
+            fail('parity', 'no dex2oat command lines recorded in %s' % p)
+        lines.append([normalise_cmdline(c) for c in cmds])
+    if len(lines[0]) != len(lines[1]):
+        fail('parity', 'dex2oat invocation count differs: %d (%s) vs %d (%s)' % (len(lines[0]), args.build_info_a, len(lines[1]), args.build_info_b))
+    for i, (a, b) in enumerate(zip(lines[0], lines[1])):
+        if a != b:
+            only_a = [t for t in a if t not in b]
+            only_b = [t for t in b if t not in a]
+            fail('parity', 'dex2oat invocation %d differs beyond the instruction set: only in %s: %s; only in %s: %s' % (i, args.build_info_a, only_a or '(order)', args.build_info_b, only_b or '(order)'))
 
 
 def write_build_info(args):
+    cmdlines = []
+    if args.dex2oat_cmdlines_file:
+        with open(args.dex2oat_cmdlines_file, encoding='utf-8') as f:
+            cmdlines = [l.strip() for l in f if l.strip()]
     info = {
         'art_commit': args.art_commit,
         'gc': args.gc,
         'read_barrier': args.read_barrier,
         'page_size_agnostic': args.page_size_agnostic,
-        'dex2oat_cmdline': args.dex2oat_cmdline,
+        'dex2oat_cmdlines': cmdlines,
     }
     with open(args.write_build_info, 'w', encoding='utf-8') as f:
         json.dump(info, f, indent=2, sort_keys=True)
@@ -664,12 +724,12 @@ def build_parser():
     ap.add_argument('--compare-dir', help='second arm64 image dir for the determinism check')
     ap.add_argument('--build-info-a')
     ap.add_argument('--build-info-b')
-    ap.add_argument('--write-build-info', help='write {art_commit, gc, read_barrier, page_size_agnostic, dex2oat_cmdline} JSON here and exit')
+    ap.add_argument('--write-build-info', help='write {art_commit, gc, read_barrier, page_size_agnostic, dex2oat_cmdlines} JSON here and exit')
     ap.add_argument('--art-commit', default='')
     ap.add_argument('--gc', default='CMC')
     ap.add_argument('--read-barrier', default='false')
     ap.add_argument('--page-size-agnostic', default='true')
-    ap.add_argument('--dex2oat-cmdline', default='')
+    ap.add_argument('--dex2oat-cmdlines-file', help='file of dex2oat command lines recorded by compile.ps1, one per invocation')
     ap.add_argument('--jars', default=','.join(DEFAULT_JARS), help='boot class path jar names (no .jar), in order')
     ap.add_argument('--chunks', default=','.join(map(str, DEFAULT_CHUNKS)), help='jars per image chunk')
     ap.add_argument('--filters', default=','.join(DEFAULT_FILTERS), help='expected compiler filter per chunk')
