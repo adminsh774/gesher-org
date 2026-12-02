@@ -34,14 +34,22 @@ def main() -> None:
     args = parser.parse_args()
     if args.compile_only and args.output is None:
         parser.error("--compile-only requires --output")
-    path = "compat/binder/binderd.cc"
-    source = (subprocess.check_output(["git", "show", f"{args.source_ref}:{path}"], cwd=ROOT, text=True)
-              if args.source_ref else (ROOT / path).read_text(encoding="utf-8"))
-    output = section(source, "struct Out {", "// binder_thread_write.")
+    def read(path: str) -> str:
+        return (subprocess.check_output(["git", "show", f"{args.source_ref}:{path}"], cwd=ROOT, text=True)
+                if args.source_ref else (ROOT / path).read_text(encoding="utf-8"))
+
+    # The binderd platform seam moved the framing types to the shared
+    # header and the Windows transport to binderd_win32.cc; extract the
+    # same production code from its new homes.
+    header = read("compat/binder/binderd_platform.h")
+    win32 = read("compat/binder/binderd_win32.cc")
+    output = section(header, "struct Out {", "// Framed messages:")
     if "struct WireReply : Out" not in output:
         output += "using WireReply = Out;\n"
-    write = section(source, "bool WriteExact(HANDLE pipe, const void* buf, size_t n) {", "constexpr uint32_t kMaxMessage")
-    send = section(source, "bool WriteMessage(HANDLE pipe,", "uint64_t RandomKey() {")
+    write = section(win32, "bool WriteExact(HANDLE pipe, const void* buf, size_t n) {", "constexpr uint32_t kMaxMessage")
+    send = ("using ConnHandle = intptr_t;\n"
+            + section(win32, "HANDLE FromConn(ConnHandle conn) {", "bool ReadExact(HANDLE pipe, void* buf, size_t n) {")
+            + section(win32, "bool WriteMessage(ConnHandle conn,", "uint64_t RandomKey() {"))
     template = (ROOT / "tests/native/binder_reply_allocations_host.cc.in").read_text(encoding="utf-8")
     template = template.replace("@OUTPUT@", output).replace("@WRITE@", write).replace("@SEND@", send)
     with tempfile.TemporaryDirectory(prefix="gesher-binder-reply-") as temporary:
