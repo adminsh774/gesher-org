@@ -267,6 +267,15 @@ using guest_arm64::UnbindHostFunction;
 }  // namespace guest_arm64
 
 size_t PageDown(size_t v) { return v & ~(kPageSize - 1); }
+
+// Host-page rounding: protections are applied at the host's page
+// granularity (16 KiB on Apple Silicon), so a host page shared by two
+// segments takes the union of their protections.
+uintptr_t HostPageDown(uintptr_t v) { return v & ~(HostPageSize() - 1); }
+uintptr_t HostPageUp(uintptr_t v) {
+  const size_t ps = HostPageSize();
+  return (v + ps - 1) & ~(ps - 1);
+}
 size_t PageUp(size_t v) { return (v + kPageSize - 1) & ~(kPageSize - 1); }
 
 // The GNU hash of a symbol name (DT_GNU_HASH).
@@ -1073,18 +1082,19 @@ int LoadProt(const Library* lib, uint32_t p_flags) {
 bool MakeWritable(Library* lib, uintptr_t addr, size_t n) {
   const auto base = reinterpret_cast<uintptr_t>(lib->base);
   const auto bias = reinterpret_cast<uintptr_t>(lib->load_bias);
-  for (uintptr_t page = PageDown(addr); page < addr + n; page += kPageSize) {
-    if (page < base || page >= base + lib->map_size) continue;  // not ours: as before
+  const size_t host_page = HostPageSize();
+  for (uintptr_t page = HostPageDown(addr); page < addr + n; page += host_page) {
+    if (page + host_page <= base || page >= base + lib->map_size) continue;  // not ours: as before
     if (lib->made_writable.count(page) != 0) continue;
     int prot = PROT_READ | PROT_WRITE;
     for (uint16_t i = 0; i < lib->file_phnum; ++i) {
       const Elf64_Phdr& ph = lib->file_phdr[i];
-      if (ph.p_type == PT_LOAD && page >= bias + PageDown(ph.p_vaddr) &&
-          page < bias + PageUp(ph.p_vaddr + ph.p_memsz)) {
+      if (ph.p_type == PT_LOAD && page < bias + PageUp(ph.p_vaddr + ph.p_memsz) &&
+          page + host_page > bias + PageDown(ph.p_vaddr)) {
         prot |= LoadProt(lib, ph.p_flags);  // code stays executable (IFUNC resolvers)
       }
     }
-    if (mprotect(reinterpret_cast<void*>(page), kPageSize, prot) != 0) return false;
+    if (mprotect(reinterpret_cast<void*>(page), host_page, prot) != 0) return false;
     lib->made_writable.insert(page);
   }
   return true;
@@ -1114,6 +1124,10 @@ bool ProtectGaps(Library* lib, const Elf64_Phdr* phdr, int phnum, std::string* e
   uintptr_t at = reinterpret_cast<uintptr_t>(lib->base);
   const uintptr_t end = at + lib->map_size;
   auto protect = [&](uintptr_t from, uintptr_t to) {
+    // Whole host pages only: a partial edge page holds segment bytes and
+    // keeps the segment's protection (ProtectSegments' union).
+    from = HostPageUp(from);
+    to = HostPageDown(to);
     if (from >= to) return true;
     void* p = reinterpret_cast<void*>(from);
     const size_t n = to - from;
@@ -1224,7 +1238,11 @@ bool MapSegments(Library* lib, const uint8_t* data, size_t size, int fd, uint64_
   // Span of all PT_LOAD segments, and whether their pages overlap (two
   // segments on one page cannot be two views).
   uint64_t min_vaddr = UINT64_MAX, max_vaddr = 0;
-  bool can_view = fd >= 0 && gesher_mmap_placeholders() != 0;
+  // File views map at segment page boundaries; with host pages larger
+  // than the guest's 4 KiB (Apple Silicon), a segment page is not a host
+  // page boundary and the view cannot land — copy instead (always
+  // correct, just slower).
+  bool can_view = fd >= 0 && gesher_mmap_placeholders() != 0 && HostPageSize() == kPageSize;
   std::vector<std::pair<uint64_t, uint64_t>> pages;
   for (int i = 0; i < ehdr->e_phnum; ++i) {
     if (phdr[i].p_type != PT_LOAD) continue;
@@ -1454,14 +1472,39 @@ bool MapSegments(Library* lib, const uint8_t* data, size_t size, int fd, uint64_
 bool ProtectSegments(Library* lib, const uint8_t* data, std::string* error) {
   const auto* ehdr = reinterpret_cast<const Elf64_Ehdr*>(data);
   const auto* phdr = reinterpret_cast<const Elf64_Phdr*>(data + ehdr->e_phoff);
-  for (int i = 0; i < ehdr->e_phnum; ++i) {
-    if (phdr[i].p_type != PT_LOAD) continue;
-    uint8_t* start = lib->load_bias + PageDown(phdr[i].p_vaddr);
-    size_t len = PageUp(phdr[i].p_vaddr + phdr[i].p_memsz) - PageDown(phdr[i].p_vaddr);
-    if (mprotect(start, len, LoadProt(lib, phdr[i].p_flags)) != 0) {
-      Fail(error, "mprotect of a segment failed");
-      return false;
+  // Protections land at host-page granularity: a host page takes the
+  // union of the protections of the segments covering any of its bytes,
+  // and pages no segment covers become inaccessible.
+  const uintptr_t base = reinterpret_cast<uintptr_t>(lib->base);
+  const uintptr_t end = HostPageUp(base + lib->map_size);
+  const size_t host_page = HostPageSize();
+  uintptr_t run_start = base;
+  int run_prot = -1;
+  auto flush = [&](uintptr_t upto) {
+    if (run_prot < 0 || upto <= run_start) return true;
+    return mprotect(reinterpret_cast<void*>(run_start), upto - run_start, run_prot) == 0;
+  };
+  for (uintptr_t page = base; page < end; page += host_page) {
+    int prot = PROT_NONE;
+    for (int i = 0; i < ehdr->e_phnum; ++i) {
+      if (phdr[i].p_type != PT_LOAD) continue;
+      const uintptr_t seg_start = reinterpret_cast<uintptr_t>(lib->load_bias) + PageDown(phdr[i].p_vaddr);
+      const uintptr_t seg_end =
+          reinterpret_cast<uintptr_t>(lib->load_bias) + PageUp(phdr[i].p_vaddr + phdr[i].p_memsz);
+      if (page < seg_end && page + host_page > seg_start) prot |= LoadProt(lib, phdr[i].p_flags);
     }
+    if (prot != run_prot) {
+      if (!flush(page)) {
+        Fail(error, "mprotect of a segment failed");
+        return false;
+      }
+      run_start = page;
+      run_prot = prot;
+    }
+  }
+  if (!flush(end)) {
+    Fail(error, "mprotect of a segment failed");
+    return false;
   }
   return true;
 }

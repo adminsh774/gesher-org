@@ -10,7 +10,6 @@
 #include <unistd.h>
 
 extern "C" int pthread_threadid_np(pthread_t, uint64_t*);
-extern "C" void arc4random_buf(void*, size_t);
 #endif
 
 #include <algorithm>
@@ -563,6 +562,10 @@ bool TlsSetupThread() {
   }
 #ifdef _WIN32
   TlsSetValue(g_slot_index, reinterpret_cast<void*>(a->tp));
+#else
+  // Guest arm64 code reads its thread pointer from TPIDR_EL0; Darwin
+  // leaves that register to user code (its TSD lives in TPIDRRO_EL0).
+  asm volatile("msr tpidr_el0, %0" ::"r"(a->tp));
 #endif
   return true;
 }

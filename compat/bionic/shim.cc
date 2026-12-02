@@ -1145,6 +1145,16 @@ void* BIONIC_SYSV TlsGetAddr(TlsIndex* ti) {
   return gesher::elf::TlsGetAddr(ti->module_id, ti->offset);
 }
 
+#ifdef __APPLE__
+// __set_tls(tp): guest code taking over its thread pointer (bionic's
+// libc init does this; Gesher's exec path sets TPIDR_EL0 to the loader's
+// block instead, so this serves guest code that manages its own TCB).
+int BIONIC_SYSV SetTls(void* tp) {
+  asm volatile("msr tpidr_el0, %0" ::"r"(tp));
+  return 0;
+}
+#endif
+
 // Static destructors (__cxa_atexit), run by __cxa_finalize(dso) for that
 // object's entries, or all of them for nullptr.
 struct AtExitEntry {
@@ -1817,6 +1827,9 @@ void RegisterLibc(SymbolTable& t) {
   ENTRY("__cxa_finalize", CxaFinalize);
   ENTRY("atexit", Atexit);
   ENTRY("__tls_get_addr", TlsGetAddr);
+#ifdef __APPLE__
+  ENTRY("__set_tls", SetTls);
+#endif
   ENTRY("__gcov_dump", GcovStub);
   ENTRY("__gcov_flush", GcovStub);
 }
