@@ -184,7 +184,8 @@ target_link_libraries(art_dex2oat PUBLIC art_compiler)
 # --- dex2oat ----------------------------------------------------------------
 # dex2oat and profman take Windows argv as UTF-16 and pass ART UTF-8 (the system
 # server gives them an app's code path, which can be a non-ASCII profile path):
-# their main() is renamed, compat/art/art_tool_main.cc is the wmain, and the
+# their main() is renamed, compat/art/art_tool_main.cc provides the entry
+# (the wmain on Windows, a plain forwarder elsewhere), and the
 # link-only -municode selects the MinGW wide entry (as dalvikvm's).
 set_property(SOURCE ${_d2o}/dex2oat.cc APPEND PROPERTY COMPILE_DEFINITIONS
   main=gesher_art_tool_main)

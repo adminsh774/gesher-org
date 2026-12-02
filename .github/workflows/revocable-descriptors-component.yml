@@ -10,6 +10,7 @@ on:
     paths:
       - tools/revocable-component/**
       - compat/binder/**
+      - compat/framework/app_container.cc
       - .github/workflows/revocable-descriptors-component.yml
   workflow_dispatch:
 permissions:
