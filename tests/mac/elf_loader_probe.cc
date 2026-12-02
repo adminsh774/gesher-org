@@ -147,6 +147,14 @@ int main(int argc, char** argv) {
   if (ifunc_tls != nullptr)
     Check(ifunc_tls() == 7, "ifunc resolver read TLS counter 7 at resolve time");
 
+  // The literal-pool word matches the mrs encoding; $d mapping symbols
+  // mark it as data, so the TP scan must leave it byte-identical.
+  auto data_word = reinterpret_cast<IntFn>(elf::Lookup(lib, "gesher_probe_data_word"));
+  Check(data_word != nullptr, "Lookup gesher_probe_data_word");
+  if (data_word != nullptr)
+    Check(static_cast<uint32_t>(data_word()) == 0xD53BD041u,
+          "data word 0xD53BD041 survived the TP scan ($d range)");
+
   auto roundtrip = reinterpret_cast<IntFn>(elf::Lookup(lib, "gesher_probe_msr_roundtrip"));
   Check(roundtrip != nullptr, "Lookup gesher_probe_msr_roundtrip");
   if (roundtrip != nullptr)
