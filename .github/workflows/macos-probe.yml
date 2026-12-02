@@ -99,6 +99,14 @@ jobs:
           echo "build_exit=${build_exit}" >> "$GITHUB_ENV"
           exit 0
 
+      - name: Low-4GiB mapping probe (ART heap placement question)
+        run: |
+          set +e
+          cc -arch arm64 -O1 -o "$RUNNER_TEMP/low4g-probe" tools/low4g-probe.c 2>&1 | tee "$RUNNER_TEMP/probe-logs/low4g-compile.log"
+          "$RUNNER_TEMP/low4g-probe" 2>&1 | tee "$RUNNER_TEMP/probe-logs/low4g-probe.log"
+          echo "low4g probe exit code: $?"
+          exit 0
+
       - name: Write probe summary
         run: |
           {
@@ -118,6 +126,11 @@ jobs:
             echo "### cmake configure log (tail)"
             echo '```'
             tail -n 30 "$RUNNER_TEMP/probe-logs/cmake-configure.log"
+            echo '```'
+            echo ""
+            echo "### low-4GiB probe"
+            echo '```'
+            cat "$RUNNER_TEMP/probe-logs/low4g-probe.log" 2>/dev/null || echo "probe did not run"
             echo '```'
             echo ""
             echo "### gesher_posix build log (tail)"
