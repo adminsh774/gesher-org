@@ -89,7 +89,7 @@ index 492b93e..58c49c1 100644
  #include <android-base/unique_fd.h>
  #include <log/log.h>
  #include "base/bit_utils.h"  // For RoundDown, RoundUp
-@@ -42,6 +43,72 @@ namespace jit {
+@@ -42,6 +43,74 @@ namespace jit {
  // TODO: Make this adjustable. Currently must be 2. JitCodeCache relies on that.
  static constexpr size_t kCodeAndDataCapacityDivider = 2;
  
@@ -135,7 +135,9 @@ index 492b93e..58c49c1 100644
 +                                       &ignored);
 +    if (data.IsValid() &&
 +        data.Begin() + data_capacity <= exec.Begin() &&
-+        exec.Begin() - data.Begin() < 1 * GB) {
++        // The distance that must fit the uint32 offset is data begin -> code END (a method can sit
++        // at the very end of the code cache).
++        (exec.End() - data.Begin()) < 1 * GB) {
 +      if (reinterpret_cast<uintptr_t>(data.Begin()) + data_capacity > kJitDataLimit) {
 +        // The 32-bit root-table literals cannot address this data cache. Retrying cannot help
 +        // unless the kernel hands out a code cache below 4 GiB, which it does not for MAP_JIT
@@ -282,10 +284,12 @@ index ed21cf9..c735d72 100644
  static constexpr int kProtRX = PROT_READ | PROT_EXEC;
  
 +#ifdef ART_JIT_USE_MAP_JIT
-+// How many ScopedCodeCacheWrite scopes the current thread has open. The write window is
-+// per thread (pthread_jit_write_protect_np), so the depth is too; only the outermost scope
-+// toggles. While it is non-zero the code cache is NOT executable for this thread.
-+inline thread_local uint32_t gJitWriteDepth = 0;
++// The MAP_JIT write window is per thread and covers every MAP_JIT region, so ART does not
++// toggle it itself: the Gesher shim owns one depth-counted toggle (compat/posix jit_toggle) that
++// ART, the stub arena and the shim's mprotect all go through. Only the outermost section
++// (0 -> 1 / 1 -> 0) reaches pthread_jit_write_protect_np.
++extern "C" int gesher_jit_write_enter(void);
++extern "C" int gesher_jit_write_exit(void);
 +#endif
 +
  // Helper for toggling JIT memory R <-> RW.
@@ -296,25 +300,22 @@ index ed21cf9..c735d72 100644
          region_(region) {
 +#ifdef ART_JIT_USE_MAP_JIT
 +    if (region.IsMapJit()) {
-+      if (gJitWriteDepth++ == 0) {
-+        pthread_jit_write_protect_np(/* enabled= */ 0);  // writable, not executable, this thread
-+      }
++      gesher_jit_write_enter();  // writable, not executable, this thread (outermost only)
 +      return;
 +    }
 +#endif
      if (kIsDebugBuild || !region.HasDualCodeMapping()) {
        ScopedTrace trace("mprotect all");
        const MemMap* const updatable_pages = region.GetUpdatableCodeMapping();
-@@ -49,6 +71,15 @@ class ScopedCodeCacheWrite : ScopedTrace {
+@@ -49,6 +71,14 @@ class ScopedCodeCacheWrite : ScopedTrace {
    }
  
    ~ScopedCodeCacheWrite() {
 +#ifdef ART_JIT_USE_MAP_JIT
 +    if (region_.IsMapJit()) {
-+      DCHECK_GT(gJitWriteDepth, 0u);
-+      if (--gJitWriteDepth == 0) {
-+        pthread_jit_write_protect_np(/* enabled= */ 1);  // executable, not writable, this thread
-+      }
++      int unbalanced = gesher_jit_write_exit();  // executable again when the outermost exits
++      DCHECK_EQ(unbalanced, 0);
++      UNUSED(unbalanced);
 +      return;
 +    }
 +#endif

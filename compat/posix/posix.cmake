@@ -167,6 +167,7 @@ else()
     ${CMAKE_CURRENT_LIST_DIR}/src/darwin/record_lock_darwin.cc
     ${CMAKE_CURRENT_LIST_DIR}/src/darwin/memfd_darwin.cc
     ${CMAKE_CURRENT_LIST_DIR}/src/darwin/mman_darwin.cc
+    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/jit_toggle.cc
     ${CMAKE_CURRENT_LIST_DIR}/src/darwin/socket_darwin.cc
     ${CMAKE_CURRENT_LIST_DIR}/src/darwin/poll_darwin.cc
     ${CMAKE_CURRENT_LIST_DIR}/src/darwin/event_darwin.cc
