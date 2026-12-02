@@ -381,31 +381,44 @@ std::vector<char*> ListArgv(const char* first, SysvVaList* args) {
 }
 
 extern "C" int BIONIC_SYSV gesher_bionic_vexecl(const char* path, const char* first,
-                                               SysvVaList* args) {
-  std::vector<char*> argv = ListArgv(first, args);
+                                               VaListArg* args_in) {
+  GESHER_VA_PROLOGUE(args_in);
+  std::vector<char*> argv = ListArgv(first, ap);
   return Execv(path, argv.data());
 }
 extern "C" int BIONIC_SYSV gesher_bionic_vexeclp(const char* file, const char* first,
-                                                SysvVaList* args) {
-  std::vector<char*> argv = ListArgv(first, args);
+                                                VaListArg* args_in) {
+  GESHER_VA_PROLOGUE(args_in);
+  std::vector<char*> argv = ListArgv(first, ap);
   return Execvp(file, argv.data());
 }
 extern "C" int BIONIC_SYSV gesher_bionic_vexecle(const char* path, const char* first,
-                                                SysvVaList* args) {
-  std::vector<char*> argv = ListArgv(first, args);
-  auto envp = reinterpret_cast<char* const*>(NextGp(args));
+                                                VaListArg* args_in) {
+  GESHER_VA_PROLOGUE(args_in);
+  std::vector<char*> argv = ListArgv(first, ap);
+  auto envp = reinterpret_cast<char* const*>(NextGp(ap));
   // A null envp is an empty environment for execve, not the caller's.
   static char* const kEmpty[] = {nullptr};
   return Execve(path, argv.data(), envp != nullptr ? envp : kEmpty);
 }
 
-// Two fixed arguments (path or file, argv[0]), the va_list in %rdx.
+// Two fixed arguments (path or file, argv[0]); the va_list follows them
+// (%rdx on System V, x2 on AAPCS64).
 extern "C" void gesher_bionic_execl();
 extern "C" void gesher_bionic_execlp();
 extern "C" void gesher_bionic_execle();
+#if defined(__APPLE__)
+asm(".text\n" GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_execl", "gesher_bionic_vexecl", "-48",
+                                           "-128", "x2"));
+asm(".text\n" GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_execlp", "gesher_bionic_vexeclp", "-48",
+                                           "-128", "x2"));
+asm(".text\n" GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_execle", "gesher_bionic_vexecle", "-48",
+                                           "-128", "x2"));
+#else
 asm(GESHER_VA_TRAMPOLINE("gesher_bionic_execl", "gesher_bionic_vexecl", "16", "%rdx"));
 asm(GESHER_VA_TRAMPOLINE("gesher_bionic_execlp", "gesher_bionic_vexeclp", "16", "%rdx"));
 asm(GESHER_VA_TRAMPOLINE("gesher_bionic_execle", "gesher_bionic_vexecle", "16", "%rdx"));
+#endif
 
 // --- waitpid / wait / wait4 ----------------------------------------------------
 

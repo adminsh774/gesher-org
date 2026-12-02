@@ -975,35 +975,16 @@ struct ScanCall {
 #endif
 
 #ifdef __APPLE__
-  // The AAPCS64 va_list the host's vsscanf/vfscanf walk: eight general
-  // registers then the stack. scanf destinations are all pointers, so
-  // the vector area is provided but never read.
-  struct DarwinVaList {
-    void* stack;
-    void* gr_top;
-    void* vr_top;
-    int gr_offs;
-    int vr_offs;
-  };
-  alignas(16) uint8_t darwin_regs[8 * 8 + 8 * 16] = {};
-  DarwinVaList darwin_va{};
-
   void FillHostArguments(va_list* out) {
     void** args = overflow_args.empty() ? inline_args.data() : overflow_args.data();
     for (auto& ld : long_doubles) {
       std::memcpy(&ld.tmp, &kUnassigned, sizeof(ld.tmp));
       args[ld.index] = &ld.tmp;
     }
-    auto* slots = reinterpret_cast<void**>(darwin_regs);
-    const size_t in_regs = nargs < 8 ? nargs : 8;
-    for (size_t i = 0; i < in_regs; ++i) slots[i] = args[i];
-    darwin_va.gr_top = darwin_regs + 8 * 8;
-    darwin_va.gr_offs = -8 * 8;
-    darwin_va.vr_top = darwin_regs + 8 * 8 + 8 * 16;
-    darwin_va.vr_offs = -8 * 16;
-    darwin_va.stack = nargs > 8 ? static_cast<void*>(args + 8) : static_cast<void*>(darwin_regs);
-    static_assert(sizeof(va_list) <= sizeof(DarwinVaList));
-    std::memcpy(out, &darwin_va, sizeof(va_list));
+    // Darwin's va_list is a plain cursor over contiguous 8-byte slots,
+    // and scanf destinations are all pointers, already contiguous in
+    // args: point the host's va_list at the first one.
+    *out = reinterpret_cast<va_list>(args);
   }
 #endif
 };
@@ -1149,11 +1130,13 @@ int LogWrite(int prio, const char* tag, const char* text, int buffer = 0, bool f
 
 }  // namespace
 
-// --- the System V entry points (va_list forms) ------------------------------
+// --- the va_list entry points ----------------------------------------------
+//
+// Each entry takes the guest's va_list (VaListArg) and converts it with
+// GESHER_VA_PROLOGUE; the bodies walk the converted SysvVaList. Entries
+// that forward to a sibling call its impl, so the conversion happens once.
 
-extern "C" {
-
-int BIONIC_SYSV gesher_bionic_vsnprintf(char* buf, size_t n, const char* fmt, SysvVaList* ap) {
+static int VsnprintfImpl(char* buf, size_t n, const char* fmt, SysvVaList* ap) {
   bool valid;
   auto s = Format<char, BoundedFormatText>(fmt, ap, &valid, nullptr,
                                           n == 0 ? 0 : n - 1);
@@ -1164,14 +1147,15 @@ int BIONIC_SYSV gesher_bionic_vsnprintf(char* buf, size_t n, const char* fmt, Sy
   }
   return static_cast<int>(s.Count());
 }
-int BIONIC_SYSV gesher_bionic_vsprintf(char* buf, const char* fmt, SysvVaList* ap) {
-  bool valid;
-  std::string s = Format(fmt, ap, &valid);
-  if (!valid) return -1;
-  std::memcpy(buf, s.c_str(), s.size() + 1);
-  return static_cast<int>(s.size());
+
+// The SysvVaList form, for shim-internal callers (zlib's gzvprintf) that
+// already hold a converted list.
+extern "C" int BIONIC_SYSV gesher_bionic_vsnprintf_sysv(char* buf, size_t n, const char* fmt,
+                                                        SysvVaList* ap) {
+  return VsnprintfImpl(buf, n, fmt, ap);
 }
-int BIONIC_SYSV gesher_bionic_vfprintf(void* f, const char* fmt, SysvVaList* ap) {
+
+static int VfprintfImpl(void* f, const char* fmt, SysvVaList* ap) {
   FILE* stream = F(f);
   StreamLock lock(stream);
   if (!lock) return -1;
@@ -1181,16 +1165,46 @@ int BIONIC_SYSV gesher_bionic_vfprintf(void* f, const char* fmt, SysvVaList* ap)
   if (!valid) return -1;
   return gesher::stdio::Write(s.data(), 1, s.size(), stream, true) == s.size() ? static_cast<int>(s.size()) : -1;
 }
-int BIONIC_SYSV gesher_bionic_vprintf(const char* fmt, SysvVaList* ap) {
-  return gesher_bionic_vfprintf(stdout, fmt, ap);
+
+static int VfscanfEntryImpl(void* f, const char* fmt, SysvVaList* ap) {
+  FILE* stream = F(f);
+  StreamLock lock(stream);
+  if (!lock) return EOF;
+  if (Orient(stream, -1) == 0) return EOF;
+  return VFscanfImpl(stream, fmt, ap);
 }
-int BIONIC_SYSV gesher_bionic_vdprintf(int fd, const char* fmt, SysvVaList* ap) {
+
+extern "C" {
+
+int BIONIC_SYSV gesher_bionic_vsnprintf(char* buf, size_t n, const char* fmt, VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
+  return VsnprintfImpl(buf, n, fmt, ap);
+}
+int BIONIC_SYSV gesher_bionic_vsprintf(char* buf, const char* fmt, VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
+  bool valid;
+  std::string s = Format(fmt, ap, &valid);
+  if (!valid) return -1;
+  std::memcpy(buf, s.c_str(), s.size() + 1);
+  return static_cast<int>(s.size());
+}
+int BIONIC_SYSV gesher_bionic_vfprintf(void* f, const char* fmt, VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
+  return VfprintfImpl(f, fmt, ap);
+}
+int BIONIC_SYSV gesher_bionic_vprintf(const char* fmt, VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
+  return VfprintfImpl(stdout, fmt, ap);
+}
+int BIONIC_SYSV gesher_bionic_vdprintf(int fd, const char* fmt, VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
   bool valid;
   std::string s = Format(fmt, ap, &valid);
   if (!valid) return -1;
   return write(fd, s.data(), static_cast<unsigned>(s.size()));
 }
-int BIONIC_SYSV gesher_bionic_vasprintf(char** out, const char* fmt, SysvVaList* ap) {
+int BIONIC_SYSV gesher_bionic_vasprintf(char** out, const char* fmt, VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
   bool valid;
   std::string s = Format(fmt, ap, &valid);
   if (!valid) { *out = nullptr; return -1; }
@@ -1200,15 +1214,17 @@ int BIONIC_SYSV gesher_bionic_vasprintf(char** out, const char* fmt, SysvVaList*
   return static_cast<int>(s.size());
 }
 int BIONIC_SYSV gesher_bionic_vsnprintf_chk(char* buf, size_t n, int /*flags*/, size_t slen,
-                                           const char* fmt, SysvVaList* ap) {
+                                           const char* fmt, VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
   if (n > slen) {
     std::fprintf(stderr, "gesher bionic: FORTIFY: vsnprintf: buffer overflow detected\n");
     std::abort();
   }
-  return gesher_bionic_vsnprintf(buf, n, fmt, ap);
+  return VsnprintfImpl(buf, n, fmt, ap);
 }
 int BIONIC_SYSV gesher_bionic_vsprintf_chk(char* buf, int /*flags*/, size_t slen, const char* fmt,
-                                          SysvVaList* ap) {
+                                          VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
   bool valid;
   std::string s = Format(fmt, ap, &valid);
   if (!valid) return -1;
@@ -1219,21 +1235,21 @@ int BIONIC_SYSV gesher_bionic_vsprintf_chk(char* buf, int /*flags*/, size_t slen
   std::memcpy(buf, s.c_str(), s.size() + 1);
   return static_cast<int>(s.size());
 }
-int BIONIC_SYSV gesher_bionic_vsscanf(const char* str, const char* fmt, SysvVaList* ap) {
+int BIONIC_SYSV gesher_bionic_vsscanf(const char* str, const char* fmt, VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
   return VSscanfImpl(str, fmt, ap);
 }
-int BIONIC_SYSV gesher_bionic_vfscanf(void* f, const char* fmt, SysvVaList* ap) {
-  FILE* stream = F(f);
-  StreamLock lock(stream);
-  if (!lock) return EOF;
-  if (Orient(stream, -1) == 0) return EOF;
-  return VFscanfImpl(stream, fmt, ap);
+int BIONIC_SYSV gesher_bionic_vfscanf(void* f, const char* fmt, VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
+  return VfscanfEntryImpl(f, fmt, ap);
 }
-int BIONIC_SYSV gesher_bionic_vscanf(const char* fmt, SysvVaList* ap) {
-  return gesher_bionic_vfscanf(stdin, fmt, ap);
+int BIONIC_SYSV gesher_bionic_vscanf(const char* fmt, VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
+  return VfscanfEntryImpl(stdin, fmt, ap);
 }
 int BIONIC_SYSV gesher_bionic_vswprintf(uint32_t* buf, size_t n, const uint32_t* fmt,
-                                       SysvVaList* ap) {
+                                       VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
   if (n == 0) return errno = kEINVAL, -1;
   try {
     std::string bytes;
@@ -1265,7 +1281,7 @@ int BIONIC_SYSV gesher_bionic_vswprintf(uint32_t* buf, size_t n, const uint32_t*
     return errno = kENOMEM, -1;
   }
 }
-int BIONIC_SYSV gesher_bionic_vfwprintf(void* f, const uint32_t* fmt, SysvVaList* ap) {
+static int VfwprintfImpl(void* f, const uint32_t* fmt, SysvVaList* ap) {
   FILE* stream = F(f);
   StreamLock lock(stream);
   if (!lock) return -1;
@@ -1293,23 +1309,31 @@ int BIONIC_SYSV gesher_bionic_vfwprintf(void* f, const uint32_t* fmt, SysvVaList
     return errno = kENOMEM, -1;
   }
 }
-int BIONIC_SYSV gesher_bionic_vwprintf(const uint32_t* fmt, SysvVaList* ap) {
-  return gesher_bionic_vfwprintf(stdout, fmt, ap);
+int BIONIC_SYSV gesher_bionic_vfwprintf(void* f, const uint32_t* fmt, VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
+  return VfwprintfImpl(f, fmt, ap);
+}
+int BIONIC_SYSV gesher_bionic_vwprintf(const uint32_t* fmt, VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
+  return VfwprintfImpl(stdout, fmt, ap);
 }
 int BIONIC_SYSV gesher_bionic_android_log_vprint(int prio, const char* tag, const char* fmt,
-                                                SysvVaList* ap) {
+                                                VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
   bool valid;
   std::string text = Format(fmt, ap, &valid);
   return valid ? LogWrite(prio, tag, text.c_str()) : -1;
 }
 int BIONIC_SYSV gesher_bionic_android_log_buf_vprint(int buf, int prio, const char* tag,
-                                                    const char* fmt, SysvVaList* ap) {
+                                                    const char* fmt, VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
   bool valid;
   std::string text = Format(fmt, ap, &valid);
   return valid ? LogWrite(prio, tag, text.c_str(), buf) : -1;
 }
 void BIONIC_SYSV gesher_bionic_android_log_vassert(const char* cond, const char* tag,
-                                                  const char* fmt, SysvVaList* ap) {
+                                                  const char* fmt, VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
   bool valid = false;
   std::string text;
   if (fmt != nullptr) text = Format(fmt, ap, &valid);
@@ -1320,7 +1344,8 @@ void BIONIC_SYSV gesher_bionic_android_log_vassert(const char* cond, const char*
   }
   std::abort();
 }
-void BIONIC_SYSV gesher_bionic_vsyslog(int prio, const char* fmt, SysvVaList* ap) {
+void BIONIC_SYSV gesher_bionic_vsyslog(int prio, const char* fmt, VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
   bool valid;
   std::string text = Format(fmt, ap, &valid);
   if (valid) LogWrite(prio <= 3 ? 6 : prio <= 4 ? 5 : prio <= 6 ? 4 : 3, "syslog", text.c_str());
@@ -1368,7 +1393,33 @@ void gesher_bionic_snprintf_chk();
 
 }  // extern "C"
 
-// The trampolines (GESHER_VA_TRAMPOLINE, shim_internal.h).
+// The trampolines (shim_internal.h): AAPCS64 on Darwin, System V elsewhere.
+#if defined(__APPLE__)
+asm(".text\n"
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_printf", "gesher_bionic_vprintf", "-56", "-128", "x1")
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_fprintf", "gesher_bionic_vfprintf", "-48", "-128", "x2")
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_sprintf", "gesher_bionic_vsprintf", "-48", "-128", "x2")
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_snprintf", "gesher_bionic_vsnprintf", "-40", "-128", "x3")
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_dprintf", "gesher_bionic_vdprintf", "-48", "-128", "x2")
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_asprintf", "gesher_bionic_vasprintf", "-48", "-128", "x2")
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_sscanf", "gesher_bionic_vsscanf", "-48", "-128", "x2")
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_fscanf", "gesher_bionic_vfscanf", "-48", "-128", "x2")
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_scanf", "gesher_bionic_vscanf", "-56", "-128", "x1")
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_fwprintf", "gesher_bionic_vfwprintf", "-48", "-128", "x2")
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_wprintf", "gesher_bionic_vwprintf", "-56", "-128", "x1")
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_swprintf", "gesher_bionic_vswprintf", "-40", "-128", "x3")
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_syslog", "gesher_bionic_vsyslog", "-48", "-128", "x2")
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_android_log_print",
+                                 "gesher_bionic_android_log_vprint", "-40", "-128", "x3")
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_android_log_assert",
+                                 "gesher_bionic_android_log_vassert", "-40", "-128", "x3")
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_android_log_buf_print",
+                                 "gesher_bionic_android_log_buf_vprint", "-32", "-128", "x4")
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_sprintf_chk", "gesher_bionic_vsprintf_chk", "-32",
+                                 "-128", "x4")
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_snprintf_chk", "gesher_bionic_vsnprintf_chk", "-24",
+                                 "-128", "x5"));
+#else
 asm(".text\n"
     GESHER_VA_TRAMPOLINE("gesher_bionic_printf", "gesher_bionic_vprintf", "8", "%rsi")
     GESHER_VA_TRAMPOLINE("gesher_bionic_fprintf", "gesher_bionic_vfprintf", "16", "%rdx")
@@ -1392,6 +1443,7 @@ asm(".text\n"
     GESHER_VA_TRAMPOLINE("gesher_bionic_sprintf_chk", "gesher_bionic_vsprintf_chk", "32", "%r8")
     GESHER_VA_TRAMPOLINE("gesher_bionic_snprintf_chk", "gesher_bionic_vsnprintf_chk", "40",
                          "%r9"));
+#endif
 
 // fts(3) directory-tree walks: no FTS here (its FTSENT carries the caller's
 // struct stat, which differs between x86_64 and a translated arm64 guest).
