@@ -149,6 +149,27 @@ void FreeArena(Arena* a) {
 // loader lock, which the fork's clone waits for, so it must not wait).
 std::atomic<Arena*> g_retired_arenas{nullptr};
 
+#ifndef _WIN32
+// The arena this thread is building right now (set once its pages are
+// committed and its TCB written, before the static images are copied).
+// A signal delivered during the build whose handler runs guest code
+// reaches GesherThreadBlock with no arena published yet; returning the
+// building arena's TP (committed, zero-filled) is safe, while taking
+// g_mutex again would deadlock against the interrupted build.
+thread_local Arena* g_building_arena = nullptr;
+// Set when this thread's arena destructor runs. Guest code in later
+// pthread-key destructor passes that touches TLS must not rebuild a
+// per-thread arena: POSIX stops calling destructors after
+// PTHREAD_DESTRUCTOR_ITERATIONS passes, so a rebuilt arena could leak.
+// Exiting threads share one fallback arena instead (built once, kept in
+// g_arenas so module publication keeps its images current, never freed;
+// writes from a dying thread are unobservable).
+thread_local bool g_thread_exiting = false;
+std::atomic<Arena*> g_fallback_arena{nullptr};
+#endif
+
+Arena* BuildArenaLocked();  // defined below; the arena destructor builds the fallback
+
 // Under g_mutex.
 void RemoveArenaLocked(Arena* a) {
   for (size_t i = 0; i < g_arenas.size(); ++i) {
@@ -177,6 +198,8 @@ void ArenaDestructor(void* p) {
   auto* a = static_cast<Arena*>(p);
 #ifdef _WIN32
   if (g_slot_index != TLS_OUT_OF_INDEXES) TlsSetValue(g_slot_index, nullptr);
+#else
+  g_thread_exiting = true;
 #endif
   if (!gesher::LockUnlessForkHolds(g_mutex)) {
     a->retired_next = g_retired_arenas.load(std::memory_order_relaxed);
@@ -185,6 +208,13 @@ void ArenaDestructor(void* p) {
     }
     return;
   }
+#ifndef _WIN32
+  // Later destructor passes on this thread share the fallback arena
+  // (see g_thread_exiting); build it now, while the mutex is held.
+  if (g_fallback_arena.load(std::memory_order_relaxed) == nullptr) {
+    if (Arena* fb = BuildArenaLocked()) g_fallback_arena.store(fb, std::memory_order_release);
+  }
+#endif
   RemoveArenaLocked(a);
   FreeRetiredArenasLocked();
   g_mutex.unlock();
@@ -265,8 +295,8 @@ void CopyImage(uint8_t* dst, const TlsModule* m) {
   }
 }
 
-Arena* BuildArena() {
-  std::lock_guard<std::mutex> lock(g_mutex);
+// Under g_mutex.
+Arena* BuildArenaLocked() {
   auto* a = new Arena();
 #ifdef _WIN32
   a->reservation = static_cast<uint8_t*>(
@@ -310,6 +340,11 @@ Arena* BuildArena() {
     tcb[kSlotStackGuard] = reinterpret_cast<void*>(static_cast<uintptr_t>(guard));
   }
 #endif
+#ifndef _WIN32
+  // Pages committed and TCB written: a handler re-entering during the
+  // image copies below may use this TP (see g_building_arena).
+  g_building_arena = a;
+#endif
   for (const auto& entry : g_modules) {
     const TlsModule* m = entry.second.module;
     if (m->is_static && (m->ready || (entry.second.prepared &&
@@ -324,13 +359,28 @@ Arena* BuildArena() {
   return a;
 }
 
+Arena* BuildArena() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+#ifndef _WIN32
+  // A thread that left while a fork held the mutex could not build the
+  // fallback arena; build it at this first locked opportunity.
+  if (g_fallback_arena.load(std::memory_order_relaxed) == nullptr && g_thread_exiting) {
+    if (Arena* fb = BuildArenaLocked()) g_fallback_arena.store(fb, std::memory_order_release);
+  }
+#endif
+  return BuildArenaLocked();
+}
+
 Arena* CurrentArena() {
 #ifdef _WIN32
   if (g_fls == FLS_OUT_OF_INDEXES) return nullptr;
   return static_cast<Arena*>(FlsGetValue(g_fls));
 #else
   if (!g_slots_ready) return nullptr;
-  return static_cast<Arena*>(pthread_getspecific(g_arena_key));
+  Arena* a = static_cast<Arena*>(pthread_getspecific(g_arena_key));
+  if (a == nullptr && g_thread_exiting)
+    a = g_fallback_arena.load(std::memory_order_acquire);
+  return a;
 #endif
 }
 
@@ -425,6 +475,10 @@ uintptr_t GesherThreadBlock() {
 #ifndef _WIN32
   if (pthread_getspecific(g_tp_override_set_key) != nullptr)
     return reinterpret_cast<uintptr_t>(pthread_getspecific(g_tp_override_key));
+  // Re-entry from a signal handler during this thread's first arena
+  // build: the building arena's pages are committed, so its TP is
+  // usable; taking g_mutex again would deadlock (see g_building_arena).
+  if (CurrentArena() == nullptr && g_building_arena != nullptr) return g_building_arena->tp;
 #endif
   if (!TlsSetupThread()) return 0;
   return TlsCurrentThreadPointer();
@@ -630,7 +684,12 @@ bool TlsSetupThread() {
 #ifdef _WIN32
     FlsSetValue(g_fls, a);
 #else
-    pthread_setspecific(g_arena_key, a);
+    // An exiting thread whose fallback arena exists uses it through
+    // CurrentArena; setting the key again would only schedule another
+    // destructor pass for an arena that must not be freed.
+    if (!(g_thread_exiting && a == g_fallback_arena.load(std::memory_order_relaxed)))
+      pthread_setspecific(g_arena_key, a);
+    g_building_arena = nullptr;
 #endif
     CommitStack();
   }
