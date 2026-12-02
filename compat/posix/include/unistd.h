@@ -7,6 +7,12 @@
 // Rename the host declarations out of the way.
 #define syscall gesher_host_syscall
 #define setgroups gesher_host_setgroups
+// Keep the host select declaration out (see <sys/select.h>): claiming
+// <sys/_select.h>'s guard before the host headers load makes any
+// pull-in of it a no-op.
+#ifndef _SYS__SELECT_H_
+#define _SYS__SELECT_H_
+#endif
 #endif
 #include_next <unistd.h>
 #if defined(__APPLE__)

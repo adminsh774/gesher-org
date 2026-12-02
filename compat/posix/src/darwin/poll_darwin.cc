@@ -16,7 +16,8 @@ namespace gesher {
 namespace {
 
 using PollFn = int (*)(struct pollfd*, nfds_t, int);
-using SelectFn = int (*)(int, fd_set*, fd_set*, fd_set*, struct timeval*);
+using SelectFn = int (*)(int, fd_set* __restrict, fd_set* __restrict, fd_set* __restrict,
+                         struct timeval* __restrict);
 
 int DoPoll(struct pollfd* fds, nfds_t nfds, int timeout_ms) {
   static PollFn fn = host::Resolve<PollFn>("poll");
