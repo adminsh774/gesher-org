@@ -187,6 +187,43 @@ step 'Hooks: clang, LASTCHANGE'
 retry run python3 tools/clang/scripts/update.py
 run python3 build/util/lastchange.py -o build/util/LASTCHANGE
 
+# ANGLE's mac link rules (build/toolchain/apple/toolchain.gni) call the tools
+# next to Chromium's clang by absolute path: llvm-otool, llvm-nm, llvm-strip,
+# llvm-install-name-tool, llvm-ar. The clang package from update.py does not
+# always carry every one (run 46808676335: FileNotFoundError for llvm-otool in
+# linker_driver.py at SOLINK libGLESv2.dylib). Detect what is missing in that
+# directory and provide it, never a versioned path: first an llvm-objdump /
+# llvm-objcopy symlink (llvm-otool and llvm-strip are those binaries under
+# another name; they pick their mode from argv[0]), else a wrapper that runs
+# the runner's Xcode tool through xcrun.
+ensure_llvm_tool() {
+  local name=$1 xcrun_name=$2 alias_of=$3
+  local bin="$src/third_party/llvm-build/Release+Asserts/bin"
+  if [ "$dry_run" = 1 ]; then
+    echo "+ ensure $bin/$name (else symlink to $alias_of, else xcrun $xcrun_name wrapper)"
+    return 0
+  fi
+  [ -d "$bin" ] || { echo "no clang directory at $bin" >&2; exit 1; }
+  if [ -x "$bin/$name" ] && [ -e "$(readlink -f "$bin/$name" 2>/dev/null || echo "$bin/$name")" ]; then
+    echo "$name: present in the clang package"
+  elif [ -n "$alias_of" ] && [ -x "$bin/$alias_of" ]; then
+    ln -sf "$alias_of" "$bin/$name"
+    echo "$name: symlink to $alias_of"
+  else
+    xcrun --find "$xcrun_name" >/dev/null || { echo "$name: no $xcrun_name from xcrun either" >&2; exit 1; }
+    printf '#!/bin/sh\nexec xcrun %s "$@"\n' "$xcrun_name" >"$bin/$name"
+    chmod +x "$bin/$name"
+    echo "$name: wrapper around 'xcrun $xcrun_name' ($(xcrun --find "$xcrun_name"))"
+  fi
+}
+
+step 'Toolchain: llvm-* tools the link rules call'
+ensure_llvm_tool llvm-otool otool llvm-objdump
+ensure_llvm_tool llvm-nm nm ''
+ensure_llvm_tool llvm-strip strip llvm-objcopy
+ensure_llvm_tool llvm-install-name-tool install_name_tool llvm-objcopy
+ensure_llvm_tool llvm-ar ar ''
+
 # Gesher's fixes to ANGLE's own source (compat/angle/patches), in name order.
 # Fetch checked the commit out with --force, so the tree is pristine; a patch
 # that does not apply exactly fails the build rather than producing libraries

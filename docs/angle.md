@@ -217,6 +217,41 @@ target `gesher_opengl` in dalvikvm), with libETC1
   SurfaceTexture itself (EGL10, EGL14), whose frames reach it
   (`onFrameAvailable`).
 
+## macOS: the EGL adapter over ANGLE-Metal (Phase 3 slice 2)
+
+`compat/angle/egl_mac/` (`gesher_egl_mac.h`, `gesher_egl_mac.m`) is the macOS
+counterpart of `egl_angle.h`'s job: Android's EGL requests, made satisfiable
+by ANGLE's Metal backend. It does not replace ANGLE's entry points; it filters
+what goes into them.
+
+- **Display**: `eglGetPlatformDisplayEXT(EGL_PLATFORM_ANGLE_ANGLE, type=METAL)`,
+  initialized once, reference counted.
+- **Window**: `EGLNativeWindowType` is a `CALayer*`. Gesher always passes a
+  `CAMetalLayer` it created (BGRA8, `framebufferOnly = NO` so `glReadPixels`
+  and blits can read the drawable, `drawableSize` = points x scale), so ANGLE
+  adopts it instead of adding a sublayer of its own.
+- **Config relaxations**: Android-only attributes (`EGL_RECORDABLE_ANDROID`,
+  `EGL_FRAMEBUFFER_TARGET_ANDROID`) are dropped, renderable/conformant bits are
+  masked to ES 2/3, and if nothing matches a fixed ladder is tried (no MSAA;
+  stencil 0; depth 16; alpha 0). The step used is returned to the caller.
+- **Version ceiling**: ANGLE-Metal is ES 3.0. A 3.1 or 3.2 context request is
+  refused with `EGL_BAD_MATCH`, as on Windows.
+- **Threads (Core Animation)**: layer creation and resize, and window-surface
+  create/destroy, run on the main queue (the adapter hops with `dispatch_sync`;
+  no hop when already on main). Callers must not hold a lock the main thread can
+  wait for, and the main run loop must be serviced. Drawing and
+  `eglSwapBuffers` run on any thread. Each header declaration carries a
+  `[any]` / `[main*]` label.
+- **Probe**: `probes/angle/angle_egl_mac_probe.m` walks display, an
+  Android-style config request, the ES 3.1 refusal, layer, window surface,
+  clear + readback, swap, resize, and a surface create from a background thread
+  (the hop). The `macos-build` job runs it best effort and records
+  `angle.egl_mac.*` lines in the job summary: a hosted runner's GPU is
+  paravirtual, so steps it cannot do print `unavailable (...)` rather than fail.
+
+Not in this slice: the EGL_ANDROID_* extensions, `GL_OES_EGL_image_external`
+and the native fence/AHardwareBuffer synthesis (slices 3 and later).
+
 ## Licensing
 
 ANGLE is under a BSD 3-clause license. The DLLs also contain zlib (zlib
