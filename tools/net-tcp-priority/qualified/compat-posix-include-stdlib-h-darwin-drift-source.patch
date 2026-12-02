@@ -1,0 +1,17 @@
+diff --git a/compat/posix/include/stdlib.h b/compat/posix/include/stdlib.h
+index fb184c7..795eef2 100644
+--- a/compat/posix/include/stdlib.h
++++ b/compat/posix/include/stdlib.h
+@@ -6,0 +7,3 @@
++#if defined(__APPLE__)
++#include <locale.h>
++#endif
+@@ -35,0 +39,8 @@ extern "C" {
++#if defined(__APPLE__)
++// The *_l parsers bionic's locale code calls; Darwin's <stdlib.h> hides
++// them without _XOPEN_SOURCE. libSystem provides them.
++double strtod_l(const char* str, char** endptr, locale_t locale);
++float strtof_l(const char* str, char** endptr, locale_t locale);
++long double strtold_l(const char* str, char** endptr, locale_t locale);
++#endif
++

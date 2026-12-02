@@ -1,0 +1,10 @@
+{
+  "baseline": "364b3a8ec25b2e1bfc30e4688c7f74638774317c",
+  "before_sha256": {
+    "compat/posix/include/errno.h": "71c024de07de3a8f25827080c7c55e81c2f96d6e65b1182a25482b3d70d14305"
+  },
+  "after_sha256": {
+    "compat/posix/include/errno.h": "0cc13582cea5958cd29a0441791176be67b0561d337927da93bb02f20812bd8f"
+  },
+  "patch_sha256": "5a6cf81428690d52b87db1990a57a0b3f8aeaf494a98caa5a64afd3acfa03414"
+}

@@ -1,0 +1,10 @@
+{
+  "baseline": "1a3a5c244d643c7c93b621326857c6b8c858d5bb",
+  "before_sha256": {
+    "probes/binder/binder_probe.cc": "7355784bfde616ea8ee44191be549df943b237a44e99fd96204e25b59c23ac35"
+  },
+  "after_sha256": {
+    "probes/binder/binder_probe.cc": "4e9e8062cd386c0245717081d24f824baf9346a919eb4b66129a523574871d37"
+  },
+  "patch_sha256": "061ac2eb37e37a3fcc9eea1479e04f32b5c7691a884d9be8e7a7cd67636c270c"
+}

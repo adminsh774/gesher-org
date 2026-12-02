@@ -1,0 +1,10 @@
+{
+  "baseline": "578385526df1428c966466427e81c00ae3e1f82e",
+  "before_sha256": {
+    "compat/posix/src/internal.h": "b9c424d7ac1883da88eef905310908cceeec43be6776cd8025bfc109d7f23288"
+  },
+  "after_sha256": {
+    "compat/posix/src/internal.h": "feb2ea7ab116d65d7bd8d7ea39c67877545d09655e23ce4be1e5b6d6448a7e4b"
+  },
+  "patch_sha256": "f49ece092636692c4fb25e24b9546423a82937f6fa942fa29f6d292d142e9c01"
+}

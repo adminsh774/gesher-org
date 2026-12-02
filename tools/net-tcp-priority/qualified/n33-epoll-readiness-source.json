@@ -13,13 +13,13 @@
   "after_sha256": {
     "compat/posix/posix.cmake": "40c01021ec2c3a462e5caaec8f58f9ad09da4f5862be0e70286fb1d19b5ad4fc",
     "compat/posix/src/fd.cc": "f4e1c9bc93b5688fff425e005c88c3b5b0a259350577460157ef7f7a7a862128",
-    "compat/posix/src/ofd_internal.h": "d4c802a6d3fec69e613928a517fe7f880c90544cba63319a430507292ba4c176",
+    "compat/posix/src/ofd_internal.h": "cfadf3e098fd96537a4832596f31d534d03892febe5553691ce43703e8515c22",
     "compat/posix/src/pipe_io.cc": "8014468cb4d2312bf3030d44dc7979ba1ebcbb6d98d9dc3ebc33f6449f98778e",
     "compat/posix/src/socket.cc": "aaa1cdc455ad922862fe9211b16971e8216852fd2af2d81029728ac3fb978fa8",
     "compat/posix/src/socket_internal.h": "f57ba8f05b3ae2f6fb4fcdd6d1358f930ec5df43472561449142bf592a86a13e",
     "compat/posix/src/winsock.cc": "11a62b1509a2d8ccecd71afac87936fd81144e3ffc693ffbd51bf5b3c6fc7049",
     "tests/native/libc_test.c": "f47de151dc570e55cd92993d02aeaa73819188ff6b05fefccec123d852974711"
   },
-  "patch_sha256": "1ee97c19272acebcf2e6a36ed4c89133189ac076a733416292ddd5b447331f3f",
+  "patch_sha256": "01867c333f13714898d71648a51393b58706c373ca28f8a07d5e30505628ae54",
   "native_runtime_approval": false
 }

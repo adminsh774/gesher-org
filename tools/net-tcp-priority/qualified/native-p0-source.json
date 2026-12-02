@@ -21,11 +21,11 @@
     "compat/posix/src/winsock.cc": "817e0073394717bf88dca2e6cf1946ba85098ad7a312c0056fa71a08bd1bdcbc"
   },
   "after_sha256": {
-    "compat/binder/binderd.cc": "906ccb1b60c2722987b259dd7cfe214b4efdd1a3b655203013a59f54d870175c",
+    "compat/binder/binderd.cc": "94fe0b1b6b8da37735a530f57bbb6fb63702acbc5442c62bc92cbc87ba782874",
     "compat/bionic/extra_bionic.cc": "077288803ad0e18398aa17093b7f2e4f6f287bd9e9f22757f60f2c4ef4453c86",
     "compat/bionic/shim.cc": "b5c077e21613fe5999adb9bad64ff221f7e55045fbd89886e7703d7c7e00dca0",
     "compat/elf/exec/gesher_exec.cc": "6934ec2d9f3769184f9c8995db59e78cd63975083f41095b30a821bf8c1dfd99",
-    "compat/posix/include/gesher/file_description.h": "44e29663453d56d22ad0d865f3038bbde59cf8f38a9a79149ff060399efaf545",
+    "compat/posix/include/gesher/file_description.h": "e983f6ea74f34008332c7e7bad8e401be5679a0ef93b1a646b42b976b1554bea",
     "compat/posix/posix.cmake": "bdd4bb578d23cfe803d32ff7e87d4bdf7956fc90d10b9e886b988f0ca770abb0",
     "compat/posix/src/binder_wire.h": "3e9485c21d8a09d91b74183eef4ba37a76e1dc70ca8edc809afa5f1023001a89",
     "compat/posix/src/mman.cc": "25155e142628b2cde7589a0237d3beaaf498c3505be04df6e02efb52992c56ca",
@@ -40,6 +40,6 @@
     "compat/posix/src/unix_rights.cc": "db7d590067ac922863a4dca773653002516444ff3f4b8f4d4e7961451baf6501",
     "compat/posix/src/winsock.cc": "0a20501e0330ffa8a03a22f632ab7f40fe1040e00801e9b33508ea3ece4898ae"
   },
-  "patch_sha256": "a26f81462064c1e85e328720d646c21cef99560155f2c80e7ebc50bf72073635",
+  "patch_sha256": "de9d11b6513edd41c644d009a1bacdbe0166fe1d0431a2cc898c13776645b0de",
   "native_runtime_approval": false
 }

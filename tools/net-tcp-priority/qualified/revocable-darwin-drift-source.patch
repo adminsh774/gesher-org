@@ -1,0 +1,26 @@
+diff --git a/compat/posix/src/revocable_internal.h b/compat/posix/src/revocable_internal.h
+index ddca61b..0d91c78 100644
+--- a/compat/posix/src/revocable_internal.h
++++ b/compat/posix/src/revocable_internal.h
+@@ -6,0 +7,19 @@ struct RevocableFileGroup;
++#if defined(__APPLE__)
++// Darwin: descriptors are host fds; the lease resolves the fd's
++// revocation group through the shared registry.
++int ReopenRevocableFileDescription(int fd, int flags);
++bool FdIsRevocable(int fd);
++
++class FileOperationLease {
++ public:
++  explicit FileOperationLease(int fd);
++  ~FileOperationLease();
++  FileOperationLease(const FileOperationLease&) = delete;
++  FileOperationLease& operator=(const FileOperationLease&) = delete;
++  int Error() const { return error_; }
++ private:
++  std::shared_ptr<RevocableFileGroup> group_;
++  bool locked_ = false;
++  int error_ = 0;
++};
++#else
+@@ -24,0 +44 @@ class FileOperationLease {
++#endif

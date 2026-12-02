@@ -1,0 +1,33 @@
+diff --git a/compat/posix/src/storage_policy.h b/compat/posix/src/storage_policy.h
+index 4cc1488..178ed87 100644
+--- a/compat/posix/src/storage_policy.h
++++ b/compat/posix/src/storage_policy.h
+@@ -3,7 +3,9 @@
+ #pragma once
+ 
+ #include <string>
++#if !defined(__APPLE__)
+ #include <windows.h>
++#endif
+ #include "../include/gesher/storage_policy.h"
+ 
+ namespace gesher {
+@@ -15,12 +17,16 @@ enum class AccessKind {
+ };
+ 
+ // Checks whether the current process (identified at trusted launch) is
+-// allowed to perform `kind` on `windows_path`.
++// allowed to perform `kind` on `host_path`.
+ // Returns true if allowed; returns false and sets errno = EACCES if denied.
+-bool CheckExternalStorageAccess(const std::wstring& windows_path, AccessKind kind);
++bool CheckExternalStorageAccess(const StorageHostPath& host_path, AccessKind kind);
+ 
+ // Authorize the actual opened object, without reopening a mutable pathname.
+ // Use before a handle-based operation can read or change external storage.
++#if defined(__APPLE__)
++bool CheckExternalStorageHandle(int fd, AccessKind kind);
++#else
+ bool CheckExternalStorageHandle(HANDLE handle, AccessKind kind);
++#endif
+ 
+ }  // namespace gesher

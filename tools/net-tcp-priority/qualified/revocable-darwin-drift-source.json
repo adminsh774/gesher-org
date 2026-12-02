@@ -1,0 +1,10 @@
+{
+  "baseline": "b34f7aa4f876fa421ed267fe43daa2119411a312",
+  "before_sha256": {
+    "compat/posix/src/revocable_internal.h": "cb19a942c0caa10ad314ecb0c9ea123281d33185acaf73a9ff491ce9771e219a"
+  },
+  "after_sha256": {
+    "compat/posix/src/revocable_internal.h": "5ad866bf11307a47c7987159b2391f3caeca2516e33652b32b8e63c75a64c7b8"
+  },
+  "patch_sha256": "4ccf12f6d9026dfaf86755c58e36e05fd9144e96e6cff1511492b0a3cd83e090"
+}
