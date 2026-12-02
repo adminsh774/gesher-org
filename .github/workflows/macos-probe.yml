@@ -17,8 +17,8 @@ on:
     paths:
       - .github/workflows/macos-probe.yml
       - CMakeLists.txt
-      - compat/posix/**
-      - compat/elf/**
+      - cmake/**
+      - compat/**
       - tests/mac/**
       - tools/fetch-aosp.sh
       - tools/low4g-probe.c
