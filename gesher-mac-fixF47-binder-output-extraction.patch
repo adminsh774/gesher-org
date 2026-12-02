@@ -1,0 +1,40 @@
+diff --git a/tools/test_binder_output_ownership.py b/tools/test_binder_output_ownership.py
+index 039443e72..8b360a207 100644
+--- a/tools/test_binder_output_ownership.py
++++ b/tools/test_binder_output_ownership.py
+@@ -36,19 +36,31 @@ def generated(source: str, header: str, win32: str) -> str:
+     prelude = ('bool g_binderd_trace = false;\n'
+                + section(header, 'using ConnHandle = intptr_t;', 'ConnHandle AcceptConn();')
+                + 'ConnHandle AcceptConn();\n'
+-               + 'ConnHandle ToConn(HANDLE h) { return reinterpret_cast<ConnHandle>(h); }\n'
+                + '#ifndef _WIN32\nusing LONG64 = int64_t;\n#endif\n'
+                + 'namespace wire = gesher::binder_wire;\n')
+     core = section(source, 'namespace {\n\nnamespace wire =', '// --- connections ')
+-    io = (section(win32, 'HANDLE FromConn(ConnHandle conn)', 'uint64_t RandomKey() {')
+-          + section(win32, 'uint64_t DuplicateRemoteHandle(int from_pid, int to_pid, uint64_t handle) {',
+-                    'void RefreshDoorbell(uint64_t queue) {'))
++    io_head = section(win32, 'HANDLE FromConn(ConnHandle conn)', 'uint64_t RandomKey() {')
++    if io_head.count('}  // namespace\n') != 1:
++        raise RuntimeError('win32 io head namespace boundary changed')
++    io_head = io_head.replace('}  // namespace\n', '')
++    io_tail = section(win32, 'uint64_t DuplicateRemoteHandle(int from_pid, int to_pid, uint64_t handle) {',
++                      'void RefreshDoorbell(uint64_t queue) {')
++    if io_tail.count('namespace {\n') != 1 or '}  // namespace' in io_tail:
++        raise RuntimeError('win32 io tail namespace boundary changed')
++    io = io_head + io_tail + '}  // namespace\n'
+     # Only the excluded AppContainer handshake uses this flag; keep its
+     # actual declaration/value while retaining -Werror for this fixture.
+     sandbox_flag = 'bool g_sandbox = false;'
+     if io.count(sandbox_flag) != 1:
+         raise RuntimeError('AppContainer admission flag boundary is not unique')
+     io = io.replace(sandbox_flag, '[[maybe_unused]] ' + sandbox_flag)
++    # RefreshDoorbell, the only user of these two globals, sits past the io
++    # tail's end anchor; annotate them the same way as the sandbox flag.
++    for unused_global in ('uint32_t g_rights_in_flight = 0;',
++                          'volatile LONG64* g_rights_doorbell = nullptr;'):
++        if io.count(unused_global) != 1:
++            raise RuntimeError('win32 io unused-global boundary changed: ' + unused_global)
++        io = io.replace(unused_global, '[[maybe_unused]] ' + unused_global)
+     dispatch = section(source, 'int DoIoctl(Proc* proc,', 'void Serve(ConnHandle conn) {')
+     start = dispatch.index('if (op == wire::kWriteRead) {') + len('if (op == wire::kWriteRead) {')
+     end = dispatch.index('} else if (op == wire::kClaimBuffer', start)
