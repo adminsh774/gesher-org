@@ -133,8 +133,33 @@ jobs:
         run: |
           set +e
           cc -arch arm64 -O1 -o "$RUNNER_TEMP/mapjit-probe" tools/mapjit-probe.c 2>&1 | tee "$RUNNER_TEMP/probe-logs/mapjit-compile.log"
-          "$RUNNER_TEMP/mapjit-probe" 2>&1 | tee "$RUNNER_TEMP/probe-logs/mapjit-probe.log"
-          echo "mapjit probe exit code: $?"
+          # The shipping build runs Hardened Runtime + allow-jit; sign the
+          # probe the same way, and an unentitled twin (Hardened Runtime
+          # only) whose first MAP_JIT mmap must fail — that run proves
+          # the entitlement is load-bearing in this environment.
+          cat > "$RUNNER_TEMP/mapjit.entitlements" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>com.apple.security.cs.allow-jit</key><true/>
+          </dict></plist>
+          PLIST
+          codesign -s - --options runtime --entitlements "$RUNNER_TEMP/mapjit.entitlements" -f "$RUNNER_TEMP/mapjit-probe" 2>&1 | tee -a "$RUNNER_TEMP/probe-logs/mapjit-compile.log"
+          echo "--- entitled binary entitlements ---" | tee -a "$RUNNER_TEMP/probe-logs/mapjit-compile.log"
+          codesign -d --entitlements - "$RUNNER_TEMP/mapjit-probe" 2>&1 | tee -a "$RUNNER_TEMP/probe-logs/mapjit-compile.log"
+          cp "$RUNNER_TEMP/mapjit-probe" "$RUNNER_TEMP/mapjit-probe-unentitled"
+          codesign -s - --options runtime -f "$RUNNER_TEMP/mapjit-probe-unentitled" 2>&1 | tee -a "$RUNNER_TEMP/probe-logs/mapjit-compile.log"
+          echo "--- unentitled binary entitlements (must be empty) ---" | tee -a "$RUNNER_TEMP/probe-logs/mapjit-compile.log"
+          codesign -d --entitlements - "$RUNNER_TEMP/mapjit-probe-unentitled" 2>&1 | tee -a "$RUNNER_TEMP/probe-logs/mapjit-compile.log"
+          "$RUNNER_TEMP/mapjit-probe-unentitled" --expect-mmap-fail 2>&1 | tee "$RUNNER_TEMP/probe-logs/mapjit-probe.log"
+          echo "unentitled control exit code: ${PIPESTATUS[0]} (0 = mmap refused, expected)" | tee -a "$RUNNER_TEMP/probe-logs/mapjit-probe.log"
+          "$RUNNER_TEMP/mapjit-probe" 2>&1 | tee -a "$RUNNER_TEMP/probe-logs/mapjit-probe.log"
+          echo "mapjit probe exit code: ${PIPESTATUS[0]}" | tee -a "$RUNNER_TEMP/probe-logs/mapjit-probe.log"
+          if grep -q "F28-VERDICT:" "$RUNNER_TEMP/probe-logs/mapjit-probe.log"; then
+            grep "F28-VERDICT:" "$RUNNER_TEMP/probe-logs/mapjit-probe.log" | tee -a "$RUNNER_TEMP/probe-logs/mapjit-probe.log"
+          else
+            echo "F28-VERDICT: MISSING — probe crashed or did not run; treated as failure" | tee -a "$RUNNER_TEMP/probe-logs/mapjit-probe.log"
+          fi
           exit 0
 
       - name: Write probe summary
