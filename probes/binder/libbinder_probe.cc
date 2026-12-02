@@ -15,11 +15,22 @@
 // the service's death, and tells it to exit: binderDied must follow on the
 // client's binder thread, and the proxy must then be dead.
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(_WIN32)
 #include <windows.h>
+#else
+#include <signal.h>
+#include <sys/wait.h>
+
+#include <pthread.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+#endif
 
 #include <chrono>
 #include <condition_variable>
@@ -93,8 +104,8 @@ class ProbeService : public BBinder {
       case kExit:
         reply->writeInt32(0);
         std::thread([] {
-          Sleep(200);
-          ExitProcess(0);
+          SleepMs(200);
+          _exit(0);
         }).detach();
         return android::OK;
       default:
@@ -127,7 +138,7 @@ class Callback : public BBinder {
  protected:
   status_t onTransact(uint32_t code, const Parcel& data, Parcel* reply, uint32_t flags) override {
     if (code != kCallback) return BBinder::onTransact(code, data, reply, flags);
-    called_on = GetCurrentThreadId();
+    called_on = CurrentThreadId();
     String16 text("callback got: ");
     text.append(data.readString16());
     reply->writeString16(text);
@@ -135,7 +146,7 @@ class Callback : public BBinder {
   }
 
  public:
-  DWORD called_on = 0;
+  uint64_t called_on = 0;
 };
 
 struct Recipient : IBinder::DeathRecipient {
@@ -149,7 +160,29 @@ struct Recipient : IBinder::DeathRecipient {
   }
 };
 
-HANDLE Spawn(const std::wstring& exe, const std::wstring& args) {
+void SleepMs(int ms) {
+#if defined(_WIN32)
+  Sleep(static_cast<DWORD>(ms));
+#else
+  usleep(static_cast<useconds_t>(ms) * 1000);
+#endif
+}
+
+uint64_t CurrentThreadId() {
+#if defined(_WIN32)
+  return GetCurrentThreadId();
+#else
+  uint64_t id = 0;
+  pthread_threadid_np(pthread_self(), &id);
+  return id;
+#endif
+}
+
+#if defined(_WIN32)
+using Process = HANDLE;
+constexpr Process kNoProcess = nullptr;
+
+Process Spawn(const std::wstring& exe, const std::wstring& args) {
   std::wstring cmdline = L"\"" + exe + L"\" " + args;
   STARTUPINFOW si = {};
   si.cb = sizeof(si);
@@ -163,18 +196,78 @@ HANDLE Spawn(const std::wstring& exe, const std::wstring& args) {
   return pi.hProcess;
 }
 
-int Client() {
+void StopProcess(Process process) {
+  TerminateProcess(process, 0);
+  WaitForSingleObject(process, 5000);
+  CloseHandle(process);
+}
+
+std::wstring SelfPath() {
   wchar_t self[MAX_PATH];
   GetModuleFileNameW(nullptr, self, MAX_PATH);
-  std::wstring dir = self;
-  dir = dir.substr(0, dir.find_last_of(L"\\/") + 1);
-  char device[64];
-  snprintf(device, sizeof(device), "libbinder-probe-%lu", GetCurrentProcessId());
-  std::string env = std::string("GESHER_BINDER=") + device;
-  _putenv(env.c_str());
-  std::wstring wdevice(device, device + strlen(device));
+  return self;
+}
 
-  HANDLE binderd = Spawn(dir + L"binderd.exe", wdevice);
+std::wstring Sibling(const std::wstring& self, const wchar_t* name) {
+  return self.substr(0, self.find_last_of(L"\\/") + 1) + name;
+}
+#else
+using Process = pid_t;
+constexpr Process kNoProcess = -1;
+
+Process Spawn(const std::string& exe, const std::string& arg) {
+  pid_t pid = fork();
+  if (pid < 0) {
+    fprintf(stderr, "cannot start %s\n", exe.c_str());
+    return kNoProcess;
+  }
+  if (pid == 0) {
+    if (arg.empty()) {
+      execl(exe.c_str(), exe.c_str(), static_cast<char*>(nullptr));
+    } else {
+      execl(exe.c_str(), exe.c_str(), arg.c_str(), static_cast<char*>(nullptr));
+    }
+    _exit(127);
+  }
+  return pid;
+}
+
+void StopProcess(Process process) {
+  kill(process, SIGTERM);
+  int status = 0;
+  waitpid(process, &status, 0);
+}
+
+std::string SelfPath() {
+  char self[4096];
+#if defined(__APPLE__)
+  uint32_t size = sizeof(self);
+  if (_NSGetExecutablePath(self, &size) != 0) return {};
+#else
+  ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+  if (n < 0) return {};
+  self[n] = 0;
+#endif
+  return self;
+}
+
+std::string Sibling(const std::string& self, const char* name) {
+  return self.substr(0, self.find_last_of('/') + 1) + name;
+}
+#endif
+
+int Client() {
+  auto self = SelfPath();
+  char device[64];
+  snprintf(device, sizeof(device), "libbinder-probe-%d", static_cast<int>(getpid()));
+  setenv("GESHER_BINDER", device, 1);
+
+#if defined(_WIN32)
+  std::wstring wdevice(device, device + strlen(device));
+  Process binderd = Spawn(Sibling(self, L"binderd.exe"), wdevice);
+#else
+  Process binderd = Spawn(Sibling(self, "binderd"), device);
+#endif
   // The device appears once binderd serves it.
   for (int i = 0; i < 100; ++i) {
     int fd = open("/dev/binder", O_RDWR);
@@ -182,19 +275,20 @@ int Client() {
       close(fd);
       break;
     }
-    Sleep(50);
+    SleepMs(50);
   }
-  HANDLE servicemanager = Spawn(dir + L"servicemanager.exe", L"");
-  HANDLE service = nullptr;
+#if defined(_WIN32)
+  Process servicemanager = Spawn(Sibling(self, L"servicemanager.exe"), L"");
+#else
+  Process servicemanager = Spawn(Sibling(self, "servicemanager"), "");
+#endif
+  Process service = kNoProcess;
   auto cleanup = [&] {
-    for (HANDLE h : {service, servicemanager, binderd}) {
-      if (h != nullptr) {
-        TerminateProcess(h, 0);
-        WaitForSingleObject(h, 5000);
-      }
+    for (Process h : {service, servicemanager, binderd}) {
+      if (h != kNoProcess) StopProcess(h);
     }
   };
-  if (binderd == nullptr || servicemanager == nullptr) {
+  if (binderd == kNoProcess || servicemanager == kNoProcess) {
     cleanup();
     return 1;
   }
@@ -205,7 +299,7 @@ int Client() {
   for (int i = 0; i < 200 && !up; ++i) {
     up = context != nullptr && context->pingBinder() == android::OK;
     if (!up) {
-      Sleep(50);
+      SleepMs(50);
       context = ProcessState::self()->getContextObject(nullptr);
     }
   }
@@ -217,7 +311,11 @@ int Client() {
   // Incoming calls (binderDied) need a binder thread.
   ProcessState::self()->startThreadPool();
 
+#if defined(_WIN32)
   service = Spawn(self, L"service");
+#else
+  service = Spawn(self, "service");
+#endif
   sp<android::os::IServiceManager> sm = interface_cast<android::os::IServiceManager>(context);
   sp<IBinder> remote;
   for (int i = 0; i < 200 && remote == nullptr; ++i) {
@@ -226,7 +324,7 @@ int Client() {
         s.getTag() == android::os::Service::Tag::serviceWithMetadata) {
       remote = s.get<android::os::Service::Tag::serviceWithMetadata>().service;
     }
-    if (remote == nullptr) Sleep(50);
+    if (remote == nullptr) SleepMs(50);
   }
   EXPECT(remote != nullptr);
   if (remote == nullptr) {
@@ -248,8 +346,8 @@ int Client() {
     int32_t calling_pid = reply.readInt32();
     EXPECT(back.get() == callback.get());  // the client's own object
     EXPECT(service_self.get() == remote.get());  // the same proxy
-    EXPECT(calling_pid == static_cast<int32_t>(GetCurrentProcessId()));
-    EXPECT(callback->called_on == GetCurrentThreadId());  // the nested call
+    EXPECT(calling_pid == static_cast<int32_t>(getpid()));
+    EXPECT(callback->called_on == CurrentThreadId());  // the nested call
   }
 
   std::vector<std::string> names;

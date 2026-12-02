@@ -387,6 +387,7 @@ void FillStatfs(struct statfs* buf, const HostStatfs& host_stat) {
   buf->f_ffree = host_stat.f_ffree;
   buf->f_fsid.__val[0] = host_stat.f_fsid[0];
   buf->f_fsid.__val[1] = host_stat.f_fsid[1];
+  memcpy(buf->f_fstypename, host_stat.f_fstypename, sizeof(buf->f_fstypename));
   buf->f_namelen = 255;
   buf->f_frsize = host_stat.f_bsize;
   // Darwin MNT_* -> Linux ST_* (MNT_LOCAL coincides).

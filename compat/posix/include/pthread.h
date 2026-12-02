@@ -1,6 +1,11 @@
 // gesher-base: Linux additions to winpthreads' <pthread.h>.
 #pragma once
 
+#if defined(__APPLE__)
+// Claim the guest sigset_t guard before Darwin's pthread headers pull in
+// their 32-bit sigset_t (sys/_pthread/_pthread_types.h).
+#include <sys/types.h>
+#endif
 #include_next <pthread.h>
 
 // winpthreads includes its own "sched.h" by quoted path, which skips

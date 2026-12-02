@@ -5,14 +5,22 @@
 
 #include <stdint.h>
 
+#undef __LITTLE_ENDIAN
 #define __LITTLE_ENDIAN 1234
+#undef __BIG_ENDIAN
 #define __BIG_ENDIAN 4321
+#undef __PDP_ENDIAN
 #define __PDP_ENDIAN 3412
+#undef __BYTE_ORDER
 #define __BYTE_ORDER __LITTLE_ENDIAN
 
+#undef LITTLE_ENDIAN
 #define LITTLE_ENDIAN __LITTLE_ENDIAN
+#undef BIG_ENDIAN
 #define BIG_ENDIAN __BIG_ENDIAN
+#undef PDP_ENDIAN
 #define PDP_ENDIAN __PDP_ENDIAN
+#undef BYTE_ORDER
 #define BYTE_ORDER __BYTE_ORDER
 
 #define __bswap_16(x) __builtin_bswap16(x)

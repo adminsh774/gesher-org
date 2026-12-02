@@ -4,6 +4,9 @@
 #include_next <stdlib.h>
 
 #include <stddef.h>
+#if defined(__APPLE__)
+#include <locale.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -31,6 +34,14 @@ using ::gesher_rand;
 using ::gesher_srand;
 }  // namespace std
 extern "C" {
+#endif
+
+#if defined(__APPLE__)
+// The *_l parsers bionic's locale code calls; Darwin's <stdlib.h> hides
+// them without _XOPEN_SOURCE. libSystem provides them.
+double strtod_l(const char* str, char** endptr, locale_t locale);
+float strtof_l(const char* str, char** endptr, locale_t locale);
+long double strtold_l(const char* str, char** endptr, locale_t locale);
 #endif
 
 char* realpath(const char* path, char* resolved_path);
