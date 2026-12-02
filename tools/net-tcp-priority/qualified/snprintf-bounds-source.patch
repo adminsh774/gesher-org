@@ -1,8 +1,31 @@
 diff --git a/compat/bionic/stdio_bionic.cc b/compat/bionic/stdio_bionic.cc
-index 3753e6f9d38e342b1cd791e17c8a736018bb5399..db0c1127d3ccf46a5abdf087f0cd308ffa737bd7 100644
+index 3753e6f9d38e342b1cd791e17c8a736018bb5399..7b26db1ab706545d89e0586ac08bbc7fa1f0a6df 100644
 --- a/compat/bionic/stdio_bionic.cc
 +++ b/compat/bionic/stdio_bionic.cc
-@@ -104,6 +104,56 @@ void AppendF(std::string* out, const char* spec, ...) {
+@@ -18,16 +18,22 @@
+ // of destination pointers and maps the format's lengths the same way.
+ 
+ #include "shim_internal.h"
++#ifndef __APPLE__
+ #include "stdio_windows_lock.h"
++#endif
+ #include <gesher/bionic_shim.h>
+ #include <gesher/logging.h>
+ #include <gesher/stdio.h>
+ 
++#ifndef __APPLE__
+ #include <windows.h>
++#endif
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#ifndef __APPLE__
+ #include <io.h>
++#endif
+ #include <unistd.h>
+ 
+ #include <array>
+@@ -104,6 +110,56 @@ void AppendF(std::string* out, const char* spec, ...) {
    out->append(big.data(), static_cast<size_t>(n));
  }
  
@@ -59,7 +82,7 @@ index 3753e6f9d38e342b1cd791e17c8a736018bb5399..db0c1127d3ccf46a5abdf087f0cd308f
  // A UTF-32 (bionic wchar_t) string as UTF-8.
  std::string Utf32ToUtf8(const uint32_t* s, int max_units) {
    std::string out;
-@@ -215,11 +265,12 @@ bool SkipArgumentNumber(const Char*& cursor) {
+@@ -215,11 +271,12 @@ bool SkipArgumentNumber(const Char*& cursor) {
    return true;
  }
  
@@ -76,7 +99,7 @@ index 3753e6f9d38e342b1cd791e17c8a736018bb5399..db0c1127d3ccf46a5abdf087f0cd308f
    bool local_valid;
    if (!valid) valid = &local_valid;
    *valid = true;
-@@ -245,7 +296,7 @@ FormatText<Char> Format(const Char* fmt, SysvVaList* ap, bool* valid = nullptr,
+@@ -245,7 +302,7 @@ FormatText<Char> Format(const Char* fmt, SysvVaList* ap, bool* valid = nullptr,
          const char* next = std::strchr(p, '%');
          p = next ? next : p + std::strlen(p);
        }
@@ -85,7 +108,7 @@ index 3753e6f9d38e342b1cd791e17c8a736018bb5399..db0c1127d3ccf46a5abdf087f0cd308f
        continue;
      }
      const Char* start = p++;
-@@ -340,17 +391,17 @@ FormatText<Char> Format(const Char* fmt, SysvVaList* ap, bool* valid = nullptr,
+@@ -340,17 +397,17 @@ FormatText<Char> Format(const Char* fmt, SysvVaList* ap, bool* valid = nullptr,
        default: break;
      }
      if (*p == 0) {
@@ -106,7 +129,7 @@ index 3753e6f9d38e342b1cd791e17c8a736018bb5399..db0c1127d3ccf46a5abdf087f0cd308f
        continue;
      }
      char conv = static_cast<char>(conversion);
-@@ -478,7 +529,7 @@ FormatText<Char> Format(const Char* fmt, SysvVaList* ap, bool* valid = nullptr,
+@@ -478,7 +535,7 @@ FormatText<Char> Format(const Char* fmt, SysvVaList* ap, bool* valid = nullptr,
          break;
        default:
          if constexpr (wide) out.push_back(conversion);
@@ -115,7 +138,146 @@ index 3753e6f9d38e342b1cd791e17c8a736018bb5399..db0c1127d3ccf46a5abdf087f0cd308f
          break;
      }
    }
-@@ -1029,14 +1080,14 @@ extern "C" {
+@@ -823,7 +880,13 @@ void BIONIC_SYSV ClearerrUnlocked(void* f) {
+ void BIONIC_SYSV Clearerr(void* f) {
+   gesher::stdio::Clear(F(f));
+ }
+-int BIONIC_SYSV Fileno(void* f) { return _fileno(F(f)); }
++int BIONIC_SYSV Fileno(void* f) {
++#ifdef __APPLE__
++  return fileno(F(f));
++#else
++  return _fileno(F(f));
++#endif
++}
+ int BIONIC_SYSV Fseek(void* f, int64_t off, int whence) { return static_cast<int>(gesher::stdio::Seek(F(f), off, whence)); }
+ int64_t BIONIC_SYSV Ftell(void* f) { return gesher::stdio::Tell(F(f)); }
+ int BIONIC_SYSV Getw(void* f) {
+@@ -864,7 +927,9 @@ void BIONIC_SYSV Perror(const char* s) {
+ 
+ // On the supported Windows targets va_list walks contiguous 8-byte slots
+ // for pointer arguments. scanf destinations are all pointers.
++#ifndef __APPLE__
+ static_assert(std::is_same_v<va_list, char*> && sizeof(void*) == 8);
++#endif
+ 
+ // A NaN payload sscanf never produces: "not assigned".
+ constexpr uint64_t kUnassigned = 0x7ff4dead5eed1234ULL;
+@@ -897,6 +962,7 @@ struct ScanCall {
+     ++nargs;
+   }
+ 
++#ifndef __APPLE__
+   va_list CrtArguments() {
+     void** args = overflow_args.empty() ? inline_args.data() : overflow_args.data();
+     // Take addresses only after parsing, when vector storage is stable.
+@@ -906,6 +972,40 @@ struct ScanCall {
+     }
+     return reinterpret_cast<va_list>(args);
+   }
++#endif
++
++#ifdef __APPLE__
++  // The AAPCS64 va_list the host's vsscanf/vfscanf walk: eight general
++  // registers then the stack. scanf destinations are all pointers, so
++  // the vector area is provided but never read.
++  struct DarwinVaList {
++    void* stack;
++    void* gr_top;
++    void* vr_top;
++    int gr_offs;
++    int vr_offs;
++  };
++  alignas(16) uint8_t darwin_regs[8 * 8 + 8 * 16] = {};
++  DarwinVaList darwin_va{};
++
++  void FillHostArguments(va_list* out) {
++    void** args = overflow_args.empty() ? inline_args.data() : overflow_args.data();
++    for (auto& ld : long_doubles) {
++      std::memcpy(&ld.tmp, &kUnassigned, sizeof(ld.tmp));
++      args[ld.index] = &ld.tmp;
++    }
++    auto* slots = reinterpret_cast<void**>(darwin_regs);
++    const size_t in_regs = nargs < 8 ? nargs : 8;
++    for (size_t i = 0; i < in_regs; ++i) slots[i] = args[i];
++    darwin_va.gr_top = darwin_regs + 8 * 8;
++    darwin_va.gr_offs = -8 * 8;
++    darwin_va.vr_top = darwin_regs + 8 * 8 + 8 * 16;
++    darwin_va.vr_offs = -8 * 16;
++    darwin_va.stack = nargs > 8 ? static_cast<void*>(args + 8) : static_cast<void*>(darwin_regs);
++    static_assert(sizeof(va_list) <= sizeof(DarwinVaList));
++    std::memcpy(out, &darwin_va, sizeof(va_list));
++  }
++#endif
+ };
+ 
+ void PrepareScan(const char* fmt, SysvVaList* ap, ScanCall* c) {
+@@ -967,13 +1067,25 @@ int FinishScan(ScanCall* c, int rc) {
+ int VSscanfImpl(const char* str, const char* fmt, SysvVaList* ap) {
+   ScanCall c;
+   PrepareScan(fmt, ap, &c);
++#ifdef __APPLE__
++  va_list host_va;
++  c.FillHostArguments(&host_va);
++  return FinishScan(&c, std::vsscanf(str, c.fmt.c_str(), host_va));
++#else
+   return FinishScan(&c, std::vsscanf(str, c.fmt.c_str(), c.CrtArguments()));
++#endif
+ }
+ 
+ int VFscanfImpl(FILE* f, const char* fmt, SysvVaList* ap) {
+   ScanCall c;
+   PrepareScan(fmt, ap, &c);
++#ifdef __APPLE__
++  va_list host_va;
++  c.FillHostArguments(&host_va);
++  return FinishScan(&c, std::vfscanf(f, c.fmt.c_str(), host_va));
++#else
+   return FinishScan(&c, std::vfscanf(f, c.fmt.c_str(), c.CrtArguments()));
++#endif
+ }
+ 
+ // --- liblog ----------------------------------------------------------------
+@@ -987,6 +1099,11 @@ char PriorityLetter(int prio) {
+ // VLC forwards its stderr pipe to liblog; writing liblog back into that pipe
+ // creates feedback and can block both its reader and the app's UI thread.
+ // This duplicate lives until process exit, independently of later dup2/close.
++#ifdef __APPLE__
++// The same capture with a dup of fd 2: the duplicate keeps referring to
++// the inherited destination after any later dup2/close of fd 2 itself.
++const int logOutput = [] { return ::dup(2); }();
++#else
+ const HANDLE logOutput = [] {
+   HANDLE original = GetStdHandle(STD_ERROR_HANDLE);
+   HANDLE saved = INVALID_HANDLE_VALUE;
+@@ -996,6 +1113,7 @@ const HANDLE logOutput = [] {
+   }
+   return saved;
+ }();
++#endif
+ 
+ // One WriteFile per line avoids interleaving the pieces of a formatted line.
+ int LogWrite(int prio, const char* tag, const char* text, int buffer = 0, bool filter = true) {
+@@ -1014,10 +1132,18 @@ int LogWrite(int prio, const char* tag, const char* text, int buffer = 0, bool f
+   // (glog-style native loggers end every message with one): no blank line.
+   if (line.back() == '\n') line.pop_back();
+   line += '\n';
++#ifdef __APPLE__
++  // One write per line avoids interleaving the pieces of a formatted line.
++  if (logOutput >= 0) {
++    const ssize_t written = ::write(logOutput, line.data(), line.size());
++    (void)written;
++  }
++#else
+   DWORD written = 0;
+   if (logOutput && logOutput != INVALID_HANDLE_VALUE) {
+     WriteFile(logOutput, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+   }
++#endif
+   return 1;
+ }
+ 
+@@ -1029,14 +1155,14 @@ extern "C" {
  
  int BIONIC_SYSV gesher_bionic_vsnprintf(char* buf, size_t n, const char* fmt, SysvVaList* ap) {
    bool valid;
@@ -135,3 +297,15 @@ index 3753e6f9d38e342b1cd791e17c8a736018bb5399..db0c1127d3ccf46a5abdf087f0cd308f
  }
  int BIONIC_SYSV gesher_bionic_vsprintf(char* buf, const char* fmt, SysvVaList* ap) {
    bool valid;
+@@ -1283,9 +1409,11 @@ int BIONIC_SYSV gesher_bionic_fts_close(void*) { return 0; }
+ int BIONIC_SYSV gesher_bionic_fts_set(void*, void*, int) { return 0; }
+ 
+ void RegisterStdio(SymbolTable& t) {
++#ifndef __APPLE__
+   // Validate during shim initialization so even the first try-lock avoids
+   // opening a CRT probe stream on the application's nonblocking call path.
+   stdio_windows::StreamLockLayoutSupported();
++#endif
+ #define E(name, fn) t[name] = reinterpret_cast<void*>(&fn)
+   // Formatted output, variadic and va_list forms.
+   E("printf", gesher_bionic_printf);

@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 FOLDER = Path(__file__).resolve().parent
@@ -38,6 +39,53 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def newer_reversed(stem, path, data):
+    """The working-tree bytes of PATH with every transition listed before STEM in SOURCE_TRANSITIONS reversed.
+
+    The policy test reverses the newer transitions in list order, so the
+    reviewed after-endpoint of a transition is the tree with exactly the
+    transitions listed above it undone (never the raw working tree).
+    """
+    for other in re.findall(r"\('(tools/net-tcp-priority/qualified/[a-z0-9-]+-source)','[0-9a-f]{64}'\)",
+                            POLICY.read_bytes().decode('utf-8')):
+        if other == stem:
+            break
+        receipt = json.loads((ROOT / (other + '.json')).read_bytes())
+        if path not in receipt['after_sha256']:
+            continue
+        patch = (ROOT / (other + '.patch')).read_bytes()
+        sections = patch.split(b'diff --git ')[1:]
+        section = b'diff --git ' + sections[sorted(receipt['after_sha256']).index(path)]
+        with tempfile.TemporaryDirectory(prefix='gesher-regen-') as temporary:
+            work = Path(temporary)
+            (work / path).parent.mkdir(parents=True, exist_ok=True)
+            (work / path).write_bytes(data)
+            done = subprocess.run(['git', 'apply', '--reverse', '--unidiff-zero', '-'], input=section, cwd=work,
+                                  capture_output=True)
+            if done.returncode:
+                raise SystemExit('cannot reverse ' + other + ' on ' + path + ': ' + done.stderr.decode())
+            data = (work / path).read_bytes()
+    return data
+
+
+def delta(baseline, paths, endpoints):
+    """git diff of PATHS from BASELINE to the given endpoint bytes, with the committed paths and blobs."""
+    with tempfile.TemporaryDirectory(prefix='gesher-regen-') as temporary:
+        work = Path(temporary)
+        run = lambda *a: subprocess.check_output(['git', '-C', str(work), *a])
+        run('init', '-q')
+        run('config', 'core.autocrlf', 'false')
+        for path in paths:
+            (work / path).parent.mkdir(parents=True, exist_ok=True)
+            (work / path).write_bytes(git('show', baseline + ':' + path))
+        run('add', '-A')
+        run('-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-q', '-m', 'b')
+        for path in paths:
+            (work / path).write_bytes(endpoints[path])
+        return run('-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '--no-renames',
+                   '--full-index', 'HEAD', '--', *paths)
+
+
 def main():
     text = POLICY.read_bytes().decode('utf-8')
     receipt_path = FOLDER / 'pshared-futex-source.json'
@@ -45,8 +93,9 @@ def main():
     paths = sorted(set(previous['after_sha256']) | set(sys.argv[2:]))
     requested = sys.argv[1] if len(sys.argv) >= 2 else previous['baseline']
     baseline = git('rev-parse', '--verify', requested + '^{commit}').decode().strip()
-    patch = git('-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '--no-renames',
-                '--full-index', baseline, '--', *paths)
+    stem = 'tools/net-tcp-priority/qualified/pshared-futex-source'
+    endpoints = {path: newer_reversed(stem, path, (ROOT / path).read_bytes()) for path in paths}
+    patch = delta(baseline, paths, endpoints)
     changed = [line.decode().split(' b/', 1)[1] for line in patch.splitlines()
                if line.startswith(b'diff --git ')]
     if changed != paths:
@@ -55,7 +104,7 @@ def main():
     receipt = (json.dumps({
         'baseline': baseline,
         'before_sha256': {path: sha256(git('show', baseline + ':' + path)) for path in paths},
-        'after_sha256': {path: sha256((ROOT / path).read_bytes()) for path in paths},
+        'after_sha256': {path: sha256(endpoints[path]) for path in paths},
         'patch_sha256': sha256(patch),
         'native_runtime_approval': False,
     }, indent=2) + '\n').encode()

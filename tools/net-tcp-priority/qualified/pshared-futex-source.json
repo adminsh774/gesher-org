@@ -10,8 +10,8 @@
     "compat/bionic/extra_bionic.cc": "e63a0e63db93383324967ac3a1abe69e1e368047411e2bec60342c7476f36bfc",
     "compat/bionic/process_bionic.cc": "8f72822be9696f5330f041d87d6bd13588f2773199d267dfa7f3c7ab6d639aeb",
     "compat/bionic/shim.cc": "72e73c246de8eccc46023159e3d4e7eff38508c4df2c1284c67e70297ca58dad",
-    "compat/posix/posix.cmake": "1794e01d865fe7db2dfce3c923e4368de625d804225213d7ca35bade1ff43d1b"
+    "compat/posix/posix.cmake": "4aa0d8b5e876d8e8e5b6a5bd5ea69210345f427008bb300bad7205bf8d6a9379"
   },
-  "patch_sha256": "046cececb5f512b983c3dd61b75519bf362868ddb33583753c21ef4d5a9ec4ca",
+  "patch_sha256": "cf96768b82d9397ecfabdc21a2bb9d5a622ead5b08b543c87b7c6c0b898bcdb1",
   "native_runtime_approval": false
 }

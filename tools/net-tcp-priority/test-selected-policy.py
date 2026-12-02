@@ -47,8 +47,8 @@ ROOT=Path(__file__).resolve().parents[2]
 #   reversed first.
 SOURCE_TRANSITIONS=(
  ('tools/net-tcp-priority/qualified/n30-pipe-writers-source','30fce27ed2a9e92390488b546652e0bec4ea3cacba381c99bf97ce8a7ab67a5b'),
- ('tools/net-tcp-priority/qualified/robust-exit-status-source','bbcd394db293101eed25b3f8f276b8d7437d55315c7e0cc42fe6feb1429c23eb'),
- ('tools/net-tcp-priority/qualified/pshared-futex-source','17304bcf29d0ff71ac638aafe3b22e1787f3bacecd7404a9dcd7a19ebe49997d'),
+ ('tools/net-tcp-priority/qualified/robust-exit-status-source','97104aaad333ee14c7bb696d6521fb19153030a34ae90b3b44d14ce3ce5cc863'),
+ ('tools/net-tcp-priority/qualified/pshared-futex-source','82a7327eefbc4d2d03fe31b6f2824919e3599f6aaadc6fcb48027926a1a8e6ea'),
  ('tools/net-tcp-priority/qualified/n33-epoll-readiness-source','bf8da71c306ad60e6078647f2112ab40e7512c1fc2d093735624a307ac8c2105'),
  ('tools/net-tcp-priority/qualified/seqpacket-reset-source','dfb5e2d92eb08bfe07f2f8a968906c0bfce6e46f10a73566dba9156addc40192'),
  ('tools/net-tcp-priority/qualified/native-p0-source','1d4202cfc027554d574d3927bcf25d115e14cd9f526c41da698856a81b9bd560'),
@@ -674,9 +674,9 @@ def preceding_stdio_feature_sources():
 # digest. This grants no supplier, controller or native runtime approval.
 SNPRINTF_BOUNDS_SOURCE='compat/bionic/stdio_bionic.cc'
 SNPRINTF_BOUNDS_BASELINE='dec85ab146a0b95994efa9abd65910693d0019fb'
-SNPRINTF_BOUNDS_SHA256='96a90eb52ad6e4b91e1ee0e16c526894e5426a16f3a65e61e11e001a1caed75f'
+SNPRINTF_BOUNDS_SHA256='1ace4275f20b84ab72c5d1ded9aa41e8f0fa2ed99b2bf2026da1b9ab247f5a5b'
 SNPRINTF_BOUNDS_PREVIOUS_SHA256='5bb5e959e3a32cbc2ce0ab594724b7207b6fd921c6310e8c28766faf34bad13a'
-SNPRINTF_BOUNDS_PATCH_SHA256='416b44106f476ea5c4dcd519bb8b0c100cb3d614e0afdcef0be334cfd4ec7208'
+SNPRINTF_BOUNDS_PATCH_SHA256='8cdcb68200eca08cf5df6be100b7baa1a0efa66487814c4f99bc450c18d18029'
 def preceding_snprintf_bounds_source():
  path=SNPRINTF_BOUNDS_SOURCE
  current=source_bytes(path)

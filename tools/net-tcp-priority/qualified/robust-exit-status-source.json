@@ -6,10 +6,10 @@
     "compat/bionic/shim.cc": "72e73c246de8eccc46023159e3d4e7eff38508c4df2c1284c67e70297ca58dad"
   },
   "after_sha256": {
-    "compat/bionic/extra_bionic.cc": "6a72f26bffee7e3a454d7458421d3a47eb1c95c872ba5db9c9ace78946409a59",
+    "compat/bionic/extra_bionic.cc": "70cfda3d9feca710a132404e99efc27f1cdd750e3add8654e79a445d7649c107",
     "compat/bionic/process_bionic.cc": "f8a739cce6edd81d7adc4836c414a4316bc8d5ed436181703a3514235ba2843a",
-    "compat/bionic/shim.cc": "d6fb5301bc77caa0a2cc93e3118da32fa85d1c7e465447fe8786c0c0b4b60501"
+    "compat/bionic/shim.cc": "b16f3efeb5d59f7f53c94c1ce32a042b01bfe06da12367e0295ff0d405bf09ba"
   },
-  "patch_sha256": "d5df431d204f4f8e5e76087de01d624f848f4c9bfdb7d78ab104331710e183af",
+  "patch_sha256": "20524548c0ffff1ba36632cf276aad0befc373bb46059f7fdf99d997a29f2485",
   "native_runtime_approval": false
 }
