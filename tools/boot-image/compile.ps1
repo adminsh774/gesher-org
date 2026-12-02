@@ -79,7 +79,7 @@ if ($InstructionSet -eq 'arm64') {
   # Pin the arm64 baseline explicitly: "runtime" features are meaningless on
   # the x86_64 host, and a host-derived feature set could SIGILL on older
   # Apple silicon. dex2oat records the feature string in the oat header;
-  # the boot-image gate asserts it equals this pinned baseline.
+  # the F25 gate will assert it equals this pinned baseline.
   $common += '--instruction-set-variant=default', '--instruction-set-features=default'
 }
 
