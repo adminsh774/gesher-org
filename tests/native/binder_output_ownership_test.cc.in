@@ -265,7 +265,7 @@ struct Connection {
       hello.Put(process.proc->id);
       hello.Put(process.proc->key);
       hello.Put(tid);
-      ServeThread(server_handle, In{hello.bytes.data(), hello.bytes.data() + hello.bytes.size()});
+      ServeThread(ToConn(server_handle), In{hello.bytes.data(), hello.bytes.data() + hello.bytes.size()});
       CloseHandle(server_handle);
     });
     auto hello = Read();
@@ -278,11 +278,11 @@ struct Connection {
   }
   std::vector<uint8_t> Read() {
     std::vector<uint8_t> bytes;
-    Check(ReadMessage(client, &bytes), "read a complete actual framed reply");
+    Check(ReadMessage(ToConn(client), &bytes), "read a complete actual framed reply");
     return bytes;
   }
   std::vector<uint8_t> Exchange(WireReply& request) {
-    Check(WriteMessage(client, request), "write actual framed broker request");
+    Check(WriteMessage(ToConn(client), request), "write actual framed broker request");
     return Read();
   }
   std::vector<uint8_t> WriteRead(const Out& commands, uint64_t limit, bool first, bool nonblocking) {
@@ -738,9 +738,9 @@ void FileAndFailureContracts() {
     request.Put<uint64_t>(4096);
     request.Put<uint32_t>(1);
     request.Put<uint32_t>(1);
-    Check(WriteMessage(pair.receiver.client, request), "submit real read before injected partial-write failure");
+    Check(WriteMessage(ToConn(pair.receiver.client), request), "submit real read before injected partial-write failure");
     std::vector<uint8_t> incomplete;
-    Check(!ReadMessage(pair.receiver.client, &incomplete), "partial output failure is never reported as a complete reply");
+    Check(!ReadMessage(ToConn(pair.receiver.client), &incomplete), "partial output failure is never reported as a complete reply");
     pair.receiver.Close();
     SetWriteFault(nullptr);
     Check(pair.target.proc->threads.empty() && pair.target.proc->buffers.empty(),
