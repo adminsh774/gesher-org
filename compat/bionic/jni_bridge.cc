@@ -50,10 +50,12 @@
 #include <windows.h>
 #elif defined(__APPLE__)
 #include <libkern/OSCacheControl.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #endif
 
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -273,38 +275,117 @@ uint8_t* g_stub_page = nullptr;
 size_t g_stub_used = 0;
 constexpr size_t kStubSize = 32;
 constexpr size_t kStubPageSize = 0x10000;
+#if defined(__APPLE__) && defined(__aarch64__)
+// Apple silicon grants executable anonymous memory only through MAP_JIT, and
+// an allow-jit process may hold a single MAP_JIT region, so the stubs live
+// in one arena mapped once and bump-allocated (16 MiB = 524288 stubs;
+// untouched pages stay uncommitted). The region is execute-only except while
+// the emitting thread drops its own write protection with
+// pthread_jit_write_protect_np; other threads keep executing stubs safely.
+// Slots are never reclaimed on library unload (a stub may be executing on
+// another thread; reclaim would need quiescence tracking) - the cap is
+// cumulative, with high-water logs at 75% and 90%.
+//
+// COEXISTENCE: ART's JIT code cache is a second MAP_JIT region in this
+// process (the mman shim turns ART's RWX request into one). Whether macOS
+// enforces one MAP_JIT region per process is gated on the CI probe
+// (map_jit_coexistence: both regions, both orders, macos-26 leg). If the
+// probe shows enforcement, the fix is a shared arena service both
+// components allocate from - not a stub-local change. Until then the
+// errno log below makes a second-region failure diagnosable instead of
+// silently breaking every JNI native.
+constexpr size_t kStubArenaSize = 16 * 1024 * 1024;
+#endif
 std::unordered_map<void*, void*> g_native_stubs;  // under g_stub_mutex
 std::unordered_map<void*, void*> g_onload_stubs;  // under g_stub_mutex
 
 // `mov <reg>, imm64(ctx); mov rax, imm64(entry); jmp rax`. `rex` and `op`
-// encode `mov <reg>, imm64`: 49 BB is r11, 49 B8 is r8. On Darwin the stub
-// page is a MAP_JIT arena: mprotect switches it to write mode for the slot
-// fill, then back to execute mode after the icache flush, so no thread can
-// execute a half-written slot (the toggle is per-thread).
+// encode `mov <reg>, imm64`: 49 BB is r11, 49 B8 is r8. On Apple silicon the
+// stubs live in the MAP_JIT arena above: the emitting thread drops its own
+// write protection for the slot fill and restores it after the icache flush,
+// so no thread can execute a half-written slot.
 void* EmitStubLocked(uint8_t rex, uint8_t op, void* ctx, void* entry) {
+#if defined(__APPLE__) && defined(__aarch64__)
+  if (g_stub_page == nullptr) {
+    void* arena = mmap(nullptr, kStubArenaSize, PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+    if (arena == MAP_FAILED) {
+      std::fprintf(stderr, "gesher: JNI stub MAP_JIT arena mmap failed: %s\n",
+                   std::strerror(errno));
+      return nullptr;
+    }
+    g_stub_page = static_cast<uint8_t*>(arena);
+    g_stub_used = 0;
+  }
+  if (g_stub_used + kStubSize > kStubArenaSize) {
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      std::fprintf(stderr, "gesher: JNI stub arena exhausted (%zu stubs)\n",
+                   kStubArenaSize / kStubSize);
+    }
+    return nullptr;
+  }
+  uint8_t* p = g_stub_page + g_stub_used;
+  pthread_jit_write_protect_np(0);
+  uint64_t c = reinterpret_cast<uint64_t>(ctx), e = reinterpret_cast<uint64_t>(entry);
+  (void)rex;
+  uint32_t insns[4];
+  if (op == 0xB8) {
+    // OnLoad stub: pass ctx in x2 (3rd arg for gesher_jni_onload_bridge)
+    insns[0] = 0x58000082u;  // ldr x2, [pc, #16] -> ctx
+    insns[1] = 0x580000B0u;  // ldr x16, [pc, #20] -> entry
+    insns[2] = 0xD61F0200u;  // br x16
+    insns[3] = 0xD503201Fu;  // nop
+  } else {
+    // Native stub: pass ctx in x16 for gesher_jni_native_entry
+    insns[0] = 0x58000090u;  // ldr x16, [pc, #16] -> ctx
+    insns[1] = 0x580000B1u;  // ldr x17, [pc, #20] -> entry
+    insns[2] = 0xD61F0220u;  // br x17
+    insns[3] = 0xD503201Fu;  // nop
+  }
+  std::memcpy(p, insns, sizeof(insns));
+  std::memcpy(p + 16, &c, 8);
+  std::memcpy(p + 24, &e, 8);
+  sys_icache_invalidate(p, kStubSize);
+  pthread_jit_write_protect_np(1);
+  g_stub_used += kStubSize;
+  const size_t stub_count = g_stub_used / kStubSize;
+  const size_t stub_capacity = kStubArenaSize / kStubSize;
+  const size_t threshold_pct =
+      stub_count == stub_capacity * 9 / 10 ? 90 : stub_count == stub_capacity * 3 / 4 ? 75 : 0;
+  if (threshold_pct != 0) {
+    std::fprintf(stderr, "gesher: JNI stub arena at %zu%% (%zu stubs)\n", threshold_pct,
+                 g_stub_used / kStubSize);
+  }
+  return p;
+#else
   if (g_stub_page == nullptr || g_stub_used + kStubSize > kStubPageSize) {
 #if defined(_WIN32)
     g_stub_page = static_cast<uint8_t*>(
         VirtualAlloc(nullptr, kStubPageSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
 #else
-    // A PROT_WRITE|PROT_EXEC anonymous request becomes a MAP_JIT arena in
-    // gesher's mman (compat/posix/src/darwin/mman_darwin.cc): it starts in
-    // execute mode, and mprotect toggles this thread's write access.
     void* page = mmap(nullptr, kStubPageSize, PROT_READ | PROT_WRITE | PROT_EXEC,
                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     g_stub_page = page == MAP_FAILED ? nullptr : static_cast<uint8_t*>(page);
 #endif
-    if (g_stub_page == nullptr) return nullptr;
+    if (g_stub_page == nullptr) {
+      std::fprintf(stderr, "gesher: JNI stub page allocation failed\n");
+      return nullptr;
+    }
     g_stub_used = 0;
   }
-  uint8_t* p = g_stub_page + g_stub_used;
-  g_stub_used += kStubSize;
 #if defined(__APPLE__)
+  // Intel Mac only (Apple silicon takes the MAP_JIT arena branch above;
+  // Intel is unsupported - Apple Silicon only - but keep the pre-L10
+  // write-enable toggle so this path does not silently regress).
   if (mprotect(g_stub_page, kStubPageSize, PROT_READ | PROT_WRITE) != 0) {
-    g_stub_used -= kStubSize;  // reclaim the slot; nothing was written
+    std::fprintf(stderr, "gesher: JNI stub page write-enable failed: %s\n",
+                 std::strerror(errno));
     return nullptr;
   }
 #endif
+  uint8_t* p = g_stub_page + g_stub_used;
   uint64_t c = reinterpret_cast<uint64_t>(ctx), e = reinterpret_cast<uint64_t>(entry);
 #if defined(__x86_64__)
   p[0] = rex;
@@ -339,16 +420,19 @@ void* EmitStubLocked(uint8_t rex, uint8_t op, void* ctx, void* entry) {
   FlushInstructionCache(GetCurrentProcess(), p, kStubSize);
 #elif defined(__APPLE__)
   sys_icache_invalidate(p, kStubSize);
-  if (mprotect(g_stub_page, kStubPageSize, PROT_READ | PROT_EXEC) != 0) {
-    // The thread is left in write mode; the stub must not be handed out.
-    // Reclaim the slot so a later retry rewrites it from scratch.
-    g_stub_used -= kStubSize;
-    return nullptr;
-  }
 #else
   __builtin___clear_cache(reinterpret_cast<char*>(p), reinterpret_cast<char*>(p + kStubSize));
 #endif
+#if defined(__APPLE__)
+  if (mprotect(g_stub_page, kStubPageSize, PROT_READ | PROT_EXEC) != 0) {
+    std::fprintf(stderr, "gesher: JNI stub page execute-restore failed: %s\n",
+                 std::strerror(errno));
+    return nullptr;
+  }
+#endif
+  g_stub_used += kStubSize;
   return p;
+#endif
 }
 
 // The System V entry ART calls for the .so's native `fn`. For a guest (arm64)
