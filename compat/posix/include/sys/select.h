@@ -22,6 +22,16 @@ typedef struct fd_set {
   int fds_bits[1024 / 32];
 } fd_set;
 #endif
+// Claim the host <sys/_select.h> guard as well: that header declares
+// select with a versioned asm label (_select$1050) which collides with
+// Gesher's declaration below and would propagate to poll_darwin.cc's
+// definition, emitting the wrong symbol. The host header is reached
+// through <sys/time.h> (and <unistd.h>), so claiming its guard keeps
+// the host declaration out in any include order; this header provides
+// fd_set and the declarations itself.
+#ifndef _SYS__SELECT_H_
+#define _SYS__SELECT_H_
+#endif
 #undef FD_SETSIZE
 #define FD_SETSIZE 1024
 #undef FD_ZERO
@@ -35,26 +45,26 @@ typedef struct fd_set {
 #endif
 
 #include <signal.h>
+// <sys/time.h> stays included on Darwin: the _SYS__SELECT_H_ claims
+// (above, and in <sys/time.h> and <unistd.h>) make the host's pull-in
+// of <sys/_select.h> a no-op, so the include is safe and translation
+// units keep the complete struct timeval they may rely on.
 #include <sys/time.h>
 #include <sys/types.h>
 #include <time.h>
 
 #if defined(__APPLE__)
-// Adopt the host's select declaration instead of redeclaring it: the host
-// header is reached anyway through <unistd.h>, and a second declaration
-// with Gesher's types collides with it (different language linkage). The
-// _FD_SET claim above suppresses the host fd_set typedef, so the host
-// declaration takes Gesher's fd_set, whose layout is Darwin's.
-#include_next <sys/select.h>
-
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// pselect keeps Gesher's declaration: the host's carries Darwin's 32-bit
-// sigset_t, while guests pass the wide Linux sigset (poll_darwin.cc
-// converts). The host pselect declaration is feature-guarded off in this
-// build, so this declaration stands alone.
+// Gesher's own declarations stand alone: the _SYS__SELECT_H_ claim
+// above keeps the host's asm-labelled select out, and the host pselect
+// (Darwin's 32-bit sigset_t) is never declared because this header
+// shadows <sys/select.h>. pselect keeps the wide Linux sigset_t;
+// poll_darwin.cc converts.
+int select(int nfds, fd_set* __restrict readfds, fd_set* __restrict writefds,
+           fd_set* __restrict exceptfds, struct timeval* __restrict timeout);
 int pselect(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
             const struct timespec* timeout, const sigset_t* sigmask);
 
