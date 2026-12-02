@@ -103,6 +103,17 @@ add_library(gesher_vixl STATIC
   ${_vixl}/aarch64/pointer-auth-aarch64.cc ${_vixl}/aarch64/registers-aarch64.cc
   ${_vixl}/aarch64/simulator-aarch64.cc)
 target_include_directories(gesher_vixl PUBLIC ${_vixl})
+if(WIN32)
+  # VIXL's simulator includes <Windows.h>/<Memoryapi.h> with MSVC casing;
+  # the MinGW sysroot ships them lowercase and the build filesystem is
+  # case-sensitive. Forward the two names for the gesher_vixl target only.
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/vixl-win32-shim/Windows.h
+    "#pragma once\n#include <windows.h>\n")
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/vixl-win32-shim/Memoryapi.h
+    "#pragma once\n#include <memoryapi.h>\n")
+  target_include_directories(gesher_vixl PRIVATE
+    ${CMAKE_CURRENT_BINARY_DIR}/vixl-win32-shim)
+endif()
 target_compile_definitions(gesher_vixl PUBLIC
   VIXL_CODE_BUFFER_MALLOC VIXL_GENERATE_SIMULATOR_INSTRUCTIONS_VALUE=0
   VIXL_INCLUDE_SIMULATOR_AARCH64 VIXL_INCLUDE_TARGET_A64)
