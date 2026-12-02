@@ -1,0 +1,39 @@
+diff --git a/.github/workflows/revocable-descriptors-component.yml b/.github/workflows/revocable-descriptors-component.yml
+index 1fd69b037..7ea71884e 100644
+--- a/.github/workflows/revocable-descriptors-component.yml
++++ b/.github/workflows/revocable-descriptors-component.yml
+@@ -10,6 +10,7 @@ on:
+     paths:
+       - tools/revocable-component/**
+       - compat/binder/**
++      - compat/framework/app_container.cc
+       - .github/workflows/revocable-descriptors-component.yml
+   workflow_dispatch:
+ permissions:
+diff --git a/cmake/aosp/dex2oat.cmake b/cmake/aosp/dex2oat.cmake
+index fb5f1a2d7..4ba0a8dde 100644
+--- a/cmake/aosp/dex2oat.cmake
++++ b/cmake/aosp/dex2oat.cmake
+@@ -184,7 +184,8 @@ target_link_libraries(art_dex2oat PUBLIC art_compiler)
+ # --- dex2oat ----------------------------------------------------------------
+ # dex2oat and profman take Windows argv as UTF-16 and pass ART UTF-8 (the system
+ # server gives them an app's code path, which can be a non-ASCII profile path):
+-# their main() is renamed, compat/art/art_tool_main.cc is the wmain, and the
++# their main() is renamed, compat/art/art_tool_main.cc provides the entry
++# (the wmain on Windows, a plain forwarder elsewhere), and the
+ # link-only -municode selects the MinGW wide entry (as dalvikvm's).
+ set_property(SOURCE ${_d2o}/dex2oat.cc APPEND PROPERTY COMPILE_DEFINITIONS
+   main=gesher_art_tool_main)
+diff --git a/compat/art/art_tool_main.cc b/compat/art/art_tool_main.cc
+index 0c3546b80..34e04edc5 100644
+--- a/compat/art/art_tool_main.cc
++++ b/compat/art/art_tool_main.cc
+@@ -1,5 +1,6 @@
+-// Gesher: ART's command-line tools (dex2oat, profman) receive Windows argv as
+-// UTF-16 and pass it on as UTF-8, as dalvikvm does (dalvikvm_main.cc).
++// Gesher: entry point for ART's command-line tools (dex2oat, profman). On
++// Windows it receives argv as UTF-16 and passes it on as UTF-8, as dalvikvm
++// does (dalvikvm_main.cc); elsewhere it forwards to the renamed main().
+ //
+ // The CRT's narrow main() gets the command line in the active code page, but
+ // gesher-base reads every path as UTF-8 (docs/posix.md). The system server

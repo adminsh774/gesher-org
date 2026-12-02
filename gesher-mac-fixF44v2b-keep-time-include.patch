@@ -1,0 +1,27 @@
+diff --git a/compat/posix/include/sys/select.h b/compat/posix/include/sys/select.h
+index 65d3d3536..ba297343d 100644
+--- a/compat/posix/include/sys/select.h
++++ b/compat/posix/include/sys/select.h
+@@ -45,18 +45,11 @@ typedef struct fd_set {
+ #endif
+ 
+ #include <signal.h>
+-#if defined(__APPLE__)
+-// <sys/time.h> is not included on Darwin: the host's pulls in
+-// <sys/_select.h> (the _SYS__SELECT_H_ claim above makes that a no-op,
+-// but the include is dropped anyway so this header never depends on
+-// it). The declarations below only take pointers, so forward
+-// declarations suffice; translation units that need the complete types
+-// include <time.h> or <sys/time.h> themselves.
+-struct timeval;
+-struct timespec;
+-#else
++// <sys/time.h> stays included on Darwin: the _SYS__SELECT_H_ claims
++// (above, and in <sys/time.h> and <unistd.h>) make the host's pull-in
++// of <sys/_select.h> a no-op, so the include is safe and translation
++// units keep the complete struct timeval they may rely on.
+ #include <sys/time.h>
+-#endif
+ #include <sys/types.h>
+ #include <time.h>
+ 
