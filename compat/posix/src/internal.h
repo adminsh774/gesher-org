@@ -233,11 +233,7 @@ void ReportCrash(int sig, const siginfo_t* info, void* context);
 bool CrashTraceEnabled();
 bool LastDeliveryRestart();
 
-struct PendingSignal {
-  int signo = 0;
-  siginfo_t info{};
-};
-int EnqueueProcess(const PendingSignal& pending);
+// PendingSignal / EnqueueProcess / DeliverPendingSignals: gesher/signal_delivery.h
 int ProcessKill(int pid, int sig);
 long Prctl(int option, va_list args);
 
