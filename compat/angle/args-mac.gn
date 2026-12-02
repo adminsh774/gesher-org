@@ -1,0 +1,43 @@
+# GN arguments for ANGLE's macOS build (docs/angle.md): libEGL.dylib and
+# libGLESv2.dylib, release, arm64, Metal backend only. Used by
+# compat/angle/build-angle.sh; a change here changes angle.yml's cache key.
+# Same shape as args.gn (the Windows/Direct3D 11 build); the backend flags are
+# flipped and the platform is named explicitly.
+
+target_os = "mac"
+target_cpu = "arm64"
+is_debug = false
+is_component_build = false
+symbol_level = 0
+dcheck_always_on = false
+
+# Ninja (third_party/ninja from DEPS), not Siso; no Chromium clang plugins.
+use_siso = false
+clang_use_chrome_plugins = false
+treat_warnings_as_errors = false
+
+# Metal only (angle_enable_metal also turns on the MSL translator). OpenGL
+# (CGL) is off, so is Vulkan (revisit if the KosmicKrisp track is adopted).
+angle_enable_metal = true
+angle_enable_gl = false
+angle_enable_vulkan = false
+angle_enable_swiftshader = false
+angle_enable_d3d9 = false
+angle_enable_d3d11 = false
+angle_enable_wgpu = false
+angle_enable_null = false
+angle_enable_cl = false
+
+# Nothing for tests, traces or capture.
+angle_build_tests = false
+build_angle_deqp_tests = false
+angle_has_histograms = false
+angle_has_rapidjson = false
+angle_has_frame_capture = false
+angle_build_vulkan_system_info = false
+
+# Same reason as args.gn: Android lets each thread keep a context of its own
+# current. This is a frontend (libGLESv2) option, backend independent; the
+# Metal backend may or may not need the extra per-call dirtying, which only a
+# multi-GLSurfaceView app on a Mac can tell (issue #485 is the Windows case).
+angle_force_context_check_every_call = true

@@ -153,3 +153,81 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & dist/angle_probe.exe --warp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  # ANGLE for macOS arm64 (Metal backend): libEGL.dylib and libGLESv2.dylib
+  # built with compat/angle/build-angle.sh and args-mac.gn, plus
+  # angle_probe_mac, compiled against them. Build-only is the contract: the
+  # probe is run best-effort, because a hosted runner's GPU is paravirtual and
+  # may not give an ES 3.0 Metal context (angle_probe_mac exits 2 for that and
+  # the step records it instead of failing). Only when this workflow runs on
+  # its own: ci.yml's Windows pipeline does not wait for a macOS ANGLE build.
+  macos-build:
+    if: github.workflow == 'angle' && !cancelled()
+    runs-on: macos-15
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            compat/angle
+            probes/angle
+
+      - name: Cache the ANGLE macOS build
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: angle-sdk-macos
+          key: angle-sdk-macos-${{ env.ANGLE_COMMIT }}-${{ hashFiles('compat/angle/**', 'LICENSE') }}
+
+      - name: Plan (build-angle.sh --dry-run)
+        run: |
+          bash compat/angle/build-angle.sh --commit "$ANGLE_COMMIT" --depot-tools "$DEPOT_TOOLS_COMMIT" \
+            --work "$RUNNER_TEMP/angle" --out "$PWD/angle-sdk-macos" --dry-run
+
+      - name: Build ANGLE (libEGL, libGLESv2; Metal)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          bash compat/angle/build-angle.sh --commit "$ANGLE_COMMIT" --depot-tools "$DEPOT_TOOLS_COMMIT" \
+            --work "$RUNNER_TEMP/angle" --out "$PWD/angle-sdk-macos"
+
+      - name: Build angle_probe_mac
+        run: |
+          set -euo pipefail
+          mkdir -p dist-angle-macos
+          clang -std=c11 -O2 -Wall -Wextra -Werror -arch arm64 -Iangle-sdk-macos/include \
+            -o dist-angle-macos/angle_probe_mac probes/angle/angle_probe_mac.c \
+            -Langle-sdk-macos/lib -lEGL -lGLESv2 -Wl,-rpath,@executable_path
+          cp angle-sdk-macos/lib/libEGL.dylib angle-sdk-macos/lib/libGLESv2.dylib dist-angle-macos/
+          cp angle-sdk-macos/NOTICES.txt dist-angle-macos/ANGLE-NOTICES.txt
+          otool -L dist-angle-macos/angle_probe_mac
+          ls -la dist-angle-macos
+
+      # Best effort: record what this runner's GPU reports; never fail on it.
+      - name: Run angle_probe_mac (best effort)
+        continue-on-error: true
+        run: |
+          set +e
+          cd dist-angle-macos
+          ./angle_probe_mac | tee ../angle-caps-macos.txt
+          rc=${PIPESTATUS[0]}
+          {
+            echo "### angle_probe_mac on ${{ runner.name }} (exit $rc)"
+            echo '```'
+            grep -E '^angle\.(status|gl\.(version|renderer|vendor)|egl\.version)=' ../angle-caps-macos.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "angle_probe_mac exit code: $rc (0 = ES 3.0 caps table recorded or no usable GPU, 1 = probe error)"
+          [ "$rc" -le 2 ]
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: angle-sdk-macos
+          path: angle-sdk-macos/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: angle-macos
+          path: |
+            dist-angle-macos/
+            angle-caps-macos.txt
+          if-no-files-found: warn
