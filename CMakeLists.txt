@@ -93,14 +93,15 @@ include(cmake/aosp/third_party.cmake)
 include(cmake/aosp/system.cmake)
 include(cmake/aosp/icu.cmake)
 
-if(GESHER_PLATFORM STREQUAL "darwin")
-  message(STATUS "Gesher macOS port: Darwin configure stops after the AOSP libraries; next blocker is the ART runtime build (Phase 4)")
-  return()
-endif()
 include(cmake/aosp/art.cmake)
 include(cmake/aosp/art_runtime.cmake)
 # dex2oat, for Gesher's boot image (docs/boot-image.md).
 include(cmake/aosp/dex2oat.cmake)
+
+if(GESHER_PLATFORM STREQUAL "darwin")
+  message(STATUS "Gesher macOS port: Darwin configure stops after ART; next blockers are libcore and the framework (Phase 4)")
+  return()
+endif()
 # BoringSSL, for libcore's NativeBN and Conscrypt (docs/network.md).
 include(cmake/aosp/boringssl.cmake)
 include(cmake/aosp/libcore_native.cmake)

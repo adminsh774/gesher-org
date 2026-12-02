@@ -80,10 +80,15 @@ art_operator_srcs(runtime_ops art/runtime
   reflective_value_visitor.h stack.h suspend_reason.h thread.h thread_state.h
   trace.h trace_profile.h verifier/verifier_enums.h)
 
-# nterp's assembly (genrule libart_mterp.x86_64ng).
-file(GLOB _nterp_in "${_rt}/interpreter/mterp/x86_64ng/*.S")
+# nterp's assembly (genrule libart_mterp.<arch>ng).
+if(APPLE)
+  file(GLOB _nterp_in "${_rt}/interpreter/mterp/arm64ng/*.S")
+  set(_nterp "${_gen}/mterp/mterp_arm64ng.S")
+else()
+  file(GLOB _nterp_in "${_rt}/interpreter/mterp/x86_64ng/*.S")
+  set(_nterp "${_gen}/mterp/mterp_x86_64ng.S")
+endif()
 list(SORT _nterp_in)
-set(_nterp "${_gen}/mterp/mterp_x86_64ng.S")
 add_custom_command(
   OUTPUT "${_nterp}"
   COMMAND ${CMAKE_COMMAND} -E make_directory "${_gen}/mterp"
@@ -145,8 +150,12 @@ target_link_libraries(art_odrstatslog PUBLIC art_defaults)
 add_library(art_runtime_glue STATIC
   ${CMAKE_SOURCE_DIR}/compat/art/runtime_glue.cc
   ${CMAKE_SOURCE_DIR}/compat/art/unwindstack_stub.cc
-  ${CMAKE_SOURCE_DIR}/compat/art/jit_windows.cc
   ${CMAKE_SOURCE_DIR}/compat/art/art_symbol_layer.cc)
+if(NOT APPLE)
+  # The Windows JIT's dual-view code cache and Win64 calling-convention
+  # translation; Darwin arm64 JIT is native (MAP_JIT code cache).
+  target_sources(art_runtime_glue PRIVATE ${CMAKE_SOURCE_DIR}/compat/art/jit_windows.cc)
+endif()
 target_link_libraries(art_runtime_glue PUBLIC art_runtime_headers)
 
 set(ART_RUNTIME_DEPS art_elffile art_profile art_sigchain art_nativebridge
@@ -157,8 +166,13 @@ target_link_libraries(art_runtime PUBLIC ${ART_RUNTIME_DEPS})
 # Keep upstream ART entry semantics while receiving Windows argv as UTF-16.
 set_property(SOURCE ${_art}/dalvikvm/dalvikvm.cc APPEND PROPERTY COMPILE_DEFINITIONS
   main=gesher_dalvikvm_main)
+if(APPLE)
+  set(_dalvikvm_main ${CMAKE_SOURCE_DIR}/compat/art/dalvikvm_main_darwin.cc)
+else()
+  set(_dalvikvm_main ${CMAKE_SOURCE_DIR}/compat/art/dalvikvm_main.cc)
+endif()
 add_executable(dalvikvm ${_art}/dalvikvm/dalvikvm.cc
-  ${CMAKE_SOURCE_DIR}/compat/art/dalvikvm_main.cc
+  ${_dalvikvm_main}
   # Gesher: in place of libnativehelper's dlopen-based JniInvocation.
   ${CMAKE_SOURCE_DIR}/compat/art/jni_invocation_static.cc)
 target_include_directories(dalvikvm PRIVATE ${AOSP_DIR}/libnativehelper/include_platform
@@ -168,4 +182,8 @@ target_link_libraries(dalvikvm PRIVATE art_runtime)
 # docs/compiled-code.md).
 # A linker map, for tools/symbolize.py (the executable is stripped).
 # Link-only: the pinned MinGW driver selects crt2u.o and wmain.
-target_link_options(dalvikvm PRIVATE -Wl,-Map,${CMAKE_BINARY_DIR}/dalvikvm.map -municode)
+if(APPLE)
+  target_link_options(dalvikvm PRIVATE -Wl,-map,${CMAKE_BINARY_DIR}/dalvikvm.map)
+else()
+  target_link_options(dalvikvm PRIVATE -Wl,-Map,${CMAKE_BINARY_DIR}/dalvikvm.map -municode)
+endif()

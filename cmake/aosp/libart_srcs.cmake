@@ -16,10 +16,16 @@ set(LIBART_RUNTIME_SRCS
   arch/x86/fault_handler_x86.cc
   arch/x86/instruction_set_features_x86.cc
   arch/x86/registers_x86.cc
-  arch/x86_64/context_x86_64.cc
-  arch/x86_64/entrypoints_init_x86_64.cc
-  arch/x86_64/registers_x86_64.cc
-  arch/x86_64/thread_x86_64.cc
+  # Host-arch runtime files (context, entrypoints init, thread): the
+  # x86-64 set on Windows, the arm64 set on Darwin.
+  $<$<PLATFORM_ID:Darwin>:arch/arm64/context_arm64.cc>
+  $<$<PLATFORM_ID:Darwin>:arch/arm64/entrypoints_init_arm64.cc>
+  $<$<PLATFORM_ID:Darwin>:arch/arm64/thread_arm64.cc>
+  $<$<PLATFORM_ID:Darwin>:arch/arm64/fault_handler_arm64.cc>
+  $<$<NOT:$<PLATFORM_ID:Darwin>>:arch/x86_64/context_x86_64.cc>
+  $<$<NOT:$<PLATFORM_ID:Darwin>>:arch/x86_64/entrypoints_init_x86_64.cc>
+  $<$<NOT:$<PLATFORM_ID:Darwin>>:arch/x86_64/registers_x86_64.cc>
+  $<$<NOT:$<PLATFORM_ID:Darwin>>:arch/x86_64/thread_x86_64.cc>
   art_field.cc
   art_method.cc
   assume_value_signatures.cc
@@ -242,10 +248,21 @@ set(LIBART_RUNTIME_SRCS
   well_known_classes.cc
 )
 
-# Assembly entrypoints (not built yet: they need a COFF/Win64 port).
-set(LIBART_RUNTIME_ASM_SRCS
-  arch/x86_64/memcmp16_x86_64.S
-  arch/x86_64/native_entrypoints_x86_64.S
-  arch/x86_64/jni_entrypoints_x86_64.S
-  arch/x86_64/quick_entrypoints_x86_64.S
-)
+# Assembly entrypoints. On Windows these are not built yet (they need a
+# COFF/Win64 port; the runtime uses its C++ entrypoints there). Darwin
+# arm64 builds the native arm64 assembly.
+if(APPLE)
+  set(LIBART_RUNTIME_ASM_SRCS
+    arch/arm64/memcmp16_arm64.S
+    arch/arm64/native_entrypoints_arm64.S
+    arch/arm64/jni_entrypoints_arm64.S
+    arch/arm64/quick_entrypoints_arm64.S
+  )
+else()
+  set(LIBART_RUNTIME_ASM_SRCS
+    arch/x86_64/memcmp16_x86_64.S
+    arch/x86_64/native_entrypoints_x86_64.S
+    arch/x86_64/jni_entrypoints_x86_64.S
+    arch/x86_64/quick_entrypoints_x86_64.S
+  )
+endif()

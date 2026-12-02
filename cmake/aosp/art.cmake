@@ -12,7 +12,11 @@ target_compile_options(art_defaults INTERFACE
   -Wint-to-void-pointer-cast -Wused-but-marked-unused -Wdeprecated
   -Wunreachable-code-break -Wunreachable-code-return -Wno-invalid-offsetof
   -Winconsistent-missing-override -Wno-thread-safety
-  -fno-omit-frame-pointer -msse4.2 -mpopcnt)
+  -fno-omit-frame-pointer)
+if(NOT APPLE)
+  # x86-64 host baseline (art.go hostFlags); arm64 needs no equivalent.
+  target_compile_options(art_defaults INTERFACE -msse4.2 -mpopcnt)
+endif()
 target_compile_definitions(art_defaults INTERFACE
   _LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS
   ART_DEFAULT_GC_TYPE_IS_CMC ART_USE_GENERATIONAL_GC=1 ART_USE_TLAB=1

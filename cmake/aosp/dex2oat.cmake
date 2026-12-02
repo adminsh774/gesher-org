@@ -48,19 +48,31 @@ set(_compiler_srcs
   optimizing/superblock_cloner.cc optimizing/write_barrier_elimination.cc
   trampolines/trampoline_compiler.cc utils/assembler.cc
   utils/jni_macro_assembler.cc compiler.cc
+  )
+if(APPLE)
+  # codegen: arm64 (native JIT + AOT for the guest ABI)
+  list(APPEND _compiler_srcs
+    jni/quick/arm64/calling_convention_arm64.cc
+    optimizing/code_generator_arm64.cc optimizing/code_generator_vector_arm64.cc
+    optimizing/intrinsics_arm64.cc optimizing/instruction_simplifier_arm64.cc
+    utils/arm64/assembler_arm64.cc utils/arm64/jni_macro_assembler_arm64.cc
+    utils/arm64/managed_register_arm64.cc)
+else()
   # codegen: x86 and x86_64 (Soong builds the 32-bit variant into the 64-bit
   # one; the x86-64 code generator shares its nodes and simplifiers)
-  jni/quick/x86/calling_convention_x86.cc optimizing/code_generator_x86.cc
-  optimizing/code_generator_vector_x86.cc optimizing/intrinsics_x86.cc
-  optimizing/instruction_simplifier_x86_shared.cc
-  optimizing/instruction_simplifier_x86.cc optimizing/pc_relative_fixups_x86.cc
-  optimizing/x86_memory_gen.cc utils/x86/assembler_x86.cc
-  utils/x86/jni_macro_assembler_x86.cc utils/x86/managed_register_x86.cc
-  jni/quick/x86_64/calling_convention_x86_64.cc
-  optimizing/intrinsics_x86_64.cc optimizing/instruction_simplifier_x86_64.cc
-  optimizing/code_generator_x86_64.cc optimizing/code_generator_vector_x86_64.cc
-  utils/x86_64/assembler_x86_64.cc utils/x86_64/jni_macro_assembler_x86_64.cc
-  utils/x86_64/managed_register_x86_64.cc)
+  list(APPEND _compiler_srcs
+    jni/quick/x86/calling_convention_x86.cc optimizing/code_generator_x86.cc
+    optimizing/code_generator_vector_x86.cc optimizing/intrinsics_x86.cc
+    optimizing/instruction_simplifier_x86_shared.cc
+    optimizing/instruction_simplifier_x86.cc optimizing/pc_relative_fixups_x86.cc
+    optimizing/x86_memory_gen.cc utils/x86/assembler_x86.cc
+    utils/x86/jni_macro_assembler_x86.cc utils/x86/managed_register_x86.cc
+    jni/quick/x86_64/calling_convention_x86_64.cc
+    optimizing/intrinsics_x86_64.cc optimizing/instruction_simplifier_x86_64.cc
+    optimizing/code_generator_x86_64.cc optimizing/code_generator_vector_x86_64.cc
+    utils/x86_64/assembler_x86_64.cc utils/x86_64/jni_macro_assembler_x86_64.cc
+    utils/x86_64/managed_register_x86_64.cc)
+endif()
 list(TRANSFORM _compiler_srcs PREPEND "${_cc}/")
 add_library(art_compiler STATIC ${_compiler_srcs} ${compiler_ops})
 target_include_directories(art_compiler PUBLIC
@@ -68,7 +80,11 @@ target_include_directories(art_compiler PUBLIC
   ${_art}/disassembler
   ${CMAKE_SOURCE_DIR}/compat/art
   ${CMAKE_SOURCE_DIR}/compat/art/include)
-target_compile_definitions(art_compiler PUBLIC ART_ENABLE_CODEGEN_x86 ART_ENABLE_CODEGEN_x86_64)
+if(APPLE)
+  target_compile_definitions(art_compiler PUBLIC ART_ENABLE_CODEGEN_arm64)
+else()
+  target_compile_definitions(art_compiler PUBLIC ART_ENABLE_CODEGEN_x86 ART_ENABLE_CODEGEN_x86_64)
+endif()
 target_compile_options(art_compiler PRIVATE
   -Wno-invalid-offsetof
   -Wno-unused-parameter
@@ -94,9 +110,14 @@ set(_dex2oat_srcs
   linker/image_writer.cc linker/multi_oat_relative_patcher.cc
   linker/oat_writer.cc linker/relative_patcher.cc sdk_checker.cc transaction.cc
   utils/swap_space.cc
-  # codegen: x86 and x86_64
-  linker/x86/relative_patcher_x86.cc linker/x86/relative_patcher_x86_base.cc
-  linker/x86_64/relative_patcher_x86_64.cc)
+  )
+if(APPLE)
+  list(APPEND _dex2oat_srcs linker/arm64/relative_patcher_arm64.cc)
+else()
+  list(APPEND _dex2oat_srcs
+    linker/x86/relative_patcher_x86.cc linker/x86/relative_patcher_x86_base.cc
+    linker/x86_64/relative_patcher_x86_64.cc)
+endif()
 list(TRANSFORM _dex2oat_srcs PREPEND "${_d2o}/")
 add_library(art_dex2oat STATIC ${_dex2oat_srcs} ${dex2oat_ops})
 # <openssl/sha.h>: the build ID's SHA-1 (libcrypto_static in Soong), over BCrypt.
@@ -114,9 +135,16 @@ add_executable(dex2oat ${_d2o}/dex2oat.cc ${_d2o}/dex2oat_options.cc
   ${CMAKE_SOURCE_DIR}/compat/art/art_tool_main.cc
   ${CMAKE_SOURCE_DIR}/compat/art/sha1_bcrypt.cc
   ${CMAKE_SOURCE_DIR}/compat/art/disassembler_standin.cc)
-target_link_libraries(dex2oat PRIVATE art_dex2oat bcrypt)
+target_link_libraries(dex2oat PRIVATE art_dex2oat)
+if(NOT APPLE)
+  target_link_libraries(dex2oat PRIVATE bcrypt)
+endif()
 # A linker map, for tools/symbolize.py (the executable is stripped).
-target_link_options(dex2oat PRIVATE -Wl,-Map,${CMAKE_BINARY_DIR}/dex2oat.map -municode)
+if(APPLE)
+  target_link_options(dex2oat PRIVATE -Wl,-map,${CMAKE_BINARY_DIR}/dex2oat.map)
+else()
+  target_link_options(dex2oat PRIVATE -Wl,-Map,${CMAKE_BINARY_DIR}/dex2oat.map -municode)
+endif()
 
 # --- profman ----------------------------------------------------------------
 # art/profman/Android.bp: profiles from text (the boot image profile,
@@ -131,7 +159,9 @@ add_executable(profman ${_pm}/profman.cc ${_pm}/boot_image_profile.cc
   ${CMAKE_SOURCE_DIR}/compat/art/art_tool_main.cc)
 target_include_directories(profman PRIVATE ${_pm} ${_pm}/include)
 target_link_libraries(profman PRIVATE art_profile)
-target_link_options(profman PRIVATE -municode)
+if(NOT APPLE)
+  target_link_options(profman PRIVATE -municode)
+endif()
 
 # --- oatdump ---------------------------------------------------------------
 # The pinned host oatdump uses ART's real disassembler and inspects the same
