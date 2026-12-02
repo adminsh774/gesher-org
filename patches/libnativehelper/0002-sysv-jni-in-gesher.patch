@@ -1,14 +1,16 @@
 diff --git a/include_jni/jni.h b/include_jni/jni.h
+index f034ebb..f3485d2 100644
 --- a/include_jni/jni.h
 +++ b/include_jni/jni.h
-@@ -1115,7 +1115,14 @@
+@@ -1115,7 +1115,15 @@ jint JNI_GetCreatedJavaVMs(JavaVM**, jsize, jsize*);
  #define JNIIMPORT
  #define JNIEXPORT  __attribute__ ((visibility ("default")))
  #endif
-+#if defined(GESHER)
++#if defined(GESHER) && defined(__x86_64__)
 +// Gesher: natives are entered with the System V ABI, as on x86-64 Linux
 +// (docs/decisions/0006-managed-abi.md); C++ natives registered through
-+// <nativehelper/jni_macros.h> get a thunk instead.
++// <nativehelper/jni_macros.h> get a thunk instead. On AArch64 the managed
++// ABI and the host ABI are both AAPCS64, so no bridge is needed.
 +#define JNICALL __attribute__((sysv_abi))
 +#else
  #define JNICALL
@@ -17,17 +19,20 @@ diff --git a/include_jni/jni.h b/include_jni/jni.h
  /*
   * Prototypes for functions exported by loadable shared libs.  These are
 diff --git a/include_platform_header_only/nativehelper/jni_macros.h b/include_platform_header_only/nativehelper/jni_macros.h
+index ca03288..b98df6c 100644
 --- a/include_platform_header_only/nativehelper/jni_macros.h
 +++ b/include_platform_header_only/nativehelper/jni_macros.h
-@@ -252,6 +252,38 @@
+@@ -252,6 +252,52 @@
  
  // C++14 or better, use compile-time checking.
  #if defined(__cplusplus) && __cplusplus >= 201402L
-+#if defined(GESHER)
++#if defined(GESHER) && defined(__x86_64__)
 +// Gesher: ART enters natives with the System V ABI, as on x86-64 Linux
 +// (docs/decisions/0006-managed-abi.md), but C++ natives are compiled for the
 +// Microsoft ABI and seldom say JNICALL. Each registered function gets a
 +// System V thunk that calls it; the signature check sees the function itself.
++// On AArch64 the managed ABI and the host ABI are both AAPCS64, so the entry
++// point is the function itself (the #elif below).
 +namespace nativehelper {
 +namespace detail {
 +template <auto F>
@@ -54,11 +59,23 @@ diff --git a/include_platform_header_only/nativehelper/jni_macros.h b/include_pl
 +#define _NATIVEHELPER_JNI_MAKE_METHOD_AUTOSIG(kind, name, function)                \
 +  ::nativehelper::detail::GesherSysvMethod(MAKE_INFERRED_JNI_NATIVE_METHOD(kind, name, function), \
 +                                           NATIVEHELPER_SYSV_JNI_ENTRY(function))
++#elif defined(GESHER)
++// AArch64: AAPCS64 on both sides of the JNI boundary, so the registered
++// entry point is the function itself.
++#define NATIVEHELPER_SYSV_JNI_ENTRY(fn) reinterpret_cast<void*>(fn)
++
++// Expands to a compound expression whose type is JNINativeMethod.
++#define _NATIVEHELPER_JNI_MAKE_METHOD(kind, name, sig, fn) \
++  MAKE_CHECKED_JNI_NATIVE_METHOD(kind, name, sig, fn)
++
++// Expands to a compound expression whose type is JNINativeMethod.
++#define _NATIVEHELPER_JNI_MAKE_METHOD_AUTOSIG(kind, name, function) \
++  MAKE_INFERRED_JNI_NATIVE_METHOD(kind, name, function)
 +#else
  // Expands to a compound expression whose type is JNINativeMethod.
  #define _NATIVEHELPER_JNI_MAKE_METHOD(kind, name, sig, fn) \
    MAKE_CHECKED_JNI_NATIVE_METHOD(kind, name, sig, fn)
-@@ -259,6 +291,7 @@
+@@ -259,6 +305,7 @@
  // Expands to a compound expression whose type is JNINativeMethod.
  #define _NATIVEHELPER_JNI_MAKE_METHOD_AUTOSIG(kind, name, function) \
    MAKE_INFERRED_JNI_NATIVE_METHOD(kind, name, function)

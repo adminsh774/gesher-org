@@ -2,14 +2,15 @@ diff --git a/libartbase/base/macros.h b/libartbase/base/macros.h
 index fb8165a..19ec3be 100644
 --- a/libartbase/base/macros.h
 +++ b/libartbase/base/macros.h
-@@ -27,6 +27,15 @@
+@@ -27,6 +27,16 @@
  
  // Declare a friend relationship in a class with a test. Used rather that FRIEND_TEST to avoid
  // globally importing gtest/gtest.h into the main ART header files.
 +// Calling convention of functions on either side of a boundary with ART's
 +// assembly, which uses the System V AMD64 ABI. That is the platform ABI
-+// everywhere except Windows, where Gesher has to ask for it.
-+#if defined(GESHER)
++// everywhere except Windows, where Gesher has to ask for it. On AArch64 the
++// managed ABI and the host ABI are both AAPCS64, so nothing is needed.
++#if defined(GESHER) && defined(__x86_64__)
 +#define ART_SYSV_ABI __attribute__((sysv_abi))
 +#else
 +#define ART_SYSV_ABI
