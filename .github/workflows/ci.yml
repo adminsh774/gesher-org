@@ -525,7 +525,6 @@ jobs:
       # flaking the gate. jar() re-verifies the SHA-256 on every use,
       # so a stale or tampered cache entry cannot pass.
       - name: Cache android-all jar
-        if: matrix.group == 'java'
         uses: actions/cache@v4
         with:
           path: ~/.cache/gesher
