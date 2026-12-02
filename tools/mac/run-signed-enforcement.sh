@@ -26,9 +26,10 @@ echo "--- unentitled: must list no entitlements ---"
 codesign -d --entitlements - "$OUT/se-unentitled" 2>&1 | grep -E "allow-jit" && echo "UNEXPECTED allow-jit"
 codesign -dv "$OUT/se-entitled" 2>&1 | grep -E "flags=.*runtime" || echo "MISSING hardened runtime flag"
 echo "=== control: unentitled binary ==="
-"$OUT/se-unentitled" --expect-mmap-fail 2>&1 | tee "$OUT/control.log"; echo "control exit: ${PIPESTATUS[0]} (0 = refused, expected)"
+"$OUT/se-unentitled" --expect-mmap-fail 2>&1 | tee "$OUT/control.log"; crc=${PIPESTATUS[0]}; echo "control exit: $crc (0 = refused, expected)"
 echo "=== main: entitled binary ==="
 "$OUT/se-entitled" 2>&1 | tee "$OUT/main.log"; rc=${PIPESTATUS[0]}
-echo "main exit: $rc (0 ENFORCED, 1 F32-DEFECT, 2 NOT-ENFORCED, 3 ENV-BROKEN)"
+echo "main exit: $rc (0 ENFORCED, 1 F32-DEFECT, 2 NOT-ENFORCED, 3 ENV-BROKEN, 4 CONTROL-FAILED)"
 grep -E "^SE-VERDICT" "$OUT/main.log"
+if [ "$crc" -ne 0 ]; then exit 4; fi
 exit "$rc"
