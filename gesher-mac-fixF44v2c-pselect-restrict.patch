@@ -1,0 +1,32 @@
+diff --git a/compat/posix/include/sys/select.h b/compat/posix/include/sys/select.h
+index ba29734..11b5eed 100644
+--- a/compat/posix/include/sys/select.h
++++ b/compat/posix/include/sys/select.h
+@@ -65,8 +65,9 @@ extern "C" {
+ // poll_darwin.cc converts.
+ int select(int nfds, fd_set* __restrict readfds, fd_set* __restrict writefds,
+            fd_set* __restrict exceptfds, struct timeval* __restrict timeout);
+-int pselect(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
+-            const struct timespec* timeout, const sigset_t* sigmask);
++int pselect(int nfds, fd_set* __restrict readfds, fd_set* __restrict writefds,
++            fd_set* __restrict exceptfds, const struct timespec* __restrict timeout,
++            const sigset_t* __restrict sigmask);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/compat/posix/src/darwin/poll_darwin.cc b/compat/posix/src/darwin/poll_darwin.cc
+index 5d75889..d682a2a 100644
+--- a/compat/posix/src/darwin/poll_darwin.cc
++++ b/compat/posix/src/darwin/poll_darwin.cc
+@@ -76,8 +76,9 @@ int select(int nfds, fd_set* __restrict readfds, fd_set* __restrict writefds,
+   return result;
+ }
+ 
+-int pselect(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
+-            const struct timespec* timeout, const sigset_t* sigmask) {
++int pselect(int nfds, fd_set* __restrict readfds, fd_set* __restrict writefds,
++            fd_set* __restrict exceptfds, const struct timespec* __restrict timeout,
++            const sigset_t* __restrict sigmask) {
+   sigset_t old_mask{};
+   bool swapped = false;
+   if (sigmask != nullptr) {
