@@ -659,6 +659,18 @@ int64_t PathconfValue(int name) {
 int64_t BIONIC_SYSV Pathconf(const char*, int name) { return PathconfValue(name); }
 int64_t BIONIC_SYSV Fpathconf(int, int name) { return PathconfValue(name); }
 
+// The page size guest code sees: the host's (16384 on Apple silicon),
+// matching Getpagesize and AT_PAGESZ. ART's runtime CHECKs sysconf
+// against its own page size, so all three must agree.
+int64_t GuestPageSize() {
+#ifdef __APPLE__
+  const long page_size = ::sysconf(_SC_PAGESIZE);
+  return page_size > 0 ? page_size : 4096;
+#else
+  return 4096;
+#endif
+}
+
 // sysconf, by bionic's _SC_* numbers (libc/include/bits/sysconf.h).
 int64_t BIONIC_SYSV Sysconf(int name) {
 #ifdef __APPLE__
@@ -680,7 +692,7 @@ int64_t BIONIC_SYSV Sysconf(int name) {
       size_t len = sizeof(bytes);
       sysctlbyname("hw.memsize", &bytes, &len, nullptr, 0);
     }
-    return static_cast<int64_t>(bytes / 4096);
+    return static_cast<int64_t>(bytes / static_cast<uint64_t>(GuestPageSize()));
   };
   auto processors = [] { return ::sysconf(_SC_NPROCESSORS_ONLN); };
 #else
@@ -715,7 +727,7 @@ int64_t BIONIC_SYSV Sysconf(int name) {
     case 0x1c: return 6;       // _SC_TZNAME_MAX
     case 0x25: return 65536;   // _SC_ATEXIT_MAX
     case 0x26: return 1024;    // _SC_IOV_MAX
-    case 0x27: case 0x28: return 4096;  // _SC_PAGESIZE, _SC_PAGE_SIZE
+    case 0x27: case 0x28: return GuestPageSize();  // _SC_PAGESIZE, _SC_PAGE_SIZE
     case 0x36: return kSemValueMax;    // _SC_SEM_VALUE_MAX
     case 0x47: case 0x48: return 1024;  // _SC_GETGR_R_SIZE_MAX, _SC_GETPW_R_SIZE_MAX
     case 0x49: return 256;     // _SC_LOGIN_NAME_MAX
@@ -805,7 +817,7 @@ int BIONIC_SYSV Setpriority(int which, uint32_t who, int prio) {
 // gesher-base's, which /proc/self/auxv reports too.
 uint64_t BIONIC_SYSV Getauxval(uint64_t type) {
   switch (type) {
-    case 6: return 4096;                                                 // AT_PAGESZ
+    case 6: return static_cast<uint64_t>(GuestPageSize());               // AT_PAGESZ
     case 11: case 12: return getuid();                                   // AT_UID, AT_EUID
     case 13: case 14: return getgid();                                   // AT_GID, AT_EGID
     case 15: return reinterpret_cast<uint64_t>(gesher_auxv_platform());  // AT_PLATFORM
