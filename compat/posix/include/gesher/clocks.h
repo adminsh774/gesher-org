@@ -6,16 +6,20 @@
 #include <errno.h>
 #include <stdint.h>
 #include <time.h>
+#if !defined(__APPLE__)
 #include <windows.h>
+#endif
 #include <gesher/awake_clock.h>
 
 namespace gesher {
 
+#if !defined(__APPLE__)
 inline int64_t InterruptTicksToNanos(ULONGLONG ticks) {
   // Win32 interrupt clocks count 100 ns units. Saturate before conversion.
   return ticks > static_cast<ULONGLONG>(INT64_MAX / 100)
              ? INT64_MAX : static_cast<int64_t>(ticks) * 100;
 }
+#endif
 
 // Linux CLOCK_MONOTONIC / Android uptime: time spent asleep is excluded.
 inline int64_t MonotonicNanos() {
@@ -24,9 +28,14 @@ inline int64_t MonotonicNanos() {
 
 // Linux CLOCK_BOOTTIME / Android elapsedRealtime: sleep/hibernate is included.
 inline int64_t BoottimeNanos() {
+#if defined(__APPLE__)
+  // mach_continuous_time counts through sleep (time_darwin's BOOTTIME).
+  return gesher_boottime_nanos();
+#else
   ULONGLONG ticks;
   QueryInterruptTimePrecise(&ticks);
   return InterruptTicksToNanos(ticks);
+#endif
 }
 
 // Host clock IDs are used here, not the guest Linux ABI's integer IDs. Wall

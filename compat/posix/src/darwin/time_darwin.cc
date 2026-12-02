@@ -515,3 +515,8 @@ void TimerAfterFork() {
   new (&g_itimer_once) std::once_flag();
 }
 }  // namespace gesher
+
+// gesher/clocks.h: CLOCK_BOOTTIME nanoseconds (sleep included).
+extern "C" int64_t gesher_boottime_nanos(void) {
+  return gesher::MachToNs(mach_continuous_time());
+}
