@@ -30,7 +30,7 @@
 
 #include <sys/ucontext.h>
 
-extern "C" int pthread_threadid_np(void* thread, uint64_t* thread_id);
+extern "C" int pthread_threadid_np(pthread_t thread, uint64_t* thread_id);
 
 namespace gesher {
 namespace {

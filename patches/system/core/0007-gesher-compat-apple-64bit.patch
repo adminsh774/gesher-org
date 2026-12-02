@@ -1,0 +1,15 @@
+diff --git a/libutils/include/utils/Compat.h b/libutils/include/utils/Compat.h
+index 7783298..3a65f0f 100644
+--- a/libutils/include/utils/Compat.h
++++ b/libutils/include/utils/Compat.h
+@@ -23,7 +23,9 @@
+ #include <sys/mman.h>
+ #endif
+ 
+-#if defined(__APPLE__)
++/* Gesher: gesher-base provides off64_t and the *64 functions itself
++ * (compat/posix/include/sys/types.h, src/darwin/fd_darwin.cc). */
++#if defined(__APPLE__) && !defined(GESHER)
+ 
+ /* Mac OS has always had a 64-bit off_t, so it doesn't have off64_t. */
+ static_assert(sizeof(off_t) >= 8, "This code requires that Mac OS have at least a 64-bit off_t.");

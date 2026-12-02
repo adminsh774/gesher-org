@@ -12,9 +12,12 @@
 #include <stddef.h>
 #include <stdint.h>
 #if defined(__APPLE__)
-// The guest sigset_t is 64 bits; Darwin's is 32. Claim the guard before
-// <sys/types.h> pulls Darwin's typedef in, so ours stands.
+// The guest sigset_t is 64 bits; Darwin's is 32. Claim Darwin's guard
+// (_SIGSET_T) before <sys/types.h> pulls its typedef in, so ours stands.
+#ifndef _SIGSET_T
+#define _SIGSET_T
 typedef unsigned long long sigset_t;
+#endif
 #define _SIGSET_T_
 #endif
 #include <sys/types.h>
@@ -189,6 +192,7 @@ typedef struct {
 #define CLD_CONTINUED 6
 
 typedef void (*sighandler_t)(int);
+typedef sighandler_t sig_t;
 
 #ifndef SIG_DFL
 #define SIG_DFL ((sighandler_t)0)
@@ -235,6 +239,7 @@ int sigwait(const sigset_t* set, int* sig);
 int sigsuspend(const sigset_t* mask);
 int sigpending(sigset_t* set);
 int kill(pid_t pid, int sig);
+int raise(int sig);
 int tgkill(pid_t tgid, pid_t tid, int sig);
 int sigqueue(pid_t pid, int sig, const union sigval value);
 int sigwaitinfo(const sigset_t* set, siginfo_t* info);

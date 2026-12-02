@@ -203,6 +203,10 @@ else()
     ${CMAKE_CURRENT_LIST_DIR}/src/darwin/fork_darwin.cc)
   add_library(gesher_posix STATIC ${_gesher_posix_common} ${_gesher_posix_darwin})
   target_link_libraries(gesher_posix PUBLIC pthread)
+  # /dev/binder (src/darwin/binder_darwin.cc) speaks the kernel driver's
+  # ABI, from bionic's uapi header; searched last, as on Windows.
+  set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/src/darwin/binder_darwin.cc PROPERTIES
+    COMPILE_OPTIONS "-idirafter;${AOSP_DIR}/bionic/libc/kernel/uapi")
 endif()
 
 target_include_directories(gesher_posix BEFORE PUBLIC ${CMAKE_CURRENT_LIST_DIR}/include)

@@ -11,7 +11,31 @@ typedef _pid_t pid_t;
 #endif
 #endif
 
+#if defined(__APPLE__)
+// The guest sigset_t is 64 bits and the statvfs counts are 64-bit; Darwin's
+// are 32-bit. Claim Darwin's per-type guards before its headers typedef
+// theirs, so the guest types stand everywhere, host headers included.
+#ifndef _SIGSET_T
+#define _SIGSET_T
+typedef unsigned long long sigset_t;
+#endif
+#define _SIGSET_T_
+#ifndef _FSBLKCNT_T
+#define _FSBLKCNT_T
+typedef unsigned long long fsblkcnt_t;
+#endif
+#ifndef _FSFILCNT_T
+#define _FSFILCNT_T
+typedef unsigned long long fsfilcnt_t;
+#endif
+#endif
+
 #include_next <sys/types.h>
+
+#if defined(__APPLE__)
+// Darwin's off_t is 64-bit already; the *64 names are the same functions.
+typedef off_t off64_t;
+#endif
 
 #if defined(_WIN32)
 // mingw lacks these (or sizes them differently); Darwin and glibc define

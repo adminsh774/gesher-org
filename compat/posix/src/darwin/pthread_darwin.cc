@@ -14,7 +14,7 @@
 #include "../internal.h"
 #include "host_libc.h"
 
-extern "C" int pthread_threadid_np(void* thread, uint64_t* thread_id);
+extern "C" int pthread_threadid_np(pthread_t thread, uint64_t* thread_id);
 extern "C" void* pthread_get_stackaddr_np(pthread_t thread);
 extern "C" size_t pthread_get_stacksize_np(pthread_t thread);
 
@@ -64,6 +64,42 @@ void* ThreadMain(void* raw) {
 
 void SetClearTid(int* tid_address) { g_clear_tid = tid_address; }
 
+namespace timed_lock {
+
+// Darwin has no timed mutex/rwlock waits. Poll trylock against the
+// CLOCK_REALTIME deadline (Linux's timedlock contract), backing off
+// briefly between attempts.
+bool ValidAbstime(const struct timespec* ts) {
+  return ts != nullptr && ts->tv_sec >= 0 && ts->tv_nsec >= 0 && ts->tv_nsec < 1000000000;
+}
+
+bool DeadlineReached(const struct timespec* ts) {
+  struct timespec now {};
+  if (clock_gettime(CLOCK_REALTIME, &now) != 0) return true;
+  if (now.tv_sec != ts->tv_sec) return now.tv_sec > ts->tv_sec;
+  return now.tv_nsec >= ts->tv_nsec;
+}
+
+void Backoff() {
+  struct timespec pause {0, 100000};  // 100 us
+  nanosleep(&pause, nullptr);
+}
+
+template <typename Lock, typename Trylock>
+int TimedLock(Lock* lock, const struct timespec* ts, Trylock trylock) {
+  if (!ValidAbstime(ts)) return EINVAL;
+  for (;;) {
+    int result = trylock(lock);
+    if (result == 0) return 0;
+    int error = ErrnoFromHost(result);
+    if (error != EBUSY) return error;
+    if (DeadlineReached(ts)) return ETIMEDOUT;
+    Backoff();
+  }
+}
+
+}  // namespace timed_lock
+
 }  // namespace gesher
 
 extern "C" {
@@ -88,7 +124,7 @@ int gesher_pthread_create(pthread_t* thread, const pthread_attr_t* attr,
 
 int gesher_pthread_kill(pthread_t thread, int sig) {
   uint64_t tid = 0;
-  if (pthread_threadid_np(reinterpret_cast<void*>(thread), &tid) != 0) return ESRCH;
+  if (pthread_threadid_np(thread, &tid) != 0) return ESRCH;
   if (gesher::ThreadKill(static_cast<int>(tid), sig) < 0) return errno;
   return 0;
 }
@@ -164,6 +200,24 @@ int pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(vo
   static Fn fn = gesher::host::Resolve<Fn>("pthread_atfork");
   int result = fn(prepare, parent, child);
   return result == 0 ? 0 : gesher::ErrnoFromHost(result);
+}
+
+int gesher_pthread_mutex_timedlock(pthread_mutex_t* m, const struct timespec* ts) {
+  using Fn = int (*)(pthread_mutex_t*);
+  static Fn fn = gesher::host::Resolve<Fn>("pthread_mutex_trylock");
+  return gesher::timed_lock::TimedLock(m, ts, fn);
+}
+
+int gesher_pthread_rwlock_timedrdlock(pthread_rwlock_t* l, const struct timespec* ts) {
+  using Fn = int (*)(pthread_rwlock_t*);
+  static Fn fn = gesher::host::Resolve<Fn>("pthread_rwlock_tryrdlock");
+  return gesher::timed_lock::TimedLock(l, ts, fn);
+}
+
+int gesher_pthread_rwlock_timedwrlock(pthread_rwlock_t* l, const struct timespec* ts) {
+  using Fn = int (*)(pthread_rwlock_t*);
+  static Fn fn = gesher::host::Resolve<Fn>("pthread_rwlock_trywrlock");
+  return gesher::timed_lock::TimedLock(l, ts, fn);
 }
 
 }  // extern "C"

@@ -4,6 +4,10 @@
 
 #include <fcntl.h>
 
+#undef LOCK_SH
+#undef LOCK_EX
+#undef LOCK_NB
+#undef LOCK_UN
 #define LOCK_SH 1
 #define LOCK_EX 2
 #define LOCK_NB 4

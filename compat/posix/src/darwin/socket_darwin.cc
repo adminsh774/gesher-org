@@ -381,7 +381,7 @@ int RegisterNewSocket(int fd, int domain, int type, int protocol, bool nonblocki
   int one = 1;
   gesher::host::setsockopt()(fd, SOL_SOCKET, gesher::kHostSoNosigpipe, &one, sizeof(one));
   gesher::RegisterOfd(fd, O_RDWR | (nonblocking ? O_NONBLOCK : 0));
-  if (nonblocking) gesher::host::fcntl()(fd, F_SETFL, darwin_flags::kHostNonblock);
+  if (nonblocking) gesher::host::fcntl()(fd, F_SETFL, gesher::darwin_flags::kHostNonblock);
   gesher::RegisterSocket(fd, domain, type, protocol);
   return fd;
 }

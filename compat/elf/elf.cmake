@@ -9,7 +9,8 @@ if(APPLE)
   add_library(gesher_elf STATIC
     ${CMAKE_CURRENT_LIST_DIR}/elf_loader.cc
     ${CMAKE_CURRENT_LIST_DIR}/tls.cc)
-  target_include_directories(gesher_elf PUBLIC ${CMAKE_CURRENT_LIST_DIR}/include)
+  target_include_directories(gesher_elf PUBLIC ${CMAKE_CURRENT_LIST_DIR}/include
+    ${CMAKE_CURRENT_LIST_DIR}/../arm64/include)
   target_include_directories(gesher_elf PRIVATE ${CMAKE_CURRENT_LIST_DIR})
   target_compile_options(gesher_elf PRIVATE -Wall -Wextra -Werror)
   target_link_libraries(gesher_elf PUBLIC gesher_posix)

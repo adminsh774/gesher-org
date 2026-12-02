@@ -92,6 +92,10 @@ typedef unsigned short sa_family_t;
 
 #define SOMAXCONN 4096
 
+// Darwin's <sys/proc_info.h> sizes its address buffers with this; the value
+// is Darwin's.
+#define SOCK_MAXADDRLEN 255
+
 #define MSG_OOB          0x01
 #define MSG_PEEK         0x02
 #define MSG_DONTROUTE    0x04

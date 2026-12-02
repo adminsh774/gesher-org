@@ -1,6 +1,10 @@
 // gesher-base: <sys/mount.h>. Mount namespaces do not exist on Windows; the
-// calls fail with ENOSYS.
+// calls fail with ENOSYS. On Darwin this header also carries Linux's
+// struct statfs (Darwin declares its own in <sys/mount.h>, and sqlite
+// includes this header for it), implemented in src/darwin/system_darwin.cc.
 #pragma once
+
+#include <sys/types.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,6 +24,48 @@ extern "C" {
 int mount(const char* source, const char* target, const char* type, unsigned long flags,
           const void* data);
 int umount2(const char* target, int flags);
+
+typedef struct {
+  int __val[2];
+} fsid_t;
+
+// Linux's struct statfs (LP64 field order).
+struct statfs {
+  long f_type;
+  long f_bsize;
+  fsblkcnt_t f_blocks;
+  fsblkcnt_t f_bfree;
+  fsblkcnt_t f_bavail;
+  fsfilcnt_t f_files;
+  fsfilcnt_t f_ffree;
+  fsid_t f_fsid;
+  long f_namelen;
+  long f_frsize;
+  long f_flags;
+  long f_spare[4];
+};
+
+#define ST_RDONLY      1
+#define ST_NOSUID      2
+#define ST_NODEV       4
+#define ST_NOEXEC      8
+#define ST_SYNCHRONOUS 16
+#define ST_MANDLOCK    64
+#define ST_NOATIME     1024
+#define ST_NODIRATIME  2048
+#define ST_RELATIME    4096
+
+// The MNT_* spellings sqlite and other BSD-flavoured code test in f_flags;
+// the values coincide with ST_* for the shared bits.
+#define MNT_RDONLY      ST_RDONLY
+#define MNT_NOSUID      ST_NOSUID
+#define MNT_NODEV       ST_NODEV
+#define MNT_NOEXEC      ST_NOEXEC
+#define MNT_SYNCHRONOUS ST_SYNCHRONOUS
+#define MNT_LOCAL       0x1000
+
+int statfs(const char* path, struct statfs* buf);
+int fstatfs(int fd, struct statfs* buf);
 
 #ifdef __cplusplus
 }

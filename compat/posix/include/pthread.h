@@ -73,15 +73,23 @@ int gesher_pthread_kill(pthread_t thread, int sig);
 GESHER_PTHREAD_LINUX_ERRNO(pthread_join, (pthread_t t, void** res), (t, res))
 GESHER_PTHREAD_LINUX_ERRNO(pthread_mutex_lock, (pthread_mutex_t* m), (m))
 GESHER_PTHREAD_LINUX_ERRNO(pthread_mutex_trylock, (pthread_mutex_t* m), (m))
-GESHER_PTHREAD_LINUX_ERRNO(pthread_mutex_timedlock,
-                           (pthread_mutex_t* m, const struct timespec* ts), (m, ts))
 GESHER_PTHREAD_LINUX_ERRNO(pthread_cond_timedwait,
                            (pthread_cond_t* c, pthread_mutex_t* m, const struct timespec* ts),
                            (c, m, ts))
+#if defined(__APPLE__)
+// Darwin has no timed mutex/rwlock waits; src/darwin/pthread_darwin.cc
+// implements them over trylock against the CLOCK_REALTIME deadline.
+int gesher_pthread_mutex_timedlock(pthread_mutex_t* m, const struct timespec* ts);
+int gesher_pthread_rwlock_timedrdlock(pthread_rwlock_t* l, const struct timespec* ts);
+int gesher_pthread_rwlock_timedwrlock(pthread_rwlock_t* l, const struct timespec* ts);
+#else
+GESHER_PTHREAD_LINUX_ERRNO(pthread_mutex_timedlock,
+                           (pthread_mutex_t* m, const struct timespec* ts), (m, ts))
 GESHER_PTHREAD_LINUX_ERRNO(pthread_rwlock_timedrdlock,
                            (pthread_rwlock_t* l, const struct timespec* ts), (l, ts))
 GESHER_PTHREAD_LINUX_ERRNO(pthread_rwlock_timedwrlock,
                            (pthread_rwlock_t* l, const struct timespec* ts), (l, ts))
+#endif
 #undef GESHER_PTHREAD_LINUX_ERRNO
 #undef pthread_join
 #undef pthread_mutex_lock
