@@ -15,6 +15,22 @@
 // this code (syscall.cc), whichever module calls these functions.
 #pragma once
 
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct gesher_futex_interrupt {
+  pthread_mutex_t lock;         // PTHREAD_MUTEX_INITIALIZER
+  volatile int32_t requested;   // an interrupt is requested and not yet consumed
+  void* waiter;                 // the owner thread's current wait, under `lock`
+  const volatile void* address; // or the word it waits on (futex_darwin)
+};
+#define GESHER_FUTEX_INTERRUPT_INIT {PTHREAD_MUTEX_INITIALIZER, 0, 0, 0}
+#else
 #include <windows.h>
 
 #ifdef __cplusplus
@@ -28,6 +44,7 @@ struct gesher_futex_interrupt {
   const volatile void* address;  // or the word it waits on with WaitOnAddress
 };
 #define GESHER_FUTEX_INTERRUPT_INIT {SRWLOCK_INIT, 0, 0, 0}
+#endif
 
 // The calling thread's futex waits become interruptible through `cell`
 // (nullptr: no longer). The cell must outlive the attachment.

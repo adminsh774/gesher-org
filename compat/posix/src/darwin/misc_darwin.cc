@@ -2,6 +2,8 @@
 // interfaces on Darwin. The guest identity model matches the Win32
 // backend: the app uid (GESHER_UID or 10000), never the host uid.
 #include <errno.h>
+#include <mntent.h>
+#include <stdio.h>
 #include <limits.h>
 #include <sched.h>
 #include <stdarg.h>
@@ -615,3 +617,138 @@ char*** EnvironmentSlot() {
 }  // namespace gesher
 
 extern "C" char*** gesher_environment_slot() { return gesher::EnvironmentSlot(); }
+
+// --- mntent ------------------------------------------------------------------
+// The mount table is the guest's own (/proc/mounts, served by procfs):
+// setmntent opens it and getmntent parses its lines, unescaping the
+// \040-style octal escapes procfs writes for spaces and friends.
+
+namespace {
+
+struct MntentState {
+  struct mntent entry = {};
+  char fsname[1024] = {};
+  char dir[1024] = {};
+  char type[128] = {};
+  char opts[1024] = {};
+  char line[4096] = {};
+};
+
+void UnescapeMountField(char* field) {
+  char* read = field;
+  char* write = field;
+  while (*read != '\0') {
+    if (read[0] == '\\' && read[1] >= '0' && read[1] <= '7' && read[2] >= '0' &&
+        read[2] <= '7' && read[3] >= '0' && read[3] <= '7') {
+      *write++ = static_cast<char>(((read[1] - '0') << 6) | ((read[2] - '0') << 3) |
+                                   (read[3] - '0'));
+      read += 4;
+    } else {
+      *write++ = *read++;
+    }
+  }
+  *write = '\0';
+}
+
+struct mntent* ParseMountLine(char* line, MntentState* state) {
+  char* fields[6];
+  int count = 0;
+  char* p = line;
+  while (count < 6) {
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p == '\0' || *p == '\n') break;
+    fields[count++] = p;
+    while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n') ++p;
+    if (*p != '\0') *p++ = '\0';
+  }
+  if (count < 4) return nullptr;
+  auto copy = [](char* dst, size_t size, const char* src) {
+    ::strncpy(dst, src, size - 1);
+    dst[size - 1] = '\0';
+    UnescapeMountField(dst);
+  };
+  copy(state->fsname, sizeof(state->fsname), fields[0]);
+  copy(state->dir, sizeof(state->dir), fields[1]);
+  copy(state->type, sizeof(state->type), fields[2]);
+  copy(state->opts, sizeof(state->opts), fields[3]);
+  state->entry.mnt_fsname = state->fsname;
+  state->entry.mnt_dir = state->dir;
+  state->entry.mnt_type = state->type;
+  state->entry.mnt_opts = state->opts;
+  state->entry.mnt_freq = count > 4 ? ::atoi(fields[4]) : 0;
+  state->entry.mnt_passno = count > 5 ? ::atoi(fields[5]) : 0;
+  return &state->entry;
+}
+
+}  // namespace
+
+extern "C" FILE* setmntent(const char* filename, const char* /*type*/) {
+  if (filename == nullptr) {
+    errno = EINVAL;
+    return nullptr;
+  }
+  return fopen(filename, "r");
+}
+
+extern "C" struct mntent* getmntent(FILE* stream) {
+  static thread_local MntentState state;
+  if (stream == nullptr) return nullptr;
+  while (fgets(state.line, sizeof(state.line), stream) != nullptr) {
+    if (struct mntent* entry = ParseMountLine(state.line, &state)) return entry;
+  }
+  return nullptr;
+}
+
+extern "C" struct mntent* getmntent_r(FILE* stream, struct mntent* entry, char* buffer,
+                                       int buffer_size) {
+  if (stream == nullptr || entry == nullptr || buffer == nullptr || buffer_size < 256) {
+    errno = EINVAL;
+    return nullptr;
+  }
+  // The caller's buffer holds the four strings back to back.
+  MntentState state;
+  while (fgets(state.line, sizeof(state.line), stream) != nullptr) {
+    struct mntent* parsed = ParseMountLine(state.line, &state);
+    if (parsed == nullptr) continue;
+    const size_t need = ::strlen(state.fsname) + ::strlen(state.dir) +
+                        ::strlen(state.type) + ::strlen(state.opts) + 4;
+    if (need > static_cast<size_t>(buffer_size)) {
+      errno = ERANGE;
+      return nullptr;
+    }
+    char* at = buffer;
+    auto place = [&at](const char* src) {
+      char* dst = at;
+      ::strcpy(dst, src);
+      at += ::strlen(src) + 1;
+      return dst;
+    };
+    entry->mnt_fsname = place(state.fsname);
+    entry->mnt_dir = place(state.dir);
+    entry->mnt_type = place(state.type);
+    entry->mnt_opts = place(state.opts);
+    entry->mnt_freq = state.entry.mnt_freq;
+    entry->mnt_passno = state.entry.mnt_passno;
+    return entry;
+  }
+  return nullptr;
+}
+
+extern "C" int endmntent(FILE* stream) {
+  if (stream != nullptr) fclose(stream);
+  return 1;
+}
+
+// The option `opt` in the comma-separated mnt_opts, alone or as opt=value.
+extern "C" char* hasmntopt(const struct mntent* mnt, const char* opt) {
+  size_t len = ::strlen(opt);
+  char* p = mnt->mnt_opts;
+  while (p != nullptr && *p != '\0') {
+    if (::strncmp(p, opt, len) == 0 && (p[len] == '\0' || p[len] == ',' || p[len] == '=')) {
+      return p;
+    }
+    p = ::strchr(p, ',');
+    if (p != nullptr) ++p;
+  }
+  return nullptr;
+}

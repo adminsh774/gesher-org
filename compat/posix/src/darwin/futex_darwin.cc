@@ -22,6 +22,7 @@
 
 #include "../internal.h"
 
+#include <gesher/futex_interrupt.h>
 #include <linux/futex.h>
 
 extern "C" {
@@ -71,8 +72,23 @@ int32_t CurrentTid() {
   return static_cast<int32_t>(tid);
 }
 
+thread_local gesher_futex_interrupt* g_interrupt_cell = nullptr;
+
+bool ConsumeInterrupt() {
+  gesher_futex_interrupt* cell = g_interrupt_cell;
+  if (cell == nullptr) return false;
+  int32_t expected = 1;
+  return __atomic_compare_exchange_n(&cell->requested, &expected, 0, false, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_RELAXED);
+}
+
 int UlockWait(volatile int* addr, int expected, const struct timespec* timeout,
               bool absolute, bool realtime) {
+  if (ConsumeInterrupt()) {
+    errno = EINTR;
+    return -1;
+  }
+  if (g_interrupt_cell != nullptr) g_interrupt_cell->address = addr;
   int64_t remaining_us;
   if (timeout == nullptr) {
     remaining_us = -1;
@@ -113,6 +129,11 @@ int UlockWait(volatile int* addr, int expected, const struct timespec* timeout,
       return -1;
     }
     if (error == EINTR) {
+      ConsumeInterrupt();
+      errno = EINTR;
+      return -1;
+    }
+    if (ConsumeInterrupt()) {
       errno = EINTR;
       return -1;
     }
@@ -398,6 +419,11 @@ struct RobustListHead {
 thread_local RobustListHead g_robust_head;
 thread_local bool g_robust_registered = false;
 
+// Every registered head, by owner tid, so process-exit and exec walks can
+// reach other threads' lists.
+std::mutex g_robust_registry_mutex;
+std::map<int32_t, RobustListHead> g_robust_registry;
+
 void ProcessRobustList() {
   if (!g_robust_registered || g_robust_head.list == nullptr) return;
   int32_t tid = CurrentTid();
@@ -442,10 +468,14 @@ int SetRobustList(void* head, size_t length) {
   if (head == nullptr) {
     g_robust_registered = false;
     g_robust_head = RobustListHead{};
+    std::lock_guard<std::mutex> lock(gesher::g_robust_registry_mutex);
+    g_robust_registry.erase(CurrentTid());
     return 0;
   }
   g_robust_head = *static_cast<RobustListHead*>(head);
   g_robust_registered = true;
+  std::lock_guard<std::mutex> lock(g_robust_registry_mutex);
+  g_robust_registry[CurrentTid()] = g_robust_head;
   return 0;
 }
 
@@ -479,3 +509,62 @@ void FutexAfterFork() {
   g_robust_registered = false;
 }
 }  // namespace gesher
+
+// --- gesher/futex_interrupt.h + gesher/robust_futex.h (Darwin) ----------------
+
+extern "C" void gesher_futex_interrupt_attach(gesher_futex_interrupt* cell) {
+  gesher::g_interrupt_cell = cell;
+  if (cell != nullptr) cell->address = nullptr;
+}
+
+extern "C" void gesher_futex_interrupt_request(gesher_futex_interrupt* cell) {
+  if (cell == nullptr) return;
+  __atomic_store_n(&cell->requested, 1, __ATOMIC_RELEASE);
+  const volatile void* address = cell->address;
+  if (address != nullptr) {
+    __ulock_wake(gesher::kUlCompareAndWait | gesher::kUlNoErrno,
+                 const_cast<void*>(address), 0);
+    gesher::QueueWake(
+        const_cast<volatile int*>(static_cast<const volatile int*>(address)), 1,
+        0xFFFFFFFF);
+  }
+}
+
+void RobustListThreadExit() { gesher::ProcessRobustList(); }
+
+namespace {
+// Walks one registered head for owner `tid` (ProcessRobustList's walk,
+// parameterized for other threads' lists at process exit / exec).
+void ProcessRobustHead(int32_t tid, const gesher::RobustListHead& head) {
+  if (head.list == nullptr) return;
+  auto* entry = static_cast<void**>(head.list);
+  for (int guard = 0; guard < 100000; ++guard) {
+    void* next = *entry;
+    if (next == head.list || next == nullptr) break;
+    auto* futex_word =
+        reinterpret_cast<volatile int*>(reinterpret_cast<char*>(entry) + head.futex_offset);
+    int current = *futex_word;
+    if ((current & FUTEX_TID_MASK) == tid) {
+      *futex_word = (current & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
+      if (current & FUTEX_WAITERS) gesher::UlockWake(futex_word, 1);
+    }
+    entry = static_cast<void**>(next);
+  }
+}
+
+void ProcessAllRobustLists() {
+  std::map<int32_t, gesher::RobustListHead> heads;
+  {
+    std::lock_guard<std::mutex> lock(gesher::g_robust_registry_mutex);
+    heads = gesher::g_robust_registry;
+  }
+  for (const auto& [tid, head] : heads) ProcessRobustHead(tid, head);
+}
+}  // namespace
+
+void RobustListProcessExit(uint32_t) { ProcessAllRobustLists(); }
+void RobustListExecRelease() { ProcessAllRobustLists(); }
+void RobustListBeforeKill(uint32_t) {
+  // Another process's lists are walked by its own exit paths; a host
+  // SIGKILL cannot be intercepted, as the header documents for TerminateProcess.
+}

@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "../internal.h"
+#include <gesher/resource_limits.h>
 #include "../ofd_internal.h"
 #include "host_libc.h"
 
@@ -347,3 +348,26 @@ int getloadavg(double loadavg[], int nelem) {
 }
 
 }  // extern "C"
+
+namespace gesher {
+
+// The usage of the children this process has reaped, from the host's
+// RUSAGE_CHILDREN (Darwin keeps it itself; no per-child recording is
+// needed). Times in 100 ns units, ru_maxrss converted from the host's
+// bytes to KiB.
+ChildUsage ReapedChildUsage() {
+  struct rusage usage = {};
+  if (::getrusage(RUSAGE_CHILDREN, &usage) != 0) return {};
+  auto hundred_ns = [](const struct timeval& t) {
+    return (static_cast<uint64_t>(t.tv_sec) * 1000000 + static_cast<uint64_t>(t.tv_usec)) * 10;
+  };
+  ChildUsage out;
+  out.user_100ns = hundred_ns(usage.ru_utime);
+  out.kernel_100ns = hundred_ns(usage.ru_stime);
+  out.maxrss_kib = static_cast<uint64_t>(usage.ru_maxrss);
+  out.minflt = static_cast<uint64_t>(usage.ru_minflt);
+  return out;
+}
+
+}  // namespace gesher
+

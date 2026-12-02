@@ -32,7 +32,14 @@
 
 #include <gesher/bionic_shim.h>
 
+#ifndef __APPLE__
 #include <windows.h>
+#else
+#include <linux/futex.h>
+#include <sys/syscall.h>
+
+#include <climits>
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -116,8 +123,14 @@ static_assert(sizeof(GuardState) == 4 && GuardState::is_always_lock_free);
 // __futex_wait_ex(&state, false, kUnderwayWithWaiter): sleeps only while the
 // word still holds that value; a wake or a spurious return re-reads it.
 void WaitWhileWaiter(GuardState* state) {
+#ifdef __APPLE__
+  // The same wait through the guest futex layer (which is __ulock-backed
+  // on Darwin): sleep only while the word still holds kUnderwayWithWaiter.
+  ::syscall(SYS_futex, state, FUTEX_WAIT, kUnderwayWithWaiter, nullptr, nullptr, 0);
+#else
   int32_t expected = kUnderwayWithWaiter;
   WaitOnAddress(reinterpret_cast<volatile void*>(state), &expected, sizeof(expected), INFINITE);
+#endif
 }
 
 int BIONIC_SYSV GuardAcquire(void* guard) {
@@ -148,7 +161,13 @@ int BIONIC_SYSV GuardAcquire(void* guard) {
 void GuardSet(void* guard, int32_t value) {
   auto* state = static_cast<GuardState*>(guard);
   int32_t old_value = state->exchange(value, std::memory_order_release);
-  if (old_value == kUnderwayWithWaiter) WakeByAddressAll(reinterpret_cast<void*>(state));
+  if (old_value == kUnderwayWithWaiter) {
+#ifdef __APPLE__
+    ::syscall(SYS_futex, state, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+#else
+    WakeByAddressAll(reinterpret_cast<void*>(state));
+#endif
+  }
 }
 void BIONIC_SYSV GuardRelease(void* guard) { GuardSet(guard, kComplete); }
 void BIONIC_SYSV GuardAbort(void* guard) { GuardSet(guard, kNotYetStarted); }

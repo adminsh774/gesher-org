@@ -18,22 +18,69 @@
 #include <gesher/record_locks.h>
 #include <gesher/resource_limits.h>
 
+#ifndef __APPLE__
 #include <windows.h>
 // bcrypt.h needs windows.h first.
 #include <bcrypt.h>
 #define PSAPI_VERSION 2
 #include <psapi.h>
+#else
+extern "C" void arc4random_buf(void* buf, size_t nbytes);
+extern "C" int sysctlbyname(const char* name, void* oldp, size_t* oldlenp, void* newp,
+                            size_t newlen);
+// mach host statistics (mach/mach_host.h shapes, spelled out).
+extern "C" unsigned int mach_host_self();
+extern "C" int host_statistics64(unsigned int host, int flavor, int* info, unsigned int* count);
+extern "C" int mach_port_deallocate(unsigned int task, unsigned int name);
+extern "C" unsigned int mach_task_self();
+struct GesherVmStatistics64 {
+  unsigned int free_count;
+  unsigned int active_count;
+  unsigned int inactive_count;
+  unsigned int wire_count;
+  uint64_t zero_fill_count;
+  uint64_t reactivations;
+  uint64_t pageins;
+  uint64_t pageouts;
+  uint64_t faults;
+  uint64_t cow_faults;
+  uint64_t lookups;
+  uint64_t hits;
+  uint64_t purges;
+  unsigned int purgeable_count;
+  unsigned int speculative_count;
+  uint64_t decompressions;
+  uint64_t compressions;
+  uint64_t swapins;
+  uint64_t swapouts;
+  unsigned int compressor_page_count;
+  unsigned int throttled_count;
+  unsigned int external_page_count;
+  unsigned int internal_page_count;
+  uint64_t total_uncompressed_pages_in_compressor;
+};
+struct GesherSwapUsage {
+  uint64_t total;
+  uint64_t avail;
+  uint64_t used;
+  unsigned int pagesize;
+  int encrypted;
+};
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#ifndef __APPLE__
 #include <io.h>
+#endif
 #include <linux/futex.h>
 #include <mntent.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/xattr.h>
@@ -73,7 +120,11 @@ int BlockingRecordLock(int fd, int command, void* lock) {
   // which takes a free lock without looking at it) has no wait left to end:
   // clear it so the next interruptible wait does not fail spuriously. The
   // signal itself stays queued and runs just below.
+#ifdef __APPLE__
+  __atomic_exchange_n(&cell->requested, 0, __ATOMIC_ACQ_REL);
+#else
   InterlockedExchange(&cell->requested, 0);
+#endif
   DetachSignalInterrupt();
   DeliverAfterInterrupt();
   return errno = error, result;
@@ -133,7 +184,14 @@ int BIONIC_SYSV SemPost(void* s) {
     if (count == kSemValueMax) return errno = EOVERFLOW, -1;
   } while (!Word(s)->compare_exchange_weak(state, (count + 1) | (state & kSemShared)));
   if ((state & kSemShared) == 0) {
+#ifdef __APPLE__
+    const int saved_errno = errno;
+    ::syscall(SYS_futex, reinterpret_cast<volatile int*>(s), FUTEX_WAKE, 1, nullptr,
+              nullptr, 0);
+    errno = saved_errno;
+#else
     WakeByAddressSingle(Word(s));
+#endif
   } else if (state & kSemWaiting) {
     // Posting clears the contention bit. Wake every contender so that
     // those that find the count back at zero can mark contention again.
@@ -201,14 +259,27 @@ int SemWaitUntil(void* s, const LinuxTimespec* abs, int clock) {
       if (const int error = WaitSharedSemaphore(s, abs, clock)) return errno = error, -1;
     } else {
       DeliverPendingSignals();
-      DWORD ms = INFINITE;
+      int64_t left = -1;
       if (abs != nullptr) {
-        int64_t left = MsUntil(abs, clock);
+        left = MsUntil(abs, clock);
         if (left < 0) return errno = kETIMEDOUT, -1;
-        ms = static_cast<DWORD>(left);
       }
+#ifdef __APPLE__
+      // The same wait through the guest futex layer: sleep while the word
+      // is still 0, for at most the remaining time; a signal delivery
+      // interrupts it and the loop re-reads the state.
+      struct timespec timeout = {};
+      const struct timespec* timeout_p = nullptr;
+      if (left >= 0) {
+        timeout.tv_sec = left / 1000;
+        timeout.tv_nsec = (left % 1000) * 1000000;
+        timeout_p = &timeout;
+      }
+      ::syscall(SYS_futex, Word(s), FUTEX_WAIT, 0, timeout_p, nullptr, 0);
+#else
       uint32_t zero = 0;
-      WaitOnAddress(Word(s), &zero, 4, ms);
+      WaitOnAddress(Word(s), &zero, 4, left < 0 ? INFINITE : static_cast<DWORD>(left));
+#endif
     }
   }
 }
@@ -254,8 +325,13 @@ int BIONIC_SYSV SchedRrGetInterval(int, LinuxTimespec* ts) {
   return 0;
 }
 int ProcessorCount() {
+#ifdef __APPLE__
+  const long n = ::sysconf(_SC_NPROCESSORS_ONLN);
+  return n < 1 ? 1 : static_cast<int>(n);
+#else
   DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
   return n == 0 ? 1 : static_cast<int>(n);
+#endif
 }
 int BIONIC_SYSV SchedGetaffinity(int, size_t size, uint8_t* set) {
   // Linux requires a whole-word mask large enough for every reported CPU.
@@ -348,7 +424,13 @@ int BIONIC_SYSV SpinLock(void* l) {
 #elif defined(__aarch64__)
     __asm__ __volatile__("yield" ::: "memory");
 #endif
-    if (spins > 100) SwitchToThread();
+    if (spins > 100) {
+#ifdef __APPLE__
+      sched_yield();
+#else
+      SwitchToThread();
+#endif
+    }
   }
   return 0;
 }
@@ -359,9 +441,11 @@ int BIONIC_SYSV SpinUnlock(void* l) {
 
 // --- resource usage and time --------------------------------------------------------
 
+#ifndef __APPLE__
 int64_t FileTime100ns(FILETIME f) {
   return (static_cast<int64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime;
 }
+#endif
 struct LinuxTimeval {
   int64_t tv_sec, tv_usec;
 };
@@ -375,20 +459,46 @@ LinuxTimeval Tv(int64_t t100) { return {t100 / 10000000, (t100 % 10000000) / 10}
 int BIONIC_SYSV Getrusage(int who, LinuxRusage* ru) {
   if (ru == nullptr) return errno = kEFAULT, -1;
   std::memset(ru, 0, sizeof(*ru));
-  FILETIME c, e, k, u;
-  if (who == 1) {  // RUSAGE_THREAD
-    if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) return errno = kEINVAL, -1;
-  } else if (who == 0) {  // RUSAGE_SELF
-    if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) return errno = kEINVAL, -1;
-  } else if (who == -1) {  // RUSAGE_CHILDREN: the children this process reaped
+  if (who == -1) {  // RUSAGE_CHILDREN: the children this process reaped
     const gesher::ChildUsage children = gesher::ReapedChildUsage();
     ru->ru_utime = Tv(static_cast<int64_t>(children.user_100ns));
     ru->ru_stime = Tv(static_cast<int64_t>(children.kernel_100ns));
     ru->ru_maxrss = static_cast<int64_t>(children.maxrss_kib);
     ru->ru_minflt = static_cast<int64_t>(children.minflt);
     return 0;
+  }
+  if (who != 0 && who != 1) return errno = kEINVAL, -1;
+#ifdef __APPLE__
+  // The guest getrusage already carries the process's times, peak RSS
+  // (KiB) and fault counts; RUSAGE_THREAD takes its times from the
+  // thread CPU clock (user+system combined is all the clock reports, so
+  // it lands in ru_utime, with the process's maxrss/minflt beside it,
+  // as the Windows form fills them from process counters).
+  struct rusage host = {};
+  if (::getrusage(0 /* RUSAGE_SELF */, &host) != 0) return errno = kEINVAL, -1;
+  if (who == 1) {  // RUSAGE_THREAD
+    struct timespec ts = {};
+    if (::clock_gettime(3 /* CLOCK_THREAD_CPUTIME_ID */, &ts) != 0)
+      return errno = kEINVAL, -1;
+    ru->ru_utime = {static_cast<int64_t>(ts.tv_sec), static_cast<int64_t>(ts.tv_nsec) / 1000};
   } else {
-    return errno = kEINVAL, -1;
+    ru->ru_utime = {static_cast<int64_t>(host.ru_utime.tv_sec),
+                    static_cast<int64_t>(host.ru_utime.tv_usec)};
+    ru->ru_stime = {static_cast<int64_t>(host.ru_stime.tv_sec),
+                    static_cast<int64_t>(host.ru_stime.tv_usec)};
+  }
+  ru->ru_maxrss = static_cast<int64_t>(host.ru_maxrss);
+  ru->ru_minflt = static_cast<int64_t>(host.ru_minflt);
+  ru->ru_majflt = static_cast<int64_t>(host.ru_majflt);
+  ru->ru_nvcsw = static_cast<int64_t>(host.ru_nvcsw);
+  ru->ru_nivcsw = static_cast<int64_t>(host.ru_nivcsw);
+  return 0;
+#else
+  FILETIME c, e, k, u;
+  if (who == 1) {  // RUSAGE_THREAD
+    if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) return errno = kEINVAL, -1;
+  } else {  // RUSAGE_SELF
+    if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) return errno = kEINVAL, -1;
   }
   ru->ru_utime = Tv(FileTime100ns(u));
   ru->ru_stime = Tv(FileTime100ns(k));
@@ -398,21 +508,36 @@ int BIONIC_SYSV Getrusage(int who, LinuxRusage* ru) {
     ru->ru_minflt = pmc.PageFaultCount;
   }
   return 0;
+#endif
 }
 struct LinuxTms {
   int64_t tms_utime, tms_stime, tms_cutime, tms_cstime;
 };
 int64_t BIONIC_SYSV Times(LinuxTms* t) {
   if (t != nullptr) {
+#ifdef __APPLE__
+    struct rusage host = {};
+    ::getrusage(0 /* RUSAGE_SELF */, &host);
+    auto ticks = [](const struct timeval& v) {  // clock ticks of 10 ms (_SC_CLK_TCK 100)
+      return (static_cast<int64_t>(v.tv_sec) * 1000000 + v.tv_usec) / 10000;
+    };
+    t->tms_utime = ticks(host.ru_utime);
+    t->tms_stime = ticks(host.ru_stime);
+#else
     FILETIME c, e, k, u;
     GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
     t->tms_utime = FileTime100ns(u) / 100000;  // clock ticks of 10 ms (_SC_CLK_TCK 100)
     t->tms_stime = FileTime100ns(k) / 100000;
+#endif
     const gesher::ChildUsage children = gesher::ReapedChildUsage();
     t->tms_cutime = static_cast<int64_t>(children.user_100ns / 100000);
     t->tms_cstime = static_cast<int64_t>(children.kernel_100ns / 100000);
   }
+#ifdef __APPLE__
+  return gesher::MonotonicNanos() / 10000000;
+#else
   return static_cast<int64_t>(GetTickCount64() / 10);
+#endif
 }
 
 using UtimensatFn = int(BIONIC_SYSV*)(int, const char*, const LinuxTimespec*, int);
@@ -539,7 +664,11 @@ int BIONIC_SYSV ClockNanosleep(int clock, int flags, const LinuxTimespec* req, L
   }
 }
 int BIONIC_SYSV ClockGetcpuclockid(int pid, int* clock) {
+#ifdef __APPLE__
+  if (pid != 0 && pid != static_cast<int>(getpid())) return kESRCH;
+#else
   if (pid != 0 && pid != static_cast<int>(GetCurrentProcessId())) return kESRCH;
+#endif
   *clock = 2;  // CLOCK_PROCESS_CPUTIME_ID
   return 0;
 }
@@ -560,6 +689,31 @@ int BIONIC_SYSV Sysinfo(void* out) {
     uint32_t pad3;
   } s{};
   static_assert(sizeof(s) == 112, "struct sysinfo");
+#ifdef __APPLE__
+  s.uptime = gesher::BoottimeNanos() / 1000000000;
+  uint64_t memsize = 0;
+  size_t memsize_len = sizeof(memsize);
+  if (sysctlbyname("hw.memsize", &memsize, &memsize_len, nullptr, 0) == 0) s.totalram = memsize;
+  // Free memory as the pages the VM can hand out without paging: free,
+  // inactive and speculative, at the host page size.
+  const long page_size = ::sysconf(_SC_PAGESIZE);
+  GesherVmStatistics64 vm = {};
+  unsigned int vm_count = sizeof(vm) / sizeof(int);
+  const unsigned int host = mach_host_self();
+  if (page_size > 0 && host_statistics64(host, 4 /* HOST_VM_INFO64 */,
+                                         reinterpret_cast<int*>(&vm), &vm_count) == 0) {
+    s.freeram = (static_cast<uint64_t>(vm.free_count) + vm.inactive_count +
+                 vm.speculative_count) *
+                static_cast<uint64_t>(page_size);
+  }
+  mach_port_deallocate(mach_task_self(), host);
+  GesherSwapUsage swap = {};
+  size_t swap_len = sizeof(swap);
+  if (sysctlbyname("vm.swapusage", &swap, &swap_len, nullptr, 0) == 0) {
+    s.totalswap = swap.total;
+    s.freeswap = swap.avail;
+  }
+#else
   s.uptime = static_cast<int64_t>(GetTickCount64() / 1000);
   MEMORYSTATUSEX m;
   m.dwLength = sizeof(m);
@@ -569,6 +723,7 @@ int BIONIC_SYSV Sysinfo(void* out) {
     s.totalswap = m.ullTotalPageFile > m.ullTotalPhys ? m.ullTotalPageFile - m.ullTotalPhys : 0;
     s.freeswap = m.ullAvailPageFile > m.ullAvailPhys ? m.ullAvailPageFile - m.ullAvailPhys : 0;
   }
+#endif
   s.procs = 1;
   s.mem_unit = 1;
   std::memcpy(out, &s, sizeof(s));
@@ -620,10 +775,14 @@ int BIONIC_SYSV Prctl(int option, uint64_t a2, uint64_t, uint64_t, uint64_t) {
 }
 int64_t BIONIC_SYSV Getrandom(void* buf, size_t n, unsigned) {
   if (n > 0x7fffffff) n = 0x7fffffff;
+#ifdef __APPLE__
+  arc4random_buf(buf, n);
+#else
   if (BCryptGenRandom(nullptr, static_cast<PUCHAR>(buf), static_cast<ULONG>(n),
                       BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
     return errno = kEINVAL, -1;
   }
+#endif
   return static_cast<int64_t>(n);
 }
 int BIONIC_SYSV Getentropy(void* buf, size_t n) {
@@ -717,7 +876,13 @@ int BIONIC_SYSV Fallocate(int fd, int mode, int64_t off, int64_t len) {
   return 0;
 }
 void BIONIC_SYSV Sync() {}
-int BIONIC_SYSV Getpid() { return static_cast<int>(GetCurrentProcessId()); }
+int BIONIC_SYSV Getpid() {
+#ifdef __APPLE__
+  return static_cast<int>(getpid());
+#else
+  return static_cast<int>(GetCurrentProcessId());
+#endif
+}
 int BIONIC_SYSV Getpgid(int pid) { return pid == 0 ? Getpid() : pid; }
 int BIONIC_SYSV Setsid() { return Getpid(); }
 int BIONIC_SYSV Getgroups(int size, uint32_t* list) {
@@ -810,11 +975,20 @@ void FillStatfs(const struct statvfs& v, BionicStatfs* out) {
   out->f_ffree = v.f_ffree;
   out->f_namelen = v.f_namemax != 0 ? v.f_namemax : 255;
   out->f_flags = kStValid | ((v.f_flag & ST_RDONLY) != 0 ? kStRdonly : 0);
+#ifdef __APPLE__
+  out->f_fsid[0] = static_cast<int32_t>(v.f_fsid & 0xffffffff);
+  out->f_fsid[1] = static_cast<int32_t>(v.f_fsid >> 32);
+#endif
 }
 
 // The volume's serial number (f_fsid), name limit and read-only flag, from
 // the volume that holds `path` (a Windows path); best effort: the sizes are
 // gesher-base's statvfs's either way.
+#ifdef __APPLE__
+// statvfs already carries the volume's name limit and read-only flag;
+// the fsid comes from the same call (FillStatfs). Nothing to add.
+void AddVolumeInfo(const char*, BionicStatfs*) {}
+#else
 void AddVolumeInfo(const wchar_t* path, BionicStatfs* out) {
   wchar_t root[MAX_PATH + 1];
   if (!GetVolumePathNameW(path, root, MAX_PATH + 1)) return;
@@ -826,6 +1000,7 @@ void AddVolumeInfo(const wchar_t* path, BionicStatfs* out) {
   if (max_component != 0) out->f_namelen = max_component;
   if ((flags & FILE_READ_ONLY_VOLUME) != 0) out->f_flags |= kStRdonly;
 }
+#endif
 
 // statfs over gesher-base's statvfs, which takes the .so's path as the rest
 // of the shim's file calls do (an Android directory that is not on the disk,
@@ -868,6 +1043,9 @@ int BIONIC_SYSV Statfs(const char* path, BionicStatfs* out) {
   std::memset(&v, 0, sizeof(v));
   if (::statvfs(path, &v) != 0) return -1;
   FillStatfs(v, out);
+#ifdef __APPLE__
+  AddVolumeInfo(path, out);
+#else
   int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, nullptr, 0);
   if (n > 0) {
     std::wstring w(static_cast<size_t>(n), L'\0');
@@ -875,6 +1053,7 @@ int BIONIC_SYSV Statfs(const char* path, BionicStatfs* out) {
       AddVolumeInfo(w.c_str(), out);
     }
   }
+#endif
   return 0;
 }
 
@@ -889,6 +1068,29 @@ int BIONIC_SYSV Fstatfs(int fd, BionicStatfs* out) {
     FillVirtualStatfs(virtual_path, out);
     return 0;
   }
+#ifdef __APPLE__
+  // A pipe or a socket is on Linux's pipefs or sockfs; everything else
+  // answers for its own file system through fstatvfs, which on Darwin
+  // takes any fd (a fifo's included).
+  struct stat st = {};
+  if (::fstat(fd, &st) != 0) return -1;
+  const bool pipe = S_ISFIFO(st.st_mode);
+  if (pipe || gesher_is_socket(fd)) {
+    std::memset(out, 0, sizeof(*out));
+    out->f_type = pipe ? kPipefsMagic : kSockfsMagic;
+    out->f_bsize = 4096;
+    out->f_frsize = 4096;
+    out->f_namelen = 255;
+    out->f_flags = kStValid;
+    return 0;
+  }
+  struct statvfs v;
+  std::memset(&v, 0, sizeof(v));
+  if (::fstatvfs(fd, &v) != 0) return -1;
+  FillStatfs(v, out);
+  AddVolumeInfo(nullptr, out);
+  return 0;
+#else
   auto h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
   if (h == INVALID_HANDLE_VALUE || h == nullptr) return errno = kEBADF, -1;
   // A FIFO is on the file system that holds its file, as on Linux (its
@@ -929,6 +1131,7 @@ int BIONIC_SYSV Fstatfs(int fd, BionicStatfs* out) {
   FillStatfs(v, out);
   AddVolumeInfo(w.c_str(), out);
   return 0;
+#endif
 }
 
 ssize_t BIONIC_SYSV Getxattr(const char* path, const char* name, void* value, size_t size) {

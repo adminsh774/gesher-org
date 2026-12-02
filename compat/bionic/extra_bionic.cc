@@ -24,7 +24,22 @@
 #include <gesher/stdio.h>
 #include <gesher/system_properties.h>
 
+#ifndef __APPLE__
 #include <windows.h>
+#else
+#include <gesher/clocks.h>
+
+extern "C" int strcasecmp(const char* a, const char* b);
+extern "C" int strncasecmp(const char* a, const char* b, size_t n);
+#define _stricmp strcasecmp
+#define _strnicmp strncasecmp
+extern "C" double j0(double x);
+extern "C" double j1(double x);
+extern "C" double jn(int n, double x);
+extern "C" double y0(double x);
+extern "C" double y1(double x);
+extern "C" double yn(int n, double x);
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -110,18 +125,18 @@ float BIONIC_SYSV Significandf(float x) {
 }
 double BIONIC_SYSV Exp10(double x) { return std::pow(10.0, x); }
 float BIONIC_SYSV Exp10f(float x) { return std::pow(10.0f, x); }
-double BIONIC_SYSV J0(double x) { return ::_j0(x); }
-double BIONIC_SYSV J1(double x) { return ::_j1(x); }
-double BIONIC_SYSV Jn(int n, double x) { return ::_jn(n, x); }
-double BIONIC_SYSV Y0(double x) { return ::_y0(x); }
-double BIONIC_SYSV Y1(double x) { return ::_y1(x); }
-double BIONIC_SYSV Yn(int n, double x) { return ::_yn(n, x); }
-float BIONIC_SYSV J0f(float x) { return static_cast<float>(::_j0(x)); }
-float BIONIC_SYSV J1f(float x) { return static_cast<float>(::_j1(x)); }
-float BIONIC_SYSV Jnf(int n, float x) { return static_cast<float>(::_jn(n, x)); }
-float BIONIC_SYSV Y0f(float x) { return static_cast<float>(::_y0(x)); }
-float BIONIC_SYSV Y1f(float x) { return static_cast<float>(::_y1(x)); }
-float BIONIC_SYSV Ynf(int n, float x) { return static_cast<float>(::_yn(n, x)); }
+double BIONIC_SYSV J0(double x) { return ::j0(x); }
+double BIONIC_SYSV J1(double x) { return ::j1(x); }
+double BIONIC_SYSV Jn(int n, double x) { return ::jn(n, x); }
+double BIONIC_SYSV Y0(double x) { return ::y0(x); }
+double BIONIC_SYSV Y1(double x) { return ::y1(x); }
+double BIONIC_SYSV Yn(int n, double x) { return ::yn(n, x); }
+float BIONIC_SYSV J0f(float x) { return static_cast<float>(::j0(x)); }
+float BIONIC_SYSV J1f(float x) { return static_cast<float>(::j1(x)); }
+float BIONIC_SYSV Jnf(int n, float x) { return static_cast<float>(::jn(n, x)); }
+float BIONIC_SYSV Y0f(float x) { return static_cast<float>(::y0(x)); }
+float BIONIC_SYSV Y1f(float x) { return static_cast<float>(::y1(x)); }
+float BIONIC_SYSV Ynf(int n, float x) { return static_cast<float>(::yn(n, x)); }
 int BIONIC_SYSV IsNan(double x) { return std::isnan(x) ? 1 : 0; }
 int BIONIC_SYSV IsNanf(float x) { return std::isnan(x) ? 1 : 0; }
 int BIONIC_SYSV IsInf(double x) { return std::isinf(x) ? (std::signbit(x) ? -1 : 1) : 0; }
@@ -576,7 +591,12 @@ char* BIONIC_SYSV Mktemp(char* t) {
     if (len > 0) t[0] = 0;
     return t;
   }
+#ifdef __APPLE__
+  unsigned v = (static_cast<unsigned>(getpid()) << 12) ^ n.fetch_add(1) ^
+               static_cast<unsigned>(gesher::MonotonicNanos() / 1000000);
+#else
   unsigned v = (GetCurrentProcessId() << 12) ^ n.fetch_add(1) ^ GetTickCount();
+#endif
   static const char kChars[] = "abcdefghijklmnopqrstuvwxyz0123456789";
   for (int i = 0; i < 6; ++i, v /= 36) t[len - 6 + i] = kChars[v % 36];
   return t;
@@ -710,10 +730,19 @@ int BIONIC_SYSV AtQuickExit(void (BIONIC_SYSV* fn)()) {
   // As exit_group walks the robust lists. A forked child runs no DLL detach
   // routines (ADR 0092).
   const bool forked = gesher::InForkedChild();
-  gesher::RobustListProcessExit(forked ? static_cast<UINT>(code) & 0xff : static_cast<UINT>(code));
+  gesher::RobustListProcessExit(forked ? static_cast<uint32_t>(code) & 0xff
+                                       : static_cast<uint32_t>(code));
+#ifdef __APPLE__
+  if (forked) _exit(code & 0xff);
+#else
   if (forked) TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code) & 0xff);
 #endif
+#endif
+#ifdef __APPLE__
+  _exit(code);
+#else
   ExitProcess(static_cast<UINT>(code));
+#endif
 }
 
 // --- strings ------------------------------------------------------------------
@@ -780,8 +809,13 @@ int BIONIC_SYSV Strverscmp(const char* a, const char* b) {
 }
 // The *_l forms: one locale (C/UTF-8), as locale_bionic.cc.
 const char* BIONIC_SYSV StrerrorL(int e, void*) { return strerror(e); }
+#ifdef __APPLE__
+int BIONIC_SYSV StrcasecmpL(const char* a, const char* b, void*) { return strcasecmp(a, b); }
+int BIONIC_SYSV StrncasecmpL(const char* a, const char* b, size_t n, void*) { return strncasecmp(a, b, n); }
+#else
 int BIONIC_SYSV StrcasecmpL(const char* a, const char* b, void*) { return _stricmp(a, b); }
 int BIONIC_SYSV StrncasecmpL(const char* a, const char* b, size_t n, void*) { return _strnicmp(a, b, n); }
+#endif
 int BIONIC_SYSV ToupperL(int c, void*) { return std::toupper(c); }
 int BIONIC_SYSV TolowerL(int c, void*) { return std::tolower(c); }
 #define CTYPE_L(name) \
@@ -1050,7 +1084,11 @@ FILE* F(void* f) {
 }
 int BIONIC_SYSV FflushUnlocked(void* f) { return gesher::stdio::Flush(f == nullptr ? nullptr : F(f), true); }
 int BIONIC_SYSV FeofUnlocked(void* f) { return gesher::stdio::Eof(F(f), true); }
+#ifdef __APPLE__
+int BIONIC_SYSV FilenoUnlocked(void* f) { return fileno(F(f)); }
+#else
 int BIONIC_SYSV FilenoUnlocked(void* f) { return _fileno(F(f)); }
+#endif
 int BIONIC_SYSV Fsetlocking(void*, int) { return 1; }  // FSETLOCKING_INTERNAL
 void BIONIC_SYSV Setlinebuf(void* f) { std::setvbuf(F(f), nullptr, _IOLBF, BUFSIZ); }
 void BIONIC_SYSV Setbuffer(void* f, char* buf, size_t size) {
@@ -1091,14 +1129,22 @@ char* BIONIC_SYSV Tmpnam(char* s) {
   char* out = s != nullptr ? s : name;
   const char* dir = std::getenv("TMPDIR");
   std::snprintf(out, 64, "%s/tmp.%lu.%u", dir != nullptr ? dir : "/data/local/tmp",
+#ifdef __APPLE__
+                static_cast<unsigned long>(getpid()), n.fetch_add(1));
+#else
                 static_cast<unsigned long>(GetCurrentProcessId()), n.fetch_add(1));
+#endif
   return out;
 }
 char* BIONIC_SYSV Tempnam(const char* dir, const char* prefix) {
   static std::atomic<unsigned> n{0};
   const char* d = dir != nullptr ? dir : std::getenv("TMPDIR");
   std::string s = std::string(d != nullptr ? d : "/data/local/tmp") + "/" + (prefix ? prefix : "tmp") + "." +
+#ifdef __APPLE__
+                  std::to_string(getpid()) + "." + std::to_string(n.fetch_add(1));
+#else
                   std::to_string(GetCurrentProcessId()) + "." + std::to_string(n.fetch_add(1));
+#endif
   char* p = static_cast<char*>(std::malloc(s.size() + 1));
   if (p) std::memcpy(p, s.c_str(), s.size() + 1);
   return p;
@@ -1246,7 +1292,11 @@ const char* StrptimeImpl(const char* s, const char* fmt, BionicTm* tm, bool* hav
         s = end;
         time_t tt = static_cast<time_t>(t);
         struct tm g;
+#ifdef __APPLE__
+        if (gmtime_r(&tt, &g) == nullptr) return nullptr;
+#else
         if (gmtime_s(&g, &tt) != 0) return nullptr;
+#endif
         tm->tm_sec = g.tm_sec, tm->tm_min = g.tm_min, tm->tm_hour = g.tm_hour;
         tm->tm_mday = g.tm_mday, tm->tm_mon = g.tm_mon, tm->tm_year = g.tm_year;
         tm->tm_wday = g.tm_wday, tm->tm_yday = g.tm_yday;

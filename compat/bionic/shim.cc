@@ -23,14 +23,36 @@
 #include <gesher/fork.h>
 #include <gesher/robust_futex.h>
 
+#ifndef __APPLE__
 #include <windows.h>
 // bcrypt.h needs windows.h first.
 #include <bcrypt.h>
+#else
+#include <sys/resource.h>
+
+extern "C" void arc4random_buf(void* buf, size_t nbytes);
+// libSystem's malloc zone statistics (malloc/malloc.h shapes, spelled out
+// to keep the host header out of the guest include path).
+struct GesherMallocStatistics {
+  size_t blocks_in_use;
+  size_t size_in_use;
+  size_t max_size_in_use;
+  size_t size_allocated;
+};
+extern "C" void* malloc_default_zone();
+extern "C" void malloc_zone_statistics(void* zone, GesherMallocStatistics* stats);
+extern "C" size_t malloc_zone_pressure_relief(void* zone, size_t goal);
+extern "C" size_t malloc_size(const void* ptr);
+extern "C" int strcasecmp(const char* a, const char* b);
+extern "C" int strncasecmp(const char* a, const char* b, size_t n);
+#endif
 
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <malloc.h>
+#ifndef __APPLE__
+#include <malloc.h>  // MSVC's; Darwin has no <malloc.h> (malloc/malloc.h)
+#endif
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -68,6 +90,12 @@ namespace {
 template <auto F>
 struct Sysv;
 template <class R, class... A, R (*F)(A...)>
+struct Sysv<F> {
+  static R BIONIC_SYSV Call(A... args) { return F(args...); }
+};
+// Host headers that declare the wrapped functions noexcept (glibc does)
+// need the matching pattern; noexcept is part of the function type.
+template <class R, class... A, R (*F)(A...) noexcept>
 struct Sysv<F> {
   static R BIONIC_SYSV Call(A... args) { return F(args...); }
 };
@@ -247,7 +275,11 @@ size_t BIONIC_SYSV MallocUsableSize(const void* p) {
   if (p == nullptr) return 0;
   Aligned a;
   if (FindAligned(p, &a)) return a.size;
+#ifdef __APPLE__
+  return malloc_size(p);
+#else
   return _msize(const_cast<void*>(p));
+#endif
 }
 
 // bionic's struct mallinfo (also mallinfo2): ten size_t fields.
@@ -265,6 +297,20 @@ static_assert(sizeof(BionicMallinfo) == 80, "bionic's LP64 struct mallinfo");
 // block.
 BionicMallinfo BIONIC_SYSV Mallinfo() {
   BionicMallinfo info = {};
+#ifdef __APPLE__
+  // The same four fields from the default malloc zone's statistics:
+  // size_allocated is the bytes the zone has mapped, size_in_use those
+  // allocated, the difference free.
+  GesherMallocStatistics stats = {};
+  malloc_zone_statistics(malloc_default_zone(), &stats);
+  info.hblkhd = stats.size_allocated;
+  info.usmblks = stats.size_allocated;
+  info.uordblks = stats.size_in_use;
+  info.fordblks = stats.size_allocated > stats.size_in_use
+                      ? stats.size_allocated - stats.size_in_use
+                      : 0;
+  return info;
+#else
   const HANDLE heap = reinterpret_cast<HANDLE>(_get_heap_handle());
   if (!HeapLock(heap)) return info;
   size_t mapped = 0, allocated = 0;
@@ -287,6 +333,7 @@ BionicMallinfo BIONIC_SYSV Mallinfo() {
   info.uordblks = allocated;
   info.fordblks = mapped > allocated ? mapped - allocated : 0;
   return info;
+#endif
 }
 
 // mallopt(3): 1 on success, 0 on error (bionic's malloc.h). M_PURGE and
@@ -303,11 +350,18 @@ int BIONIC_SYSV Mallopt(int option, int value) {
   constexpr int kHeapTaggingLevelNone = 0;        // M_HEAP_TAGGING_LEVEL_NONE
   if (option == kSetHeapTaggingLevel) return value == kHeapTaggingLevelNone ? 1 : 0;
   if (option != kPurge && option != kPurgeAll) return 0;
+#ifdef __APPLE__
+  // malloc_zone_pressure_relief is the zone's decommit of free pages; it
+  // reports the bytes relieved and has no failure return.
+  malloc_zone_pressure_relief(malloc_default_zone(), 0);
+  return 1;
+#else
   const HANDLE heap = reinterpret_cast<HANDLE>(_get_heap_handle());
   SetLastError(ERROR_SUCCESS);
   // 0 is also the result when the heap has no free block left; only an error
   // code tells a failure.
   return HeapCompact(heap, 0) != 0 || GetLastError() == ERROR_SUCCESS ? 1 : 0;
+#endif
 }
 
 // --- strings and numbers with `long` --------------------------------------
@@ -467,8 +521,20 @@ int BIONIC_SYSV StrerrorR(int e, char* buf, size_t n) {
   Strlcpy(buf, strerror(e), n);
   return 0;
 }
-int BIONIC_SYSV Strcasecmp(const char* a, const char* b) { return _stricmp(a, b); }
-int BIONIC_SYSV Strncasecmp(const char* a, const char* b, size_t n) { return _strnicmp(a, b, n); }
+int BIONIC_SYSV Strcasecmp(const char* a, const char* b) {
+#ifdef __APPLE__
+  return strcasecmp(a, b);
+#else
+  return _stricmp(a, b);
+#endif
+}
+int BIONIC_SYSV Strncasecmp(const char* a, const char* b, size_t n) {
+#ifdef __APPLE__
+  return strncasecmp(a, b, n);
+#else
+  return _strnicmp(a, b, n);
+#endif
+}
 void* BIONIC_SYSV Memmem(const void* h, size_t hn, const void* n, size_t nn) {
   if (nn == 0) return const_cast<void*>(h);
   return const_cast<void*>(search::FindBytes(h, hn, n, nn));
@@ -531,12 +597,27 @@ size_t BIONIC_SYSV StrlcatChk(char* d, const char* s, size_t n, size_t dn) {
 // --- qsort / bsearch with a System V comparator ----------------------------
 
 using SysvCompare = int (BIONIC_SYSV*)(const void*, const void*);
+#ifdef __APPLE__
+// Plain qsort with the comparator in thread-local storage, saved and
+// restored around the call so a comparator that itself sorts stays
+// correct (Darwin's qsort_r would do, but its BSD signature fights the
+// check host's; this form is portable and equivalent).
+thread_local SysvCompare g_qsort_cmp = nullptr;
+int CompareThunkPlain(const void* a, const void* b) { return g_qsort_cmp(a, b); }
+void BIONIC_SYSV Qsort(void* base, size_t n, size_t size, SysvCompare cmp) {
+  SysvCompare previous = g_qsort_cmp;
+  g_qsort_cmp = cmp;
+  std::qsort(base, n, size, CompareThunkPlain);
+  g_qsort_cmp = previous;
+}
+#else
 int __cdecl CompareThunk(void* ctx, const void* a, const void* b) {
   return reinterpret_cast<SysvCompare>(ctx)(a, b);
 }
 void BIONIC_SYSV Qsort(void* base, size_t n, size_t size, SysvCompare cmp) {
   qsort_s(base, n, size, CompareThunk, reinterpret_cast<void*>(cmp));
 }
+#endif
 void* BIONIC_SYSV Bsearch(const void* key, const void* base, size_t n, size_t size,
                           SysvCompare cmp) {
   auto lo = static_cast<const uint8_t*>(base);
@@ -579,9 +660,16 @@ void BIONIC_SYSV CxaFinalize(void* dso);
     std::fflush(nullptr);
   }
   // Linux's exit_group walks every thread's robust futex list.
-  gesher::RobustListProcessExit(static_cast<UINT>(code) & 0xff);
+  gesher::RobustListProcessExit(static_cast<uint32_t>(code) & 0xff);
+#ifdef __APPLE__
+  // The forked child ends without the host runtime's destructors: _exit
+  // is exactly that (Darwin's fork is a real fork, so the child is a
+  // normal process image here).
+  _exit(code & 0xff);
+#else
   TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code) & 0xff);
   for (;;) Sleep(INFINITE);
+#endif
 }
 
 [[noreturn]] void BIONIC_SYSV Exit(int code) {
@@ -592,8 +680,12 @@ void BIONIC_SYSV CxaFinalize(void* dso);
   if (gesher::InForkedChild()) EndForkedChild(code, false);
   std::fflush(stdout);
   std::fflush(stderr);
-  gesher::RobustListProcessExit(static_cast<UINT>(code));
+  gesher::RobustListProcessExit(static_cast<uint32_t>(code));
+#ifdef __APPLE__
+  _exit(code);
+#else
   ExitProcess(static_cast<UINT>(code));
+#endif
 }
 
 // bionic's assert: __assert2(file, line, function, expression).
@@ -619,7 +711,13 @@ int BIONIC_SYSV Setenv(const char* name, const char* value, int overwrite) {
 int BIONIC_SYSV Unsetenv(const char* name) { return ::unsetenv(name); }
 int BIONIC_SYSV Putenv(char* assignment) { return gesher::PutEnvironment(assignment); }
 
-int BIONIC_SYSV Getpid() { return static_cast<int>(GetCurrentProcessId()); }
+int BIONIC_SYSV Getpid() {
+#ifdef __APPLE__
+  return static_cast<int>(getpid());
+#else
+  return static_cast<int>(GetCurrentProcessId());
+#endif
+}
 int BIONIC_SYSV Gettid() { return static_cast<int>(gettid()); }
 int BIONIC_SYSV Getpagesize() { return 4096; }
 
@@ -716,8 +814,12 @@ char* BIONIC_SYSV Setstate(char* bytes) {
 }
 int BIONIC_SYSV Rand() { return static_cast<int>(Random()); }
 void BIONIC_SYSV ArcRandomBuf(void* buf, size_t n) {
+#ifdef __APPLE__
+  arc4random_buf(buf, n);
+#else
   BCryptGenRandom(nullptr, static_cast<PUCHAR>(buf), static_cast<ULONG>(n),
                   BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+#endif
 }
 uint32_t BIONIC_SYSV ArcRandom() {
   uint32_t v;
@@ -738,16 +840,33 @@ uint32_t BIONIC_SYSV ArcRandomUniform(uint32_t bound) {
 int64_t MonotonicNanos() { return gesher::MonotonicNanos(); }
 
 int64_t ThreadCpuNanos() {
+#ifdef __APPLE__
+  // The guest clock layer's CLOCK_THREAD_CPUTIME_ID (Linux id 3), exact
+  // for the calling thread.
+  struct timespec ts = {};
+  if (::clock_gettime(3, &ts) != 0) return 0;
+  return static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+#else
   FILETIME c, e, k, u;
   GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u);
   auto v = [](FILETIME f) { return (static_cast<int64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
   return (v(k) + v(u)) * 100;
+#endif
 }
 int64_t ProcessCpuNanos() {
+#ifdef __APPLE__
+  struct rusage usage = {};
+  if (::getrusage(0 /* RUSAGE_SELF */, &usage) != 0) return 0;
+  auto ns = [](const struct timeval& t) {
+    return (static_cast<int64_t>(t.tv_sec) * 1000000 + t.tv_usec) * 1000;
+  };
+  return ns(usage.ru_utime) + ns(usage.ru_stime);
+#else
   FILETIME c, e, k, u;
   GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
   auto v = [](FILETIME f) { return (static_cast<int64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
   return (v(k) + v(u)) * 100;
+#endif
 }
 
 int BIONIC_SYSV ClockGettime(int clock, LinuxTimespec* ts) {
@@ -1454,11 +1573,17 @@ void ReportUnresolved(const char* name) {
 // --- shared helpers (shim_internal.h) ---------------------------------------
 
 LinuxTimespec RealtimeNow() {
+#ifdef __APPLE__
+  struct timespec ts = {};
+  ::clock_gettime(0 /* CLOCK_REALTIME */, &ts);
+  return {static_cast<int64_t>(ts.tv_sec), static_cast<int64_t>(ts.tv_nsec)};
+#else
   FILETIME ft;
   GetSystemTimePreciseAsFileTime(&ft);
   int64_t t = ((static_cast<int64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime) -
               116444736000000000LL;  // 1601 -> 1970, in 100 ns
   return {t / 10000000, (t % 10000000) * 100};
+#endif
 }
 
 uint32_t MillisUntil(const LinuxTimespec* abstime, bool monotonic) {

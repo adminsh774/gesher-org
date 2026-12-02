@@ -207,7 +207,9 @@ bool NormalizeRange(int fd, const struct flock& flock, int64_t* start, int64_t* 
   return true;
 }
 
-int DoLock(int fd, int cmd, struct flock* flock, bool ofd) {
+int DoLock(int fd, int cmd, struct flock* flock, bool ofd,
+           volatile int32_t* interrupt = nullptr, int (*restart)(void*) = nullptr,
+           void* restart_context = nullptr) {
   if (flock->l_type != F_RDLCK && flock->l_type != F_WRLCK && flock->l_type != F_UNLCK) {
     errno = EINVAL;
     return -1;
@@ -295,6 +297,26 @@ int DoLock(int fd, int cmd, struct flock* flock, bool ofd) {
       errno = EAGAIN;
       return -1;
     }
+    // The lock was tried first (above): a signal already pending does not
+    // fail a request that can be had now. While waiting, an interrupt ends
+    // the wait: the handlers run with no lock held (restart), and their
+    // verdict decides between EINTR and waiting on (SA_RESTART). The
+    // request re-competes after a restart, as a restarted Linux lock
+    // request re-queues.
+    if (interrupt != nullptr && __atomic_load_n(interrupt, __ATOMIC_ACQUIRE) != 0) {
+      __atomic_store_n(interrupt, 0, __ATOMIC_RELEASE);
+      int keep_waiting = 0;
+      if (restart != nullptr) {
+        lock.unlock();
+        keep_waiting = restart(restart_context);
+        lock.lock();
+      }
+      if (!keep_waiting) {
+        errno = EINTR;
+        return -1;
+      }
+      continue;
+    }
     // Block: registry changes wake us; cross-process changes are polled.
     g_changed.wait_for(lock, std::chrono::milliseconds(20));
   }
@@ -343,6 +365,28 @@ void RecordLockOnClose(int fd, const std::shared_ptr<OpenFileDescription>& closi
 extern "C" int gesher_fcntl_lock(int fd, int cmd, struct flock* flock) {
   bool ofd = cmd == F_OFD_GETLK || cmd == F_OFD_SETLK || cmd == F_OFD_SETLKW;
   return gesher::DoLock(fd, cmd, flock, ofd);
+}
+
+// The interruptible blocking wait (gesher/record_locks.h): one snapshot of
+// the caller's flock for the whole wait, as Linux copies it once; an
+// unlock never waits.
+extern "C" int gesher_fcntl_lock_wait(int fd, int command, void* lock,
+                                      volatile int32_t* interrupt, int (*restart)(void*),
+                                      void* context) {
+  if (command != F_SETLKW && command != F_OFD_SETLKW) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (lock == nullptr) {
+    errno = EFAULT;
+    return -1;
+  }
+  struct flock snapshot = *static_cast<struct flock*>(lock);
+  const bool ofd = command == F_OFD_SETLKW;
+  if (snapshot.l_type == F_UNLCK) {
+    return gesher::DoLock(fd, ofd ? F_OFD_SETLK : F_SETLK, &snapshot, ofd);
+  }
+  return gesher::DoLock(fd, command, &snapshot, ofd, interrupt, restart, context);
 }
 
 namespace gesher {

@@ -9,6 +9,10 @@
 // with EINTR, publishing no lock.
 #pragma once
 
+#ifdef __APPLE__
+#include <stdint.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -19,8 +23,15 @@ extern "C" {
 // When the flag is seen, `restart(context)` (if not null; no lock is held)
 // runs the signal handlers and returns nonzero to keep waiting with the same
 // queue position (SA_RESTART), zero for EINTR.
+#ifdef __APPLE__
+// The interrupt flag is futex_interrupt.h's `requested` (int32_t on Darwin,
+// LONG on Windows).
+int gesher_fcntl_lock_wait(int fd, int command, void* lock, volatile int32_t* interrupt,
+                           int (*restart)(void*), void* context);
+#else
 int gesher_fcntl_lock_wait(int fd, int command, void* lock, volatile long* interrupt,
                            int (*restart)(void*), void* context);
+#endif
 
 #ifdef __cplusplus
 }

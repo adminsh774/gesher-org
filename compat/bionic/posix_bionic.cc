@@ -20,15 +20,53 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef __APPLE__
 #include <windows.h>
 // bcrypt.h needs windows.h first.
 #include <bcrypt.h>
 
 #include <direct.h>
+#else
+extern "C" int strncasecmp(const char* a, const char* b, size_t n);
+extern "C" int sysctlbyname(const char* name, void* oldp, size_t* oldlenp, void* newp,
+                            size_t newlen);
+extern "C" unsigned int mach_host_self();
+extern "C" int host_statistics64(unsigned int host, int flavor, int* info, unsigned int* count);
+extern "C" int mach_port_deallocate(unsigned int task, unsigned int name);
+extern "C" unsigned int mach_task_self();
+struct GesherVmStatistics64 {
+  unsigned int free_count;
+  unsigned int active_count;
+  unsigned int inactive_count;
+  unsigned int wire_count;
+  uint64_t zero_fill_count;
+  uint64_t reactivations;
+  uint64_t pageins;
+  uint64_t pageouts;
+  uint64_t faults;
+  uint64_t cow_faults;
+  uint64_t lookups;
+  uint64_t hits;
+  uint64_t purges;
+  unsigned int purgeable_count;
+  unsigned int speculative_count;
+  uint64_t decompressions;
+  uint64_t compressions;
+  uint64_t swapins;
+  uint64_t swapouts;
+  unsigned int compressor_page_count;
+  unsigned int throttled_count;
+  unsigned int external_page_count;
+  unsigned int internal_page_count;
+  uint64_t total_uncompressed_pages_in_compressor;
+};
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#ifndef __APPLE__
 #include <io.h>
+#endif
 #include <stdlib.h>
 #include <sys/resource.h>
 #include <sys/ioctl.h>
@@ -82,6 +120,17 @@ bool PathOfFd(int fd, std::string* out) {
   if (gesher::ProcfsDescriptor(fd, out, &proc_directory)) {
     return proc_directory || (errno = kENOTDIR, false);
   }
+#ifdef __APPLE__
+  // The fd's own path through /proc/self/fd, which procfs answers from
+  // the host descriptor (F_GETPATH).
+  char link_path[64];
+  std::snprintf(link_path, sizeof(link_path), "/proc/self/fd/%d", fd);
+  char buf[4096];
+  const ssize_t n = ::readlink(link_path, buf, sizeof(buf) - 1);
+  if (n <= 0) return errno = kEBADF, false;
+  out->assign(buf, static_cast<size_t>(n));
+  return true;
+#else
   auto h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
   if (h == INVALID_HANDLE_VALUE || h == nullptr) return errno = kEBADF, false;
   wchar_t buf[32768];
@@ -102,14 +151,17 @@ bool PathOfFd(int fd, std::string* out) {
     if (c == '\\') c = '/';
   }
   return true;
+#endif
 }
 
+#ifndef __APPLE__
 std::wstring Wide(const std::string& s) {
   int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
   std::wstring w(static_cast<size_t>(n), L'\0');
   MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
   return w;
 }
+#endif
 
 // `path` relative to `dirfd` (AT_FDCWD: the current directory).
 bool AtPath(int dirfd, const char* path, std::string* out) {
@@ -410,6 +462,11 @@ int BIONIC_SYSV Fstatat(int dirfd, const char* path, struct stat* st, int flags)
 // disposition is unavailable.
 int PosixDelete(const char* path, bool directory) {
   if (path == nullptr) return errno = kEFAULT, -1;
+#ifdef __APPLE__
+  // Darwin's unlink and rmdir already have the POSIX semantics the
+  // Windows form works to reproduce: the name goes at once, open or not.
+  return directory ? rmdir(path) : unlink(path);
+#else
   std::wstring w = Wide(path);
   gesher::reserved_names::Encode(&w);  // as gesher-base stores the name
   HANDLE h = CreateFileW(w.c_str(), DELETE | FILE_READ_ATTRIBUTES,
@@ -435,6 +492,7 @@ int PosixDelete(const char* path, bool directory) {
     if (error == ERROR_DIR_NOT_EMPTY) return errno = 39 /* ENOTEMPTY */, -1;
   }
   return directory ? rmdir(path) : unlink(path);
+#endif
 }
 
 int BIONIC_SYSV Unlink(const char* path) { return PosixDelete(path, false); }
@@ -534,7 +592,13 @@ int BIONIC_SYSV Ftruncate(int fd, int64_t length) {
 }
 int BIONIC_SYSV Truncate(const char* path, int64_t length) {
   // Linux refuses a FIFO without opening it (an open would wait for a reader).
+#ifdef __APPLE__
+  struct stat st = {};
+  if (path != nullptr && ::stat(path, &st) == 0 && S_ISFIFO(st.st_mode))
+    return errno = kEINVAL, -1;
+#else
   if (gesher_is_fifo_path(path)) return errno = kEINVAL, -1;
+#endif
   int fd = open(path, O_WRONLY);
   if (fd < 0) return -1;
   int rc = Ftruncate(fd, length);
@@ -545,7 +609,13 @@ int BIONIC_SYSV Truncate(const char* path, int64_t length) {
 }
 int BIONIC_SYSV Fsync(int fd) { return fsync(fd); }
 int BIONIC_SYSV Fdatasync(int fd) { return fdatasync(fd); }
-uint32_t BIONIC_SYSV Umask(uint32_t mask) { return static_cast<uint32_t>(_umask(static_cast<int>(mask & 0777))); }
+uint32_t BIONIC_SYSV Umask(uint32_t mask) {
+#ifdef __APPLE__
+  return static_cast<uint32_t>(umask(static_cast<mode_t>(mask & 0777)));
+#else
+  return static_cast<uint32_t>(_umask(static_cast<int>(mask & 0777)));
+#endif
+}
 int BIONIC_SYSV Mkfifo(const char* path, uint32_t mode) { return mkfifo(path, static_cast<mode_t>(mode)); }
 
 int64_t BIONIC_SYSV Sendfile(int out_fd, int in_fd, int64_t* offset, size_t count) {
@@ -591,6 +661,29 @@ int64_t BIONIC_SYSV Fpathconf(int, int name) { return PathconfValue(name); }
 
 // sysconf, by bionic's _SC_* numbers (libc/include/bits/sysconf.h).
 int64_t BIONIC_SYSV Sysconf(int name) {
+#ifdef __APPLE__
+  auto memory = [](bool avail) {
+    uint64_t bytes = 0;
+    if (avail) {
+      GesherVmStatistics64 vm = {};
+      unsigned int vm_count = sizeof(vm) / sizeof(int);
+      const unsigned int host = mach_host_self();
+      const long page_size = ::sysconf(_SC_PAGESIZE);
+      if (page_size > 0 && host_statistics64(host, 4 /* HOST_VM_INFO64 */,
+                                             reinterpret_cast<int*>(&vm), &vm_count) == 0) {
+        bytes = (static_cast<uint64_t>(vm.free_count) + vm.inactive_count +
+                 vm.speculative_count) *
+                static_cast<uint64_t>(page_size);
+      }
+      mach_port_deallocate(mach_task_self(), host);
+    } else {
+      size_t len = sizeof(bytes);
+      sysctlbyname("hw.memsize", &bytes, &len, nullptr, 0);
+    }
+    return static_cast<int64_t>(bytes / 4096);
+  };
+  auto processors = [] { return ::sysconf(_SC_NPROCESSORS_ONLN); };
+#else
   SYSTEM_INFO si;
   GetSystemInfo(&si);
   auto memory = [](bool avail) {
@@ -599,6 +692,8 @@ int64_t BIONIC_SYSV Sysconf(int name) {
     GlobalMemoryStatusEx(&status);
     return static_cast<int64_t>((avail ? status.ullAvailPhys : status.ullTotalPhys) / 4096);
   };
+  auto processors = [] { return GetActiveProcessorCount(ALL_PROCESSOR_GROUPS); };
+#endif
   switch (name) {
     case 0x00: return 32767;   // _SC_ARG_MAX (a Windows command line)
     case 0x01: return 99;      // _SC_BC_BASE_MAX
@@ -631,7 +726,7 @@ int64_t BIONIC_SYSV Sysconf(int name) {
     case 0x4e: return 32;      // _SC_TTY_NAME_MAX
     case 0x4f: case 0x50: case 0x51: case 0x55: return 200809;  // _SC_THREADS & co.
     case 0x60: case 0x61:      // _SC_NPROCESSORS_CONF, _SC_NPROCESSORS_ONLN
-      return GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+      return processors();
     case 0x62: return memory(false);  // _SC_PHYS_PAGES
     case 0x63: return memory(true);   // _SC_AVPHYS_PAGES
     case 0x64: return 200809;  // _SC_MONOTONIC_CLOCK
@@ -642,7 +737,14 @@ int64_t BIONIC_SYSV Sysconf(int name) {
       return errno = kEINVAL, -1;
   }
 }
-int BIONIC_SYSV GetNprocs() { return static_cast<int>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)); }
+int BIONIC_SYSV GetNprocs() {
+#ifdef __APPLE__
+  const long n = ::sysconf(_SC_NPROCESSORS_ONLN);
+  return n < 1 ? 1 : static_cast<int>(n);
+#else
+  return static_cast<int>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+#endif
+}
 
 // --- fcntl, ioctl ------------------------------------------------------------------
 
@@ -687,7 +789,13 @@ int BIONIC_SYSV Getrlimit(int resource, uint64_t* rl) {
 int BIONIC_SYSV Setrlimit(int resource, const uint64_t* rl) {
   return setrlimit(resource, reinterpret_cast<const struct rlimit*>(rl));
 }
-int BIONIC_SYSV SchedGetcpu() { return static_cast<int>(GetCurrentProcessorNumber()); }
+int BIONIC_SYSV SchedGetcpu() {
+#ifdef __APPLE__
+  return ::sched_getcpu();
+#else
+  return static_cast<int>(GetCurrentProcessorNumber());
+#endif
+}
 int BIONIC_SYSV Getpriority(int which, uint32_t who) { return getpriority(which, who); }
 int BIONIC_SYSV Setpriority(int which, uint32_t who, int prio) {
   return setpriority(which, who, prio);
@@ -832,7 +940,11 @@ char* BIONIC_SYSV Strsep(char** sp, const char* delim) {
 char* BIONIC_SYSV Strcasestr(const char* h, const char* n) {
   size_t len = std::strlen(n);
   for (; *h; ++h) {
+#ifdef __APPLE__
+    if (strncasecmp(h, n, len) == 0) return const_cast<char*>(h);
+#else
     if (_strnicmp(h, n, len) == 0) return const_cast<char*>(h);
+#endif
   }
   return len == 0 ? const_cast<char*>(h) : nullptr;
 }

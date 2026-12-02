@@ -17,6 +17,17 @@
 // held still passes to a waiter (syscall.cc), as on Linux.
 #pragma once
 
+#if defined(__APPLE__)
+#include <stdint.h>
+
+namespace gesher {
+// Implemented in futex_darwin.cc over its robust-list registry.
+void RobustListThreadExit();
+void RobustListProcessExit(uint32_t status);
+void RobustListExecRelease();
+void RobustListBeforeKill(uint32_t pid);
+}  // namespace gesher
+#else
 #include <windows.h>
 
 namespace gesher {
@@ -64,3 +75,4 @@ inline void RobustListBeforeKill(DWORD pid) {
 }
 
 }  // namespace gesher
+#endif
