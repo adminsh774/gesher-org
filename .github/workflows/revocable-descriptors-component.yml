@@ -2,6 +2,15 @@ name: revocable-descriptors-component
 on:
   push:
     branches: [palmoni5/qa-pr118-revocable-c313c363]
+  # The binderd platform seam made this component's link depend on
+  # compat/binder sources; run it on Mac-branch PRs that touch either
+  # side so a missing platform TU fails here instead of at merge time.
+  pull_request:
+    branches: [mac-apple-silicon]
+    paths:
+      - tools/revocable-component/**
+      - compat/binder/**
+      - .github/workflows/revocable-descriptors-component.yml
   workflow_dispatch:
 permissions:
   contents: read
