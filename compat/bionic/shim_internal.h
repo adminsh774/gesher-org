@@ -87,6 +87,57 @@ inline double NextFp(SysvVaList* ap) {
   return v;
 }
 
+// --- the guest's AAPCS64 va_list (Darwin) ----------------------------------
+//
+// On Darwin the guest is native arm64 code and there is no translator to
+// convert its va_list, so a va_list form receives the guest's own
+// __va_list: the next GP argument is at gr_top + gr_offs (8-byte slots,
+// gr_offs in [-64, 0)), the next FP argument at vr_top + vr_offs (16-byte
+// slots, vr_offs in [-128, 0)), and overflow arguments at stack. Converting
+// to the tagged SysvVaList above is lossless (the arm64 mode of NextGp /
+// NextFpArea walks exactly this layout), so every va_list form converts at
+// entry and the formatting code is shared. Consuming the converted copy
+// does not move the guest's cursor, matching the translator's by-value
+// copies on Windows.
+
+struct Aapcs64VaList {
+  const uint8_t* stack;
+  const uint8_t* gr_top;
+  const uint8_t* vr_top;
+  int32_t gr_offs;
+  int32_t vr_offs;
+};
+
+// The va_list a guest passes to a va_list form.
+#if defined(__APPLE__)
+using VaListArg = Aapcs64VaList;
+#else
+using VaListArg = SysvVaList;
+#endif
+
+inline SysvVaList* ToSysvVaList(const Aapcs64VaList* guest, SysvVaList* out,
+                                abi::Arm64VaRegisters* regs) {
+  regs->gp_top = guest->gr_top;
+  regs->fp_top = guest->vr_top;
+  out->gp_offset = abi::kArm64VaTag | static_cast<uint32_t>(guest->gr_offs + 64);
+  out->fp_offset = abi::kArm64VaTag | static_cast<uint32_t>(guest->vr_offs + 128);
+  out->overflow_arg_area = const_cast<uint8_t*>(guest->stack);
+  out->reg_save_area = reinterpret_cast<uint8_t*>(regs);
+  return out;
+}
+inline SysvVaList* ToSysvVaList(SysvVaList* ap, SysvVaList*, abi::Arm64VaRegisters*) {
+  return ap;
+}
+
+// At the top of every va_list form: `SysvVaList* ap` walks the arguments
+// on every platform. The storage lives in the caller's frame, so copies of
+// the list (va_copy-style second passes) share the register metadata.
+#define GESHER_VA_PROLOGUE(ap_in)                                       \
+  gesher::bionic::SysvVaList sysv_va_storage;                           \
+  gesher::abi::Arm64VaRegisters va_regs_storage;                        \
+  gesher::bionic::SysvVaList* ap =                                      \
+      gesher::bionic::ToSysvVaList(ap_in, &sysv_va_storage, &va_regs_storage)
+
 // A trampoline for a variadic function with K fixed integer/pointer
 // arguments: save rdi..r9 and xmm0-7 as a System V register save area at
 // 0(%rsp), build the va_list at 176(%rsp) (gp_offset = 8*K, fp_offset = 48,
@@ -127,6 +178,46 @@ inline double NextFp(SysvVaList* ap) {
   ".globl " NAME "\n"                                      \
   ".p2align 4\n" NAME ":\n"                                \
   "  b " TARGET "\n"
+#endif
+
+#if defined(__APPLE__) && defined(__aarch64__)
+// The AAPCS64 trampoline: the guest calls with the AAPCS64 variadic
+// convention (arguments in x0-x7/v0-v7, then the stack). Save both banks,
+// build the guest's __va_list over them at sp+208 (stack = the caller's
+// sp, gr_top/vr_top one past the saved banks, GR_OFFS = -64 + 8 * fixed
+// GP arguments, VR_OFFS = -128 + 16 * fixed FP arguments), pass its
+// address in REG (the GP register after the fixed arguments) and call the
+// va_list form. The fixed arguments stay in their registers; x8 (the
+// indirect result register) is untouched; the return value passes through.
+// Mach-O prefixes the symbols with an underscore. The 240-byte frame is
+// 16-aligned: x29/x30, x0-x7, q0-q7, then the 32-byte __va_list.
+#define GESHER_VA_TRAMPOLINE_AAPCS64(NAME, TARGET, GR_OFFS, VR_OFFS, REG) \
+  ".globl _" NAME "\n"                                                     \
+  ".p2align 4\n" "_" NAME ":\n"                                            \
+  "  stp x29, x30, [sp, #-240]!\n"                                         \
+  "  mov x29, sp\n"                                                        \
+  "  stp x0, x1, [sp, #16]\n"                                              \
+  "  stp x2, x3, [sp, #32]\n"                                              \
+  "  stp x4, x5, [sp, #48]\n"                                              \
+  "  stp x6, x7, [sp, #64]\n"                                              \
+  "  stp q0, q1, [sp, #80]\n"                                              \
+  "  stp q2, q3, [sp, #112]\n"                                             \
+  "  stp q4, q5, [sp, #144]\n"                                             \
+  "  stp q6, q7, [sp, #176]\n"                                             \
+  "  add x9, sp, #240\n"                                                   \
+  "  str x9, [sp, #208]\n"                                                 \
+  "  add x9, sp, #80\n"                                                    \
+  "  str x9, [sp, #216]\n"                                                 \
+  "  add x9, sp, #208\n"                                                   \
+  "  str x9, [sp, #224]\n"                                                 \
+  "  mov w9, #" GR_OFFS "\n"                                               \
+  "  str w9, [sp, #232]\n"                                                 \
+  "  mov w9, #" VR_OFFS "\n"                                               \
+  "  str w9, [sp, #236]\n"                                                 \
+  "  add " REG ", sp, #208\n"                                              \
+  "  bl _" TARGET "\n"                                                     \
+  "  ldp x29, x30, [sp], #240\n"                                           \
+  "  ret\n"
 #endif
 
 // Symbol name -> address of the System V entry point (or data object).

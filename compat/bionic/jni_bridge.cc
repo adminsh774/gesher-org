@@ -54,7 +54,6 @@
 #endif
 
 #include <atomic>
-#include <cstdarg>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -500,6 +499,22 @@ class Args {
  public:
   Args(const std::string& kinds, SysvVaList* ap)
       : overflow_(kinds.size() > kInlineArguments ? kinds.size() + 1 : 0) {
+    Walk(kinds, ap);
+  }
+#if defined(__APPLE__)
+  // The guest passes its own AAPCS64 __va_list; convert it to the tagged
+  // SysvVaList the walk consumes (shim_internal.h). The conversion storage
+  // lives for this constructor only; the walk finishes here.
+  Args(const std::string& kinds, gesher::bionic::Aapcs64VaList* ap_in)
+      : overflow_(kinds.size() > kInlineArguments ? kinds.size() + 1 : 0) {
+    GESHER_VA_PROLOGUE(ap_in);
+    Walk(kinds, ap);
+  }
+#endif
+  const jvalue* data() const { return overflow_.empty() ? inline_ : overflow_.data(); }
+
+ private:
+  void Walk(const std::string& kinds, SysvVaList* ap) {
     jvalue* values = Values(kinds);
     for (size_t i = 0; i < kinds.size(); ++i) {
       jvalue& v = values[i];
@@ -516,33 +531,7 @@ class Args {
       }
     }
   }
-#if defined(__APPLE__)
-  // Darwin arm64 passes every variadic argument on the stack and its va_list
-  // is a plain cursor over them, so the arguments are read with the platform
-  // va_arg and the JNI promotion rules instead of the x86-64 register-save
-  // area walk above. The caller keeps ownership of the va_list (va_end).
-  Args(const std::string& kinds, va_list ap)
-      : overflow_(kinds.size() > kInlineArguments ? kinds.size() + 1 : 0) {
-    jvalue* values = Values(kinds);
-    for (size_t i = 0; i < kinds.size(); ++i) {
-      jvalue& v = values[i];
-      switch (kinds[i]) {
-        case 'Z': v.z = static_cast<jboolean>(va_arg(ap, int)); break;
-        case 'B': v.b = static_cast<jbyte>(va_arg(ap, int)); break;
-        case 'C': v.c = static_cast<jchar>(va_arg(ap, int)); break;
-        case 'S': v.s = static_cast<jshort>(va_arg(ap, int)); break;
-        case 'I': v.i = static_cast<jint>(va_arg(ap, int)); break;
-        case 'J': v.j = static_cast<jlong>(va_arg(ap, jlong)); break;
-        case 'F': v.f = static_cast<jfloat>(va_arg(ap, double)); break;  // promoted to double
-        case 'D': v.d = va_arg(ap, double); break;
-        default: v.l = va_arg(ap, jobject); break;
-      }
-    }
-  }
-#endif
-  const jvalue* data() const { return overflow_.empty() ? inline_ : overflow_.data(); }
 
- private:
   // Keep small JNI callbacks' storage on this call's stack, so nested
   // Java/native callbacks cannot overwrite an outer call.
   // Retain the zeroed spare slot and union bytes of the vector-backed path.
@@ -701,53 +690,17 @@ void RegisterVaListSlots() {
 
 extern "C" {
 
-// The argument list the V forms take: on Darwin the caller's own va_list
-// (the Args va_list constructor walks it); elsewhere a pointer to the
-// x86-64 System V register-save area the variadic trampoline built.
-#if defined(__APPLE__)
-#define GESHER_JNI_AP va_list
-#else
-#define GESHER_JNI_AP SysvVaList*
-#endif
+// The argument list the V forms take: the guest's own va_list — its
+// AAPCS64 __va_list on Darwin, the translator's SysvVaList elsewhere
+// (VaListArg, shim_internal.h). The variadic forms are the assembly
+// trampolines below on every platform; they build that list over the
+// caller's argument registers and stack.
+#define GESHER_JNI_AP gesher::bionic::VaListArg*
 
-// The variadic forms. On Darwin there is a single AAPCS64 calling
-// convention, so they are plain C++ variadic functions: va_start after the
-// last fixed argument, build the jvalue array, va_end, and return the A
-// call directly (which also covers T = void). Elsewhere they are the
-// assembly trampolines below (GESHER_VA_TRAMPOLINE), declared here.
-#if defined(__APPLE__)
-#define GESHER_JNI_VARIADIC(Name, T)                                                       \
-  T SYSV gesher_jni_Call##Name##Method(JNIEnv* env, jobject obj, jmethodID mid, ...) {     \
-    JNIEnv* r = Real(env);                                                                 \
-    va_list ap;                                                                            \
-    va_start(ap, mid);                                                                     \
-    Args args(Kinds(r, mid, nullptr, obj, false), ap);                                     \
-    va_end(ap);                                                                            \
-    return r->functions->Call##Name##MethodA(r, obj, mid, args.data());                    \
-  }                                                                                        \
-  T SYSV gesher_jni_CallNonvirtual##Name##Method(JNIEnv* env, jobject obj, jclass c,       \
-                                                 jmethodID mid, ...) {                     \
-    JNIEnv* r = Real(env);                                                                 \
-    va_list ap;                                                                            \
-    va_start(ap, mid);                                                                     \
-    Args args(Kinds(r, mid, c, obj, false), ap);                                           \
-    va_end(ap);                                                                            \
-    return r->functions->CallNonvirtual##Name##MethodA(r, obj, c, mid, args.data());       \
-  }                                                                                        \
-  T SYSV gesher_jni_CallStatic##Name##Method(JNIEnv* env, jclass c, jmethodID mid, ...) {  \
-    JNIEnv* r = Real(env);                                                                 \
-    va_list ap;                                                                            \
-    va_start(ap, mid);                                                                     \
-    Args args(Kinds(r, mid, c, nullptr, true), ap);                                        \
-    va_end(ap);                                                                            \
-    return r->functions->CallStatic##Name##MethodA(r, c, mid, args.data());                 \
-  }
-#else
 #define GESHER_JNI_VARIADIC(Name, T)                                                       \
   void gesher_jni_Call##Name##Method();                                                    \
   void gesher_jni_CallNonvirtual##Name##Method();                                          \
   void gesher_jni_CallStatic##Name##Method();
-#endif
 
 #define GESHER_JNI_DEFINE_V(Name, T)                                                       \
   T SYSV gesher_jni_Call##Name##MethodV(JNIEnv* env, jobject obj, jmethodID mid,           \
@@ -776,18 +729,7 @@ jobject SYSV gesher_jni_NewObjectV(JNIEnv* env, jclass c, jmethodID mid, GESHER_
   Args args(Kinds(r, mid, c, nullptr, false), ap);
   return r->functions->NewObjectA(r, c, mid, args.data());
 }
-#if defined(__APPLE__)
-jobject SYSV gesher_jni_NewObject(JNIEnv* env, jclass c, jmethodID mid, ...) {
-  JNIEnv* r = Real(env);
-  va_list ap;
-  va_start(ap, mid);
-  Args args(Kinds(r, mid, c, nullptr, false), ap);
-  va_end(ap);
-  return r->functions->NewObjectA(r, c, mid, args.data());
-}
-#else
 void gesher_jni_NewObject();
-#endif
 
 JNIEnv* gesher_jni_enter(JNIEnv* env) {
   EnsureThread();
@@ -837,10 +779,24 @@ JNIEnv* gesher_jni_enter_guest(JNIEnv* env) {
 
 }  // extern "C"
 
-#if !defined(__APPLE__)
 // The variadic entry points: K fixed arguments (env, obj or class, [class,]
-// method), the va_list as argument K+1 (GESHER_VA_TRAMPOLINE). On Darwin the
-// variadic forms are the C++ definitions above (GESHER_JNI_VARIADIC).
+// method), the va_list as argument K+1. Call/CallStatic take three fixed GP
+// arguments, CallNonvirtual four, NewObject three; the list pointer goes in
+// the next GP register (x3/x4 on AAPCS64, %rcx/%r8 on System V).
+#if defined(__APPLE__)
+#define GESHER_JNI_TRAMPOLINES(Name, T)                                                    \
+  GESHER_VA_TRAMPOLINE_AAPCS64("gesher_jni_Call" #Name "Method",                           \
+                               "gesher_jni_Call" #Name "MethodV", "-40", "-128", "x3")    \
+  GESHER_VA_TRAMPOLINE_AAPCS64("gesher_jni_CallNonvirtual" #Name "Method",                 \
+                               "gesher_jni_CallNonvirtual" #Name "MethodV", "-32",        \
+                               "-128", "x4")                                              \
+  GESHER_VA_TRAMPOLINE_AAPCS64("gesher_jni_CallStatic" #Name "Method",                     \
+                               "gesher_jni_CallStatic" #Name "MethodV", "-40", "-128",    \
+                               "x3")
+asm(".text\n" GESHER_JNI_TYPES(GESHER_JNI_TRAMPOLINES)
+    GESHER_VA_TRAMPOLINE_AAPCS64("gesher_jni_NewObject", "gesher_jni_NewObjectV", "-40", "-128",
+                                 "x3"));
+#else
 #define GESHER_JNI_TRAMPOLINES(Name, T)                                                    \
   GESHER_VA_TRAMPOLINE("gesher_jni_Call" #Name "Method", "gesher_jni_Call" #Name "MethodV", \
                        "24", "%rcx")                                                       \

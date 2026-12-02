@@ -27,8 +27,10 @@
 #include <zlib.h>
 
 extern "C" {
-int BIONIC_SYSV gesher_bionic_vsnprintf(char* buf, size_t n, const char* fmt,
-                                        gesher::bionic::SysvVaList* ap);
+// The SysvVaList form of vsnprintf (stdio_bionic.cc): this file already
+// holds a converted list, so it calls the impl rather than the entry.
+int BIONIC_SYSV gesher_bionic_vsnprintf_sysv(char* buf, size_t n, const char* fmt,
+                                             gesher::bionic::SysvVaList* ap);
 }
 
 namespace gesher::bionic {
@@ -429,18 +431,24 @@ void BIONIC_SYSV GzClearerr(gzFile f) { gzclearerr(f); }
 
 }  // namespace
 
-extern "C" int BIONIC_SYSV gesher_zlib_gzvprintf(gzFile f, const char* fmt, SysvVaList* ap) {
+extern "C" int BIONIC_SYSV gesher_zlib_gzvprintf(gzFile f, const char* fmt, VaListArg* ap_in) {
+  GESHER_VA_PROLOGUE(ap_in);
   SysvVaList copy = *ap;
   char small[1024];
-  int n = gesher_bionic_vsnprintf(small, sizeof(small), fmt, ap);
+  int n = gesher_bionic_vsnprintf_sysv(small, sizeof(small), fmt, ap);
   if (n < 0) return Z_STREAM_ERROR;
   if (static_cast<size_t>(n) < sizeof(small)) return n == 0 ? 0 : gzwrite(f, small, static_cast<unsigned>(n));
   std::string big(static_cast<size_t>(n) + 1, '\0');
-  gesher_bionic_vsnprintf(big.data(), big.size(), fmt, &copy);
+  gesher_bionic_vsnprintf_sysv(big.data(), big.size(), fmt, &copy);
   return gzwrite(f, big.data(), static_cast<unsigned>(n));
 }
 
+#if defined(__APPLE__)
+asm(".text\n" GESHER_VA_TRAMPOLINE_AAPCS64("gesher_zlib_gzprintf", "gesher_zlib_gzvprintf", "-48",
+                                           "-128", "x2"));
+#else
 asm(".text\n" GESHER_VA_TRAMPOLINE("gesher_zlib_gzprintf", "gesher_zlib_gzvprintf", "16", "%rdx"));
+#endif
 extern "C" int gesher_zlib_gzprintf();
 
 void RegisterZlib(SymbolTable& t) {
