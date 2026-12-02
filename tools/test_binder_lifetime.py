@@ -45,7 +45,11 @@ def main():
         subprocess.run(shlex.split(args.cxx) + ['-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-fno-exceptions', '-static', '-pthread',
                        '-I' + str(ROOT / 'compat/posix/include'), '-idirafter', str(args.aosp_dir / 'bionic/libc/kernel/uapi'),
                        # binderd's sandbox mode (ADR 0090): its pipe descriptor and client checks.
-                       str(source), str(ROOT / 'compat/framework/app_container.cc'), '-o', str(binary),
+                       str(source), str(ROOT / 'compat/framework/app_container.cc'),
+                       # The broker's platform layer (binderd_platform.h) is
+                       # defined in binderd_win32.cc; binderd.cc alone only
+                       # calls it (the F22 seam split).
+                       str(ROOT / 'compat/binder/binderd_win32.cc'), '-o', str(binary),
                        '-lbcrypt', '-ladvapi32', '-lole32'], check=True, timeout=90)
         if not args.compile_only:
             subprocess.run([str(binary)], check=True, timeout=45)

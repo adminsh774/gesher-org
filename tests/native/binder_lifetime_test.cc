@@ -67,7 +67,7 @@ struct Connection {
     client = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     Check(client != INVALID_HANDLE_VALUE, "connect native pipe");
     Check(ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED, "accept native pipe");
-    server = std::thread([pipe] { Serve(pipe); });
+    server = std::thread([pipe] { Serve(reinterpret_cast<ConnHandle>(pipe)); });
   }
   void Close() {
     if (client != INVALID_HANDLE_VALUE) { CloseHandle(client); client = INVALID_HANDLE_VALUE; }
@@ -76,7 +76,7 @@ struct Connection {
   ~Connection() { Close(); }
   std::vector<uint8_t> Read() {
     std::vector<uint8_t> reply;
-    Check(ReadMessage(client, &reply), "read actual broker reply"); return reply;
+    Check(ReadMessage(reinterpret_cast<ConnHandle>(client), &reply), "read actual broker reply"); return reply;
   }
 };
 struct Process {
@@ -87,7 +87,7 @@ struct Process {
     WireReply hello;
     hello.Put<uint32_t>(wire::kHelloProc); hello.Put<uint32_t>(wire::kMagic);
     hello.Put<uint32_t>(wire::kVersion); hello.Put<uint32_t>(GetCurrentProcessId()); hello.Put<uint32_t>(10000);
-    Check(WriteMessage(connection.client, hello), "send process hello");
+    Check(WriteMessage(reinterpret_cast<ConnHandle>(connection.client), hello), "send process hello");
     auto reply = connection.Read(); In in{reply.data(), reply.data() + reply.size()}; int32_t status;
     Check(in.Get(&status) && status == 0 && in.Get(&id) && in.Get(&key), "actual process registered");
   }
@@ -95,7 +95,7 @@ struct Process {
     WireReply hello;
     hello.Put<uint32_t>(wire::kHelloThread); hello.Put<uint32_t>(wire::kMagic);
     hello.Put<uint32_t>(wire::kVersion); hello.Put(id); hello.Put(key); hello.Put<uint32_t>(12345);
-    Check(WriteMessage(thread.client, hello), "send thread hello");
+    Check(WriteMessage(reinterpret_cast<ConnHandle>(thread.client), hello), "send thread hello");
   }
 };
 void Cycle(bool close_process_first, bool abandon_handshake) {
@@ -118,11 +118,11 @@ void BlockedRead() {
   WireReply enter;
   enter.Put<uint32_t>(wire::kWriteRead); enter.Put<uint64_t>(0);
   enter.Put<uint32_t>(0); enter.Put<uint32_t>(0); enter.Put<uint32_t>(BC_ENTER_LOOPER);
-  Check(WriteMessage(thread.client, enter), "enter actual looper"); thread.Read();
+  Check(WriteMessage(reinterpret_cast<ConnHandle>(thread.client), enter), "enter actual looper"); thread.Read();
   WireReply wait;
   wait.Put<uint32_t>(wire::kWriteRead); wait.Put<uint64_t>(1024);
   wait.Put<uint32_t>(0); wait.Put<uint32_t>(0);
-  Check(WriteMessage(thread.client, wait), "start actual blocking read");
+  Check(WriteMessage(reinterpret_cast<ConnHandle>(thread.client), wait), "start actual blocking read");
   bool waiting = false;
   for (int attempt = 0; attempt < 1000 && !waiting; ++attempt) {
     {
@@ -145,7 +145,7 @@ void FailedHello() {
   hello.Put<uint32_t>(wire::kVersion); hello.Put(proc.id); hello.Put(proc.key); hello.Put<uint32_t>(12345);
   // Deterministic OS write failure after production thread admission. The
   // remaining churn cases use real pipes, including clients closing early.
-  ServeThread(INVALID_HANDLE_VALUE, In{hello.bytes.data(), hello.bytes.data() + hello.bytes.size()});
+  ServeThread(reinterpret_cast<ConnHandle>(INVALID_HANDLE_VALUE), In{hello.bytes.data(), hello.bytes.data() + hello.bytes.size()});
   std::lock_guard<std::mutex> lock(g_lock);
   auto found = g_procs.find(proc.id);
   Check(found != g_procs.end() && found->second->threads.empty(), "failed hello left a registered thread");
