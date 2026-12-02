@@ -1,0 +1,28 @@
+From b17a332320cea01d9c9ca8c56e3d3bc4c92969ef Mon Sep 17 00:00:00 2001
+From: Eagle <eagle@gesher.local>
+Date: Wed, 2 Dec 2026 04:03:57 +0000
+Subject: [PATCH] art: GetPageSizeSlow uses sysconf on Darwin (16K host pages)
+
+---
+ libartbase/base/globals.h | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/libartbase/base/globals.h b/libartbase/base/globals.h
+index 3ecde7d..00af54d 100644
+--- a/libartbase/base/globals.h
++++ b/libartbase/base/globals.h
+@@ -126,7 +126,10 @@ static constexpr bool kHostStaticBuildEnabled = false;
+ #ifdef ART_PAGE_SIZE_AGNOSTIC
+ inline ALWAYS_INLINE size_t GetPageSizeSlow() {
+   static_assert(kPageSizeAgnostic, "The dynamic version is only for page size agnostic build");
+-#ifdef __linux__
++#if defined(__linux__) || defined(__APPLE__)
++  // Darwin reports the true host page size (16384 on Apple silicon);
++  // the 4096 fallback would make MemMap rounding and the runtime's
++  // sysconf CHECK disagree with the host.
+   static const size_t page_size = sysconf(_SC_PAGE_SIZE);
+ #else
+   static const size_t page_size = 4096;
+-- 
+2.43.0
+
