@@ -36,6 +36,12 @@ union sigval {
 extern "C" {
 #endif
 
+// Darwin numbers these differently (SIGEV_NONE 0, SIGEV_SIGNAL 1); the
+// guest ABI is Linux's.
+#undef SIGEV_SIGNAL
+#undef SIGEV_NONE
+#undef SIGEV_THREAD
+#undef SIGEV_THREAD_ID
 #define SIGEV_SIGNAL 0
 #define SIGEV_NONE   1
 #define SIGEV_THREAD 2
