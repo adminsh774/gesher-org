@@ -243,7 +243,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           echo "angle_egl_mac_interop_probe exit code: $rc"
-          [ "$rc" -le 2 ]
+          [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]
 
       # Best effort, like angle_probe_mac: exit 0 and 2 are data (2 = no Metal
       # display); only 1 (an adapter contract violation) fails the step.
@@ -260,7 +260,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           echo "angle_egl_mac_probe exit code: $rc"
-          [ "$rc" -le 2 ]
+          [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]
 
       # Best effort: record what this runner's GPU reports; never fail on it.
       - name: Run angle_probe_mac (best effort)
