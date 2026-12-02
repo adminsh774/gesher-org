@@ -359,14 +359,15 @@ int gesher_egl_mac_fence_arm_gl(GesherMacFenceSlot* s, void (*on_signal)(void*),
       EGL_SYNC_METAL_SHARED_EVENT_SIGNAL_VALUE_LO_ANGLE, (EGLAttrib)(value & 0xffffffffu),
       EGL_SYNC_METAL_SHARED_EVENT_SIGNAL_VALUE_HI_ANGLE, (EGLAttrib)(value >> 32),
       EGL_NONE};
-  // Arm the listener first so a signal that lands during glFlush is not missed
-  // (notifyListener fires immediately when the value is already reached).
-  int fd = arm_listener(s, value, on_signal, user);
-  if (fd < 0) return fd;
   EGLSync sync = eglCreateSync(s->dpy, EGL_SYNC_METAL_SHARED_EVENT_ANGLE, attribs);
-  if (sync == EGL_NO_SYNC) {
-    if (fd > 0) close(fd);  // the listener's write end closes when/if the value is reached
-    return GESHER_MAC_ENODEV;
+  if (sync == EGL_NO_SYNC) return GESHER_MAC_ENODEV;
+  // Arm the listener before glFlush submits the work, so a signal that lands
+  // during the flush is not missed (notifyListener also fires immediately
+  // when the value is already reached).
+  int fd = arm_listener(s, value, on_signal, user);
+  if (fd < 0) {
+    eglDestroySync(s->dpy, sync);
+    return fd;
   }
   glFlush();
   SlotSync* n = calloc(1, sizeof *n);
