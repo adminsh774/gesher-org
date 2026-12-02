@@ -45,9 +45,15 @@
 #include <elf.h>
 
 #include <jni.h>
+#if defined(_WIN32)
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <libkern/OSCacheControl.h>
+#include <sys/mman.h>
+#endif
 
 #include <atomic>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -271,16 +277,31 @@ std::unordered_map<void*, void*> g_native_stubs;  // under g_stub_mutex
 std::unordered_map<void*, void*> g_onload_stubs;  // under g_stub_mutex
 
 // `mov <reg>, imm64(ctx); mov rax, imm64(entry); jmp rax`. `rex` and `op`
-// encode `mov <reg>, imm64`: 49 BB is r11, 49 B8 is r8.
+// encode `mov <reg>, imm64`: 49 BB is r11, 49 B8 is r8. On Darwin the stub
+// page is a MAP_JIT arena: mprotect switches it to write mode for the slot
+// fill, then back to execute mode after the icache flush, so no thread can
+// execute a half-written slot (the toggle is per-thread).
 void* EmitStubLocked(uint8_t rex, uint8_t op, void* ctx, void* entry) {
   if (g_stub_page == nullptr || g_stub_used + kStubSize > kStubPageSize) {
+#if defined(_WIN32)
     g_stub_page = static_cast<uint8_t*>(
         VirtualAlloc(nullptr, kStubPageSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+#else
+    // A PROT_WRITE|PROT_EXEC anonymous request becomes a MAP_JIT arena in
+    // gesher's mman (compat/posix/src/darwin/mman_darwin.cc): it starts in
+    // execute mode, and mprotect toggles this thread's write access.
+    void* page = mmap(nullptr, kStubPageSize, PROT_READ | PROT_WRITE | PROT_EXEC,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    g_stub_page = page == MAP_FAILED ? nullptr : static_cast<uint8_t*>(page);
+#endif
     if (g_stub_page == nullptr) return nullptr;
     g_stub_used = 0;
   }
   uint8_t* p = g_stub_page + g_stub_used;
   g_stub_used += kStubSize;
+#if defined(__APPLE__)
+  if (mprotect(g_stub_page, kStubPageSize, PROT_READ | PROT_WRITE) != 0) return nullptr;
+#endif
   uint64_t c = reinterpret_cast<uint64_t>(ctx), e = reinterpret_cast<uint64_t>(entry);
 #if defined(__x86_64__)
   p[0] = rex;
@@ -311,7 +332,14 @@ void* EmitStubLocked(uint8_t rex, uint8_t op, void* ctx, void* entry) {
   std::memcpy(p + 16, &c, 8);
   std::memcpy(p + 24, &e, 8);
 #endif
+#if defined(_WIN32)
   FlushInstructionCache(GetCurrentProcess(), p, kStubSize);
+#elif defined(__APPLE__)
+  sys_icache_invalidate(p, kStubSize);
+  if (mprotect(g_stub_page, kStubPageSize, PROT_READ | PROT_EXEC) != 0) return nullptr;
+#else
+  __builtin___clear_cache(reinterpret_cast<char*>(p), reinterpret_cast<char*>(p + kStubSize));
+#endif
   return p;
 }
 
@@ -463,11 +491,7 @@ class Args {
  public:
   Args(const std::string& kinds, SysvVaList* ap)
       : overflow_(kinds.size() > kInlineArguments ? kinds.size() + 1 : 0) {
-    // Keep small JNI callbacks' storage on this call's stack, so nested
-    // Java/native callbacks cannot overwrite an outer call.
-    // Retain the zeroed spare slot and union bytes of the vector-backed path.
-    jvalue* values = overflow_.empty() ? inline_ : overflow_.data();
-    if (overflow_.empty()) std::memset(values, 0, (kinds.size() + 1) * sizeof(jvalue));
+    jvalue* values = Values(kinds);
     for (size_t i = 0; i < kinds.size(); ++i) {
       jvalue& v = values[i];
       switch (kinds[i]) {
@@ -483,9 +507,42 @@ class Args {
       }
     }
   }
+#if defined(__APPLE__)
+  // Darwin arm64 passes every variadic argument on the stack and its va_list
+  // is a plain cursor over them, so the arguments are read with the platform
+  // va_arg and the JNI promotion rules instead of the x86-64 register-save
+  // area walk above. The caller keeps ownership of the va_list (va_end).
+  Args(const std::string& kinds, va_list ap)
+      : overflow_(kinds.size() > kInlineArguments ? kinds.size() + 1 : 0) {
+    jvalue* values = Values(kinds);
+    for (size_t i = 0; i < kinds.size(); ++i) {
+      jvalue& v = values[i];
+      switch (kinds[i]) {
+        case 'Z': v.z = static_cast<jboolean>(va_arg(ap, int)); break;
+        case 'B': v.b = static_cast<jbyte>(va_arg(ap, int)); break;
+        case 'C': v.c = static_cast<jchar>(va_arg(ap, int)); break;
+        case 'S': v.s = static_cast<jshort>(va_arg(ap, int)); break;
+        case 'I': v.i = static_cast<jint>(va_arg(ap, int)); break;
+        case 'J': v.j = static_cast<jlong>(va_arg(ap, jlong)); break;
+        case 'F': v.f = static_cast<jfloat>(va_arg(ap, double)); break;  // promoted to double
+        case 'D': v.d = va_arg(ap, double); break;
+        default: v.l = va_arg(ap, jobject); break;
+      }
+    }
+  }
+#endif
   const jvalue* data() const { return overflow_.empty() ? inline_ : overflow_.data(); }
 
  private:
+  // Keep small JNI callbacks' storage on this call's stack, so nested
+  // Java/native callbacks cannot overwrite an outer call.
+  // Retain the zeroed spare slot and union bytes of the vector-backed path.
+  jvalue* Values(const std::string& kinds) {
+    jvalue* values = overflow_.empty() ? inline_ : overflow_.data();
+    if (overflow_.empty()) std::memset(values, 0, (kinds.size() + 1) * sizeof(jvalue));
+    return values;
+  }
+
   static constexpr size_t kInlineArguments = 16;
   jvalue inline_[kInlineArguments + 1];
   std::vector<jvalue> overflow_;
@@ -635,36 +692,93 @@ void RegisterVaListSlots() {
 
 extern "C" {
 
+// The argument list the V forms take: on Darwin the caller's own va_list
+// (the Args va_list constructor walks it); elsewhere a pointer to the
+// x86-64 System V register-save area the variadic trampoline built.
+#if defined(__APPLE__)
+#define GESHER_JNI_AP va_list
+#else
+#define GESHER_JNI_AP SysvVaList*
+#endif
+
+// The variadic forms. On Darwin there is a single AAPCS64 calling
+// convention, so they are plain C++ variadic functions: va_start after the
+// last fixed argument, build the jvalue array, va_end, and return the A
+// call directly (which also covers T = void). Elsewhere they are the
+// assembly trampolines below (GESHER_VA_TRAMPOLINE), declared here.
+#if defined(__APPLE__)
+#define GESHER_JNI_VARIADIC(Name, T)                                                       \
+  T SYSV gesher_jni_Call##Name##Method(JNIEnv* env, jobject obj, jmethodID mid, ...) {     \
+    JNIEnv* r = Real(env);                                                                 \
+    va_list ap;                                                                            \
+    va_start(ap, mid);                                                                     \
+    Args args(Kinds(r, mid, nullptr, obj, false), ap);                                     \
+    va_end(ap);                                                                            \
+    return r->functions->Call##Name##MethodA(r, obj, mid, args.data());                    \
+  }                                                                                        \
+  T SYSV gesher_jni_CallNonvirtual##Name##Method(JNIEnv* env, jobject obj, jclass c,       \
+                                                 jmethodID mid, ...) {                     \
+    JNIEnv* r = Real(env);                                                                 \
+    va_list ap;                                                                            \
+    va_start(ap, mid);                                                                     \
+    Args args(Kinds(r, mid, c, obj, false), ap);                                           \
+    va_end(ap);                                                                            \
+    return r->functions->CallNonvirtual##Name##MethodA(r, obj, c, mid, args.data());       \
+  }                                                                                        \
+  T SYSV gesher_jni_CallStatic##Name##Method(JNIEnv* env, jclass c, jmethodID mid, ...) {  \
+    JNIEnv* r = Real(env);                                                                 \
+    va_list ap;                                                                            \
+    va_start(ap, mid);                                                                     \
+    Args args(Kinds(r, mid, c, nullptr, true), ap);                                        \
+    va_end(ap);                                                                            \
+    return r->functions->CallStatic##Name##MethodA(r, c, mid, args.data());                 \
+  }
+#else
+#define GESHER_JNI_VARIADIC(Name, T)                                                       \
+  void gesher_jni_Call##Name##Method();                                                    \
+  void gesher_jni_CallNonvirtual##Name##Method();                                          \
+  void gesher_jni_CallStatic##Name##Method();
+#endif
+
 #define GESHER_JNI_DEFINE_V(Name, T)                                                       \
   T SYSV gesher_jni_Call##Name##MethodV(JNIEnv* env, jobject obj, jmethodID mid,           \
-                                        SysvVaList* ap) {                                  \
+                                        GESHER_JNI_AP ap) {                                \
     JNIEnv* r = Real(env);                                                                 \
     Args args(Kinds(r, mid, nullptr, obj, false), ap);                                     \
     return r->functions->Call##Name##MethodA(r, obj, mid, args.data());                    \
   }                                                                                        \
   T SYSV gesher_jni_CallNonvirtual##Name##MethodV(JNIEnv* env, jobject obj, jclass c,      \
-                                                  jmethodID mid, SysvVaList* ap) {         \
+                                                  jmethodID mid, GESHER_JNI_AP ap) {       \
     JNIEnv* r = Real(env);                                                                 \
     Args args(Kinds(r, mid, c, obj, false), ap);                                           \
     return r->functions->CallNonvirtual##Name##MethodA(r, obj, c, mid, args.data());       \
   }                                                                                        \
   T SYSV gesher_jni_CallStatic##Name##MethodV(JNIEnv* env, jclass c, jmethodID mid,        \
-                                              SysvVaList* ap) {                            \
+                                              GESHER_JNI_AP ap) {                          \
     JNIEnv* r = Real(env);                                                                 \
     Args args(Kinds(r, mid, c, nullptr, true), ap);                                        \
     return r->functions->CallStatic##Name##MethodA(r, c, mid, args.data());                \
   }                                                                                        \
-  void gesher_jni_Call##Name##Method();                                                    \
-  void gesher_jni_CallNonvirtual##Name##Method();                                          \
-  void gesher_jni_CallStatic##Name##Method();
+  GESHER_JNI_VARIADIC(Name, T)
 GESHER_JNI_TYPES(GESHER_JNI_DEFINE_V)
 
-jobject SYSV gesher_jni_NewObjectV(JNIEnv* env, jclass c, jmethodID mid, SysvVaList* ap) {
+jobject SYSV gesher_jni_NewObjectV(JNIEnv* env, jclass c, jmethodID mid, GESHER_JNI_AP ap) {
   JNIEnv* r = Real(env);
   Args args(Kinds(r, mid, c, nullptr, false), ap);
   return r->functions->NewObjectA(r, c, mid, args.data());
 }
+#if defined(__APPLE__)
+jobject SYSV gesher_jni_NewObject(JNIEnv* env, jclass c, jmethodID mid, ...) {
+  JNIEnv* r = Real(env);
+  va_list ap;
+  va_start(ap, mid);
+  Args args(Kinds(r, mid, c, nullptr, false), ap);
+  va_end(ap);
+  return r->functions->NewObjectA(r, c, mid, args.data());
+}
+#else
 void gesher_jni_NewObject();
+#endif
 
 JNIEnv* gesher_jni_enter(JNIEnv* env) {
   EnsureThread();
@@ -714,8 +828,10 @@ JNIEnv* gesher_jni_enter_guest(JNIEnv* env) {
 
 }  // extern "C"
 
+#if !defined(__APPLE__)
 // The variadic entry points: K fixed arguments (env, obj or class, [class,]
-// method), the va_list as argument K+1 (GESHER_VA_TRAMPOLINE).
+// method), the va_list as argument K+1 (GESHER_VA_TRAMPOLINE). On Darwin the
+// variadic forms are the C++ definitions above (GESHER_JNI_VARIADIC).
 #define GESHER_JNI_TRAMPOLINES(Name, T)                                                    \
   GESHER_VA_TRAMPOLINE("gesher_jni_Call" #Name "Method", "gesher_jni_Call" #Name "MethodV", \
                        "24", "%rcx")                                                       \
@@ -726,6 +842,7 @@ JNIEnv* gesher_jni_enter_guest(JNIEnv* env) {
 asm(".text\n"
     GESHER_JNI_TYPES(GESHER_JNI_TRAMPOLINES)
     GESHER_VA_TRAMPOLINE("gesher_jni_NewObject", "gesher_jni_NewObjectV", "24", "%rcx"));
+#endif
 
 // The entry of every native in a loaded .so: ART calls it (System V) through a
 // stub that put the .so's function in %r11. The argument registers are saved,
@@ -735,10 +852,16 @@ asm(".text\n"
 // On entry %rsp is 8 mod 16; after the push and 224 bytes it is 16-aligned.
 // The same body for the host entry (calls gesher_jni_enter) and the guest entry
 // (calls gesher_jni_enter_guest, which sets the thread's guest mode).
+// Mach-O prefixes C symbols with an underscore; ELF and PE do not.
+#if defined(__APPLE__)
+#define GESHER_ASM_SYM(name) "_" name
+#else
+#define GESHER_ASM_SYM(name) name
+#endif
 #if defined(__x86_64__)
 #define GESHER_JNI_NATIVE_ENTRY(NAME, ENTER)                   \
-  ".globl " NAME "\n"                                          \
-  ".p2align 4\n" NAME ":\n"                                    \
+  ".globl " GESHER_ASM_SYM(NAME) "\n"                          \
+  ".p2align 4\n" GESHER_ASM_SYM(NAME) ":\n"                    \
   "  pushq %rbp\n"                                             \
   "  movq %rsp, %rbp\n"                                        \
   "  subq $224, %rsp\n"                                        \
@@ -758,7 +881,7 @@ asm(".text\n"
   "  movaps %xmm6, 192(%rsp)\n"                                \
   "  movaps %xmm7, 208(%rsp)\n"                                \
   "  movq %rdi, %rcx\n"                                        \
-  "  call " ENTER "\n"                                         \
+  "  call " GESHER_ASM_SYM(ENTER) "\n"                         \
   "  movq %rax, %rdi\n"                                        \
   "  movq 40(%rsp), %rsi\n"                                    \
   "  movq 48(%rsp), %rdx\n"                                    \
@@ -779,8 +902,8 @@ asm(".text\n"
   "  jmpq *%r11\n"
 #elif defined(__aarch64__)
 #define GESHER_JNI_NATIVE_ENTRY(NAME, ENTER)                   \
-  ".globl " NAME "\n"                                          \
-  ".p2align 4\n" NAME ":\n"                                    \
+  ".globl " GESHER_ASM_SYM(NAME) "\n"                          \
+  ".p2align 4\n" GESHER_ASM_SYM(NAME) ":\n"                    \
   "  stp x29, x30, [sp, #-208]!\n"                             \
   "  mov x29, sp\n"                                            \
   "  stp x1, x2, [sp, #16]\n"                                  \
@@ -791,7 +914,7 @@ asm(".text\n"
   "  stp q2, q3, [sp, #112]\n"                                 \
   "  stp q4, q5, [sp, #144]\n"                                 \
   "  stp q6, q7, [sp, #176]\n"                                 \
-  "  bl " ENTER "\n"                                           \
+  "  bl " GESHER_ASM_SYM(ENTER) "\n"                           \
   "  ldp x1, x2, [sp, #16]\n"                                  \
   "  ldp x3, x4, [sp, #32]\n"                                  \
   "  ldp x5, x6, [sp, #48]\n"                                  \
@@ -1004,6 +1127,13 @@ void LoadArtShimArm64For(const char* path, const std::string& dir) {
 // sysv: jmp [r10+24]
 // ms:   jmp [r10+16]
 bool InstallCallerAbiJniTable() {
+#if !defined(__x86_64__)
+  // A single AAPCS64 calling convention: ART's table and the proxy table are
+  // called the same way, and Real() accepts ART's own JNIEnv, so no
+  // caller-ABI dispatch is needed (the Microsoft/System V split above is a
+  // Windows x86-64 artifact).
+  return true;
+#else
   static std::mutex mutex;
   static bool installed = false;
   std::lock_guard<std::mutex> lock(mutex);
@@ -1070,6 +1200,7 @@ bool InstallCallerAbiJniTable() {
                "gesher art: ART's JNIEnv table chooses its ABI by caller (a packer calls it "
                "from loaded code)\n");
   return true;
+#endif
 }
 
 // Where the stand-ins are written.
@@ -1177,6 +1308,14 @@ void LoadArtShimFor(const char* path) {
                path, shim.c_str());
 }
 
+// How an arm64-v8a library runs here, for ElfOpen's log line: translated by
+// the Windows arm64 translator, or natively on Apple silicon.
+#if defined(__APPLE__)
+constexpr const char* kArm64Mode = "native arm64";
+#else
+constexpr const char* kArm64Mode = "translated (gesher_arm64.dll)";
+#endif
+
 void* ElfOpen(const char* path, int flags, char* error, size_t error_size) {
   Install();
   // An x86-64 library: the ART symbol layer first (ADR 0098), before its code.
@@ -1199,8 +1338,7 @@ void* ElfOpen(const char* path, int flags, char* error, size_t error_size) {
         gesher::bionic::ZipLibraryResult::kNotHandled) {
       if (lib == nullptr) std::snprintf(error, error_size, "%s", message.c_str());
       if (lib != nullptr && elf::IsAarch64(lib)) {
-        std::fprintf(stderr, "gesher arm64: %s is arm64-v8a: translated (gesher_arm64.dll)\n",
-                     path);
+        std::fprintf(stderr, "gesher arm64: %s is arm64-v8a: %s\n", path, kArm64Mode);
       }
       return lib;
     }
@@ -1220,8 +1358,7 @@ void* ElfOpen(const char* path, int flags, char* error, size_t error_size) {
   if (lib != nullptr && !options.no_load) gesher::bionic::NoteLibraryDirectory(dir);
   if (lib != nullptr && !options.no_load && elf::IsAarch64(lib)) {
     // An app's arm64-v8a library (System.loadLibrary): say so in its log.
-    std::fprintf(stderr, "gesher arm64: %s is arm64-v8a: translated (gesher_arm64.dll)\n",
-                 elf::Soname(lib));
+    std::fprintf(stderr, "gesher arm64: %s is arm64-v8a: %s\n", elf::Soname(lib), kArm64Mode);
   }
   return lib;
 }
