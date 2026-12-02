@@ -43,6 +43,7 @@ target_compile_options(fmtlib PRIVATE -UNDEBUG)
 target_compile_options(fmtlib PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include cstdlib>")
 
 # --- liblzma (external/lzma, the LZMA SDK; Windows configuration) ----------
+if(NOT APPLE)
 set(_lz "${AOSP_DIR}/external/lzma/C")
 add_library(lzma STATIC
   ${_lz}/7zAlloc.c ${_lz}/7zArcIn.c ${_lz}/7zBuf2.c ${_lz}/7zBuf.c ${_lz}/7zCrc.c
@@ -60,6 +61,7 @@ target_include_directories(lzma PUBLIC ${_lz})
 target_compile_definitions(lzma PRIVATE Z7_ST)
 target_compile_options(lzma PRIVATE -Wall -Wno-empty-body -Wno-enum-conversion
   -Wno-logical-op-parentheses -Wno-self-assign)
+endif()
 
 # --- liblz4 -----------------------------------------------------------------
 set(_l4 "${AOSP_DIR}/external/lz4/lib")
@@ -67,6 +69,7 @@ add_library(lz4 STATIC ${_l4}/lz4.c ${_l4}/lz4hc.c ${_l4}/lz4frame.c ${_l4}/xxha
 target_include_directories(lz4 PUBLIC ${_l4})
 
 # --- cpu_features -----------------------------------------------------------
+if(NOT APPLE)
 # Android.bp builds impl_x86_linux_or_android.c for every x86-64 target, which
 # is empty on Windows; upstream's Windows implementation is used instead.
 set(_cf "${AOSP_DIR}/external/cpu_features")
@@ -86,9 +89,11 @@ add_library(cpu_features STATIC
 target_include_directories(cpu_features PUBLIC ${_cf}/include)
 target_compile_definitions(cpu_features PRIVATE STACK_LINE_READER_BUFFER_SIZE=1024)
 target_compile_options(cpu_features PRIVATE -Wno-gnu-designator -Wno-unused-variable)
+endif()
 
 # --- libpng (external/libpng; host configuration, which leaves the SSE
 # filters to Android's x86 targets) -----------------------------------------
+if(NOT APPLE)
 set(_png "${AOSP_DIR}/external/libpng")
 set(_png_arch)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
@@ -104,3 +109,4 @@ add_library(png STATIC
 target_include_directories(png PUBLIC ${_png})
 target_link_libraries(png PUBLIC z)
 target_compile_options(png PRIVATE -std=gnu89 -Wall -Werror -Wno-unused-parameter)
+endif()

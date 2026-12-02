@@ -70,6 +70,7 @@ target_compile_definitions(icu_ndk_headers INTERFACE U_STATIC_IMPLEMENTATION UCO
 target_link_libraries(icu_ndk_headers INTERFACE icu_ndk log)  # uconfig_local.h: <android/log.h>
 
 # --- libicu_jni (android_icu4j/libcore_bridge/src/native) ---------------------
+if(NOT APPLE)
 file(GLOB _icu_jni_srcs "${_icu}/android_icu4j/libcore_bridge/src/native/*.cpp")
 list(SORT _icu_jni_srcs)
 add_library(icu_jni OBJECT ${_icu_jni_srcs})
@@ -81,3 +82,4 @@ target_compile_definitions(icu_jni PRIVATE U_USING_ICU_NAMESPACE=0
 target_compile_options(icu_jni PRIVATE ${_icu_soong_flags} -Wall -Wextra)
 set_source_files_properties("${_icu}/android_icu4j/libcore_bridge/src/native/Register.cpp"
   PROPERTIES COMPILE_DEFINITIONS "JNI_OnLoad=JNI_OnLoad_icu_jni;JNI_OnUnload=JNI_OnUnload_icu_jni")
+endif()

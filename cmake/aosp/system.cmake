@@ -10,9 +10,12 @@ add_library(base STATIC
   ${_b}/posix_strerror_r.cpp ${_b}/process.cpp ${_b}/properties.cpp
   ${_b}/result.cpp ${_b}/stringprintf.cpp ${_b}/strings.cpp ${_b}/threads.cpp
   ${_b}/test_utils.cpp
-  # windows-only
-  ${_b}/errors_windows.cpp ${_b}/utf8.cpp
   ${CMAKE_SOURCE_DIR}/compat/posix/src/base_properties.cc)
+if(NOT APPLE)
+  # windows-only: FormatMessage-based strerror and UTF-8 conversion
+  # helpers; the unix build uses posix_strerror_r above.
+  target_sources(base PRIVATE ${_b}/errors_windows.cpp ${_b}/utf8.cpp)
+endif()
 target_include_directories(base PUBLIC ${_b}/include)
 target_link_libraries(base PUBLIC fmtlib log pthread)
 target_compile_options(base PRIVATE -Wall -Wextra)
@@ -43,6 +46,7 @@ target_compile_options(ziparchive PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wno-missing-field-initializers -Wconversion -Wno-sign-conversion>)
 
 # --- libcutils (system/core/libcutils/Android.bp) ----------------------------
+if(NOT APPLE)
 # The device's source set (docs/core-libs.md): the common sources, the linux,
 # not_windows and android ones, and libcutils_sockets' android set, as
 # gesher-base's sockets are file descriptors with Linux's ABI (system/core
@@ -130,3 +134,4 @@ add_library(utilscallstack STATIC ${_ut}/CallStack.cpp ${_ut}/ProcessCallStack.c
 target_link_libraries(utilscallstack PUBLIC utils unwindstack_gesher log)
 target_compile_definitions(utilscallstack PRIVATE ${_utils_defs})
 target_compile_options(utilscallstack PRIVATE ${_utils_flags})
+endif()

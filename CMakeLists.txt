@@ -86,18 +86,21 @@ include(compat/bionic/bionic.cmake)
 # binderd, the binder broker: platform-neutral core, Win32/Darwin layers.
 include(compat/binder/binderd.cmake)
 
-if(GESHER_PLATFORM STREQUAL "darwin")
-  message(STATUS "Gesher macOS port: Darwin configure stops after compat/bionic; next blockers are the AOSP library Darwin builds (log/base/icu/ziparchive) and the arm64 ELF loader")
-  return()
-endif()
-
+# AOSP libraries the bionic shim links (Phase 2 B6 on Darwin: z, fmtlib,
+# base, log, ziparchive, ICU; the rest of these files is Windows-only
+# until its own audit).
 include(cmake/aosp/third_party.cmake)
 include(cmake/aosp/system.cmake)
+include(cmake/aosp/icu.cmake)
+
+if(GESHER_PLATFORM STREQUAL "darwin")
+  message(STATUS "Gesher macOS port: Darwin configure stops after the AOSP libraries; next blocker is the ART runtime build (Phase 4)")
+  return()
+endif()
 include(cmake/aosp/art.cmake)
 include(cmake/aosp/art_runtime.cmake)
 # dex2oat, for Gesher's boot image (docs/boot-image.md).
 include(cmake/aosp/dex2oat.cmake)
-include(cmake/aosp/icu.cmake)
 # BoringSSL, for libcore's NativeBN and Conscrypt (docs/network.md).
 include(cmake/aosp/boringssl.cmake)
 include(cmake/aosp/libcore_native.cmake)
