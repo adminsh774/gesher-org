@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <map>
+#include <vector>
 #include <mutex>
 
 #include "../internal.h"
@@ -20,8 +21,9 @@
 #include "../revocable_internal.h"
 #include "../ofd_internal.h"
 #include "host_libc.h"
+#include "jit_toggle.h"
 
-extern "C" void pthread_jit_write_protect_np(int enabled);
+extern "C" void sys_icache_invalidate(void* start, size_t len);
 
 namespace gesher {
 namespace {
@@ -63,6 +65,18 @@ Mapping* FindMapping(uintptr_t addr, uintptr_t* base = nullptr) {
   return nullptr;
 }
 
+void UnregisterRange(uintptr_t addr, size_t length);
+
+// Keeps the toggle service's live-region count equal to the registry's.
+// Caller holds g_mutex.
+void SyncJitRegionCount() {
+  size_t regions = 0;
+  for (const auto& entry : g_mappings) {
+    if (entry.second.jit) ++regions;
+  }
+  JitSetRegionCount(regions);
+}
+
 void RegisterMapping(void* addr, size_t length, int prot, int flags, int fd, bool jit,
                      bool deny_write, std::shared_ptr<void> lease) {
   Mapping mapping;
@@ -74,7 +88,11 @@ void RegisterMapping(void* addr, size_t length, int prot, int flags, int fd, boo
   mapping.deny_write = deny_write;
   mapping.write_lease = lease;
   std::lock_guard<std::mutex> lock(g_mutex);
+  // A MAP_FIXED mapping replaces whatever was there: drop (and split) the
+  // entries it covers so no stale, overlapping registry entry survives.
+  UnregisterRange(reinterpret_cast<uintptr_t>(addr), length);
   g_mappings[reinterpret_cast<uintptr_t>(addr)] = mapping;
+  SyncJitRegionCount();
 }
 
 // Removes [addr, addr+length) from the registry, splitting entries.
@@ -103,6 +121,7 @@ void UnregisterRange(uintptr_t addr, size_t length) {
     }
   }
   g_mappings = kept;
+  SyncJitRegionCount();
 }
 
 int HostProt(int prot) { return prot & (PROT_READ | PROT_WRITE | PROT_EXEC); }
@@ -140,16 +159,31 @@ void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset)
   bool anonymous = (flags & MAP_ANONYMOUS) != 0;
   bool shared = (flags & MAP_SHARED) != 0;
   bool fixed = (flags & MAP_FIXED) != 0;
-  if ((flags & MAP_FIXED_NOREPLACE) && addr != nullptr) {
-    // Linux: fail if the range is occupied.
-    std::lock_guard<std::mutex> lock(gesher::g_mutex);
-    if (gesher::FindMapping(reinterpret_cast<uintptr_t>(addr)) != nullptr) {
-      errno = EEXIST;
-      return MAP_FAILED;
-    }
-    fixed = true;
-  }
+  bool noreplace = (flags & MAP_FIXED_NOREPLACE) != 0 && addr != nullptr;
   bool jit = anonymous && (prot & PROT_EXEC) && (prot & PROT_WRITE);
+  if (jit && fixed) {
+    // Darwin refuses MAP_JIT together with MAP_FIXED: reject explicitly
+    // rather than let the host silently pick another address.
+    errno = EINVAL;
+    return MAP_FAILED;
+  }
+  if (noreplace) {
+    // Linux: fail with EEXIST if ANY page of the range is occupied. The
+    // registry catches this layer's mappings; the host check below (a
+    // hinted, non-fixed mmap that must land exactly on addr) catches the
+    // rest, since Darwin has no MAP_FIXED_NOREPLACE.
+    std::lock_guard<std::mutex> lock(gesher::g_mutex);
+    uintptr_t start = reinterpret_cast<uintptr_t>(addr);
+    uintptr_t end = start + length;
+    for (const auto& entry : gesher::g_mappings) {
+      if (entry.first < end && entry.first + entry.second.length > start) {
+        errno = EEXIST;
+        return MAP_FAILED;
+      }
+    }
+    // Not MAP_FIXED on the host: the hint must be honoured or we back out.
+    fixed = false;
+  }
   int host_flags = shared ? MAP_SHARED : MAP_PRIVATE;
   if (fixed) host_flags |= MAP_FIXED;
   if (anonymous) host_flags |= gesher::kHostMapAnon;
@@ -217,11 +251,17 @@ void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset)
     gesher::FailWithLastError();
     return MAP_FAILED;
   }
-  if (jit) {
-    // Start executable; mprotect(PRO...WRITE without EXEC) toggles writes on.
-    pthread_jit_write_protect_np(1);
+  if (noreplace && result != addr) {
+    // The host placed it elsewhere: the requested range was occupied.
+    gesher::host::munmap()(result, length);
+    if (pinned_fd >= 0) gesher::host::close()(pinned_fd);
+    errno = EEXIST;
+    return MAP_FAILED;
   }
   gesher::RegisterMapping(result, length, prot, flags, pinned_fd, jit, deny_write, lease);
+  // The region is registered first so the service is no longer inert;
+  // a new region starts executable without touching an open write section.
+  if (jit) gesher::JitRegionCreated();
   if (binder_mapping) gesher::SetBinderMapping(fd, result, length);
   return result;
 }
@@ -240,14 +280,46 @@ int munmap(void* addr, size_t length) {
 int mprotect(void* addr, size_t length, int prot) {
   {
     std::lock_guard<std::mutex> lock(gesher::g_mutex);
-    gesher::Mapping* mapping = gesher::FindMapping(reinterpret_cast<uintptr_t>(addr));
-    if (mapping != nullptr && mapping->jit) {
-      // The toggle is per-thread: write-without-exec enables writes for
-      // this thread; exec-without-write restores execution.
-      pthread_jit_write_protect_np((prot & PROT_WRITE) && !(prot & PROT_EXEC) ? 0 : 1);
-      mapping->prot = prot;
-      return 0;
+    if (length != 0) {
+      const uintptr_t start = reinterpret_cast<uintptr_t>(addr);
+      const size_t page = gesher::PageSize();
+      const size_t rounded = (length + page - 1) & ~(page - 1);
+      std::vector<gesher::JitRange> snapshot;
+      snapshot.reserve(gesher::g_mappings.size());
+      for (const auto& entry : gesher::g_mappings) {
+        snapshot.push_back({entry.first, entry.second.length, entry.second.jit});
+      }
+      switch (gesher::JitClassifyRange(snapshot, start, rounded)) {
+        case gesher::JitRangeKind::kPartialJit:
+          // Fail loudly; never toggle on a range that is not exactly inside
+          // one JIT region.
+          errno = EINVAL;
+          return -1;
+        case gesher::JitRangeKind::kWholeInJit: {
+          gesher::JitProt kind = gesher::JitClassifyProt(prot);
+          if (kind == gesher::JitProt::kInvalid) {
+            errno = EINVAL;
+            return -1;
+          }
+          // Depth-counted through the one toggle service: RWX / W enter a
+          // write section, RX / R leave one. An exit with no open section
+          // is a detectable imbalance, not a silent no-op.
+          if (kind == gesher::JitProt::kEnterWrite) {
+            gesher_jit_write_enter();
+          } else if (gesher_jit_write_exit() != 0) {
+            errno = EINVAL;
+            return -1;
+          }
+          gesher::Mapping* mapping = gesher::FindMapping(start);
+          if (mapping != nullptr) mapping->prot = prot;
+          return 0;
+        }
+        case gesher::JitRangeKind::kNotJit:
+        case gesher::JitRangeKind::kUnknown:
+          break;
+      }
     }
+    gesher::Mapping* mapping = gesher::FindMapping(reinterpret_cast<uintptr_t>(addr));
     if (mapping != nullptr && mapping->deny_write && (prot & PROT_WRITE)) {
       errno = EPERM;
       return -1;
@@ -357,13 +429,22 @@ void* mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...
   // Move: map the new range, copy, unmap the old (unless DONTUNMAP).
   int map_flags = (snapshot.flags & (MAP_SHARED | MAP_PRIVATE | MAP_ANONYMOUS)) |
                   (new_address != nullptr ? MAP_FIXED : 0);
-  void* result = mmap(new_address, new_size, snapshot.prot, map_flags,
+  // A JIT mapping's recorded prot may be a toggle state (RX); recreate it as
+  // the RWX request that makes mmap choose MAP_JIT again.
+  int new_prot = snapshot.jit ? (PROT_READ | PROT_WRITE | PROT_EXEC) : snapshot.prot;
+  void* result = mmap(new_address, new_size, new_prot, map_flags,
                       snapshot.fd >= 0 ? snapshot.fd : -1, 0);
   if (result == MAP_FAILED) return MAP_FAILED;
   size_t copy = old_size < new_size ? old_size : new_size;
-  if (snapshot.jit) pthread_jit_write_protect_np(0);
-  memcpy(result, old_address, copy);
-  if (snapshot.jit) pthread_jit_write_protect_np(1);
+  if (snapshot.jit) {
+    // Nesting-safe: inside an open write section this leaves it open.
+    gesher::ScopedJitWrite write;
+    memcpy(result, old_address, copy);
+  } else {
+    memcpy(result, old_address, copy);
+  }
+  // Moved code must not run stale instructions from the old icache lines.
+  if (snapshot.jit) sys_icache_invalidate(result, copy);
   if (!(flags & MREMAP_DONTUNMAP)) munmap(old_address, old_size);
   return result;
 }
