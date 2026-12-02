@@ -2,9 +2,18 @@
 #pragma once
 
 #include <errno.h>
+#include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #if defined(_WIN32)
 #include <windows.h>
+#endif
+#if defined(__APPLE__)
+// The Darwin declarations below (netlink, sockaddr conversion) use
+// socklen_t/sockaddr/msghdr. On Windows this header must not pull in
+// <sys/socket.h>: winsock.cc includes <winsock2.h> first and the Linux
+// constants in gesher's socket.h would collide with Winsock's.
+#include <sys/socket.h>
 #endif
 
 #include <memory>
@@ -226,7 +235,6 @@ int ReserveFd();
 bool DirentRewind(int fd);
 
 struct OpenFileDescription;
-#include <sys/socket.h>
 
 // Darwin signals/process (signal_darwin.cc, process_darwin.cc).
 int ThreadKill(int tid, int sig);
@@ -240,6 +248,7 @@ bool LastDeliveryRestart();
 int ProcessKill(int pid, int sig);
 long Prctl(int option, va_list args);
 
+#if defined(__APPLE__)
 // Darwin netlink (netlink_darwin.cc).
 bool IsNetlink(int fd);
 int CreateNetlinkSocket(int sock_type, bool nonblocking);
@@ -251,6 +260,7 @@ int NetlinkGetName(int fd, struct sockaddr* addr, socklen_t* len, bool peer);
 ssize_t NetlinkSend(int fd, const struct msghdr* msg, int flags);
 int NetlinkSetSockOpt(int fd, int level, int name, const void* value, socklen_t len);
 int NetlinkGetSockOpt(int fd, int level, int name, void* value, socklen_t* len);
+#endif
 
 // Sync fences (fence_darwin.cc).
 int CreateSyncFence(const char* name);
@@ -375,12 +385,14 @@ ssize_t EventfdRead(int fd, void* buf, size_t count);
 ssize_t EventfdWrite(int fd, const void* buf, size_t count);
 ssize_t TimerfdRead(int fd, void* buf, size_t count);
 
+#if defined(__APPLE__)
 // Sockaddr conversion between guest (Linux) and host (Darwin) layouts
 // (socket_darwin.cc), for netdb.
 socklen_t ConvertHostSockaddr(const void* host, socklen_t host_len, struct sockaddr* guest,
                               socklen_t guest_capacity);
 bool ConvertGuestSockaddr(const struct sockaddr* guest, socklen_t guest_len, void* host,
                           socklen_t* host_len);
+#endif
 
 // Darwin sockets (socket_darwin.cc).
 void RegisterSocket(int fd, int domain, int type, int protocol);

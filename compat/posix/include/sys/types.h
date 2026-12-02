@@ -48,6 +48,14 @@ typedef unsigned int id_t;
 typedef unsigned int nlink_t;
 typedef long long blkcnt_t;
 typedef long long blksize_t;
+#ifndef _FSBLKCNT_T
+#define _FSBLKCNT_T
+typedef unsigned long long fsblkcnt_t;
+#endif
+#ifndef _FSFILCNT_T
+#define _FSFILCNT_T
+typedef unsigned long long fsfilcnt_t;
+#endif
 
 // BSD names, which OpenJDK's native code uses.
 typedef unsigned char u_char;
