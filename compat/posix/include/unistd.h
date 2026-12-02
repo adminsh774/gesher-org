@@ -9,7 +9,8 @@
 #define setgroups gesher_host_setgroups
 // Keep the host select declaration out (see <sys/select.h>): claiming
 // <sys/_select.h>'s guard before the host headers load makes any
-// pull-in of it a no-op.
+// pull-in of it a no-op. Host <sys/select.h> itself never loads: it is
+// shadowed by Gesher's header.
 #ifndef _SYS__SELECT_H_
 #define _SYS__SELECT_H_
 #endif
