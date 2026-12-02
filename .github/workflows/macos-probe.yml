@@ -93,7 +93,7 @@ jobs:
       - name: Build gesher_posix (compile-verify the port slices)
         run: |
           set +e
-          cmake --build out-macos-probe --target gesher_posix binderd gesher_elf gesher-exec elf_loader_probe dalvikvm dex2oat servicemanager binder_probe libbinder_probe 2>&1 | tee "$RUNNER_TEMP/probe-logs/build-gesher-posix.log"
+          cmake --build out-macos-probe --target gesher_posix binderd gesher_elf gesher-exec elf_loader_probe dalvikvm dex2oat servicemanager binder_probe libbinder_probe -- -k 0 2>&1 | tee "$RUNNER_TEMP/probe-logs/build-gesher-posix.log"
           build_exit=${PIPESTATUS[0]}
           echo "gesher_posix build exit code: ${build_exit}"
           echo "build_exit=${build_exit}" >> "$GITHUB_ENV"
@@ -150,9 +150,14 @@ jobs:
             cat "$RUNNER_TEMP/probe-logs/low4g-probe.log" 2>/dev/null || echo "probe did not run"
             echo '```'
             echo ""
+            echo "### gesher_posix build errors (first 80)"
+            echo '```'
+            grep -m 80 "error:" "$RUNNER_TEMP/probe-logs/build-gesher-posix.log" || echo "no error lines"
+            echo '```'
+            echo ""
             echo "### gesher_posix build log (tail)"
             echo '```'
-            tail -n 30 "$RUNNER_TEMP/probe-logs/build-gesher-posix.log"
+            tail -n 120 "$RUNNER_TEMP/probe-logs/build-gesher-posix.log"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           echo "probe summary written"
