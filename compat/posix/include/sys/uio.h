@@ -1,7 +1,10 @@
 // gesher-base: <sys/uio.h>.
 #pragma once
 
+#if defined(__APPLE__) || defined(__linux__)
+// mingw has no <sys/uio.h> to chain to; the declarations below cover it.
 #include_next <sys/uio.h>
+#endif
 
 #include <stddef.h>
 #include <sys/types.h>

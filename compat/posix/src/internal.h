@@ -17,7 +17,10 @@ namespace gesher {
 // host fd itself (pinning against fd reuse is a dup()).
 #if defined(_WIN32)
 using gesher_handle = HANDLE;
-inline constexpr gesher_handle kInvalidHandle = INVALID_HANDLE_VALUE;
+// INVALID_HANDLE_VALUE is a reinterpret_cast, so it cannot initialise a
+// constexpr variable under clang; const is enough (nothing needs it in a
+// constant expression).
+inline const gesher_handle kInvalidHandle = INVALID_HANDLE_VALUE;
 #else
 using gesher_handle = int;
 inline constexpr gesher_handle kInvalidHandle = -1;
