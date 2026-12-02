@@ -29,6 +29,7 @@
 #endif
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include "flags_darwin.h"
 
 namespace gesher {
 namespace {
@@ -587,8 +588,8 @@ int eventfd(unsigned int initval, int flags) {
   using Fn = int (*)(int*);
   static Fn fn = gesher::host::Resolve<Fn>("pipe");
   if (fn(pair) < 0) return gesher::FailWithLastError();
-  gesher::host::fcntl()(pair[0], F_SETFL, O_NONBLOCK);
-  gesher::host::fcntl()(pair[1], F_SETFL, O_NONBLOCK);
+  gesher::host::fcntl()(pair[0], F_SETFL, gesher::darwin_flags::kHostNonblock);
+  gesher::host::fcntl()(pair[1], F_SETFL, gesher::darwin_flags::kHostNonblock);
   if (flags & EFD_CLOEXEC) gesher::host::fcntl()(pair[0], F_SETFD, FD_CLOEXEC);
   auto state = std::make_shared<gesher::EventfdState>();
   state->counter = initval;

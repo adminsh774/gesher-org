@@ -26,6 +26,7 @@
 #include "../internal.h"
 #include "../ofd_internal.h"
 #include "host_libc.h"
+#include "flags_darwin.h"
 
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
@@ -639,9 +640,9 @@ int CreateNetlinkSocket(int sock_type, bool nonblocking) {
   state->kernel_fd = pair[1];
   state->sock_type = sock_type;
   state->bound_pid = static_cast<uint32_t>(getpid());
-  host::fcntl()(pair[1], F_SETFL, O_NONBLOCK);
+  host::fcntl()(pair[1], F_SETFL, darwin_flags::kHostNonblock);
   RegisterOfd(pair[0], O_RDWR | (nonblocking ? O_NONBLOCK : 0));
-  if (nonblocking) host::fcntl()(pair[0], F_SETFL, O_NONBLOCK);
+  if (nonblocking) host::fcntl()(pair[0], F_SETFL, darwin_flags::kHostNonblock);
   RegisterSocket(pair[0], AF_NETLINK, sock_type, NETLINK_ROUTE);
   std::lock_guard<std::mutex> lock(g_mutex);
   g_netlinks[pair[0]] = state;
