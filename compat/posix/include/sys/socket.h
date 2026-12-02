@@ -21,6 +21,101 @@ extern "C" {
 typedef unsigned int socklen_t;
 typedef unsigned short sa_family_t;
 
+// Winsock's headers define many of these names with Windows' values; the
+// guest ABI here is Linux's, so drop any host definitions first (the same
+// pattern as <errno.h>).
+#undef AF_INET
+#undef AF_INET6
+#undef AF_LOCAL
+#undef AF_MAX
+#undef AF_NETLINK
+#undef AF_PACKET
+#undef AF_UNIX
+#undef AF_UNSPEC
+#undef AF_VSOCK
+#undef CMSG_ALIGN
+#undef CMSG_DATA
+#undef CMSG_FIRSTHDR
+#undef CMSG_LEN
+#undef CMSG_NXTHDR
+#undef CMSG_SPACE
+#undef MSG_CMSG_CLOEXEC
+#undef MSG_CONFIRM
+#undef MSG_CTRUNC
+#undef MSG_DONTROUTE
+#undef MSG_DONTWAIT
+#undef MSG_EOR
+#undef MSG_ERRQUEUE
+#undef MSG_MORE
+#undef MSG_NOSIGNAL
+#undef MSG_OOB
+#undef MSG_PEEK
+#undef MSG_TRUNC
+#undef MSG_WAITALL
+#undef PF_INET
+#undef PF_INET6
+#undef PF_LOCAL
+#undef PF_NETLINK
+#undef PF_PACKET
+#undef PF_UNIX
+#undef PF_UNSPEC
+#undef SCM_CREDENTIALS
+#undef SCM_RIGHTS
+#undef SHUT_RD
+#undef SHUT_RDWR
+#undef SHUT_WR
+#undef SOCK_CLOEXEC
+#undef SOCK_DGRAM
+#undef SOCK_MAXADDRLEN
+#undef SOCK_NONBLOCK
+#undef SOCK_PACKET
+#undef SOCK_RAW
+#undef SOCK_RDM
+#undef SOCK_SEQPACKET
+#undef SOCK_STREAM
+#undef SOL_ICMPV6
+#undef SOL_IP
+#undef SOL_IPV6
+#undef SOL_NETLINK
+#undef SOL_PACKET
+#undef SOL_SOCKET
+#undef SOL_TCP
+#undef SOL_UDP
+#undef SOMAXCONN
+#undef SO_ACCEPTCONN
+#undef SO_BINDTODEVICE
+#undef SO_BINDTOIFINDEX
+#undef SO_BROADCAST
+#undef SO_BSDCOMPAT
+#undef SO_DEBUG
+#undef SO_DOMAIN
+#undef SO_DONTROUTE
+#undef SO_ERROR
+#undef SO_KEEPALIVE
+#undef SO_LINGER
+#undef SO_MARK
+#undef SO_NO_CHECK
+#undef SO_OOBINLINE
+#undef SO_PASSCRED
+#undef SO_PASSSEC
+#undef SO_PEERCRED
+#undef SO_PEERSEC
+#undef SO_PRIORITY
+#undef SO_PROTOCOL
+#undef SO_RCVBUF
+#undef SO_RCVBUFFORCE
+#undef SO_RCVLOWAT
+#undef SO_RCVTIMEO
+#undef SO_REUSEADDR
+#undef SO_REUSEPORT
+#undef SO_SNDBUF
+#undef SO_SNDBUFFORCE
+#undef SO_SNDLOWAT
+#undef SO_SNDTIMEO
+#undef SO_TIMESTAMP
+#undef SO_TIMESTAMPNS
+#undef SO_TYPE
+
 #define AF_UNSPEC  0
 #define AF_UNIX    1
 #define AF_LOCAL   AF_UNIX
