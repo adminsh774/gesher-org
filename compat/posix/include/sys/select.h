@@ -40,12 +40,21 @@ typedef struct fd_set {
 #include <time.h>
 
 #if defined(__APPLE__)
+// Adopt the host's select declaration instead of redeclaring it: the host
+// header is reached anyway through <unistd.h>, and a second declaration
+// with Gesher's types collides with it (different language linkage). The
+// _FD_SET claim above suppresses the host fd_set typedef, so the host
+// declaration takes Gesher's fd_set, whose layout is Darwin's.
+#include_next <sys/select.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-int select(int nfds, fd_set* __restrict readfds, fd_set* __restrict writefds,
-           fd_set* __restrict exceptfds, struct timeval* __restrict timeout);
+// pselect keeps Gesher's declaration: the host's carries Darwin's 32-bit
+// sigset_t, while guests pass the wide Linux sigset (poll_darwin.cc
+// converts). The host pselect declaration is feature-guarded off in this
+// build, so this declaration stands alone.
 int pselect(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
             const struct timespec* timeout, const sigset_t* sigmask);
 

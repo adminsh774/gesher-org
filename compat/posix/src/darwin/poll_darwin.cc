@@ -67,8 +67,8 @@ int ppoll(struct pollfd* fds, nfds_t nfds, const struct timespec* timeout, const
   return result;
 }
 
-int select(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
-           struct timeval* timeout) {
+int select(int nfds, fd_set* __restrict readfds, fd_set* __restrict writefds,
+           fd_set* __restrict exceptfds, struct timeval* __restrict timeout) {
   static gesher::SelectFn fn = gesher::host::Resolve<gesher::SelectFn>("select");
   int result = fn(nfds, readfds, writefds, exceptfds, timeout);
   if (result < 0) return gesher::FailWithLastError();

@@ -34,10 +34,22 @@ int gesher_strerror_s(char* buf, size_t buflen, int errnum);
 #if defined(_WIN32)
 #define strerror_s gesher_strerror_s
 #endif
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32)
 // GNU strerror_r, which libcore uses; __xpg_strerror_r is the XSI one.
 char* strerror_r(int errnum, char* buf, size_t buflen);
 int __xpg_strerror_r(int errnum, char* buf, size_t buflen);
+#elif defined(__APPLE__)
+// glibc's contract: _GNU_SOURCE selects the GNU form libcore uses;
+// without it the plain name is the XSI form libbase and JNIHelp expect.
+// The XSI form is Gesher's __xpg_strerror_r (src/errno.cc); the macro
+// routes plain-name calls to it so the GNU implementation behind the
+// strerror_r symbol is never called with XSI expectations.
+int __xpg_strerror_r(int errnum, char* buf, size_t buflen);
+#if defined(_GNU_SOURCE)
+char* strerror_r(int errnum, char* buf, size_t buflen);
+#else
+#define strerror_r __xpg_strerror_r
+#endif
 #endif
 
 #ifdef __cplusplus
