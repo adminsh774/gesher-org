@@ -1,0 +1,31 @@
+diff --git a/compat/posix/include/stdio.h b/compat/posix/include/stdio.h
+index 18ab246..a01335f 100644
+--- a/compat/posix/include/stdio.h
++++ b/compat/posix/include/stdio.h
+@@ -3,6 +3,26 @@
+ 
+ #include_next <stdio.h>
+ 
++// Darwin's <_stdio.h> defines the *_unlocked stream functions as macros
++// (__sclearerr and friends, touching FILE internals); undefine them so the
++// declarations below declare Gesher's functions. Undefining a name that is
++// not a macro is harmless on other hosts.
++#undef clearerr_unlocked
++#undef feof_unlocked
++#undef ferror_unlocked
++#undef fileno_unlocked
++#undef getc_unlocked
++#undef getchar_unlocked
++#undef putc_unlocked
++#undef putchar_unlocked
++#undef fgetc_unlocked
++#undef fputc_unlocked
++#undef fread_unlocked
++#undef fwrite_unlocked
++#undef fgets_unlocked
++#undef fputs_unlocked
++#undef fflush_unlocked
++
+ #include <sys/types.h>
+ 
+ #ifdef __cplusplus

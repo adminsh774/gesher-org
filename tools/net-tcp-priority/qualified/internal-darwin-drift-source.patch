@@ -1,0 +1,328 @@
+diff --git a/compat/posix/src/internal.h b/compat/posix/src/internal.h
+index 27d398c..93a3515 100644
+--- a/compat/posix/src/internal.h
++++ b/compat/posix/src/internal.h
+@@ -4,0 +5,2 @@
++#include <signal.h>
++#include <stdarg.h>
+@@ -5,0 +8 @@
++#if defined(_WIN32)
+@@ -6,0 +10,8 @@
++#endif
++#if defined(__APPLE__)
++// The Darwin declarations below (netlink, sockaddr conversion) use
++// socklen_t/sockaddr/msghdr. On Windows this header must not pull in
++// <sys/socket.h>: winsock.cc includes <winsock2.h> first and the Linux
++// constants in gesher's socket.h would collide with Winsock's.
++#include <sys/socket.h>
++#endif
+@@ -14,3 +25,12 @@ namespace gesher {
+-// POSIX paths are UTF-8; Windows APIs take UTF-16.
+-std::wstring Widen(const char* utf8);
+-std::string Narrow(const wchar_t* utf16);
++// The host object behind a descriptor: a Win32 HANDLE, or on Darwin the
++// host fd itself (pinning against fd reuse is a dup()).
++#if defined(_WIN32)
++using gesher_handle = HANDLE;
++// INVALID_HANDLE_VALUE is a reinterpret_cast, so it cannot initialise a
++// constexpr variable under clang; const is enough (nothing needs it in a
++// constant expression).
++inline const gesher_handle kInvalidHandle = INVALID_HANDLE_VALUE;
++#else
++using gesher_handle = int;
++inline constexpr gesher_handle kInvalidHandle = -1;
++#endif
+@@ -17,0 +38,12 @@ std::string Narrow(const wchar_t* utf16);
++// A path in the host's form: UTF-16 on Windows, UTF-8 on Darwin.
++#if defined(_WIN32)
++using HostPath = std::wstring;
++#else
++using HostPath = std::string;
++#endif
++
++// POSIX paths are UTF-8; Windows APIs take UTF-16 (on Darwin, identity).
++HostPath Widen(const char* utf8);
++std::string Narrow(const HostPath& host);
++
++#if defined(_WIN32)
+@@ -19,0 +52,3 @@ int ErrnoFromWin32(DWORD error);
++#endif
++// Maps a host error (Win32 code, or Darwin errno) to Linux's numbering.
++int ErrnoFromHost(unsigned long host_error);
+@@ -21 +56 @@ int ErrnoFromWin32(DWORD error);
+-// Sets errno from GetLastError() and returns -1.
++// Sets errno from the host's last error and returns -1.
+@@ -22,0 +58 @@ inline int FailWithLastError() {
++#if defined(_WIN32)
+@@ -23,0 +60,3 @@ inline int FailWithLastError() {
++#else
++  errno = ErrnoFromHost(static_cast<unsigned long>(errno));
++#endif
+@@ -27,2 +66,2 @@ inline int FailWithLastError() {
+-// Passes on a CRT call's result, translating the errno it set on failure
+-// to Linux's numbering (see <errno.h>).
++// Passes on a host libc call's result, translating the errno it set on
++// failure to Linux's numbering (see <errno.h>).
+@@ -34,2 +73,3 @@ inline int CrtResult(int result) {
+-// The Win32 handle behind a CRT file descriptor, or INVALID_HANDLE_VALUE.
+-HANDLE HandleFromFd(int fd);
++// The host object behind a descriptor, pinned against reuse (on Darwin a
++// dup the caller closes), or kInvalidHandle.
++gesher_handle HandleFromFd(int fd);
+@@ -46,0 +87 @@ void InotifyNoteWrite(int fd);
++#if defined(_WIN32)
+@@ -48 +89,3 @@ void InotifyNoteWrite(int fd);
+-void InotifyNoteWrite(HANDLE file);
++// (On Darwin the pinned object is an fd; the int form covers it.)
++void InotifyNoteWrite(gesher_handle file);
++#endif
+@@ -65 +108 @@ size_t StackBottomReserve();
+-bool RetryAfterMadvise(uintptr_t addr, ULONG_PTR access);
++bool RetryAfterMadvise(uintptr_t addr, uintptr_t access);
+@@ -70 +113 @@ bool RetryAfterMadvise(uintptr_t addr, ULONG_PTR access);
+-ULONGLONG MonotonicMicros();
++uint64_t MonotonicMicros();
+@@ -72 +115 @@ ULONGLONG MonotonicMicros();
+-ULONGLONG DeadlineAfter(int timeout_ms);
++uint64_t DeadlineAfter(int timeout_ms);
+@@ -74 +117 @@ ULONGLONG DeadlineAfter(int timeout_ms);
+-int MillisUntil(ULONGLONG deadline);
++int MillisUntil(uint64_t deadline);
+@@ -88 +131 @@ enum class PathKind {
+-PathKind MapPath(const char* path, std::wstring* windows);
++PathKind MapPath(const char* path, HostPath* host);
+@@ -92 +135 @@ PathKind MapPath(const char* path, std::wstring* windows);
+-std::string LinuxPath(const wchar_t* windows);
++std::string LinuxPath(const HostPath& host);
+@@ -98 +141,2 @@ std::string LinuxPath(const wchar_t* windows);
+-bool DiskPath(const char* path, std::wstring* windows, int special);
++bool DiskPath(const char* path, HostPath* host, int special);
++int OpenMapped(const char* path, int linux_flags, mode_t mode);
+@@ -101 +145 @@ bool DiskPath(const char* path, std::wstring* windows, int special);
+-int PosixDelete(const std::wstring& windows, bool directory);
++int PosixDelete(const HostPath& host, bool directory);
+@@ -117 +161 @@ namespace procfs {
+-unsigned Type(const std::wstring& name);
++unsigned Type(const HostPath& name);
+@@ -119 +163 @@ unsigned Type(const std::wstring& name);
+-int Open(const std::wstring& name, int flags);
++int Open(const HostPath& name, int flags);
+@@ -125 +169 @@ struct Entry {
+-bool List(const std::wstring& name, std::vector<Entry>* entries);
++bool List(const HostPath& name, std::vector<Entry>* entries);
+@@ -127 +171 @@ bool List(const std::wstring& name, std::vector<Entry>* entries);
+-bool ReadLink(const std::wstring& name, std::string* target);
++bool ReadLink(const HostPath& name, std::string* target);
+@@ -129 +173 @@ bool ReadLink(const std::wstring& name, std::string* target);
+-int FdOfLink(const std::wstring& name);
++int FdOfLink(const HostPath& name);
+@@ -132 +176 @@ int FdOfLink(const std::wstring& name);
+-std::string LinuxName(const std::wstring& name);
++std::string LinuxName(const HostPath& name);
+@@ -146 +190 @@ struct NameStatus {
+-NameStatus Describe(const std::wstring& name);
++NameStatus Describe(const HostPath& name);
+@@ -156 +200 @@ long long Time(const std::string& linux_path);
+-bool DescribeHandle(HANDLE file, unsigned* type, std::string* linux_path,
++bool DescribeHandle(gesher_handle file, unsigned* type, std::string* linux_path,
+@@ -161 +205 @@ bool DescribeHandle(HANDLE file, unsigned* type, std::string* linux_path,
+-bool DescribeTemporaryFile(HANDLE file, unsigned* type, std::string* linux_path,
++bool DescribeTemporaryFile(gesher_handle file, unsigned* type, std::string* linux_path,
+@@ -179,2 +223,2 @@ int MappedViewPrivate(const void* address);
+-bool IsSymlinkHandle(HANDLE h);
+-bool ReadSymlinkHandle(HANDLE h, std::string* target);
++bool IsSymlinkHandle(gesher_handle h);
++bool ReadSymlinkHandle(gesher_handle h, std::string* target);
+@@ -189,0 +234,174 @@ int ReserveFd();
++// Rewinds fd's directory stream (dirent_darwin.cc); false when fd has none.
++bool DirentRewind(int fd);
++
++struct OpenFileDescription;
++
++// Darwin signals/process (signal_darwin.cc, process_darwin.cc).
++int ThreadKill(int tid, int sig);
++void DeliverPendingSignals();
++sigset_t CurrentMask();
++void ReportCrash(int sig, const siginfo_t* info, void* context);
++bool CrashTraceEnabled();
++bool LastDeliveryRestart();
++
++// PendingSignal / EnqueueProcess / DeliverPendingSignals: gesher/signal_delivery.h
++int ProcessKill(int pid, int sig);
++long Prctl(int option, va_list args);
++
++#if defined(__APPLE__)
++// Darwin netlink (netlink_darwin.cc).
++bool IsNetlink(int fd);
++int CreateNetlinkSocket(int sock_type, bool nonblocking);
++void ForgetNetlink(int fd);
++void CopyNetlinkRegistration(int from, int to);
++int NetlinkBind(int fd, const struct sockaddr* addr, socklen_t len);
++int NetlinkConnect(int fd, const struct sockaddr* addr, socklen_t len);
++int NetlinkGetName(int fd, struct sockaddr* addr, socklen_t* len, bool peer);
++ssize_t NetlinkSend(int fd, const struct msghdr* msg, int flags);
++int NetlinkSetSockOpt(int fd, int level, int name, const void* value, socklen_t len);
++int NetlinkGetSockOpt(int fd, int level, int name, void* value, socklen_t* len);
++#endif
++
++// Sync fences (fence_darwin.cc).
++int CreateSyncFence(const char* name);
++void SignalSyncFence(int fd, int status);
++bool IsSyncFence(int fd);
++void ForgetSyncFence(int fd);
++void CopySyncFenceRegistration(int from, int to);
++int SyncFenceIoctl(int fd, unsigned long request, void* arg);
++
++// System linker fork hooks (system_linker_darwin.cc).
++namespace system_linker {
++void LinkerForkLock();
++void LinkerForkUnlock();
++}  // namespace system_linker
++
++// Font environment fork hooks (font_environment_darwin.cc).
++void FontEnvironmentForkLock();
++void FontEnvironmentForkUnlock();
++
++// Ptrace state fork hooks (ptrace_state_darwin.cc).
++namespace ptrace {
++void PtraceForkLock();
++void PtraceForkUnlock();
++}  // namespace ptrace
++
++// Binder fd classification/adoption (fd_darwin.cc, socket_darwin.cc,
++// fence_darwin.cc) and fork hooks (binder_darwin.cc).
++bool IsSocketFd(int fd);
++int RegisterSocketFd(int fd);
++int RegisterFenceFd(int fd);
++bool IsEpollFd(int fd);
++bool FdIsHostBacked(int fd);
++int AdoptBinderFd(int host_fd, uint32_t kind, uint32_t metadata);
++void BinderForkLock();
++void BinderForkUnlock();
++
++// Revocable file fork hooks (revocable_darwin.cc).
++void RevocableForkLock();
++void RevocableForkUnlock();
++
++// Stdio registry fork hooks (stdio_darwin.cc).
++namespace stdio {
++void StdioForkLock();
++void StdioForkUnlock();
++}  // namespace stdio
++
++// Storage policy fork hooks (storage_policy_darwin.cc).
++void StoragePolicyForkLock();
++void StoragePolicyForkUnlock();
++
++// Property area fork hooks (system_properties_darwin.cc).
++namespace properties {
++void PropertiesForkLock();
++void PropertiesForkUnlock();
++}  // namespace properties
++
++// Structured logging fork hooks (logging_darwin.cc).
++namespace logging {
++void LoggingForkLock();
++void LoggingForkUnlock();
++}  // namespace logging
++
++// Darwin inotify (inotify_darwin.cc).
++bool IsInotify(int fd);
++ssize_t InotifyRead(int fd, void* buf, size_t count);
++void ForgetInotify(int fd);
++void CopyInotifyRegistration(int from, int to);
++
++// Linux-visible thread ids (signal_darwin.cc): the main thread's tid is
++// the pid; other threads get sequential tids, as Linux assigns.
++pid_t LinuxTid();
++void SetClearTid(int* tid_address);
++void FutexWake(const volatile void* addr, int count);
++std::vector<pid_t> ListLinuxTids();
++
++// Fork support (process_darwin.cc): every subsystem with process-local
++// state exposes a lock pair for the fork set and, where the child's
++// state must differ, an AfterFork reset.
++void SignalForkLock();
++void SignalForkUnlock();
++void SignalAfterFork();
++void OfdForkLock();
++void OfdForkUnlock();
++void RecordLockForkLock();
++void RecordLockForkUnlock();
++void RecordLockAfterFork();
++void FutexForkLock();
++void FutexForkUnlock();
++void FutexAfterFork();
++void TimerForkLock();
++void TimerForkUnlock();
++void TimerAfterFork();
++void EventForkLock();
++void EventForkUnlock();
++void EventAfterFork();
++void InotifyForkLock();
++void InotifyForkUnlock();
++void InotifyAfterFork();
++void SocketForkLock();
++void SocketForkUnlock();
++void SocketAfterFork();
++void NetlinkForkLock();
++void NetlinkForkUnlock();
++void NetlinkAfterFork();
++void MemfdForkLock();
++void MemfdForkUnlock();
++void MmanForkLock();
++void MmanForkUnlock();
++void ProcfsForkLock();
++void ProcfsForkUnlock();
++void PthreadForkLock();
++void PthreadForkUnlock();
++void PthreadAfterFork();
++
++// Darwin event objects (event_darwin.cc).
++void ForgetEventObjects(int fd);
++void CopyEventRegistration(int from, int to);
++void EpollOnClose(int fd);
++bool IsEventfd(int fd);
++bool IsTimerfd(int fd);
++ssize_t EventfdRead(int fd, void* buf, size_t count);
++ssize_t EventfdWrite(int fd, const void* buf, size_t count);
++ssize_t TimerfdRead(int fd, void* buf, size_t count);
++
++#if defined(__APPLE__)
++// Sockaddr conversion between guest (Linux) and host (Darwin) layouts
++// (socket_darwin.cc), for netdb.
++socklen_t ConvertHostSockaddr(const void* host, socklen_t host_len, struct sockaddr* guest,
++                              socklen_t guest_capacity);
++bool ConvertGuestSockaddr(const struct sockaddr* guest, socklen_t guest_len, void* host,
++                          socklen_t* host_len);
++#endif
++
++// Darwin sockets (socket_darwin.cc).
++void RegisterSocket(int fd, int domain, int type, int protocol);
++void ForgetSocket(int fd);
++void CopySocketRegistration(int from, int to);
++bool IsSocket(int fd);
++
++// Record-lock close hooks (record_lock_darwin.cc): POSIX locks die with
++// any close of the file; OFD locks die at their description's last fd.
++void RecordLockOnClose(int fd, const std::shared_ptr<OpenFileDescription>& closing,
++                       bool last_fd);
++
+@@ -217 +435 @@ bool IsNonBlockingMode(int fd);
+-bool InitMemfdSeals(HANDLE file, bool allow_sealing);
++bool InitMemfdSeals(gesher_handle file, bool allow_sealing);
+@@ -223 +441 @@ bool IsRegisteredMemfd(int fd);
+-void RegisterMemfdIfSealed(int fd, HANDLE file);
++void RegisterMemfdIfSealed(int fd, gesher_handle file);
+@@ -256,2 +474,2 @@ int MemfdSharedMapError(int fd, bool writable, bool* deny_write,
+-bool FileHasMemfdSeals(HANDLE file);
+-int MemfdWriteHandleError(HANDLE file, bool at_position, uint64_t offset,
++bool FileHasMemfdSeals(gesher_handle file);
++int MemfdWriteHandleError(gesher_handle file, bool at_position, uint64_t offset,
+@@ -259,3 +477,3 @@ int MemfdWriteHandleError(HANDLE file, bool at_position, uint64_t offset,
+-int MemfdResizeHandleError(HANDLE file, uint64_t new_size);
+-int MemfdGrowHandleError(HANDLE file, uint64_t end);
+-int MemfdSharedMapHandleError(HANDLE file, bool writable, bool* deny_write,
++int MemfdResizeHandleError(gesher_handle file, uint64_t new_size);
++int MemfdGrowHandleError(gesher_handle file, uint64_t end);
++int MemfdSharedMapHandleError(gesher_handle file, bool writable, bool* deny_write,

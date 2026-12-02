@@ -1,0 +1,190 @@
+diff --git a/probes/binder/binder_probe.cc b/probes/binder/binder_probe.cc
+index b6882cb..cdac96f 100644
+--- a/probes/binder/binder_probe.cc
++++ b/probes/binder/binder_probe.cc
+@@ -28,0 +29 @@
++#ifdef _WIN32
+@@ -29,0 +31,8 @@
++#else
++#include <limits.h>
++#include <signal.h>
++#include <sys/wait.h>
++#endif
++#ifdef __APPLE__
++#include <mach-o/dyld.h>
++#endif
+@@ -240,0 +250,16 @@ struct Data {
++pid_t CurrentPid() {
++#ifdef _WIN32
++  return static_cast<pid_t>(GetCurrentProcessId());
++#else
++  return getpid();
++#endif
++}
++
++void SleepMs(int ms) {
++#ifdef _WIN32
++  Sleep(static_cast<DWORD>(ms));
++#else
++  usleep(static_cast<useconds_t>(ms) * 1000);
++#endif
++}
++
+@@ -241,0 +267 @@ struct Data {
++#ifdef _WIN32
+@@ -248,0 +275,30 @@ HANDLE ReadyEvent() {
++void SignalReady() { SetEvent(ReadyEvent()); }
++
++bool WaitReady(int ms) {
++  return WaitForSingleObject(ReadyEvent(), static_cast<DWORD>(ms)) == WAIT_OBJECT_0;
++}
++#else
++std::string ReadyPath() {
++  const char* tmp = getenv("TMPDIR");
++  std::string path = tmp != nullptr && *tmp != '\0' ? tmp : "/tmp";
++  path += "/gesher-binder-probe-ready-";
++  const char* device = getenv("GESHER_BINDER");
++  path += device != nullptr ? device : "";
++  return path;
++}
++
++void SignalReady() {
++  int fd = open(ReadyPath().c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
++  if (fd >= 0) close(fd);
++}
++
++bool WaitReady(int ms) {
++  std::string path = ReadyPath();
++  for (int waited = 0; waited < ms; waited += 10) {
++    if (access(path.c_str(), F_OK) == 0) return true;
++    SleepMs(10);
++  }
++  return access(path.c_str(), F_OK) == 0;
++}
++#endif
++
+@@ -266 +322 @@ int Server() {
+-  SetEvent(ReadyEvent());
++  SignalReady();
+@@ -282 +338 @@ int Server() {
+-      EXPECT(tr.sender_pid != 0 && tr.sender_pid != static_cast<pid_t>(GetCurrentProcessId()));
++      EXPECT(tr.sender_pid != 0 && tr.sender_pid != CurrentPid());
+@@ -523 +579,5 @@ int Client() {
+-HANDLE Spawn(const std::wstring& exe, const std::wstring& args) {
++#ifdef _WIN32
++using Process = HANDLE;
++const Process kNoProcess = nullptr;
++
++Process Spawn(const std::wstring& exe, const std::wstring& args) {
+@@ -537,2 +597,2 @@ HANDLE Spawn(const std::wstring& exe, const std::wstring& args) {
+-DWORD Wait(HANDLE process, DWORD ms) {
+-  if (WaitForSingleObject(process, ms) != WAIT_OBJECT_0) {
++unsigned long Wait(Process process, unsigned long ms) {
++  if (WaitForSingleObject(process, static_cast<DWORD>(ms)) != WAIT_OBJECT_0) {
+@@ -547,0 +608,42 @@ DWORD Wait(HANDLE process, DWORD ms) {
++void StopProcess(Process process) {
++  TerminateProcess(process, 0);
++  WaitForSingleObject(process, INFINITE);
++}
++#else
++using Process = pid_t;
++const Process kNoProcess = -1;
++
++Process Spawn(const std::string& exe, const std::string& args) {
++  pid_t pid = fork();
++  if (pid < 0) {
++    fprintf(stderr, "probe: cannot fork (%s)\n", strerror(errno));
++    return kNoProcess;
++  }
++  if (pid == 0) {
++    execl(exe.c_str(), exe.c_str(), args.c_str(), static_cast<char*>(nullptr));
++    _exit(127);
++  }
++  return pid;
++}
++
++unsigned long Wait(Process process, unsigned long ms) {
++  int status = 0;
++  for (unsigned long waited = 0; waited < ms; waited += 10) {
++    pid_t done = waitpid(process, &status, WNOHANG);
++    if (done == process) {
++      return WIFEXITED(status) ? static_cast<unsigned long>(WEXITSTATUS(status)) : 99;
++    }
++    SleepMs(10);
++  }
++  kill(process, SIGKILL);
++  waitpid(process, &status, 0);
++  return 99;
++}
++
++void StopProcess(Process process) {
++  kill(process, SIGTERM);
++  int status = 0;
++  waitpid(process, &status, 0);
++}
++#endif
++
+@@ -548,0 +651 @@ int Parent() {
++#ifdef _WIN32
+@@ -552,0 +656,13 @@ int Parent() {
++#else
++  char self[PATH_MAX];
++#ifdef __APPLE__
++  uint32_t self_size = sizeof(self);
++  REQUIRE(_NSGetExecutablePath(self, &self_size) == 0);
++#else
++  ssize_t self_len = readlink("/proc/self/exe", self, sizeof(self) - 1);
++  REQUIRE(self_len > 0);
++  self[self_len] = '\0';
++#endif
++  std::string dir = self;
++  dir = dir.substr(0, dir.find_last_of('/') + 1);
++#endif
+@@ -554 +670,2 @@ int Parent() {
+-  snprintf(device, sizeof(device), "probe-%lu", GetCurrentProcessId());
++  snprintf(device, sizeof(device), "probe-%d", static_cast<int>(CurrentPid()));
++#ifdef _WIN32
+@@ -556,0 +674,3 @@ int Parent() {
++#else
++  setenv("GESHER_BINDER", device, 1);
++#endif
+@@ -561,2 +681,6 @@ int Parent() {
+-  HANDLE binderd = Spawn(dir + L"binderd.exe", std::wstring(device, device + strlen(device)));
+-  REQUIRE(binderd != nullptr);
++#ifdef _WIN32
++  Process binderd = Spawn(dir + L"binderd.exe", std::wstring(device, device + strlen(device)));
++#else
++  Process binderd = Spawn(dir + "binderd", device);
++#endif
++  REQUIRE(binderd != kNoProcess);
+@@ -566 +690 @@ int Parent() {
+-    if (fd < 0) Sleep(50);
++    if (fd < 0) SleepMs(50);
+@@ -571,3 +695,6 @@ int Parent() {
+-  HANDLE ready = ReadyEvent();
+-  HANDLE server = Spawn(self, L"server");
+-  REQUIRE(server != nullptr);
++#ifdef _WIN32
++  Process server = Spawn(self, L"server");
++#else
++  Process server = Spawn(self, "server");
++#endif
++  REQUIRE(server != kNoProcess);
+@@ -575,7 +702,10 @@ int Parent() {
+-  REQUIRE(WaitForSingleObject(ready, 30000) == WAIT_OBJECT_0);
+-  HANDLE client = Spawn(self, L"client");
+-  REQUIRE(client != nullptr);
+-  DWORD client_code = Wait(client, 60000);
+-  DWORD server_code = Wait(server, 10000);
+-  TerminateProcess(binderd, 0);
+-  WaitForSingleObject(binderd, INFINITE);
++  REQUIRE(WaitReady(30000));
++#ifdef _WIN32
++  Process client = Spawn(self, L"client");
++#else
++  Process client = Spawn(self, "client");
++#endif
++  REQUIRE(client != kNoProcess);
++  unsigned long client_code = Wait(client, 60000);
++  unsigned long server_code = Wait(server, 10000);
++  StopProcess(binderd);

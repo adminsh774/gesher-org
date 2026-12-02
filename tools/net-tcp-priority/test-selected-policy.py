@@ -47,11 +47,11 @@ ROOT=Path(__file__).resolve().parents[2]
 #   reversed first.
 SOURCE_TRANSITIONS=(
  ('tools/net-tcp-priority/qualified/n30-pipe-writers-source','30fce27ed2a9e92390488b546652e0bec4ea3cacba381c99bf97ce8a7ab67a5b'),
- ('tools/net-tcp-priority/qualified/robust-exit-status-source','bbcd394db293101eed25b3f8f276b8d7437d55315c7e0cc42fe6feb1429c23eb'),
- ('tools/net-tcp-priority/qualified/pshared-futex-source','17304bcf29d0ff71ac638aafe3b22e1787f3bacecd7404a9dcd7a19ebe49997d'),
- ('tools/net-tcp-priority/qualified/n33-epoll-readiness-source','bf8da71c306ad60e6078647f2112ab40e7512c1fc2d093735624a307ac8c2105'),
+ ('tools/net-tcp-priority/qualified/robust-exit-status-source','4cad5f8d352b7b1b581250852115e943283de5638eee77900c73e3b256bc00fd'),
+ ('tools/net-tcp-priority/qualified/pshared-futex-source','1ec082fed3a60a88a33e7599a69450fca39c062e202efff8e928096d7ea60aa0'),
+ ('tools/net-tcp-priority/qualified/n33-epoll-readiness-source','8f05692d195aae98f6f1212f9540f1b7c57d27dff979d0c1d4252a8c99961b6e'),
  ('tools/net-tcp-priority/qualified/seqpacket-reset-source','dfb5e2d92eb08bfe07f2f8a968906c0bfce6e46f10a73566dba9156addc40192'),
- ('tools/net-tcp-priority/qualified/native-p0-source','1d4202cfc027554d574d3927bcf25d115e14cd9f526c41da698856a81b9bd560'),
+ ('tools/net-tcp-priority/qualified/native-p0-source','f3c2b3b11b9553d17e21903ecb47e9284f16eb3e2171c2a0b5699605e8d7d468'),
  ('tools/net-tcp-priority/qualified/arm64-vdso-auxv-source','de59d446a283074906121fd022858c7b690e2a0f04c69faadeb3915be58b051a'),
  ('tools/net-tcp-priority/qualified/seqpacket-source','adbd1d27a67dc69dff7c4888d31ae65cc1a251b6438110860e166ea526eb8d9f'),
  ('tools/net-tcp-priority/qualified/mprotect-alignment-source','0a207dec5295a27a0bfd90178c997702cff1e4d37129895efa1406d50a94b45f'),
@@ -59,6 +59,15 @@ SOURCE_TRANSITIONS=(
  ('tools/net-tcp-priority/qualified/procfs-perf-source','dbdf5cd8c33df76348a2bbc3428d8079c39f5d3f33b0b23dd032f6bfd088f932'),
  ('tools/net-tcp-priority/qualified/arm64-abi-source','e0fb001fbc6287003ceb6c007e10f02bb16abebab537e702682f98fc9e44f92c'),
  ('tools/net-tcp-priority/qualified/gettid-source','5947113f7c240ece50ac307432332f30de065f5a38d10bcb90798f3024b35f65'),
+ ('tools/net-tcp-priority/qualified/compat-posix-src-errno-cc-darwin-drift-source','f75674c735ab4c715e526fe45d9dba53f540deec1fb259d3a877c2c18297a8f1'),
+ ('tools/net-tcp-priority/qualified/compat-posix-include-errno-h-darwin-drift-source','a5eb45c8de434c417f0baacbab8f83df95bf7de190b3f81df4e5d0db5a95ea3e'),
+ ('tools/net-tcp-priority/qualified/compat-posix-include-stdlib-h-darwin-drift-source','1cae45b4ed7758f2a57033202f5b3edaf32f85df1b29be7638458c01209d3f8a'),
+ ('tools/net-tcp-priority/qualified/probes-binder-binder-probe-cc-darwin-drift-source','47040d6084753773dfbe366a454542b99f40fc744b06c4790d39cadea7a0ea0d'),
+ ('tools/net-tcp-priority/qualified/revocable-darwin-drift-source','3893e452f0073682dd796972d47be6861a6d186c8542c6c6887ff01cf8349878'),
+ ('tools/net-tcp-priority/qualified/internal-darwin-drift-source','9d62c0b619087b827f56416f623eb8d5a636d65b470f6dd5e361a44a1aac6af4'),
+ ('tools/net-tcp-priority/qualified/compat-posix-include-stdio-h-darwin-drift-source','c8a9a405bdbc2a3d462763031b14f31020e75fee050f4a0059365bef99d83ebe'),
+ ('tools/net-tcp-priority/qualified/compat-posix-include-gesher-storage-policy-h-darwin-drift-source','a741ded3e915f5d208fb0af2fb6a8dbec134e231f64b2bb859aca9a12b74a163'),
+ ('tools/net-tcp-priority/qualified/compat-posix-src-storage-policy-h-darwin-drift-source','d9040f52c07ef5093b5a7214c5a65a6ba229d42a5bc671bc83abca5c13e1e8c5'),
 )
 # Loading this module again (sibling policies import it) must not stack readers.
 _SOURCE_BYTES=getattr(Path.read_bytes,'gesher_source_bytes',Path.read_bytes)
@@ -104,7 +113,8 @@ _NEWER_THAN_PRIVATE_MAPS=('tools/net-tcp-priority/qualified/n30-pipe-writers-sou
                          'tools/net-tcp-priority/qualified/seqpacket-reset-source',
                          'tools/net-tcp-priority/qualified/native-p0-source',
                          'tools/net-tcp-priority/qualified/arm64-vdso-auxv-source',
-                         'tools/net-tcp-priority/qualified/mprotect-alignment-source')
+                         'tools/net-tcp-priority/qualified/mprotect-alignment-source',
+                         'tools/net-tcp-priority/qualified/internal-darwin-drift-source')
 def _source_before_newer_than_private_maps(self):
  data=_SOURCE_BYTES(self)
  for stem,sha,path in _TRANSITION_TARGETS.get(self,()):
@@ -674,9 +684,9 @@ def preceding_stdio_feature_sources():
 # digest. This grants no supplier, controller or native runtime approval.
 SNPRINTF_BOUNDS_SOURCE='compat/bionic/stdio_bionic.cc'
 SNPRINTF_BOUNDS_BASELINE='dec85ab146a0b95994efa9abd65910693d0019fb'
-SNPRINTF_BOUNDS_SHA256='96a90eb52ad6e4b91e1ee0e16c526894e5426a16f3a65e61e11e001a1caed75f'
+SNPRINTF_BOUNDS_SHA256='1ace4275f20b84ab72c5d1ded9aa41e8f0fa2ed99b2bf2026da1b9ab247f5a5b'
 SNPRINTF_BOUNDS_PREVIOUS_SHA256='5bb5e959e3a32cbc2ce0ab594724b7207b6fd921c6310e8c28766faf34bad13a'
-SNPRINTF_BOUNDS_PATCH_SHA256='416b44106f476ea5c4dcd519bb8b0c100cb3d614e0afdcef0be334cfd4ec7208'
+SNPRINTF_BOUNDS_PATCH_SHA256='8f73c2d522c38b5439fbb0e72e00d7ceed77a8e5fd9afe375e3d243af88dd7ad'
 def preceding_snprintf_bounds_source():
  path=SNPRINTF_BOUNDS_SOURCE
  current=source_bytes(path)

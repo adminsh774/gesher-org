@@ -1,0 +1,13 @@
+{
+  "after_sha256": {
+    "compat/posix/include/gesher/storage_policy.h": "595d4ca3c83cd3dcd4421a2faf6febebe8e75f28ee149e4f5fe2a4abd826519d"
+  },
+  "baseline": "fb8eb64dbfa4",
+  "before_sha256": {
+    "compat/posix/include/gesher/storage_policy.h": "f9491cfb259f4c86663f428c731892b2a5b3e08a8b93ce4f416cbfbd53e66bbf"
+  },
+  "patch_sha256": "369be25aba89c95c348b552fec2f6147a9c90f32700f476f85861a5073ddb75b",
+  "paths": [
+    "compat/posix/include/gesher/storage_policy.h"
+  ]
+}

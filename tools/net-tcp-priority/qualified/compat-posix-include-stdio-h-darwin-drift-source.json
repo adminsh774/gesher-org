@@ -1,0 +1,13 @@
+{
+  "after_sha256": {
+    "compat/posix/include/stdio.h": "6d3f37cde9ff5adb0a0c1619c418f5ad6d0c2c40d93607667e4832f4085dc644"
+  },
+  "baseline": "aa3e276debd34ad426f89777f5f4a6b36a2ef31f",
+  "before_sha256": {
+    "compat/posix/include/stdio.h": "f6c4eda0b038078d19877a172476cf817509d957fe2f110f0c5902406691a029"
+  },
+  "patch_sha256": "dbb7de58a7eea6180b7d39e9350d09370a58d424cf34a5d7fd2d5225ad472b76",
+  "paths": [
+    "compat/posix/include/stdio.h"
+  ]
+}

@@ -82,7 +82,7 @@ for label, before, after, expected in [
      b'size_t remaining_swaps = count * 9;', 'exact patch application'),
     ('scratch ownership', b'std::free(scratch);', b'(void)scratch;', 'exact patch application'),
     ('unrelated FIFO operation', b'int BIONIC_SYSV Mkfifo(const char* path, uint32_t mode) { return mkfifo(path, static_cast<mode_t>(mode)); }',
-     b'int BIONIC_SYSV Mkfifo(const char* path, uint32_t mode) { return 0; }', 'scandir reverse endpoint'),
+     b'int BIONIC_SYSV Mkfifo(const char* path, uint32_t mode) { return 0; }', 'exact patch application'),
     ('previous Memrchr word bound', b'while (n >= sizeof(uint64_t)) {',
      b'while (n > 0) {', 'scandir reverse endpoint'),
     ('public export', b'E("scandir", Scandir);', b'E("scandir", ScandirWrong);', 'scandir reverse endpoint'),

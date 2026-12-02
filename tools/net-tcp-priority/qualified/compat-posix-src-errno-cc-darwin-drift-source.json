@@ -1,0 +1,10 @@
+{
+  "baseline": "bdfb1f133759ce5d4dc75527a4cd9c90a760e3c8",
+  "before_sha256": {
+    "compat/posix/src/errno.cc": "879f452166dd191dc62bc670c5829599cd57a2b3d5037033bd7cc1574639bc51"
+  },
+  "after_sha256": {
+    "compat/posix/src/errno.cc": "b7d5668ebc4d3043a4716b4278c755a3c992e375e39cd9305eb7fa844bc8f0bc"
+  },
+  "patch_sha256": "5b20c6cc65ac6bc2b86762e9f76737dd4472056e567866ddc70fd44e398dd7ff"
+}
