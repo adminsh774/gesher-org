@@ -76,8 +76,9 @@ int select(int nfds, fd_set* __restrict readfds, fd_set* __restrict writefds,
   return result;
 }
 
-int pselect(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
-            const struct timespec* timeout, const sigset_t* sigmask) {
+int pselect(int nfds, fd_set* __restrict readfds, fd_set* __restrict writefds,
+            fd_set* __restrict exceptfds, const struct timespec* __restrict timeout,
+            const sigset_t* __restrict sigmask) {
   sigset_t old_mask{};
   bool swapped = false;
   if (sigmask != nullptr) {
