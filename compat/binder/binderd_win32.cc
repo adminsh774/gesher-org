@@ -57,6 +57,8 @@ bool WriteExact(HANDLE pipe, const void* buf, size_t n) {
 
 constexpr uint32_t kMaxMessage = 64u << 20;
 
+}  // namespace
+
 bool ReadMessage(ConnHandle conn, std::vector<uint8_t>* msg) {
   HANDLE pipe = FromConn(conn);
   uint32_t len;
@@ -88,6 +90,8 @@ uint64_t RandomKey() {
 // and neither may speak for the system. Its token, not its hello, says so: the
 // pipe impersonates the sender of the last message read. A token that cannot be
 // read counts as restricted.
+namespace {
+
 bool ClientIsRestricted(HANDLE pipe) {
   if (!ImpersonateNamedPipeClient(pipe)) return true;
   HANDLE token = nullptr;
@@ -111,6 +115,8 @@ bool ClientIsRestricted(HANDLE pipe) {
   CloseHandle(token);
   return restricted;
 }
+
+}  // namespace
 
 void FlushConn(ConnHandle conn) { FlushFileBuffers(FromConn(conn)); }
 
@@ -185,6 +191,8 @@ struct RightsEntry {
   uint32_t kind;
 };
 
+namespace {
+
 struct RightsGroup {
   uint64_t token[2] = {};
   uint64_t queue = 0;  // 0: claimed by token only
@@ -248,6 +256,8 @@ void DeliverRights(HANDLE to, RightsGroup* group, WireReply* reply, bool consume
     group->entries.clear();
   }
 }
+
+}  // namespace
 
 void ServeRights(ConnHandle conn, In in) {
   HANDLE pipe = FromConn(conn);
@@ -406,6 +416,8 @@ void ServeRights(ConnHandle conn, In in) {
 }
 
 // --- listener ------------------------------------------------------------------
+
+namespace {
 
 std::wstring g_pipe_name;
 SECURITY_ATTRIBUTES g_pipe_security{sizeof(g_pipe_security), nullptr, FALSE};
