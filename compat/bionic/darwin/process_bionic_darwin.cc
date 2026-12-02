@@ -191,6 +191,12 @@ int BIONIC_SYSV Execvpe(const char* file, char* const argv[], char* const envp[]
   return DoExec(file, argv, envp, true);
 }
 
+// For compat/libcore's UNIXProcess natives (process_darwin.cc): execvp
+// semantics over the guest PATH, ELF programs through gesher-exec.
+extern "C" int gesher_exec_guest(const char* file, char* const argv[], char* const envp[]) {
+  return DoExec(file, argv, envp, true);
+}
+
 std::vector<char*> ListArgv(const char* first, SysvVaList* args) {
   std::vector<char*> argv{const_cast<char*>(first)};
   if (first != nullptr) {

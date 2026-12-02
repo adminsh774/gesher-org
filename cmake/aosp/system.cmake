@@ -46,7 +46,8 @@ target_compile_options(ziparchive PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wno-missing-field-initializers -Wconversion -Wno-sign-conversion>)
 
 # --- libcutils (system/core/libcutils/Android.bp) ----------------------------
-if(NOT APPLE)
+# Builds on Darwin too (Phase 4 A4: libicu_jni and libutils link it);
+# gesher-base provides the Linux interfaces its device sources use.
 # The device's source set (docs/core-libs.md): the common sources, the linux,
 # not_windows and android ones, and libcutils_sockets' android set, as
 # gesher-base's sockets are file descriptors with Linux's ABI (system/core
@@ -123,7 +124,8 @@ target_compile_options(utils PRIVATE ${_utils_flags})
 # --- libutilscallstack -----------------------------------------------------------
 # Disabled for Windows in Android.bp, as libunwindstack is ELF's. Gesher's
 # AndroidUnwinder (compat/unwindstack) walks Windows' x64 unwind data instead;
-# ProcessCallStack.cpp (linux) builds too.
+# ProcessCallStack.cpp (linux) builds too. On Darwin the Mach-O unwinder is a later slice.
+if(NOT APPLE)
 add_library(unwindstack_gesher STATIC ${CMAKE_SOURCE_DIR}/compat/unwindstack/android_unwinder.cc)
 target_include_directories(unwindstack_gesher PUBLIC
   ${AOSP_DIR}/system/unwinding/libunwindstack/include)

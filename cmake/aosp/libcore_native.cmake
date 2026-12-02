@@ -126,13 +126,22 @@ set_source_files_properties("${_lc}/ojluni/src/main/native/OnLoad.cpp" PROPERTIE
 # sources listed above as not ported.
 # process.cc: UNIXProcess's natives over CreateProcessW and gesher-exec
 # (compat/elf/exec, docs/exec.md).
+# process.cc is the Windows implementation (CreateProcessW);
+# process_darwin.cc is the same contract over fork/exec (gesher_exec_guest
+# from compat/bionic for ELF programs).
+if(APPLE)
+  set(_libcore_process_src ${CMAKE_SOURCE_DIR}/compat/libcore/process_darwin.cc)
+else()
+  set(_libcore_process_src ${CMAKE_SOURCE_DIR}/compat/libcore/process.cc)
+endif()
 add_library(libcore_builtins OBJECT
   ${CMAKE_SOURCE_DIR}/compat/libcore/builtins.cc ${CMAKE_SOURCE_DIR}/compat/libcore/unported.cc
-  ${CMAKE_SOURCE_DIR}/compat/libcore/process.cc)
-target_link_libraries(libcore_builtins PRIVATE nativehelper gesher_exec_spawn)
+  ${_libcore_process_src})
+target_link_libraries(libcore_builtins PRIVATE nativehelper
+  $<$<NOT:$<PLATFORM_ID:Darwin>>:gesher_exec_spawn>)
 foreach(f ${GESHER_LIBCORE_UNPORTED} ${GESHER_OPENJDK_UNPORTED})
   get_filename_component(_name "${f}" NAME_WE)
   target_compile_definitions(libcore_builtins PRIVATE GESHER_UNPORTED_${_name})
 endforeach()
 target_link_libraries(dalvikvm PRIVATE libcore_builtins libcore_javacore libcore_openjdk
-  art_openjdkjvm icu_jni gesher_exec_spawn)
+  art_openjdkjvm icu_jni $<$<NOT:$<PLATFORM_ID:Darwin>>:gesher_exec_spawn>)
