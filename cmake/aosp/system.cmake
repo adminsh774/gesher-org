@@ -15,6 +15,10 @@ if(NOT APPLE)
   # windows-only: FormatMessage-based strerror and UTF-8 conversion
   # helpers; the unix build uses posix_strerror_r above.
   target_sources(base PRIVATE ${_b}/errors_windows.cpp ${_b}/utf8.cpp)
+else()
+  # Darwin: AOSP's darwin block builds errors_unix.cpp (SystemErrorCodeToString);
+  # without it the symbol is undefined at link (Hark AOSP-libs survey, 2 Dec 2026).
+  target_sources(base PRIVATE ${_b}/errors_unix.cpp)
 endif()
 target_include_directories(base PUBLIC ${_b}/include)
 target_link_libraries(base PUBLIC fmtlib log pthread)
