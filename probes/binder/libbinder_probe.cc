@@ -61,6 +61,10 @@ using android::wp;
 
 namespace {
 
+// Used by the probe services above their definitions below.
+void SleepMs(int ms);
+uint64_t CurrentThreadId();
+
 int failures = 0;
 
 #define EXPECT(cond)                                                        \

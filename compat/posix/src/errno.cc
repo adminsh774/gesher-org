@@ -91,6 +91,10 @@ extern "C" int gesher_strerror_s(char* buf, size_t buflen, int errnum) {
   return 0;
 }
 
+// The definitions below use the plain names; undo string.h's Apple
+// XSI redirect macro if this unit was compiled without _GNU_SOURCE.
+#undef strerror_r
+
 // GNU strerror_r, which libcore uses; the CRT has none.
 extern "C" char* strerror_r(int errnum, char* buf, size_t buflen) {
   if (errnum >= 0 && errnum <= EHWPOISON) return const_cast<char*>(kMessages[errnum]);
