@@ -3,7 +3,11 @@
 #pragma once
 
 #if defined(__APPLE__)
+// Darwin's mincore takes (const void*, size_t, char*); the guest signature
+// below is Linux's. Rename the host declaration out of the way.
+#define mincore gesher_host_mincore
 #include_next <sys/mman.h>
+#undef mincore
 #endif
 
 #include <stddef.h>
@@ -70,6 +74,8 @@ extern "C" {
 #define MREMAP_FIXED   2
 #define MREMAP_DONTUNMAP 4
 
+#undef MCL_CURRENT
+#undef MCL_FUTURE
 #define MCL_CURRENT 1
 #define MCL_FUTURE  2
 
@@ -94,11 +100,7 @@ int memfd_create(const char* name, unsigned int flags);
 
 void* mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 
-#if defined(__APPLE__)
-int shm_open(const char* name, int oflag, mode_t mode);
-#else
 int shm_open(const char* name, int oflag, ...);
-#endif
 int shm_unlink(const char* name);
 
 #ifdef __cplusplus

@@ -15,7 +15,7 @@
 
 #include "../internal.h"
 
-extern "C" int pthread_threadid_np(void* thread, uint64_t* thread_id);
+extern "C" int pthread_threadid_np(pthread_t thread, uint64_t* thread_id);
 extern "C" int memfd_create(const char* name, unsigned int flags);
 #ifndef SYS_sched_yield
 #define SYS_sched_yield 24

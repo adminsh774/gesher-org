@@ -13,11 +13,36 @@
 #include <time.h>
 
 #if defined(__APPLE__)
-// Darwin's fd_set (32-bit words, FD_SETSIZE 1024) and FD_* macros serve
-// unchanged: Gesher's select implementation uses only the FD_* macros. The
-// host select/pselect declarations also stand; gesher's signal.h claimed
-// _SIGSET_T_ before the host headers, so pselect's sigset_t is Gesher's.
-#include_next <sys/select.h>
+// Darwin's fd_set layout (32-bit words, FD_SETSIZE 1024, bit n in word
+// n/32 at bit n%32) is declared here rather than adopted from the host
+// header: the host's select/pselect declarations carry __restrict and
+// Darwin's 32-bit sigset_t, which collide with Gesher's definitions
+// (src/darwin/poll_darwin.cc passes the fd_set straight to the host
+// select, so the layout must stay Darwin's).
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define FD_SETSIZE 1024
+
+typedef struct {
+  int fds_bits[FD_SETSIZE / 32];
+} fd_set;
+
+#define FD_ZERO(set) __builtin_memset((set), 0, sizeof(fd_set))
+#define FD_SET(fd, set) ((void) ((set)->fds_bits[(fd) / 32] |= (1 << ((fd) % 32))))
+#define FD_CLR(fd, set) ((void) ((set)->fds_bits[(fd) / 32] &= ~(1 << ((fd) % 32))))
+#define FD_ISSET(fd, set) (((set)->fds_bits[(fd) / 32] & (1 << ((fd) % 32))) != 0)
+
+int select(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
+           struct timeval* timeout);
+int pselect(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
+            const struct timespec* timeout, const sigset_t* sigmask);
+
+#ifdef __cplusplus
+}
+#endif
+
 #else
 
 #ifdef __cplusplus

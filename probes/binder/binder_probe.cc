@@ -26,7 +26,16 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <limits.h>
+#include <signal.h>
+#include <sys/wait.h>
+#endif
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 #include <string>
 #include <vector>
@@ -238,13 +247,60 @@ struct Data {
   }
 };
 
+pid_t CurrentPid() {
+#ifdef _WIN32
+  return static_cast<pid_t>(GetCurrentProcessId());
+#else
+  return getpid();
+#endif
+}
+
+void SleepMs(int ms) {
+#ifdef _WIN32
+  Sleep(static_cast<DWORD>(ms));
+#else
+  usleep(static_cast<useconds_t>(ms) * 1000);
+#endif
+}
+
 // Set by the server once it is the context manager.
+#ifdef _WIN32
 HANDLE ReadyEvent() {
   std::string name = "gesher-binder-probe-ready-";
   const char* device = getenv("GESHER_BINDER");
   name += device != nullptr ? device : "";
   return CreateEventA(nullptr, TRUE, FALSE, name.c_str());
 }
+
+void SignalReady() { SetEvent(ReadyEvent()); }
+
+bool WaitReady(int ms) {
+  return WaitForSingleObject(ReadyEvent(), static_cast<DWORD>(ms)) == WAIT_OBJECT_0;
+}
+#else
+std::string ReadyPath() {
+  const char* tmp = getenv("TMPDIR");
+  std::string path = tmp != nullptr && *tmp != '\0' ? tmp : "/tmp";
+  path += "/gesher-binder-probe-ready-";
+  const char* device = getenv("GESHER_BINDER");
+  path += device != nullptr ? device : "";
+  return path;
+}
+
+void SignalReady() {
+  int fd = open(ReadyPath().c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (fd >= 0) close(fd);
+}
+
+bool WaitReady(int ms) {
+  std::string path = ReadyPath();
+  for (int waited = 0; waited < ms; waited += 10) {
+    if (access(path.c_str(), F_OK) == 0) return true;
+    SleepMs(10);
+  }
+  return access(path.c_str(), F_OK) == 0;
+}
+#endif
 
 flat_binder_object ObjectAt(const binder_transaction_data& tr, size_t i) {
   const binder_size_t* offsets = reinterpret_cast<const binder_size_t*>(tr.data.ptr.offsets);
@@ -263,7 +319,7 @@ int Server() {
   ctx.flags = FLAT_BINDER_FLAG_TXN_SECURITY_CTX;
   REQUIRE(ioctl(b.fd, BINDER_SET_CONTEXT_MGR_EXT, &ctx) == 0);
   EXPECT(ioctl(b.fd, BINDER_SET_CONTEXT_MGR_EXT, &ctx) == -1 && errno == EBUSY);
-  SetEvent(ReadyEvent());
+  SignalReady();
   b.Put32(BC_ENTER_LOOPER);
   bool exiting = false;
   std::vector<int> retained_files;
@@ -279,7 +335,7 @@ int Server() {
       }
       const binder_transaction_data& tr = c.tr;
       EXPECT(tr.target.ptr == 0);  // the context manager's node
-      EXPECT(tr.sender_pid != 0 && tr.sender_pid != static_cast<pid_t>(GetCurrentProcessId()));
+      EXPECT(tr.sender_pid != 0 && tr.sender_pid != CurrentPid());
       if (tr.code == kCodeHello) {
         EXPECT(tr.offsets_size == sizeof(binder_size_t));
         flat_binder_object obj = ObjectAt(tr, 0);
@@ -520,7 +576,11 @@ int Client() {
 
 // --- the parent ------------------------------------------------------------------
 
-HANDLE Spawn(const std::wstring& exe, const std::wstring& args) {
+#ifdef _WIN32
+using Process = HANDLE;
+const Process kNoProcess = nullptr;
+
+Process Spawn(const std::wstring& exe, const std::wstring& args) {
   std::wstring cmdline = L"\"" + exe + L"\" " + args;
   STARTUPINFOW si = {};
   si.cb = sizeof(si);
@@ -534,8 +594,8 @@ HANDLE Spawn(const std::wstring& exe, const std::wstring& args) {
   return pi.hProcess;
 }
 
-DWORD Wait(HANDLE process, DWORD ms) {
-  if (WaitForSingleObject(process, ms) != WAIT_OBJECT_0) {
+unsigned long Wait(Process process, unsigned long ms) {
+  if (WaitForSingleObject(process, static_cast<DWORD>(ms)) != WAIT_OBJECT_0) {
     TerminateProcess(process, 99);
     WaitForSingleObject(process, INFINITE);
     return 99;
@@ -545,40 +605,110 @@ DWORD Wait(HANDLE process, DWORD ms) {
   return code;
 }
 
+void StopProcess(Process process) {
+  TerminateProcess(process, 0);
+  WaitForSingleObject(process, INFINITE);
+}
+#else
+using Process = pid_t;
+const Process kNoProcess = -1;
+
+Process Spawn(const std::string& exe, const std::string& args) {
+  pid_t pid = fork();
+  if (pid < 0) {
+    fprintf(stderr, "probe: cannot fork (%s)\n", strerror(errno));
+    return kNoProcess;
+  }
+  if (pid == 0) {
+    execl(exe.c_str(), exe.c_str(), args.c_str(), static_cast<char*>(nullptr));
+    _exit(127);
+  }
+  return pid;
+}
+
+unsigned long Wait(Process process, unsigned long ms) {
+  int status = 0;
+  for (unsigned long waited = 0; waited < ms; waited += 10) {
+    pid_t done = waitpid(process, &status, WNOHANG);
+    if (done == process) {
+      return WIFEXITED(status) ? static_cast<unsigned long>(WEXITSTATUS(status)) : 99;
+    }
+    SleepMs(10);
+  }
+  kill(process, SIGKILL);
+  waitpid(process, &status, 0);
+  return 99;
+}
+
+void StopProcess(Process process) {
+  kill(process, SIGTERM);
+  int status = 0;
+  waitpid(process, &status, 0);
+}
+#endif
+
 int Parent() {
+#ifdef _WIN32
   wchar_t self[MAX_PATH];
   GetModuleFileNameW(nullptr, self, MAX_PATH);
   std::wstring dir = self;
   dir = dir.substr(0, dir.find_last_of(L"\\/") + 1);
+#else
+  char self[PATH_MAX];
+#ifdef __APPLE__
+  uint32_t self_size = sizeof(self);
+  REQUIRE(_NSGetExecutablePath(self, &self_size) == 0);
+#else
+  ssize_t self_len = readlink("/proc/self/exe", self, sizeof(self) - 1);
+  REQUIRE(self_len > 0);
+  self[self_len] = '\0';
+#endif
+  std::string dir = self;
+  dir = dir.substr(0, dir.find_last_of('/') + 1);
+#endif
   char device[64];
-  snprintf(device, sizeof(device), "probe-%lu", GetCurrentProcessId());
+  snprintf(device, sizeof(device), "probe-%d", static_cast<int>(CurrentPid()));
+#ifdef _WIN32
   std::string env = std::string("GESHER_BINDER=") + device;
   _putenv(env.c_str());  // the C runtime's environment, and the children's
+#else
+  setenv("GESHER_BINDER", device, 1);
+#endif
 
   // No device until a binderd serves it.
   EXPECT(open("/dev/binder", O_RDWR) == -1 && errno == ENOENT);
 
-  HANDLE binderd = Spawn(dir + L"binderd.exe", std::wstring(device, device + strlen(device)));
-  REQUIRE(binderd != nullptr);
+#ifdef _WIN32
+  Process binderd = Spawn(dir + L"binderd.exe", std::wstring(device, device + strlen(device)));
+#else
+  Process binderd = Spawn(dir + "binderd", device);
+#endif
+  REQUIRE(binderd != kNoProcess);
   int fd = -1;
   for (int i = 0; i < 100 && fd < 0; ++i) {
     fd = open("/dev/binder", O_RDWR);
-    if (fd < 0) Sleep(50);
+    if (fd < 0) SleepMs(50);
   }
   REQUIRE(fd >= 0);
   close(fd);
 
-  HANDLE ready = ReadyEvent();
-  HANDLE server = Spawn(self, L"server");
-  REQUIRE(server != nullptr);
+#ifdef _WIN32
+  Process server = Spawn(self, L"server");
+#else
+  Process server = Spawn(self, "server");
+#endif
+  REQUIRE(server != kNoProcess);
   // The client starts once the server is the context manager.
-  REQUIRE(WaitForSingleObject(ready, 30000) == WAIT_OBJECT_0);
-  HANDLE client = Spawn(self, L"client");
-  REQUIRE(client != nullptr);
-  DWORD client_code = Wait(client, 60000);
-  DWORD server_code = Wait(server, 10000);
-  TerminateProcess(binderd, 0);
-  WaitForSingleObject(binderd, INFINITE);
+  REQUIRE(WaitReady(30000));
+#ifdef _WIN32
+  Process client = Spawn(self, L"client");
+#else
+  Process client = Spawn(self, "client");
+#endif
+  REQUIRE(client != kNoProcess);
+  unsigned long client_code = Wait(client, 60000);
+  unsigned long server_code = Wait(server, 10000);
+  StopProcess(binderd);
   printf("probe: server exit %lu, client exit %lu\n", server_code, client_code);
   EXPECT(server_code == 0);
   EXPECT(client_code == 0);

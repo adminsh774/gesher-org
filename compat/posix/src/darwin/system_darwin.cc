@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -336,6 +337,90 @@ int fstatvfs(int fd, struct statvfs* buf) {
   buf->f_fsid = host_stat.f_fsid;
   buf->f_flag = host_stat.f_flag & 0x3;
   buf->f_namemax = host_stat.f_namemax;
+  return 0;
+}
+
+namespace {
+
+// Darwin's struct statfs (sys/mount.h).
+struct HostStatfs {
+  uint32_t f_bsize;
+  int32_t f_iosize;
+  uint64_t f_blocks;
+  uint64_t f_bfree;
+  uint64_t f_bavail;
+  uint64_t f_files;
+  uint64_t f_ffree;
+  int32_t f_fsid[2];
+  uint32_t f_owner;
+  uint32_t f_type;
+  uint32_t f_flags;
+  uint32_t f_fssubtype;
+  char f_fstypename[16];
+  char f_mntonname[1024];
+  char f_mntfromname[1024];
+  uint32_t f_flags_ext;
+  uint32_t f_reserved[7];
+};
+
+long StatfsType(const char* fstypename) {
+  // Linux's f_type magics for the filesystems Darwin mounts.
+  if (strcmp(fstypename, "apfs") == 0) return 0x41465300;
+  if (strcmp(fstypename, "hfs") == 0) return 0x482b;
+  if (strcmp(fstypename, "msdos") == 0) return 0x4d44;
+  if (strcmp(fstypename, "exfat") == 0) return 0x2011bab0;
+  if (strcmp(fstypename, "ntfs") == 0) return 0x5346544e;
+  if (strcmp(fstypename, "nfs") == 0) return 0x6969;
+  if (strcmp(fstypename, "smbfs") == 0) return 0x517b;
+  if (strcmp(fstypename, "devfs") == 0) return 0x1373;
+  return 0;
+}
+
+void FillStatfs(struct statfs* buf, const HostStatfs& host_stat) {
+  memset(buf, 0, sizeof(*buf));
+  buf->f_type = StatfsType(host_stat.f_fstypename);
+  buf->f_bsize = host_stat.f_bsize;
+  buf->f_blocks = host_stat.f_blocks;
+  buf->f_bfree = host_stat.f_bfree;
+  buf->f_bavail = host_stat.f_bavail;
+  buf->f_files = host_stat.f_files;
+  buf->f_ffree = host_stat.f_ffree;
+  buf->f_fsid.__val[0] = host_stat.f_fsid[0];
+  buf->f_fsid.__val[1] = host_stat.f_fsid[1];
+  buf->f_namelen = 255;
+  buf->f_frsize = host_stat.f_bsize;
+  // Darwin MNT_* -> Linux ST_* (MNT_LOCAL coincides).
+  uint32_t host_flags = host_stat.f_flags;
+  long flags = 0;
+  if (host_flags & 0x1) flags |= ST_RDONLY;
+  if (host_flags & 0x2) flags |= ST_SYNCHRONOUS;
+  if (host_flags & 0x4) flags |= ST_NOEXEC;
+  if (host_flags & 0x8) flags |= ST_NOSUID;
+  if (host_flags & 0x10) flags |= ST_NODEV;
+  if (host_flags & 0x1000) flags |= MNT_LOCAL;
+  if (host_flags & 0x10000000) flags |= ST_NOATIME;
+  buf->f_flags = flags;
+}
+
+}  // namespace
+
+int statfs(const char* path, struct statfs* buf) {
+  gesher::HostPath host;
+  if (!gesher::DiskPath(path, &host, ENOENT)) return -1;
+  using Fn = int (*)(const char*, HostStatfs*);
+  static Fn fn = gesher::host::Resolve<Fn>("statfs");
+  HostStatfs host_stat{};
+  if (fn(host.c_str(), &host_stat) < 0) return gesher::FailWithLastError();
+  FillStatfs(buf, host_stat);
+  return 0;
+}
+
+int fstatfs(int fd, struct statfs* buf) {
+  using Fn = int (*)(int, HostStatfs*);
+  static Fn fn = gesher::host::Resolve<Fn>("fstatfs");
+  HostStatfs host_stat{};
+  if (fn(fd, &host_stat) < 0) return gesher::FailWithLastError();
+  FillStatfs(buf, host_stat);
   return 0;
 }
 

@@ -9,6 +9,12 @@ extern "C" {
 #endif
 
 typedef unsigned long long rlim_t;
+
+#if defined(__APPLE__)
+// Darwin's <libproc.h> declares proc_pid_rusage with this type, which its
+// <sys/resource.h> provides.
+typedef void* rusage_info_t;
+#endif
 #define RLIM_INFINITY (~0ULL)
 
 struct rlimit {

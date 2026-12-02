@@ -1,4 +1,16 @@
 #pragma once
+#if defined(__APPLE__)
+// Darwin's clockid_t is an enum behind its _DARWIN_FEATURE_CLOCK_GETTIME
+// block; the guest ABI numbers clocks with plain ints (Linux's values,
+// translated in src/darwin/time_darwin.cc). Turn the host block off and
+// declare the clock functions here. <sys/cdefs.h> comes first so its
+// feature macros are settled before the #undef.
+#include <sys/cdefs.h>
+#undef _DARWIN_FEATURE_CLOCK_GETTIME
+#define _DARWIN_FEATURE_CLOCK_GETTIME 0
+#define _CLOCKID_T
+typedef int clockid_t;
+#endif
 #include_next <time.h>
 
 #if defined(__APPLE__)
@@ -31,6 +43,12 @@ union sigval {
   void* sival_ptr;
 };
 #endif
+
+// Linux's field order: the interval first, then the initial expiration.
+struct itimerspec {
+  struct timespec it_interval;
+  struct timespec it_value;
+};
 
 #ifdef __cplusplus
 extern "C" {
@@ -65,6 +83,14 @@ struct sigevent {
 #define sigev_notify_thread_id _sigev_un._tid
 
 typedef void* timer_t;
+
+// The clock functions (src/darwin/time_darwin.cc); Darwin's own block is
+// off above, so these are the only declarations.
+int clock_gettime(clockid_t clockid, struct timespec* ts);
+int clock_getres(clockid_t clockid, struct timespec* res);
+int clock_settime(clockid_t clockid, const struct timespec* ts);
+int clock_nanosleep(clockid_t clockid, int flags, const struct timespec* req,
+                    struct timespec* rem);
 
 int timer_create(clockid_t clockid, struct sigevent* sevp, timer_t* timerid);
 int timer_settime(timer_t timerid, int flags, const struct itimerspec* value,

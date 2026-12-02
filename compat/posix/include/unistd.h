@@ -1,7 +1,18 @@
 // gesher-base: POSIX additions to mingw's <unistd.h>.
 #pragma once
 
+#if defined(__APPLE__)
+// Darwin's syscall() returns int and its setgroups takes an int count; the
+// guest signatures are Linux's (long syscall(long, ...), size_t setgroups).
+// Rename the host declarations out of the way.
+#define syscall gesher_host_syscall
+#define setgroups gesher_host_setgroups
+#endif
 #include_next <unistd.h>
+#if defined(__APPLE__)
+#undef syscall
+#undef setgroups
+#endif
 
 #include <errno.h>
 #include <sys/types.h>
@@ -226,6 +237,7 @@ extern "C" {
 #undef _PC_REC_MAX_XFER_SIZE
 #undef _PC_REC_MIN_XFER_SIZE
 #undef _PC_REC_XFER_ALIGN
+#undef _PC_SOCK_MAXBUF
 #undef _PC_SYMLINK_MAX
 #undef _PC_SYNC_IO
 #undef _PC_VDISABLE
@@ -241,6 +253,7 @@ extern "C" {
 #define _PC_SYNC_IO            9
 #define _PC_ASYNC_IO           10
 #define _PC_PRIO_IO            11
+#define _PC_SOCK_MAXBUF        12
 #define _PC_FILESIZEBITS       13
 #define _PC_REC_INCR_XFER_SIZE 14
 #define _PC_REC_MAX_XFER_SIZE  15
@@ -254,6 +267,13 @@ long sysconf(int name);
 long pathconf(const char* path, int name);
 long fpathconf(int fd, int name);
 int getpagesize(void);
+
+#if defined(__APPLE__)
+// Linux's signatures (the host's were renamed above; see <sys/syscall.h>
+// for the syscall numbers and src/darwin/syscall_darwin.cc for the calls).
+long syscall(long number, ...);
+int setgroups(size_t size, const gid_t* list);
+#endif
 
 // Android apps run as a single uid; Gesher reports a fixed app uid. Owners
 // cannot change: chown succeeds only when it changes nothing (-1 or the
@@ -294,6 +314,8 @@ ssize_t pread(int fd, void* buf, size_t count, off_t offset);
 ssize_t pwrite(int fd, const void* buf, size_t count, off_t offset);
 ssize_t pread64(int fd, void* buf, size_t count, off_t offset);
 ssize_t pwrite64(int fd, const void* buf, size_t count, off_t offset);
+off_t lseek64(int fd, off_t offset, int whence);
+int ftruncate64(int fd, off_t length);
 // Symbolic links are NTFS symbolic links; creating one needs developer mode
 // or the symbolic-link privilege (EPERM otherwise). Paths: ADR 0045.
 ssize_t readlink(const char* path, char* buf, size_t size);

@@ -128,6 +128,12 @@ static inline int gesher_mkdir_mode(const char* path, mode_t mode) {
 #define st_atim st_atimespec
 #define st_mtim st_mtimespec
 #define st_ctim st_ctimespec
+// The fields are 64-bit already; the *64 names are the same struct and
+// functions, as in glibc.
+#define stat64 stat
+#define fstat64 fstat
+#define lstat64 lstat
+#define fstatat64 fstatat
 #endif
 #ifndef UTIME_NOW
 #define UTIME_NOW  ((1l << 30) - 1l)

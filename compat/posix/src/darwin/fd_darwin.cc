@@ -183,6 +183,10 @@ ssize_t pread(int fd, void* buf, size_t count, off_t offset) {
   return n;
 }
 
+ssize_t pread64(int fd, void* buf, size_t count, off_t offset) {
+  return pread(fd, buf, count, offset);
+}
+
 ssize_t pwrite(int fd, const void* buf, size_t count, off_t offset) {
   if (gesher::RefuseIo(fd)) return -1;
   gesher::FileOperationLease lease(fd);
@@ -198,6 +202,10 @@ ssize_t pwrite(int fd, const void* buf, size_t count, off_t offset) {
   if (n < 0) return gesher::FailWithLastError();
   if (n > 0) gesher::InotifyNoteWrite(fd);
   return n;
+}
+
+ssize_t pwrite64(int fd, const void* buf, size_t count, off_t offset) {
+  return pwrite(fd, buf, count, offset);
 }
 
 ssize_t readv(int fd, const struct iovec* iov, int iovcnt) {
@@ -286,6 +294,8 @@ off_t lseek(int fd, off_t offset, int whence) {
   if (result < 0) return gesher::FailWithLastError();
   return result;
 }
+
+off_t lseek64(int fd, off_t offset, int whence) { return lseek(fd, offset, whence); }
 
 int dup(int old_fd) {
   int fd = gesher::host::dup()(old_fd);
@@ -489,7 +499,7 @@ int pipe2(int fds[2], int flags) {
   if (fn(pair) < 0) return gesher::FailWithLastError();
   for (int i = 0; i < 2; ++i) {
     if (flags & O_CLOEXEC) gesher::host::fcntl()(pair[i], F_SETFD, FD_CLOEXEC);
-    if (flags & O_NONBLOCK) gesher::host::fcntl()(pair[i], F_SETFL, darwin_flags::kHostNonblock);
+    if (flags & O_NONBLOCK) gesher::host::fcntl()(pair[i], F_SETFL, gesher::darwin_flags::kHostNonblock);
     gesher::RegisterOfd(pair[i], (i == 0 ? O_RDONLY : O_WRONLY) |
                                      (flags & O_NONBLOCK ? O_NONBLOCK : 0));
     fds[i] = pair[i];

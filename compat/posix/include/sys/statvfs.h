@@ -5,8 +5,14 @@
 extern "C" {
 #endif
 
+#ifndef _FSBLKCNT_T
+#define _FSBLKCNT_T
 typedef unsigned long long fsblkcnt_t;
+#endif
+#ifndef _FSFILCNT_T
+#define _FSFILCNT_T
 typedef unsigned long long fsfilcnt_t;
+#endif
 
 struct statvfs {
   unsigned long long f_bsize;

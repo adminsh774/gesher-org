@@ -405,6 +405,8 @@ int ftruncate(int fd, off_t length) {
   return 0;
 }
 
+int ftruncate64(int fd, off_t length) { return ftruncate(fd, length); }
+
 char* realpath(const char* path, char* resolved_path) {
   gesher::HostPath host;
   switch (gesher::MapPath(path, &host)) {
@@ -447,10 +449,14 @@ int utimensat(int dirfd, const char* path, const struct timespec times[2], int f
   }
   std::string resolved;
   // Linux takes a NULL path as EFAULT; treat it as the empty path here.
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wnonnull-compare"
+#endif
   if (path != nullptr && *path != '\0') {
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
+#endif
     if (!gesher::ResolveAt(dirfd, path, &resolved)) return -1;
   } else if (flags & AT_EMPTY_PATH) {
     if (!gesher::CheckExternalStorageHandle(dirfd, gesher::AccessKind::kWrite)) return -1;

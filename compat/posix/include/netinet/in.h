@@ -202,6 +202,10 @@ struct in6_pktinfo {
 #define IN_MULTICAST(a) ((((in_addr_t)(a)) & 0xf0000000) == 0xe0000000)
 
 // Macros, as in glibc, so they work in constant expressions.
+#undef htons
+#undef ntohs
+#undef htonl
+#undef ntohl
 #define htons(x) ((uint16_t)__builtin_bswap16((uint16_t)(x)))
 #define ntohs(x) ((uint16_t)__builtin_bswap16((uint16_t)(x)))
 #define htonl(x) ((uint32_t)__builtin_bswap32((uint32_t)(x)))

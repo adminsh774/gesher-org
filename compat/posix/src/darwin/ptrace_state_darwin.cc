@@ -92,6 +92,23 @@ void Post(sem_t* sem) {
   if (sem != nullptr) sem_post(sem);
 }
 
+// Darwin has no sem_timedwait; poll sem_trywait until the CLOCK_REALTIME
+// deadline (the guard thread's wait is a 100 ms tick, so the poll is fine).
+void SemTimedWait(sem_t* sem, const struct timespec* deadline) {
+  for (;;) {
+    if (sem_trywait(sem) == 0) return;
+    if (errno != EAGAIN) return;
+    struct timespec now {};
+    if (clock_gettime(CLOCK_REALTIME, &now) != 0) return;
+    if (now.tv_sec > deadline->tv_sec ||
+        (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec)) {
+      return;
+    }
+    struct timespec pause {0, 1000000};  // 1 ms
+    nanosleep(&pause, nullptr);
+  }
+}
+
 bool SuspendOthers() {
   mach_port_t task = mach_task_self();
   mach_port_t* threads = nullptr;
@@ -148,7 +165,7 @@ void* GuardMain(void*) {
       timeout.tv_sec += 1;
       timeout.tv_nsec -= 1000000000L;
     }
-    if (g_request != nullptr) sem_timedwait(g_request, &timeout);
+    if (g_request != nullptr) SemTimedWait(g_request, &timeout);
     if (g_state == nullptr) continue;
     // Tracer death releases the process (or kills it under EXITKILL).
     int64_t tracer = LiveTracer(g_state);
@@ -434,8 +451,6 @@ void PtraceForkUnlock() {
   g_lock.unlock();
 }
 
-}  // namespace gesher::ptrace
-
 void RecordExit(int status) {
   SharedState* state = Self();
   if (state == nullptr) return;
@@ -448,3 +463,5 @@ int ExitStatus(const Remote& remote) {
   if (__atomic_load_n(&remote.state->exited, __ATOMIC_ACQUIRE) == 0) return 0;
   return __atomic_load_n(&remote.state->exit_status, __ATOMIC_RELAXED);
 }
+
+}  // namespace gesher::ptrace

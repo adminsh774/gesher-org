@@ -80,7 +80,7 @@ namespace gesher::elf {
 // their lifetime; this is not an API for unloading executing code.
 class FsRewriteRegistration {
  public:
-  explicit FsRewriteRegistration(void* object) : object_(object) {}
+  explicit FsRewriteRegistration(void* object) : object_(object) { (void)object_; }
   ~FsRewriteRegistration();
   FsRewriteRegistration(const FsRewriteRegistration&) = delete;
   FsRewriteRegistration& operator=(const FsRewriteRegistration&) = delete;

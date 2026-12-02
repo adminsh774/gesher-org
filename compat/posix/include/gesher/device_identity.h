@@ -23,6 +23,10 @@
 #include <windows.h>
 #endif
 
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+
 namespace gesher::device_identity {
 
 // Used when neither the system nor the baseboard names a manufacturer or model:

@@ -18,6 +18,7 @@
 #include <thread>
 
 #include "../internal.h"
+#include <gesher/signal_delivery.h>
 #include "host_libc.h"
 
 extern "C" {
