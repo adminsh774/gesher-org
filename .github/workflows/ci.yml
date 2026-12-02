@@ -88,6 +88,11 @@ jobs:
             .github/actions/setup-build
             tools
             tests/windows/test-shards.json
+            tests/mac
+            compat/arm64
+            compat/elf
+            compat/posix/src/darwin
+            patches/art
       - uses: actions/setup-node@v4
         with:
           node-version: 20
