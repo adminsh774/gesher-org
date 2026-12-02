@@ -28,6 +28,13 @@ typedef unsigned long long fsblkcnt_t;
 #define _FSFILCNT_T
 typedef unsigned long long fsfilcnt_t;
 #endif
+#ifndef _FSID_T
+#define _FSID_T
+struct fsid {
+  int __val[2];
+};
+typedef struct fsid fsid_t;
+#endif
 #endif
 
 #include_next <sys/types.h>

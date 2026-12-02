@@ -28,7 +28,7 @@ struct ResumeObserver {
 namespace {
 
 constexpr uint32_t kIoMessageSystemHasPoweredOn = 0xe0000300;
-constexpr uint32_t kIoMessageSystemWillSleep = 0xe0000280;
+[[maybe_unused]] constexpr uint32_t kIoMessageSystemWillSleep = 0xe0000280;
 
 std::mutex g_mutex;
 std::vector<std::shared_ptr<ResumeObserver>> g_observers;

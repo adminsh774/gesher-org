@@ -55,7 +55,9 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#if defined(_WIN32)
 #include <io.h>
+#endif
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>

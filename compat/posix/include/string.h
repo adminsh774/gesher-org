@@ -1,7 +1,15 @@
 // gesher-base: POSIX additions to <string.h>.
 #pragma once
 
+#if defined(__APPLE__)
+// Darwin declares the XSI strerror_r; rename its declaration to the name
+// glibc gives it so the GNU form below can take the plain name.
+#define strerror_r __xpg_strerror_r
 #include_next <string.h>
+#undef strerror_r
+#else
+#include_next <string.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,12 +28,14 @@ static inline void bzero(void* s, size_t n) {
 // Messages for Linux errno values (see <errno.h>), in place of the CRT's.
 char* gesher_strerror(int errnum);
 int gesher_strerror_s(char* buf, size_t buflen, int errnum);
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
 #define strerror gesher_strerror
+#endif
+#if defined(_WIN32)
 #define strerror_s gesher_strerror_s
-
-// GNU strerror_r; __xpg_strerror_r is the XSI one. Darwin declares the XSI
-// strerror_r natively, so the GNU declaration is Windows-only.
+#endif
+#if defined(_WIN32) || defined(__APPLE__)
+// GNU strerror_r, which libcore uses; __xpg_strerror_r is the XSI one.
 char* strerror_r(int errnum, char* buf, size_t buflen);
 int __xpg_strerror_r(int errnum, char* buf, size_t buflen);
 #endif

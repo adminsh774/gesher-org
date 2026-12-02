@@ -25,9 +25,13 @@ int mount(const char* source, const char* target, const char* type, unsigned lon
           const void* data);
 int umount2(const char* target, int flags);
 
-typedef struct {
+#ifndef _FSID_T
+#define _FSID_T
+struct fsid {
   int __val[2];
-} fsid_t;
+};
+typedef struct fsid fsid_t;
+#endif
 
 // Linux's struct statfs (LP64 field order).
 struct statfs {
@@ -39,6 +43,10 @@ struct statfs {
   fsfilcnt_t f_files;
   fsfilcnt_t f_ffree;
   fsid_t f_fsid;
+#if defined(__APPLE__)
+  // sqlite's Darwin branch reads the filesystem type name from here.
+  char f_fstypename[16];
+#endif
   long f_namelen;
   long f_frsize;
   long f_flags;

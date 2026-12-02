@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <map>
 #include <mutex>
+#include <pthread.h>
 #include <vector>
 
 #include "../internal.h"
@@ -26,7 +27,7 @@
 #include <linux/futex.h>
 
 extern "C" {
-int pthread_threadid_np(void* thread, uint64_t* thread_id);
+int pthread_threadid_np(pthread_t thread, uint64_t* thread_id);
 int __ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t timeout_us);
 int __ulock_wake(uint32_t operation, void* addr, uint64_t wake_value);
 }
