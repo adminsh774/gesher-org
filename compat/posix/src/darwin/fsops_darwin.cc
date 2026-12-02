@@ -13,6 +13,7 @@
 
 #include "../internal.h"
 #include "../ofd_internal.h"
+#include "../storage_policy.h"
 #include "host_libc.h"
 
 namespace gesher {
@@ -66,6 +67,10 @@ bool AccessByEffectiveIds(const HostPath& host, int mode) {
 int AccessPath(const char* path, int mode, bool follow, bool effective) {
   HostPath host;
   if (!Disk(path, &host, EACCES)) return -1;
+  AccessKind kind = (mode & W_OK) ? AccessKind::kWrite
+                    : (mode & (R_OK | X_OK)) ? AccessKind::kRead
+                                             : AccessKind::kStat;
+  if (!CheckExternalStorageAccess(host, kind)) return -1;
   if (effective) {
     if (!AccessByEffectiveIds(host, mode)) {
       if (errno == 0) errno = EACCES;
@@ -83,6 +88,8 @@ int RenamePaths(const char* oldpath, const char* newpath, unsigned flags) {
   HostPath old_host, new_host;
   if (!Disk(oldpath, &old_host)) return -1;
   if (!Disk(newpath, &new_host)) return -1;
+  if (!CheckExternalStorageAccess(old_host, AccessKind::kWrite) ||
+      !CheckExternalStorageAccess(new_host, AccessKind::kWrite)) return -1;
   if (flags == 0) {
     if (host::rename()(old_host.c_str(), new_host.c_str()) < 0) return FailWithLastError();
     return 0;
@@ -138,6 +145,7 @@ int renameat2(int olddirfd, const char* oldpath, int newdirfd, const char* newpa
 int unlink(const char* path) {
   gesher::HostPath host;
   if (!gesher::Disk(path, &host)) return -1;
+  if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::unlink()(host.c_str()) < 0) return gesher::FailWithLastError();
   return 0;
 }
@@ -145,6 +153,7 @@ int unlink(const char* path) {
 int rmdir(const char* path) {
   gesher::HostPath host;
   if (!gesher::Disk(path, &host)) return -1;
+  if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::rmdir()(host.c_str()) < 0) return gesher::FailWithLastError();
   return 0;
 }
@@ -164,6 +173,7 @@ int remove(const char* path) {
 int mkdir(const char* path, mode_t mode) {
   gesher::HostPath host;
   if (!gesher::Disk(path, &host)) return -1;
+  if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::mkdir()(host.c_str(), mode) < 0) return gesher::FailWithLastError();
   return 0;
 }
@@ -177,11 +187,13 @@ int mkdirat(int dirfd, const char* path, mode_t mode) {
 int chdir(const char* path) {
   gesher::HostPath host;
   if (!gesher::Disk(path, &host)) return -1;
+  if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kRead)) return -1;
   if (gesher::host::chdir()(host.c_str()) < 0) return gesher::FailWithLastError();
   return 0;
 }
 
 int fchdir(int fd) {
+  if (!gesher::CheckExternalStorageHandle(fd, gesher::AccessKind::kRead)) return -1;
   if (gesher::host::fchdir()(fd) < 0) return gesher::FailWithLastError();
   return 0;
 }
@@ -195,6 +207,7 @@ char* getcwd(char* buf, size_t size) {
 int chmod(const char* path, mode_t mode) {
   gesher::HostPath host;
   if (!gesher::Disk(path, &host)) return -1;
+  if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::chmod()(host.c_str(), mode) < 0) return gesher::FailWithLastError();
   return 0;
 }
@@ -209,6 +222,7 @@ int fchmod(int fd, mode_t mode) {
       return -1;
     }
   }
+  if (!gesher::CheckExternalStorageHandle(fd, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::fchmod()(fd, mode) < 0) return gesher::FailWithLastError();
   return 0;
 }
@@ -218,6 +232,7 @@ int fchmodat(int dirfd, const char* path, mode_t mode, int flags) {
   if (!gesher::ResolveAt(dirfd, path, &resolved)) return -1;
   gesher::HostPath host;
   if (!gesher::Disk(resolved.c_str(), &host)) return -1;
+  if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::fchmodat()(AT_FDCWD, host.c_str(), mode, gesher::HostAtFlags(flags)) < 0) {
     return gesher::FailWithLastError();
   }
@@ -227,6 +242,7 @@ int fchmodat(int dirfd, const char* path, mode_t mode, int flags) {
 int chown(const char* path, uid_t owner, gid_t group) {
   gesher::HostPath host;
   if (!gesher::Disk(path, &host)) return -1;
+  if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::chown()(host.c_str(), owner, group) < 0) return gesher::FailWithLastError();
   return 0;
 }
@@ -234,11 +250,13 @@ int chown(const char* path, uid_t owner, gid_t group) {
 int lchown(const char* path, uid_t owner, gid_t group) {
   gesher::HostPath host;
   if (!gesher::Disk(path, &host)) return -1;
+  if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::lchown()(host.c_str(), owner, group) < 0) return gesher::FailWithLastError();
   return 0;
 }
 
 int fchown(int fd, uid_t owner, gid_t group) {
+  if (!gesher::CheckExternalStorageHandle(fd, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::fchown()(fd, owner, group) < 0) return gesher::FailWithLastError();
   return 0;
 }
@@ -248,6 +266,7 @@ int fchownat(int dirfd, const char* path, uid_t owner, gid_t group, int flags) {
   if (!gesher::ResolveAt(dirfd, path, &resolved)) return -1;
   gesher::HostPath host;
   if (!gesher::Disk(resolved.c_str(), &host)) return -1;
+  if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::fchownat()(AT_FDCWD, host.c_str(), owner, group,
                                 gesher::HostAtFlags(flags)) < 0) {
     return gesher::FailWithLastError();
@@ -258,6 +277,7 @@ int fchownat(int dirfd, const char* path, uid_t owner, gid_t group, int flags) {
 int symlink(const char* target, const char* linkpath) {
   gesher::HostPath host;
   if (!gesher::Disk(linkpath, &host)) return -1;
+  if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::symlink()(target, host.c_str()) < 0) return gesher::FailWithLastError();
   return 0;
 }
@@ -279,6 +299,7 @@ ssize_t readlink(const char* path, char* buf, size_t size) {
       return static_cast<ssize_t>(n);
     }
     case gesher::PathKind::kFile: {
+      if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kRead)) return -1;
       ssize_t n = gesher::host::readlink()(host.c_str(), buf, size);
       if (n < 0) return gesher::FailWithLastError();
       return n;
@@ -313,6 +334,8 @@ int link(const char* oldpath, const char* newpath) {
   gesher::HostPath old_host, new_host;
   if (!gesher::Disk(oldpath, &old_host)) return -1;
   if (!gesher::Disk(newpath, &new_host)) return -1;
+  if (!gesher::CheckExternalStorageAccess(old_host, gesher::AccessKind::kWrite) ||
+      !gesher::CheckExternalStorageAccess(new_host, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::link()(old_host.c_str(), new_host.c_str()) < 0) {
     return gesher::FailWithLastError();
   }
@@ -326,6 +349,8 @@ int linkat(int olddirfd, const char* oldpath, int newdirfd, const char* newpath,
   gesher::HostPath old_host, new_host;
   if (!gesher::Disk(old_resolved.c_str(), &old_host)) return -1;
   if (!gesher::Disk(new_resolved.c_str(), &new_host)) return -1;
+  if (!gesher::CheckExternalStorageAccess(old_host, gesher::AccessKind::kWrite) ||
+      !gesher::CheckExternalStorageAccess(new_host, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::linkat()(AT_FDCWD, old_host.c_str(), AT_FDCWD, new_host.c_str(),
                               gesher::HostAtFlags(flags)) < 0) {
     return gesher::FailWithLastError();
@@ -336,6 +361,7 @@ int linkat(int olddirfd, const char* oldpath, int newdirfd, const char* newpath,
 int truncate(const char* path, off_t length) {
   gesher::HostPath host;
   if (!gesher::Disk(path, &host)) return -1;
+  if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::truncate()(host.c_str(), length) < 0) return gesher::FailWithLastError();
   return 0;
 }
@@ -345,6 +371,7 @@ int ftruncate(int fd, off_t length) {
     errno = EINVAL;
     return -1;
   }
+  if (!gesher::CheckExternalStorageHandle(fd, gesher::AccessKind::kWrite)) return -1;
   int seal_error = gesher::MemfdResizeError(fd, static_cast<uint64_t>(length));
   if (seal_error != 0) {
     errno = seal_error;
@@ -358,6 +385,7 @@ char* realpath(const char* path, char* resolved_path) {
   gesher::HostPath host;
   switch (gesher::MapPath(path, &host)) {
     case gesher::PathKind::kFile: {
+      if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kStat)) return nullptr;
       char* result = gesher::host::realpath()(host.c_str(), resolved_path);
       if (result == nullptr) gesher::FailWithLastError();
       return result;
@@ -400,6 +428,7 @@ int utimensat(int dirfd, const char* path, const struct timespec times[2], int f
 #pragma GCC diagnostic pop
     if (!gesher::ResolveAt(dirfd, path, &resolved)) return -1;
   } else if (flags & AT_EMPTY_PATH) {
+    if (!gesher::CheckExternalStorageHandle(dirfd, gesher::AccessKind::kWrite)) return -1;
     if (gesher::host::futimens()(dirfd, use) < 0) return gesher::FailWithLastError();
     return 0;
   } else {
@@ -408,6 +437,7 @@ int utimensat(int dirfd, const char* path, const struct timespec times[2], int f
   }
   gesher::HostPath host;
   if (!gesher::Disk(resolved.c_str(), &host)) return -1;
+  if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::utimensat()(AT_FDCWD, host.c_str(), use, gesher::HostAtFlags(flags)) < 0) {
     return gesher::FailWithLastError();
   }
@@ -425,6 +455,7 @@ int futimens(int fd, const struct timespec times[2]) {
     }
     use = host_times;
   }
+  if (!gesher::CheckExternalStorageHandle(fd, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::futimens()(fd, use) < 0) return gesher::FailWithLastError();
   return 0;
 }
@@ -432,6 +463,7 @@ int futimens(int fd, const struct timespec times[2]) {
 int mkfifo(const char* path, mode_t mode) {
   gesher::HostPath host;
   if (!gesher::Disk(path, &host)) return -1;
+  if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kWrite)) return -1;
   if (gesher::host::mkfifo()(host.c_str(), mode) < 0) return gesher::FailWithLastError();
   return 0;
 }

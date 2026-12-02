@@ -13,9 +13,12 @@
 #include <unistd.h>
 
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "../internal.h"
 #include "../ofd_internal.h"
+#include "../storage_policy.h"
 #include "flags_darwin.h"
 #include "host_libc.h"
 
@@ -47,6 +50,71 @@ bool VirtualName(const char* path, HostPath* name) {
   }
   *name = out;
   return true;
+}
+
+// Clamp '.' and '..' within a base so traversal cannot escape it
+// (the /sdcard and /storage/PC-* mappings).
+std::string ClampRelative(std::string base, std::string_view suffix) {
+  while (!base.empty() && base.back() == '/') base.pop_back();
+  std::vector<std::string_view> parts;
+  while (!suffix.empty()) {
+    size_t sep = suffix.find('/');
+    std::string_view part =
+        sep == std::string_view::npos ? suffix : suffix.substr(0, sep);
+    suffix.remove_prefix(sep == std::string_view::npos ? suffix.size() : sep + 1);
+    if (part.empty() || part == ".") continue;
+    if (part == "..") {
+      if (!parts.empty()) parts.pop_back();
+      continue;
+    }
+    parts.push_back(part);
+  }
+  std::string out = base;
+  for (std::string_view part : parts) {
+    out.push_back('/');
+    out.append(part);
+  }
+  return out;
+}
+
+// /storage/PC-USER[/...] and /storage/PC-<volume>[/...] (docs/pc-storage.md):
+// 1 when mapped, -1 when the volume is not exposed, 0 for any other path.
+int PcStoragePath(const char* path, HostPath* host) {
+  constexpr std::string_view kPrefix = "/storage/PC-";
+  std::string_view p(path);
+  if (!p.starts_with(kPrefix)) return 0;
+  std::string_view rest = p.substr(kPrefix.size());
+  std::string_view tag = rest.substr(0, rest.find('/'));
+  if (tag.empty() || tag == "." || tag == "..") return 0;
+  if (!PcStorageVolumeExposed(tag)) return -1;
+  std::string_view suffix = rest.substr(tag.size());
+  if (tag == "USER") {
+    std::string profile = ExternalStorageUserProfile();
+    if (profile.empty()) return -1;
+    *host = ClampRelative(profile, suffix);
+  } else {
+    *host = ClampRelative("/Volumes/" + std::string(tag), suffix);
+  }
+  NotePcStorageMapping(*host);
+  return 1;
+}
+
+bool ExternalStoragePath(const char* path, HostPath* host) {
+  static constexpr std::string_view kPrefixes[] = {
+      "/sdcard",
+      "/storage/emulated/0",
+      "/storage/self/primary",
+  };
+  std::string_view p(path);
+  for (std::string_view prefix : kPrefixes) {
+    if (p.starts_with(prefix) && (p.size() == prefix.size() || p[prefix.size()] == '/')) {
+      std::string base = ExternalStorageDataRoot();
+      if (base.empty()) return false;
+      *host = ClampRelative(base + "/media/0", p.substr(prefix.size()));
+      return true;
+    }
+  }
+  return false;
 }
 
 bool IsUnder(const char* path, const char* root) {
@@ -106,10 +174,30 @@ int OpenPathOnly(const HostPath& host, int linux_flags) {
 int OpenMapped(const char* path, int linux_flags, mode_t mode) {
   HostPath host;
   switch (MapPath(path, &host)) {
-    case PathKind::kFile:
-      if (linux_flags & O_TMPFILE) return OpenTmpfile(host, linux_flags, mode);
-      if (linux_flags & O_PATH) return OpenPathOnly(host, linux_flags);
-      return OpenHost(host, linux_flags, mode);
+    case PathKind::kFile: {
+      AccessKind kind = (linux_flags & O_PATH)
+                            ? AccessKind::kStat
+                            : (linux_flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND |
+                                              O_TMPFILE))
+                                  ? AccessKind::kWrite
+                                  : AccessKind::kRead;
+      if (!CheckExternalStorageAccess(host, kind)) return -1;
+      int fd;
+      if (linux_flags & O_TMPFILE) {
+        fd = OpenTmpfile(host, linux_flags, mode);
+      } else if (linux_flags & O_PATH) {
+        fd = OpenPathOnly(host, linux_flags);
+      } else {
+        fd = OpenHost(host, linux_flags, mode);
+      }
+      if (fd >= 0 && !CheckExternalStorageHandle(fd, kind)) {
+        ::close(fd);
+        ForgetOfd(fd);
+        errno = EACCES;
+        return -1;
+      }
+      return fd;
+    }
     case PathKind::kNull:
       return OpenHost("/dev/null", linux_flags & ~O_CREAT, mode);
     case PathKind::kZero:
@@ -147,7 +235,12 @@ PathKind MapPath(const char* path, HostPath* host) {
     return PathKind::kVirtual;
   }
   if (IsUnder(path, "/dev") || IsUnder(path, "/sys")) return PathKind::kMissing;
+  int pc = PcStoragePath(path, host);
+  if (pc != 0) return pc > 0 ? PathKind::kFile : PathKind::kMissing;
+  if (ExternalStoragePath(path, host)) return PathKind::kFile;
   *host = path;
+  // The same file named without /storage/PC-* keeps the ordinary policy.
+  ForgetPcStorageMapping(*host);
   return PathKind::kFile;
 }
 

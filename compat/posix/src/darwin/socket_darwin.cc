@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "../internal.h"
+#include "../storage_policy.h"
 #include "../ofd_internal.h"
 #include "host_libc.h"
 
@@ -227,6 +228,10 @@ bool ToHostAddress(const struct sockaddr* guest, socklen_t guest_len, HostAddres
         HostPath mapped;
         switch (MapPath(path.c_str(), &mapped)) {
           case PathKind::kFile:
+            if (!CheckExternalStorageAccess(mapped, binding ? AccessKind::kWrite
+                                                              : AccessKind::kRead)) {
+              return false;
+            }
             host_path = mapped;
             break;
           case PathKind::kMissing:

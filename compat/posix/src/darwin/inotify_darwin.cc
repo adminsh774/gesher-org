@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "../internal.h"
+#include "../storage_policy.h"
 #include "../ofd_internal.h"
 #include "host_libc.h"
 
@@ -263,6 +264,7 @@ int inotify_add_watch(int fd, const char* pathname, uint32_t mask) {
   }
   gesher::HostPath host;
   if (!gesher::DiskPath(pathname, &host, ENOENT)) return -1;
+  if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kRead)) return -1;
   struct stat st;
   if (gesher::host::stat()(host.c_str(), &st) < 0) return gesher::FailWithLastError();
   bool is_dir = S_ISDIR(st.st_mode);

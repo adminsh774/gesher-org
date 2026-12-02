@@ -260,6 +260,10 @@ void ForgetSyncFence(int fd);
 void CopySyncFenceRegistration(int from, int to);
 int SyncFenceIoctl(int fd, unsigned long request, void* arg);
 
+// Storage policy fork hooks (storage_policy_darwin.cc).
+void StoragePolicyForkLock();
+void StoragePolicyForkUnlock();
+
 // Property area fork hooks (system_properties_darwin.cc).
 namespace properties {
 void PropertiesForkLock();

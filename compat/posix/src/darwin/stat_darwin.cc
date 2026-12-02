@@ -9,6 +9,7 @@
 
 #include "../internal.h"
 #include "../ofd_internal.h"
+#include "../storage_policy.h"
 #include "host_libc.h"
 
 namespace gesher {
@@ -46,6 +47,7 @@ int StatPath(const char* path, struct stat* buf, bool follow) {
   HostPath host;
   switch (MapPath(path, &host)) {
     case PathKind::kFile: {
+      if (!CheckExternalStorageAccess(host, AccessKind::kStat)) return -1;
       int result = follow ? host::stat()(host.c_str(), buf) : host::lstat()(host.c_str(), buf);
       if (result < 0) return FailWithLastError();
       return 0;
@@ -94,6 +96,7 @@ int fstat(int fd, struct stat* buf) {
     return 0;
   }
   if (gesher::host::fstat()(fd, buf) < 0) return gesher::FailWithLastError();
+  if (!gesher::CheckExternalStorageHandle(fd, gesher::AccessKind::kStat)) return -1;
   return 0;
 }
 

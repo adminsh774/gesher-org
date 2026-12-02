@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "../internal.h"
+#include <gesher/storage_policy.h>
 #include "../ofd_internal.h"
 #include "host_libc.h"
 
@@ -371,7 +372,14 @@ int execve(const char* pathname, char* const argv[], char* const envp[]) {
   mask_fn(2 /* SIG_SETMASK */, &host_mask, nullptr);
   using Fn = int (*)(const char*, char* const[], char* const[]);
   static Fn fn = gesher::host::Resolve<Fn>("execve");
-  if (fn(host.c_str(), argv, envp) < 0) return gesher::FailWithLastError();
+  // A child's storage identity comes from the frozen launch identity,
+  // never from environment entries guest code may have changed.
+  std::vector<std::string> child_env = gesher::ExternalStorageChildEnvironment(envp);
+  std::vector<char*> child_envp;
+  child_envp.reserve(child_env.size() + 1);
+  for (std::string& entry : child_env) child_envp.push_back(entry.data());
+  child_envp.push_back(nullptr);
+  if (fn(host.c_str(), argv, child_envp.data()) < 0) return gesher::FailWithLastError();
   return -1;
 }
 
