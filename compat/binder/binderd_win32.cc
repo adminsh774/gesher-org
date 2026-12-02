@@ -27,6 +27,7 @@ namespace {
 namespace wire = gesher::binder_wire;
 
 HANDLE FromConn(ConnHandle conn) { return reinterpret_cast<HANDLE>(static_cast<intptr_t>(conn)); }
+ConnHandle ToConn(HANDLE pipe) { return static_cast<ConnHandle>(reinterpret_cast<intptr_t>(pipe)); }
 
 bool g_sandbox = false;
 
@@ -259,12 +260,12 @@ void ServeRights(ConnHandle conn, In in) {
   }
   WireReply hello;
   hello.Put<int32_t>(client != nullptr ? 0 : -ESRCH);
-  if (!WriteMessage(pipe, hello) || client == nullptr) {
+  if (!WriteMessage(ToConn(pipe), hello) || client == nullptr) {
     if (client != nullptr) CloseHandle(client);
     return;
   }
   std::vector<uint8_t> msg;
-  while (ReadMessage(pipe, &msg)) {
+  while (ReadMessage(ToConn(pipe), &msg)) {
     In req{msg.data(), msg.data() + msg.size()};
     uint32_t op;
     if (!req.Get(&op)) break;
@@ -399,7 +400,7 @@ void ServeRights(ConnHandle conn, In in) {
     } else {
       break;
     }
-    if (!WriteMessage(pipe, reply)) break;
+    if (!WriteMessage(ToConn(pipe), reply)) break;
   }
   CloseHandle(client);
 }
