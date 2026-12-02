@@ -121,6 +121,25 @@ jobs:
           cacerts_test_exit=${PIPESTATUS[0]}
           echo "system_cacerts_test exit: ${cacerts_test_exit}" | tee -a "$RUNNER_TEMP/probe-logs/system-cacerts.log"
           echo "cacerts_test_exit=${cacerts_test_exit}" >> "$GITHUB_ENV"
+      - name: Build and run audio tone test (A1, Null and WAV-capture sinks)
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/probe-logs"
+          clang++ -std=gnu++17 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio \
+            tests/mac/audio_tone_test.cc compat/media/audio/engine.cc compat/media/audio/sink_file.cc \
+            compat/media/audio/shared_state.cc -o "$RUNNER_TEMP/audio_tone_test" 2>&1 | tee "$RUNNER_TEMP/probe-logs/audio-tone-build.log"
+          audio_build_exit=${PIPESTATUS[0]}
+          echo "audio_tone_test build exit: ${audio_build_exit}" | tee -a "$RUNNER_TEMP/probe-logs/audio-tone-build.log"
+          echo "audio_build_exit=${audio_build_exit}" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/audio_tone_test" capture "$RUNNER_TEMP/audio-capture/" 2>&1 | tee "$RUNNER_TEMP/probe-logs/audio-tone.log"
+          audio_capture_exit=${PIPESTATUS[0]}
+          echo "audio_tone_test capture exit: ${audio_capture_exit}" | tee -a "$RUNNER_TEMP/probe-logs/audio-tone.log"
+          echo "audio_capture_exit=${audio_capture_exit}" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/audio_tone_test" null 2>&1 | tee -a "$RUNNER_TEMP/probe-logs/audio-tone.log"
+          audio_null_exit=${PIPESTATUS[0]}
+          echo "audio_tone_test null exit: ${audio_null_exit}" | tee -a "$RUNNER_TEMP/probe-logs/audio-tone.log"
+          echo "audio_null_exit=${audio_null_exit}" >> "$GITHUB_ENV"
+          exit 0
       - name: Build and run gesher-base smoke test
         run: |
           set +e
@@ -209,6 +228,12 @@ jobs:
             echo "- build exit: ${cacerts_build_exit:-unknown}; test exit: ${cacerts_test_exit:-unknown}"
             echo '```'
             tail -n 20 "$RUNNER_TEMP/probe-logs/system-cacerts.log" 2>/dev/null || echo "test did not run"
+            echo '```'
+            echo ""
+            echo "### audio tone test (A1: Null and WAV-capture sinks)"
+            echo "- build exit: ${audio_build_exit:-unknown}; capture exit: ${audio_capture_exit:-unknown}; null exit: ${audio_null_exit:-unknown}"
+            echo '```'
+            cat "$RUNNER_TEMP/probe-logs/audio-tone.log" 2>/dev/null || echo "test did not run"
             echo '```'
             echo ""
             echo "### gesher-base smoke test"

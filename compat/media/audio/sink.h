@@ -6,6 +6,8 @@
 #include <memory>
 #include <string>
 
+#include "platform.h"
+
 namespace gesher::media {
 
 // The engine, as a sink sees it.
@@ -34,7 +36,8 @@ class Sink {
   virtual std::string DeviceName() const { return "Gesher audio output"; }
   virtual int DeviceType() const { return 0x2; }
   // Wait for the engine's timer or for the output device to request a refill.
-  // The opaque timer is a borrowed Windows waitable timer handle.
+  // The opaque timer is a borrowed Windows waitable timer handle (null on Darwin,
+  // where the wait is the engine period).
   virtual void WaitForRefill(void* timer);
   // One period: pull what the output needs now. Returns false when the
   // output is gone (the device was removed); the engine then opens another.
@@ -47,7 +50,7 @@ class Sink {
 // when there is none or it fails.
 std::unique_ptr<Sink> OpenWasapiSink(const std::u16string& app_name, std::string* error);
 // The mixed output, paced by the clock, into a 16-bit stereo 48 kHz WAV file.
-std::unique_ptr<Sink> OpenCaptureSink(const std::wstring& path, std::string* error);
+std::unique_ptr<Sink> OpenCaptureSink(const PathString& path, std::string* error);
 // Nothing heard, paced by the clock.
 std::unique_ptr<Sink> OpenNullSink(const std::string& reason);
 

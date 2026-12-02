@@ -2,7 +2,7 @@
 
 #include "shared_state.h"
 
-#include <windows.h>
+#include "platform.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +13,26 @@
 
 #include "engine.h"
 #include "log.h"
+
+#ifndef _WIN32
+#include <sched.h>
+// The Win32 interlocked operations, as the compiler's atomics (Darwin).
+namespace {
+using LONG = int32_t;
+using LONG64 = int64_t;
+inline LONG InterlockedIncrement(volatile LONG* p) { return __atomic_add_fetch(p, 1, __ATOMIC_SEQ_CST); }
+inline LONG InterlockedExchange(volatile LONG* p, LONG v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
+inline LONG InterlockedCompareExchange(volatile LONG* p, LONG exchange, LONG expected) {
+  __atomic_compare_exchange_n(p, &expected, exchange, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+  return expected;
+}
+inline LONG64 InterlockedCompareExchange64(volatile LONG64* p, LONG64 exchange, LONG64 expected) {
+  __atomic_compare_exchange_n(p, &expected, exchange, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+  return expected;
+}
+inline void MemoryBarrier() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+}  // namespace
+#endif
 
 namespace gesher::media {
 
@@ -41,6 +61,7 @@ constexpr uint32_t kVersion = 1;
 constexpr int kMaxIndex[kNumStreamTypes] = {5, 7, 7, 15, 7, 7, 15, 7, 15, 15, 15, 15};
 constexpr int kMinIndex[kNumStreamTypes] = {1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0};
 
+#ifdef _WIN32
 // A device's name for its Windows objects: ANDROID_DATA's Java hashCode, as
 // com.gesher.server.Device names its mutex (here over the variable itself).
 std::wstring MappingName() {
@@ -55,6 +76,8 @@ std::wstring MappingName() {
   swprintf(buf, 64, L"Local\\gesher-%08x-audio", static_cast<uint32_t>(h));
   return buf;
 }
+
+#endif
 
 void InitDefaults(SharedAudioState* s) {
   memset(s, 0, sizeof(*s));
@@ -71,6 +94,7 @@ void InitDefaults(SharedAudioState* s) {
   s->magic = kMagic;
 }
 
+#ifdef _WIN32
 SharedAudioState* Open() {
   std::wstring name = MappingName();
   HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
@@ -134,6 +158,30 @@ class SpinLock {
   SharedAudioState* s_;
   HANDLE mutex_;
 };
+#else
+// Darwin, for now: the state is this process's (the slice-1 audio sinks need
+// no other process). Sharing it across a device's processes (a POSIX shared
+// memory object named from ANDROID_DATA, as the Windows mapping is) comes with
+// the CoreAudio slices.
+SharedAudioState* Open() {
+  auto* s = new SharedAudioState;
+  InitDefaults(s);
+  return s;
+}
+
+class SpinLock {
+ public:
+  explicit SpinLock(SharedAudioState* s) : s_(s) {
+    for (int spins = 0; InterlockedCompareExchange(&s_->lock, 1, 0) != 0; spins++) {
+      if (spins > 64) sched_yield();
+    }
+  }
+  ~SpinLock() { InterlockedExchange(&s_->lock, 0); }
+
+ private:
+  SharedAudioState* s_;
+};
+#endif
 
 bool Valid(int stream) { return stream >= 0 && stream < kNumStreamTypes; }
 
@@ -238,7 +286,7 @@ void MarkStreamActive(int stream, uint64_t until_ms) {
 bool StreamActive(int stream, int in_past_ms) {
   if (!Valid(stream)) return false;
   uint64_t until = static_cast<uint64_t>(State()->active_until_ms[stream]);
-  return until + static_cast<uint64_t>(std::max(in_past_ms, 0)) >= GetTickCount64();
+  return until + static_cast<uint64_t>(std::max(in_past_ms, 0)) >= TickMs();
 }
 
 int NewSessionId() {

@@ -1,8 +1,12 @@
 // Gesher media: the sinks paced by the clock (sink.h): a WAV capture of the
 // mixed output (GESHER_AUDIO_CAPTURE), and nothing at all.
 
-#include <windows.h>
-#include <gesher/clocks.h>
+#include "platform.h"
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -144,16 +148,19 @@ class CaptureSink : public ClockedSink {
   std::vector<int16_t> pcm_;
 };
 
+#ifdef _WIN32
 std::string Narrow(const std::wstring& w) {
   int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
   std::string s(n > 0 ? n - 1 : 0, '\0');
   if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
   return s;
 }
+#endif
 
 }  // namespace
 
-std::unique_ptr<Sink> OpenCaptureSink(const std::wstring& where, std::string* error) {
+#ifdef _WIN32
+std::unique_ptr<Sink> OpenCaptureSink(const PathString& where, std::string* error) {
   // A directory (existing, or ending in a separator): one file per process.
   std::wstring path = where;
   DWORD attrs = GetFileAttributesW(where.c_str());
@@ -172,6 +179,26 @@ std::unique_ptr<Sink> OpenCaptureSink(const std::wstring& where, std::string* er
   }
   return std::make_unique<CaptureSink>(f, Narrow(path));
 }
+
+#else
+std::unique_ptr<Sink> OpenCaptureSink(const PathString& where, std::string* error) {
+  // A directory (existing, or ending in a separator): one file per process.
+  std::string path = where;
+  struct stat st;
+  bool dir = (stat(where.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) || where.back() == '/';
+  if (dir) {
+    mkdir(where.c_str(), 0777);
+    if (path.back() != '/') path += '/';
+    path += "audio-" + std::to_string(static_cast<long>(getpid())) + ".wav";
+  }
+  FILE* f = fopen(path.c_str(), "w+b");
+  if (f == nullptr) {
+    *error = "cannot write " + path;
+    return nullptr;
+  }
+  return std::make_unique<CaptureSink>(f, path);
+}
+#endif
 
 std::unique_ptr<Sink> OpenNullSink(const std::string& reason) {
   return std::make_unique<NullSink>(reason);
