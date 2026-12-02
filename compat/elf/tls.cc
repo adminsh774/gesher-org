@@ -645,3 +645,13 @@ void* TlsGetAddr(size_t module_id, size_t offset) {
 // fork (gesher/fork.h): ELF TLS in a forked child.
 GESHER_FORK_LOCK(gesher::kForkOrderLoader, std::mutex, gesher::elf::g_mutex);
 #endif
+
+// C-linkage accessors for AOSP code (bionic tls.h under __APPLE__ routes
+// __get_tls/__set_tls here; ART and bionic TUs link against these).
+extern "C" void* gesher_thread_block() {
+  return reinterpret_cast<void*>(gesher::elf::GesherThreadBlock());
+}
+
+extern "C" void gesher_set_thread_block(void* tls) {
+  gesher::elf::GesherSetThreadBlock(reinterpret_cast<uintptr_t>(tls));
+}

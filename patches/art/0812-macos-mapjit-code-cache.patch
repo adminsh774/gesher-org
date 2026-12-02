@@ -1,0 +1,299 @@
+From 7bc24030dd1711d625153ec3897cb899352bfaf4 Mon Sep 17 00:00:00 2001
+From: Eagle <eagle@gesher.local>
+Date: Wed, 2 Dec 2026 02:20:08 +0200
+Subject: [PATCH] macos: MAP_JIT code cache with per-thread write toggle
+
+---
+ libartbase/base/mem_map.cc                | 32 ++++++++
+ libartbase/base/mem_map.h                 | 10 +++
+ runtime/jit/jit_memory_region.cc          | 90 ++++++++++++++++++++++-
+ runtime/jit/jit_memory_region.h           |  9 +++
+ runtime/jit/jit_scoped_code_cache_write.h | 31 ++++++++
+ 5 files changed, 169 insertions(+), 3 deletions(-)
+
+diff --git a/libartbase/base/mem_map.cc b/libartbase/base/mem_map.cc
+index fabc70b..9b96246 100644
+--- a/libartbase/base/mem_map.cc
++++ b/libartbase/base/mem_map.cc
+@@ -428,6 +428,38 @@ MemMap MemMap::MapAnonymousAligned(const char* name,
+   return ret;
+ }
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++MemMap MemMap::MapJit(const char* name,
++                      uint8_t* hint,
++                      size_t byte_count,
++                      /*out*/ std::string* error_msg) {
++  if (byte_count == 0) {
++    *error_msg = "Empty MemMap requested.";
++    return Invalid();
++  }
++  const size_t page_aligned_byte_count = RoundUp(byte_count, GetPageSize());
++  constexpr int kProt = PROT_READ | PROT_WRITE | PROT_EXEC;
++  // MAP_JIT must not be combined with MAP_FIXED, MAP_SHARED or a file (xnu bsd/kern/kern_mman.c).
++  constexpr int kFlags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT;
++  void* actual = TargetMMap(hint, page_aligned_byte_count, kProt, kFlags, /* fd= */ -1, 0);
++  if (actual == MAP_FAILED) {
++    *error_msg = StringPrintf("Failed MAP_JIT mmap(%p, %zd): %s. Is com.apple.security.cs.allow-jit "
++                              "set (Hardened Runtime) and is this the only MAP_JIT region?",
++                              hint,
++                              page_aligned_byte_count,
++                              strerror(errno));
++    return Invalid();
++  }
++  return MemMap(name,
++                reinterpret_cast<uint8_t*>(actual),
++                byte_count,
++                actual,
++                page_aligned_byte_count,
++                kProt,
++                /* is_reserved= */ false);
++}
++#endif  // __APPLE__ && __aarch64__
++
+ MemMap MemMap::MapPlaceholder(const char* name, uint8_t* addr, size_t byte_count) {
+   if (byte_count == 0) {
+     return Invalid();
+diff --git a/libartbase/base/mem_map.h b/libartbase/base/mem_map.h
+index 89d4cd9..b986d20 100644
+--- a/libartbase/base/mem_map.h
++++ b/libartbase/base/mem_map.h
+@@ -199,6 +199,16 @@ class MemMap {
+   // The region is not considered to be owned and will not be unmmaped.
+   static MemMap MapPlaceholder(const char* name, uint8_t* addr, size_t byte_count);
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++  // Map a private anonymous RWX region with MAP_JIT (macOS on Apple silicon). `hint` is only a
++  // hint: MAP_JIT cannot be combined with MAP_FIXED, and the kernel may place the mapping
++  // elsewhere. The caller toggles write access per thread with pthread_jit_write_protect_np().
++  static MemMap MapJit(const char* name,
++                       uint8_t* hint,
++                       size_t byte_count,
++                       /*out*/ std::string* error_msg);
++#endif
++
+   // Map part of a file, taking care of non-page aligned offsets. The
+   // "start" offset is absolute, not relative.
+   //
+diff --git a/runtime/jit/jit_memory_region.cc b/runtime/jit/jit_memory_region.cc
+index 492b93e..a12fa5c 100644
+--- a/runtime/jit/jit_memory_region.cc
++++ b/runtime/jit/jit_memory_region.cc
+@@ -42,6 +42,55 @@ namespace jit {
+ // TODO: Make this adjustable. Currently must be 2. JitCodeCache relies on that.
+ static constexpr size_t kCodeAndDataCapacityDivider = 2;
+ 
++#ifdef ART_JIT_USE_MAP_JIT
++// Maps the code cache (one MAP_JIT mapping) and the data cache (plain RW memory).
++//
++// ART stores the distance from a method's code to its stack map as an unsigned 32-bit value
++// (OatQuickMethodHeader::code_info_offset_, read as `code_ - offset`), so the data mapping must
++// lie below the code mapping, less than 4 GiB away. A MAP_JIT mapping cannot be MAP_FIXED, so
++// map it first and ask for the data mapping directly below it; MemMap::MapAnonymous reports a
++// mapping that is not where it was asked for as a failure, and we retry with a fresh JIT
++// address.
++static bool MapJitCodeAndData(size_t data_capacity,
++                              size_t exec_capacity,
++                              const char* data_name,
++                              const char* exec_name,
++                              /*out*/ MemMap* data_pages,
++                              /*out*/ MemMap* exec_pages,
++                              /*out*/ std::string* error_msg) {
++  constexpr int kAttempts = 16;
++  for (int attempt = 0; attempt < kAttempts; ++attempt) {
++    MemMap exec = MemMap::MapJit(exec_name, /* hint= */ nullptr, exec_capacity, error_msg);
++    if (!exec.IsValid()) {
++      return false;  // Denied (no allow-jit under the Hardened Runtime) or out of address space.
++    }
++    std::string ignored;
++    // Arm64 JIT code embeds the address of its root table in a 32-bit literal
++    // (JitPatchesARM64), which needs the data cache below 4 GiB: either keep that so (and map
++    // with low_4gb on an entitled process, see the design doc) or widen the literals to 64 bits.
++    // Neither is possible to do with MAP_FIXED, so low_4gb stays false here.
++    MemMap data = MemMap::MapAnonymous(data_name,
++                                       exec.Begin() - data_capacity,
++                                       data_capacity,
++                                       kProtRW,
++                                       /* low_4gb= */ false,
++                                       /* reuse= */ false,
++                                       /* reservation= */ nullptr,
++                                       &ignored);
++    if (data.IsValid() &&
++        data.Begin() + data_capacity <= exec.Begin() &&
++        exec.Begin() - data.Begin() < 1 * GB) {
++      *data_pages = std::move(data);
++      *exec_pages = std::move(exec);
++      return true;
++    }
++    // `exec` and `data` unmap when they go out of scope; the next MAP_JIT mmap lands elsewhere.
++  }
++  *error_msg = "Could not place the JIT data cache below the MAP_JIT code cache";
++  return false;
++}
++#endif  // ART_JIT_USE_MAP_JIT
++
+ bool JitMemoryRegion::Initialize(size_t initial_capacity,
+                                  size_t max_capacity,
+                                  bool rwx_memory_allowed,
+@@ -72,7 +121,21 @@ bool JitMemoryRegion::Initialize(size_t initial_capacity,
+   MemMap non_exec_pages;
+   MemMap writable_data_pages;
+ 
++#ifdef ART_JIT_USE_MAP_JIT
+   if (is_zygote) {
++    // Gesher/macOS has no zygote: a fork()ed child cannot be given a private MAP_JIT region
++    // (see PostForkChildAction) and the zygote's sealed memfd dual view has no equivalent.
++    *error_msg = "A zygote JIT code cache is not supported on macOS";
++    return false;
++  }
++  is_map_jit_ = true;
++  // No memfd: the code cache is one MAP_JIT mapping, so mem_fd stays invalid and the dual-view
++  // and RemapAtEnd paths below are skipped.
++  rwx_memory_allowed = true;
++#endif
++  if (is_map_jit_) {
++    // Nothing to create here.
++  } else if (is_zygote) {
+     android_errorWriteLog(0x534e4554, "200284993");  // Report to SafetyNet.
+     // Because we are not going to GC code generated by the zygote, just use all available.
+     current_capacity_ = max_capacity;
+@@ -106,8 +169,23 @@ bool JitMemoryRegion::Initialize(size_t initial_capacity,
+   std::string exec_cache_name = is_zygote ? "zygote-jit-code-cache" : "jit-code-cache";
+ 
+   std::string error_str;
+-  int base_flags;
+-  if (mem_fd.get() >= 0) {
++  int base_flags = 0;
++  if (is_map_jit_) {
++#ifdef ART_JIT_USE_MAP_JIT
++    // macOS on Apple silicon: [ data (RW) ][ code (MAP_JIT, RWX; writable per thread) ], with
++    // the data mapping directly below the code mapping. W^X is enforced by the per-thread
++    // toggle in ScopedCodeCacheWrite, not by two views of one file.
++    if (!MapJitCodeAndData(data_capacity,
++                           exec_capacity,
++                           data_cache_name.c_str(),
++                           exec_cache_name.c_str(),
++                           &data_pages,
++                           &exec_pages,
++                           error_msg)) {
++      return false;
++    }
++#endif
++  } else if (mem_fd.get() >= 0) {
+     // Dual view of JIT code cache case. Create an initial mapping of data pages large enough
+     // for data and non-writable view of JIT code pages. We use the memory file descriptor to
+     // enable dual mapping - we'll create a second mapping using the descriptor below. The
+@@ -229,7 +307,9 @@ bool JitMemoryRegion::Initialize(size_t initial_capacity,
+     return false;
+   }
+ 
+-  if (exec_capacity > 0) {
++  if (is_map_jit_) {
++    // exec_pages was mapped above, separately from data_pages.
++  } else if (exec_capacity > 0) {
+     uint8_t* const divider = data_pages.Begin() + data_capacity;
+     // Set initial permission for executable view to catch any SELinux permission problems early
+     // (for processes that cannot map WX pages). Otherwise, this region does not need to be
+@@ -394,6 +474,10 @@ const uint8_t* JitMemoryRegion::CommitCode(ArrayRef<const uint8_t> reserved_code
+   // For reference, this behavior is caused by this commit:
+   // https://android.googlesource.com/kernel/msm/+/3fbe6bc28a6b9939d0650f2f17eb5216c719950c
+   //
++  // On macOS FlushCpuCaches() is __builtin___clear_cache(), which compiler-rt implements with
++  // sys_icache_invalidate() on Darwin (the call Apple documents for JIT code). It runs inside the
++  // write window; the entry point is published only after ScopedCodeCacheWrite re-enables
++  // execution and the caller has stored it with release semantics.
+   bool cache_flush_success = true;
+   if (HasDualCodeMapping()) {
+     // Flush d-cache for the non-executable mapping.
+diff --git a/runtime/jit/jit_memory_region.h b/runtime/jit/jit_memory_region.h
+index 7391541..e94b735 100644
+--- a/runtime/jit/jit_memory_region.h
++++ b/runtime/jit/jit_memory_region.h
+@@ -137,6 +137,12 @@ class JitMemoryRegion {
+     return exec_pages_.IsValid();
+   }
+ 
++  // True when the code cache is a single MAP_JIT mapping written under the per-thread
++  // pthread_jit_write_protect_np toggle (macOS on Apple silicon).
++  bool IsMapJit() const {
++    return is_map_jit_;
++  }
++
+   bool IsInDataSpace(const void* ptr) const {
+     return data_pages_.HasAddress(ptr);
+   }
+@@ -236,6 +242,9 @@ class JitMemoryRegion {
+   static int CreateZygoteMemory(size_t capacity, std::string* error_msg);
+   static bool ProtectZygoteMemory(int fd, std::string* error_msg);
+ 
++  // Whether the code cache is a MAP_JIT mapping (see IsMapJit()). Set once in Initialize().
++  bool is_map_jit_ = false;
++
+   // The initial capacity in bytes this code region starts with.
+   size_t initial_capacity_ GUARDED_BY(Locks::jit_lock_);
+ 
+diff --git a/runtime/jit/jit_scoped_code_cache_write.h b/runtime/jit/jit_scoped_code_cache_write.h
+index ed21cf9..c735d72 100644
+--- a/runtime/jit/jit_scoped_code_cache_write.h
++++ b/runtime/jit/jit_scoped_code_cache_write.h
+@@ -19,6 +19,13 @@
+ 
+ #include <sys/mman.h>
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++#include <pthread.h>
++// The code cache is one MAP_JIT mapping, written under a per-thread toggle.
++#define ART_JIT_USE_MAP_JIT 1
++#endif
++
++#include "base/logging.h"  // For DCHECK_GT
+ #include "base/systrace.h"
+ #include "base/utils.h"  // For CheckedCall
+ 
+@@ -32,12 +39,27 @@ static constexpr int kProtRW = PROT_READ | PROT_WRITE;
+ static constexpr int kProtRWX = PROT_READ | PROT_WRITE | PROT_EXEC;
+ static constexpr int kProtRX = PROT_READ | PROT_EXEC;
+ 
++#ifdef ART_JIT_USE_MAP_JIT
++// How many ScopedCodeCacheWrite scopes the current thread has open. The write window is
++// per thread (pthread_jit_write_protect_np), so the depth is too; only the outermost scope
++// toggles. While it is non-zero the code cache is NOT executable for this thread.
++inline thread_local uint32_t gJitWriteDepth = 0;
++#endif
++
+ // Helper for toggling JIT memory R <-> RW.
+ class ScopedCodeCacheWrite : ScopedTrace {
+  public:
+   explicit ScopedCodeCacheWrite(const JitMemoryRegion& region)
+       : ScopedTrace("ScopedCodeCacheWrite"),
+         region_(region) {
++#ifdef ART_JIT_USE_MAP_JIT
++    if (region.IsMapJit()) {
++      if (gJitWriteDepth++ == 0) {
++        pthread_jit_write_protect_np(/* enabled= */ 0);  // writable, not executable, this thread
++      }
++      return;
++    }
++#endif
+     if (kIsDebugBuild || !region.HasDualCodeMapping()) {
+       ScopedTrace trace("mprotect all");
+       const MemMap* const updatable_pages = region.GetUpdatableCodeMapping();
+@@ -49,6 +71,15 @@ class ScopedCodeCacheWrite : ScopedTrace {
+   }
+ 
+   ~ScopedCodeCacheWrite() {
++#ifdef ART_JIT_USE_MAP_JIT
++    if (region_.IsMapJit()) {
++      DCHECK_GT(gJitWriteDepth, 0u);
++      if (--gJitWriteDepth == 0) {
++        pthread_jit_write_protect_np(/* enabled= */ 1);  // executable, not writable, this thread
++      }
++      return;
++    }
++#endif
+     if (kIsDebugBuild || !region_.HasDualCodeMapping()) {
+       ScopedTrace trace("mprotect code");
+       const MemMap* const updatable_pages = region_.GetUpdatableCodeMapping();
+-- 
+2.43.0
+
