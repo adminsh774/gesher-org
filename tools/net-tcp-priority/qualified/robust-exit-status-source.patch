@@ -1,10 +1,13 @@
 diff --git a/compat/bionic/extra_bionic.cc b/compat/bionic/extra_bionic.cc
-index ce2e537..538183c 100644
+index ce2e53713dda2609f186585357fb37745a3a0109..538183c9f2c9c4e01d7c396ea1b13f2b5ca57cec 100644
 --- a/compat/bionic/extra_bionic.cc
 +++ b/compat/bionic/extra_bionic.cc
-@@ -26,0 +27 @@
+@@ -24,7 +24,22 @@
+ #include <gesher/stdio.h>
+ #include <gesher/system_properties.h>
+ 
 +#ifndef __APPLE__
-@@ -27,0 +29,14 @@
+ #include <windows.h>
 +#else
 +#include <gesher/clocks.h>
 +
@@ -19,7 +22,13 @@ index ce2e537..538183c 100644
 +extern "C" double y1(double x);
 +extern "C" double yn(int n, double x);
 +#endif
-@@ -113,12 +128,12 @@ float BIONIC_SYSV Exp10f(float x) { return std::pow(10.0f, x); }
+ 
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -110,18 +125,18 @@ float BIONIC_SYSV Significandf(float x) {
+ }
+ double BIONIC_SYSV Exp10(double x) { return std::pow(10.0, x); }
+ float BIONIC_SYSV Exp10f(float x) { return std::pow(10.0f, x); }
 -double BIONIC_SYSV J0(double x) { return ::_j0(x); }
 -double BIONIC_SYSV J1(double x) { return ::_j1(x); }
 -double BIONIC_SYSV Jn(int n, double x) { return ::_jn(n, x); }
@@ -44,14 +53,26 @@ index ce2e537..538183c 100644
 +float BIONIC_SYSV Y0f(float x) { return static_cast<float>(::y0(x)); }
 +float BIONIC_SYSV Y1f(float x) { return static_cast<float>(::y1(x)); }
 +float BIONIC_SYSV Ynf(int n, float x) { return static_cast<float>(::yn(n, x)); }
-@@ -578,0 +594,4 @@ char* BIONIC_SYSV Mktemp(char* t) {
+ int BIONIC_SYSV IsNan(double x) { return std::isnan(x) ? 1 : 0; }
+ int BIONIC_SYSV IsNanf(float x) { return std::isnan(x) ? 1 : 0; }
+ int BIONIC_SYSV IsInf(double x) { return std::isinf(x) ? (std::signbit(x) ? -1 : 1) : 0; }
+@@ -576,7 +591,12 @@ char* BIONIC_SYSV Mktemp(char* t) {
+     if (len > 0) t[0] = 0;
+     return t;
+   }
 +#ifdef __APPLE__
 +  unsigned v = (static_cast<unsigned>(getpid()) << 12) ^ n.fetch_add(1) ^
 +               static_cast<unsigned>(gesher::MonotonicNanos() / 1000000);
 +#else
-@@ -579,0 +599 @@ char* BIONIC_SYSV Mktemp(char* t) {
+   unsigned v = (GetCurrentProcessId() << 12) ^ n.fetch_add(1) ^ GetTickCount();
 +#endif
-@@ -710,3 +730,9 @@ int BIONIC_SYSV AtQuickExit(void (BIONIC_SYSV* fn)()) {
+   static const char kChars[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+   for (int i = 0; i < 6; ++i, v /= 36) t[len - 6 + i] = kChars[v % 36];
+   return t;
+@@ -707,11 +727,22 @@ int BIONIC_SYSV AtQuickExit(void (BIONIC_SYSV* fn)()) {
+   for (auto it = fns.rbegin(); it != fns.rend(); ++it) (*it)();
+   std::fflush(nullptr);
+ #ifdef GESHER_FORK_LOCK
 -  gesher::RobustListProcessExit();  // as exit_group walks the robust lists
 -  // A forked child runs no DLL detach routines (ADR 0092).
 -  if (gesher::InForkedChild()) TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code) & 0xff);
@@ -64,58 +85,155 @@ index ce2e537..538183c 100644
 +  if (forked) _exit(code & 0xff);
 +#else
 +  if (forked) TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code) & 0xff);
-@@ -713,0 +740,4 @@ int BIONIC_SYSV AtQuickExit(void (BIONIC_SYSV* fn)()) {
+ #endif
 +#endif
 +#ifdef __APPLE__
 +  _exit(code);
 +#else
-@@ -714,0 +745 @@ int BIONIC_SYSV AtQuickExit(void (BIONIC_SYSV* fn)()) {
+   ExitProcess(static_cast<UINT>(code));
 +#endif
-@@ -780,0 +812,4 @@ const char* BIONIC_SYSV StrerrorL(int e, void*) { return strerror(e); }
+ }
+ 
+ // --- strings ------------------------------------------------------------------
+@@ -778,8 +809,13 @@ int BIONIC_SYSV Strverscmp(const char* a, const char* b) {
+ }
+ // The *_l forms: one locale (C/UTF-8), as locale_bionic.cc.
+ const char* BIONIC_SYSV StrerrorL(int e, void*) { return strerror(e); }
 +#ifdef __APPLE__
 +int BIONIC_SYSV StrcasecmpL(const char* a, const char* b, void*) { return strcasecmp(a, b); }
 +int BIONIC_SYSV StrncasecmpL(const char* a, const char* b, size_t n, void*) { return strncasecmp(a, b, n); }
 +#else
-@@ -782,0 +818 @@ int BIONIC_SYSV StrncasecmpL(const char* a, const char* b, size_t n, void*) { re
+ int BIONIC_SYSV StrcasecmpL(const char* a, const char* b, void*) { return _stricmp(a, b); }
+ int BIONIC_SYSV StrncasecmpL(const char* a, const char* b, size_t n, void*) { return _strnicmp(a, b, n); }
 +#endif
-@@ -1050,0 +1087,3 @@ int BIONIC_SYSV FeofUnlocked(void* f) { return gesher::stdio::Eof(F(f), true); }
+ int BIONIC_SYSV ToupperL(int c, void*) { return std::toupper(c); }
+ int BIONIC_SYSV TolowerL(int c, void*) { return std::tolower(c); }
+ #define CTYPE_L(name) \
+@@ -1048,7 +1084,11 @@ FILE* F(void* f) {
+ }
+ int BIONIC_SYSV FflushUnlocked(void* f) { return gesher::stdio::Flush(f == nullptr ? nullptr : F(f), true); }
+ int BIONIC_SYSV FeofUnlocked(void* f) { return gesher::stdio::Eof(F(f), true); }
 +#ifdef __APPLE__
 +int BIONIC_SYSV FilenoUnlocked(void* f) { return fileno(F(f)); }
 +#else
-@@ -1051,0 +1091 @@ int BIONIC_SYSV FilenoUnlocked(void* f) { return _fileno(F(f)); }
+ int BIONIC_SYSV FilenoUnlocked(void* f) { return _fileno(F(f)); }
 +#endif
-@@ -1091,0 +1132,3 @@ char* BIONIC_SYSV Tmpnam(char* s) {
+ int BIONIC_SYSV Fsetlocking(void*, int) { return 1; }  // FSETLOCKING_INTERNAL
+ void BIONIC_SYSV Setlinebuf(void* f) { std::setvbuf(F(f), nullptr, _IOLBF, BUFSIZ); }
+ void BIONIC_SYSV Setbuffer(void* f, char* buf, size_t size) {
+@@ -1089,14 +1129,22 @@ char* BIONIC_SYSV Tmpnam(char* s) {
+   char* out = s != nullptr ? s : name;
+   const char* dir = std::getenv("TMPDIR");
+   std::snprintf(out, 64, "%s/tmp.%lu.%u", dir != nullptr ? dir : "/data/local/tmp",
 +#ifdef __APPLE__
 +                static_cast<unsigned long>(getpid()), n.fetch_add(1));
 +#else
-@@ -1092,0 +1136 @@ char* BIONIC_SYSV Tmpnam(char* s) {
+                 static_cast<unsigned long>(GetCurrentProcessId()), n.fetch_add(1));
 +#endif
-@@ -1098,0 +1143,3 @@ char* BIONIC_SYSV Tempnam(const char* dir, const char* prefix) {
+   return out;
+ }
+ char* BIONIC_SYSV Tempnam(const char* dir, const char* prefix) {
+   static std::atomic<unsigned> n{0};
+   const char* d = dir != nullptr ? dir : std::getenv("TMPDIR");
+   std::string s = std::string(d != nullptr ? d : "/data/local/tmp") + "/" + (prefix ? prefix : "tmp") + "." +
 +#ifdef __APPLE__
 +                  std::to_string(getpid()) + "." + std::to_string(n.fetch_add(1));
 +#else
-@@ -1099,0 +1147 @@ char* BIONIC_SYSV Tempnam(const char* dir, const char* prefix) {
+                   std::to_string(GetCurrentProcessId()) + "." + std::to_string(n.fetch_add(1));
 +#endif
-@@ -1246,0 +1295,3 @@ const char* StrptimeImpl(const char* s, const char* fmt, BionicTm* tm, bool* hav
+   char* p = static_cast<char*>(std::malloc(s.size() + 1));
+   if (p) std::memcpy(p, s.c_str(), s.size() + 1);
+   return p;
+@@ -1244,7 +1292,11 @@ const char* StrptimeImpl(const char* s, const char* fmt, BionicTm* tm, bool* hav
+         s = end;
+         time_t tt = static_cast<time_t>(t);
+         struct tm g;
 +#ifdef __APPLE__
 +        if (gmtime_r(&tt, &g) == nullptr) return nullptr;
 +#else
-@@ -1247,0 +1299 @@ const char* StrptimeImpl(const char* s, const char* fmt, BionicTm* tm, bool* hav
+         if (gmtime_s(&g, &tt) != 0) return nullptr;
 +#endif
+         tm->tm_sec = g.tm_sec, tm->tm_min = g.tm_min, tm->tm_hour = g.tm_hour;
+         tm->tm_mday = g.tm_mday, tm->tm_mon = g.tm_mon, tm->tm_year = g.tm_year;
+         tm->tm_wday = g.tm_wday, tm->tm_yday = g.tm_yday;
 diff --git a/compat/bionic/process_bionic.cc b/compat/bionic/process_bionic.cc
-index 84da39c..c2b9b59 100644
+index 84da39cd81339715e1855665b9a9970338a93ee3..0ef55d4cbc5e7bc109f6eb4933b7f67cc8e3ebcd 100644
 --- a/compat/bionic/process_bionic.cc
 +++ b/compat/bionic/process_bionic.cc
-@@ -1116 +1116 @@ unsigned BIONIC_SYSV SignalExitCodeForTranslator(int sig) { return gesher::Signa
+@@ -381,31 +381,44 @@ std::vector<char*> ListArgv(const char* first, SysvVaList* args) {
+ }
+ 
+ extern "C" int BIONIC_SYSV gesher_bionic_vexecl(const char* path, const char* first,
+-                                               SysvVaList* args) {
+-  std::vector<char*> argv = ListArgv(first, args);
++                                               VaListArg* args_in) {
++  GESHER_VA_PROLOGUE(args_in);
++  std::vector<char*> argv = ListArgv(first, ap);
+   return Execv(path, argv.data());
+ }
+ extern "C" int BIONIC_SYSV gesher_bionic_vexeclp(const char* file, const char* first,
+-                                                SysvVaList* args) {
+-  std::vector<char*> argv = ListArgv(first, args);
++                                                VaListArg* args_in) {
++  GESHER_VA_PROLOGUE(args_in);
++  std::vector<char*> argv = ListArgv(first, ap);
+   return Execvp(file, argv.data());
+ }
+ extern "C" int BIONIC_SYSV gesher_bionic_vexecle(const char* path, const char* first,
+-                                                SysvVaList* args) {
+-  std::vector<char*> argv = ListArgv(first, args);
+-  auto envp = reinterpret_cast<char* const*>(NextGp(args));
++                                                VaListArg* args_in) {
++  GESHER_VA_PROLOGUE(args_in);
++  std::vector<char*> argv = ListArgv(first, ap);
++  auto envp = reinterpret_cast<char* const*>(NextGp(ap));
+   // A null envp is an empty environment for execve, not the caller's.
+   static char* const kEmpty[] = {nullptr};
+   return Execve(path, argv.data(), envp != nullptr ? envp : kEmpty);
+ }
+ 
+-// Two fixed arguments (path or file, argv[0]), the va_list in %rdx.
++// Two fixed arguments (path or file, argv[0]); the va_list follows them
++// (%rdx on System V, x2 on AAPCS64).
+ extern "C" void gesher_bionic_execl();
+ extern "C" void gesher_bionic_execlp();
+ extern "C" void gesher_bionic_execle();
++#if defined(__APPLE__)
++asm(".text\n" GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_execl", "gesher_bionic_vexecl", "-48",
++                                           "-128", "x2"));
++asm(".text\n" GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_execlp", "gesher_bionic_vexeclp", "-48",
++                                           "-128", "x2"));
++asm(".text\n" GESHER_VA_TRAMPOLINE_AAPCS64("gesher_bionic_execle", "gesher_bionic_vexecle", "-48",
++                                           "-128", "x2"));
++#else
+ asm(GESHER_VA_TRAMPOLINE("gesher_bionic_execl", "gesher_bionic_vexecl", "16", "%rdx"));
+ asm(GESHER_VA_TRAMPOLINE("gesher_bionic_execlp", "gesher_bionic_vexeclp", "16", "%rdx"));
+ asm(GESHER_VA_TRAMPOLINE("gesher_bionic_execle", "gesher_bionic_vexecle", "16", "%rdx"));
++#endif
+ 
+ // --- waitpid / wait / wait4 ----------------------------------------------------
+ 
+@@ -1113,7 +1126,7 @@ unsigned BIONIC_SYSV SignalExitCodeForTranslator(int sig) { return gesher::Signa
+   // ThreadAmILastThread (12).
+   if (query != nullptr) query(GetCurrentThread(), 12, &last, sizeof(last), nullptr);
+   if (last != 0 || ((gesher::InForkedChild() || SignalsAuthoritative()) && OnlyProgramThread())) {
 -    gesher::RobustListProcessExit();
 +    gesher::RobustListProcessExit(static_cast<UINT>(code) & 0xff);
+     if (gesher::InForkedChild()) TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code) & 0xff);
+     ExitProcess(static_cast<UINT>(code) & 0xff);
+   }
 diff --git a/compat/bionic/shim.cc b/compat/bionic/shim.cc
-index ca88e2b..13edf8c 100644
+index ca88e2bd381ff7b4d7c0d72c340786839d66b6c2..13edf8c3afab458fdfc9d5443f97af72049183a0 100644
 --- a/compat/bionic/shim.cc
 +++ b/compat/bionic/shim.cc
-@@ -25,0 +26 @@
+@@ -23,14 +23,36 @@
+ #include <gesher/fork.h>
+ #include <gesher/robust_futex.h>
+ 
 +#ifndef __APPLE__
-@@ -28,0 +30,19 @@
+ #include <windows.h>
+ // bcrypt.h needs windows.h first.
+ #include <bcrypt.h>
 +#else
 +#include <sys/resource.h>
 +
@@ -135,25 +253,46 @@ index ca88e2b..13edf8c 100644
 +extern "C" int strcasecmp(const char* a, const char* b);
 +extern "C" int strncasecmp(const char* a, const char* b, size_t n);
 +#endif
-@@ -33 +53,3 @@
+ 
+ #include <dlfcn.h>
+ #include <errno.h>
+ #include <fcntl.h>
 -#include <malloc.h>
 +#ifndef __APPLE__
 +#include <malloc.h>  // MSVC's; Darwin has no <malloc.h> (malloc/malloc.h)
 +#endif
-@@ -73,0 +96,6 @@ struct Sysv<F> {
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <sys/syscall.h>
+@@ -71,6 +93,12 @@ template <class R, class... A, R (*F)(A...)>
+ struct Sysv<F> {
+   static R BIONIC_SYSV Call(A... args) { return F(args...); }
+ };
 +// Host headers that declare the wrapped functions noexcept (glibc does)
 +// need the matching pattern; noexcept is part of the function type.
 +template <class R, class... A, R (*F)(A...) noexcept>
 +struct Sysv<F> {
 +  static R BIONIC_SYSV Call(A... args) { return F(args...); }
 +};
-@@ -249,0 +278,3 @@ size_t BIONIC_SYSV MallocUsableSize(const void* p) {
+ #define WRAP(fn) reinterpret_cast<void*>(&Sysv<&fn>::Call)
+ // For an overloaded function (the math ones): select the overload by signature.
+ #define WRAPS(sig, fn) reinterpret_cast<void*>(&Sysv<static_cast<sig>(&fn)>::Call)
+@@ -247,7 +275,11 @@ size_t BIONIC_SYSV MallocUsableSize(const void* p) {
+   if (p == nullptr) return 0;
+   Aligned a;
+   if (FindAligned(p, &a)) return a.size;
 +#ifdef __APPLE__
 +  return malloc_size(p);
 +#else
-@@ -250,0 +282 @@ size_t BIONIC_SYSV MallocUsableSize(const void* p) {
+   return _msize(const_cast<void*>(p));
 +#endif
-@@ -267,0 +300,14 @@ BionicMallinfo BIONIC_SYSV Mallinfo() {
+ }
+ 
+ // bionic's struct mallinfo (also mallinfo2): ten size_t fields.
+@@ -265,6 +297,20 @@ static_assert(sizeof(BionicMallinfo) == 80, "bionic's LP64 struct mallinfo");
+ // block.
+ BionicMallinfo BIONIC_SYSV Mallinfo() {
+   BionicMallinfo info = {};
 +#ifdef __APPLE__
 +  // The same four fields from the default malloc zone's statistics:
 +  // size_allocated is the bytes the zone has mapped, size_in_use those
@@ -168,18 +307,40 @@ index ca88e2b..13edf8c 100644
 +                      : 0;
 +  return info;
 +#else
-@@ -289,0 +336 @@ BionicMallinfo BIONIC_SYSV Mallinfo() {
+   const HANDLE heap = reinterpret_cast<HANDLE>(_get_heap_handle());
+   if (!HeapLock(heap)) return info;
+   size_t mapped = 0, allocated = 0;
+@@ -287,6 +333,7 @@ BionicMallinfo BIONIC_SYSV Mallinfo() {
+   info.uordblks = allocated;
+   info.fordblks = mapped > allocated ? mapped - allocated : 0;
+   return info;
 +#endif
-@@ -305,0 +353,6 @@ int BIONIC_SYSV Mallopt(int option, int value) {
+ }
+ 
+ // mallopt(3): 1 on success, 0 on error (bionic's malloc.h). M_PURGE and
+@@ -303,11 +350,18 @@ int BIONIC_SYSV Mallopt(int option, int value) {
+   constexpr int kHeapTaggingLevelNone = 0;        // M_HEAP_TAGGING_LEVEL_NONE
+   if (option == kSetHeapTaggingLevel) return value == kHeapTaggingLevelNone ? 1 : 0;
+   if (option != kPurge && option != kPurgeAll) return 0;
 +#ifdef __APPLE__
 +  // malloc_zone_pressure_relief is the zone's decommit of free pages; it
 +  // reports the bytes relieved and has no failure return.
 +  malloc_zone_pressure_relief(malloc_default_zone(), 0);
 +  return 1;
 +#else
-@@ -310,0 +364 @@ int BIONIC_SYSV Mallopt(int option, int value) {
+   const HANDLE heap = reinterpret_cast<HANDLE>(_get_heap_handle());
+   SetLastError(ERROR_SUCCESS);
+   // 0 is also the result when the heap has no free block left; only an error
+   // code tells a failure.
+   return HeapCompact(heap, 0) != 0 || GetLastError() == ERROR_SUCCESS ? 1 : 0;
 +#endif
-@@ -470,2 +524,14 @@ int BIONIC_SYSV StrerrorR(int e, char* buf, size_t n) {
+ }
+ 
+ // --- strings and numbers with `long` --------------------------------------
+@@ -467,8 +521,20 @@ int BIONIC_SYSV StrerrorR(int e, char* buf, size_t n) {
+   Strlcpy(buf, strerror(e), n);
+   return 0;
+ }
 -int BIONIC_SYSV Strcasecmp(const char* a, const char* b) { return _stricmp(a, b); }
 -int BIONIC_SYSV Strncasecmp(const char* a, const char* b, size_t n) { return _strnicmp(a, b, n); }
 +int BIONIC_SYSV Strcasecmp(const char* a, const char* b) {
@@ -196,7 +357,13 @@ index ca88e2b..13edf8c 100644
 +  return _strnicmp(a, b, n);
 +#endif
 +}
-@@ -533,0 +600,14 @@ using SysvCompare = int (BIONIC_SYSV*)(const void*, const void*);
+ void* BIONIC_SYSV Memmem(const void* h, size_t hn, const void* n, size_t nn) {
+   if (nn == 0) return const_cast<void*>(h);
+   return const_cast<void*>(search::FindBytes(h, hn, n, nn));
+@@ -531,12 +597,27 @@ size_t BIONIC_SYSV StrlcatChk(char* d, const char* s, size_t n, size_t dn) {
+ // --- qsort / bsearch with a System V comparator ----------------------------
+ 
+ using SysvCompare = int (BIONIC_SYSV*)(const void*, const void*);
 +#ifdef __APPLE__
 +// Plain qsort with the comparator in thread-local storage, saved and
 +// restored around the call so a comparator that itself sorts stays
@@ -211,9 +378,20 @@ index ca88e2b..13edf8c 100644
 +  g_qsort_cmp = previous;
 +}
 +#else
-@@ -539,0 +620 @@ void BIONIC_SYSV Qsort(void* base, size_t n, size_t size, SysvCompare cmp) {
+ int __cdecl CompareThunk(void* ctx, const void* a, const void* b) {
+   return reinterpret_cast<SysvCompare>(ctx)(a, b);
+ }
+ void BIONIC_SYSV Qsort(void* base, size_t n, size_t size, SysvCompare cmp) {
+   qsort_s(base, n, size, CompareThunk, reinterpret_cast<void*>(cmp));
+ }
 +#endif
-@@ -582 +663,7 @@ void BIONIC_SYSV CxaFinalize(void* dso);
+ void* BIONIC_SYSV Bsearch(const void* key, const void* base, size_t n, size_t size,
+                           SysvCompare cmp) {
+   auto lo = static_cast<const uint8_t*>(base);
+@@ -579,9 +660,16 @@ void BIONIC_SYSV CxaFinalize(void* dso);
+     std::fflush(nullptr);
+   }
+   // Linux's exit_group walks every thread's robust futex list.
 -  gesher::RobustListProcessExit();
 +  gesher::RobustListProcessExit(static_cast<uint32_t>(code) & 0xff);
 +#ifdef __APPLE__
@@ -222,17 +400,30 @@ index ca88e2b..13edf8c 100644
 +  // normal process image here).
 +  _exit(code & 0xff);
 +#else
-@@ -584,0 +672 @@ void BIONIC_SYSV CxaFinalize(void* dso);
+   TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code) & 0xff);
+   for (;;) Sleep(INFINITE);
 +#endif
-@@ -595 +683,4 @@ void BIONIC_SYSV CxaFinalize(void* dso);
+ }
+ 
+ [[noreturn]] void BIONIC_SYSV Exit(int code) {
+@@ -592,8 +680,12 @@ void BIONIC_SYSV CxaFinalize(void* dso);
+   if (gesher::InForkedChild()) EndForkedChild(code, false);
+   std::fflush(stdout);
+   std::fflush(stderr);
 -  gesher::RobustListProcessExit();
 +  gesher::RobustListProcessExit(static_cast<uint32_t>(code));
 +#ifdef __APPLE__
 +  _exit(code);
 +#else
-@@ -596,0 +688 @@ void BIONIC_SYSV CxaFinalize(void* dso);
+   ExitProcess(static_cast<UINT>(code));
 +#endif
-@@ -622 +714,7 @@ int BIONIC_SYSV Putenv(char* assignment) { return gesher::PutEnvironment(assignm
+ }
+ 
+ // bionic's assert: __assert2(file, line, function, expression).
+@@ -619,9 +711,25 @@ int BIONIC_SYSV Setenv(const char* name, const char* value, int overwrite) {
+ int BIONIC_SYSV Unsetenv(const char* name) { return ::unsetenv(name); }
+ int BIONIC_SYSV Putenv(char* assignment) { return gesher::PutEnvironment(assignment); }
+ 
 -int BIONIC_SYSV Getpid() { return static_cast<int>(GetCurrentProcessId()); }
 +int BIONIC_SYSV Getpid() {
 +#ifdef __APPLE__
@@ -241,7 +432,7 @@ index ca88e2b..13edf8c 100644
 +  return static_cast<int>(GetCurrentProcessId());
 +#endif
 +}
-@@ -624 +722,11 @@ int BIONIC_SYSV Gettid() { return static_cast<int>(gettid()); }
+ int BIONIC_SYSV Gettid() { return static_cast<int>(gettid()); }
 -int BIONIC_SYSV Getpagesize() { return 4096; }
 +int BIONIC_SYSV Getpagesize() {
 +#if defined(__APPLE__)
@@ -254,13 +445,26 @@ index ca88e2b..13edf8c 100644
 +  return 4096;
 +#endif
 +}
-@@ -718,0 +827,3 @@ void BIONIC_SYSV ArcRandomBuf(void* buf, size_t n) {
+ 
+ // BSD random state layout used by Android: one header word followed by the
+ // selected degree's state words. Access through memcpy also accepts byte buffers
+@@ -716,8 +824,12 @@ char* BIONIC_SYSV Setstate(char* bytes) {
+ }
+ int BIONIC_SYSV Rand() { return static_cast<int>(Random()); }
+ void BIONIC_SYSV ArcRandomBuf(void* buf, size_t n) {
 +#ifdef __APPLE__
 +  arc4random_buf(buf, n);
 +#else
-@@ -720,0 +832 @@ void BIONIC_SYSV ArcRandomBuf(void* buf, size_t n) {
+   BCryptGenRandom(nullptr, static_cast<PUCHAR>(buf), static_cast<ULONG>(n),
+                   BCRYPT_USE_SYSTEM_PREFERRED_RNG);
 +#endif
-@@ -740,0 +853,7 @@ int64_t ThreadCpuNanos() {
+ }
+ uint32_t BIONIC_SYSV ArcRandom() {
+   uint32_t v;
+@@ -738,16 +850,33 @@ uint32_t BIONIC_SYSV ArcRandomUniform(uint32_t bound) {
+ int64_t MonotonicNanos() { return gesher::MonotonicNanos(); }
+ 
+ int64_t ThreadCpuNanos() {
 +#ifdef __APPLE__
 +  // The guest clock layer's CLOCK_THREAD_CPUTIME_ID (Linux id 3), exact
 +  // for the calling thread.
@@ -268,9 +472,13 @@ index ca88e2b..13edf8c 100644
 +  if (::clock_gettime(3, &ts) != 0) return 0;
 +  return static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
 +#else
-@@ -744,0 +864 @@ int64_t ThreadCpuNanos() {
+   FILETIME c, e, k, u;
+   GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u);
+   auto v = [](FILETIME f) { return (static_cast<int64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+   return (v(k) + v(u)) * 100;
 +#endif
-@@ -746,0 +867,8 @@ int64_t ProcessCpuNanos() {
+ }
+ int64_t ProcessCpuNanos() {
 +#ifdef __APPLE__
 +  struct rusage usage = {};
 +  if (::getrusage(0 /* RUSAGE_SELF */, &usage) != 0) return 0;
@@ -279,9 +487,18 @@ index ca88e2b..13edf8c 100644
 +  };
 +  return ns(usage.ru_utime) + ns(usage.ru_stime);
 +#else
-@@ -750,0 +879 @@ int64_t ProcessCpuNanos() {
+   FILETIME c, e, k, u;
+   GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
+   auto v = [](FILETIME f) { return (static_cast<int64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+   return (v(k) + v(u)) * 100;
 +#endif
-@@ -1028,0 +1158,10 @@ void* BIONIC_SYSV TlsGetAddr(TlsIndex* ti) {
+ }
+ 
+ int BIONIC_SYSV ClockGettime(int clock, LinuxTimespec* ts) {
+@@ -1026,6 +1155,16 @@ void* BIONIC_SYSV TlsGetAddr(TlsIndex* ti) {
+   return gesher::elf::TlsGetAddr(ti->module_id, ti->offset);
+ }
+ 
 +#ifdef __APPLE__
 +// __set_tls(tp): guest code taking over its thread pointer. TPIDR_EL0
 +// belongs to XNU on Darwin, so the value is recorded in the loader's
@@ -292,15 +509,34 @@ index ca88e2b..13edf8c 100644
 +}
 +#endif
 +
-@@ -1456,0 +1596,5 @@ LinuxTimespec RealtimeNow() {
+ // Static destructors (__cxa_atexit), run by __cxa_finalize(dso) for that
+ // object's entries, or all of them for nullptr.
+ struct AtExitEntry {
+@@ -1454,11 +1593,17 @@ void ReportUnresolved(const char* name) {
+ // --- shared helpers (shim_internal.h) ---------------------------------------
+ 
+ LinuxTimespec RealtimeNow() {
 +#ifdef __APPLE__
 +  struct timespec ts = {};
 +  ::clock_gettime(0 /* CLOCK_REALTIME */, &ts);
 +  return {static_cast<int64_t>(ts.tv_sec), static_cast<int64_t>(ts.tv_nsec)};
 +#else
-@@ -1461,0 +1606 @@ LinuxTimespec RealtimeNow() {
+   FILETIME ft;
+   GetSystemTimePreciseAsFileTime(&ft);
+   int64_t t = ((static_cast<int64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime) -
+               116444736000000000LL;  // 1601 -> 1970, in 100 ns
+   return {t / 10000000, (t % 10000000) * 100};
 +#endif
-@@ -1694,0 +1840,3 @@ void RegisterLibc(SymbolTable& t) {
+ }
+ 
+ uint32_t MillisUntil(const LinuxTimespec* abstime, bool monotonic) {
+@@ -1692,6 +1837,9 @@ void RegisterLibc(SymbolTable& t) {
+   ENTRY("__cxa_finalize", CxaFinalize);
+   ENTRY("atexit", Atexit);
+   ENTRY("__tls_get_addr", TlsGetAddr);
 +#ifdef __APPLE__
 +  ENTRY("__set_tls", SetTls);
 +#endif
+   ENTRY("__gcov_dump", GcovStub);
+   ENTRY("__gcov_flush", GcovStub);
+ }
