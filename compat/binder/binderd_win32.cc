@@ -24,6 +24,9 @@
 
 namespace {
 
+// The alias lives inside the anonymous namespace on purpose: only this
+// translation unit's helpers use it, and the platform functions below
+// stay at file scope as binderd_platform.h declares them.
 namespace wire = gesher::binder_wire;
 
 HANDLE FromConn(ConnHandle conn) { return reinterpret_cast<HANDLE>(static_cast<intptr_t>(conn)); }
