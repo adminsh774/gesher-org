@@ -21,6 +21,8 @@ on:
       - compat/elf/**
       - tests/mac/**
       - tools/fetch-aosp.sh
+      - tools/low4g-probe.c
+      - tools/mapjit-probe.c
       - aosp.lock
   workflow_dispatch:
 
@@ -127,6 +129,14 @@ jobs:
           echo "low4g probe exit code: $?"
           exit 0
 
+      - name: MAP_JIT coexistence probe (F28, gates L10)
+        run: |
+          set +e
+          cc -arch arm64 -O1 -o "$RUNNER_TEMP/mapjit-probe" tools/mapjit-probe.c 2>&1 | tee "$RUNNER_TEMP/probe-logs/mapjit-compile.log"
+          "$RUNNER_TEMP/mapjit-probe" 2>&1 | tee "$RUNNER_TEMP/probe-logs/mapjit-probe.log"
+          echo "mapjit probe exit code: $?"
+          exit 0
+
       - name: Write probe summary
         run: |
           {
@@ -166,6 +176,11 @@ jobs:
             echo "### low-4GiB probe"
             echo '```'
             cat "$RUNNER_TEMP/probe-logs/low4g-probe.log" 2>/dev/null || echo "probe did not run"
+            echo '```'
+            echo ""
+            echo "### MAP_JIT coexistence probe (F28)"
+            echo '```'
+            cat "$RUNNER_TEMP/probe-logs/mapjit-probe.log" 2>/dev/null || echo "probe did not run"
             echo '```'
             echo ""
             echo "### gesher_posix build errors (first 80)"
