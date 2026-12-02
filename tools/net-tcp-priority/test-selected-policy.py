@@ -47,7 +47,7 @@ ROOT=Path(__file__).resolve().parents[2]
 #   reversed first.
 SOURCE_TRANSITIONS=(
  ('tools/net-tcp-priority/qualified/n30-pipe-writers-source','30fce27ed2a9e92390488b546652e0bec4ea3cacba381c99bf97ce8a7ab67a5b'),
- ('tools/net-tcp-priority/qualified/robust-exit-status-source','4cad5f8d352b7b1b581250852115e943283de5638eee77900c73e3b256bc00fd'),
+ ('tools/net-tcp-priority/qualified/robust-exit-status-source','66c37bf35e3ff6cb8286a7eaa7a11be4063bef97e4e6595ff305a64a12a0a667'),
  ('tools/net-tcp-priority/qualified/pshared-futex-source','1ec082fed3a60a88a33e7599a69450fca39c062e202efff8e928096d7ea60aa0'),
  ('tools/net-tcp-priority/qualified/n33-epoll-readiness-source','8f05692d195aae98f6f1212f9540f1b7c57d27dff979d0c1d4252a8c99961b6e'),
  ('tools/net-tcp-priority/qualified/seqpacket-reset-source','dfb5e2d92eb08bfe07f2f8a968906c0bfce6e46f10a73566dba9156addc40192'),
@@ -684,9 +684,9 @@ def preceding_stdio_feature_sources():
 # digest. This grants no supplier, controller or native runtime approval.
 SNPRINTF_BOUNDS_SOURCE='compat/bionic/stdio_bionic.cc'
 SNPRINTF_BOUNDS_BASELINE='dec85ab146a0b95994efa9abd65910693d0019fb'
-SNPRINTF_BOUNDS_SHA256='1ace4275f20b84ab72c5d1ded9aa41e8f0fa2ed99b2bf2026da1b9ab247f5a5b'
+SNPRINTF_BOUNDS_SHA256='79e4d57fa29415ada9fb69f8c9a40b41926ca8a22a34fb58fe040700e765cd4c'
 SNPRINTF_BOUNDS_PREVIOUS_SHA256='5bb5e959e3a32cbc2ce0ab594724b7207b6fd921c6310e8c28766faf34bad13a'
-SNPRINTF_BOUNDS_PATCH_SHA256='8f73c2d522c38b5439fbb0e72e00d7ceed77a8e5fd9afe375e3d243af88dd7ad'
+SNPRINTF_BOUNDS_PATCH_SHA256='dd25f11ccacbbb0bd3475e65653dd88aa68f13781579de1292e83135b67e1921'
 def preceding_snprintf_bounds_source():
  path=SNPRINTF_BOUNDS_SOURCE
  current=source_bytes(path)

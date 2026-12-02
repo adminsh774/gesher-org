@@ -7,9 +7,9 @@
   },
   "after_sha256": {
     "compat/bionic/extra_bionic.cc": "70cfda3d9feca710a132404e99efc27f1cdd750e3add8654e79a445d7649c107",
-    "compat/bionic/process_bionic.cc": "f8a739cce6edd81d7adc4836c414a4316bc8d5ed436181703a3514235ba2843a",
+    "compat/bionic/process_bionic.cc": "ba7d9acfc629cbfb97eccc15617bb3c622307f4533fae70b2b2f7b2c646f93da",
     "compat/bionic/shim.cc": "b16f3efeb5d59f7f53c94c1ce32a042b01bfe06da12367e0295ff0d405bf09ba"
   },
-  "patch_sha256": "9e2ac36961acc0f5ff30c0b9d548b6a101e52c3d0f5c62a4e0ddc61ae1f502bf",
+  "patch_sha256": "b702ff5da210be8bb41136308385514d72aa4d995580d5feec8e57fcb790e571",
   "native_runtime_approval": false
 }
