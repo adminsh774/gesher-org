@@ -15,6 +15,7 @@
 #include <atomic>
 
 #include "../internal.h"
+#include <gesher/font_environment.h>
 #include "../ofd_internal.h"
 #include "host_libc.h"
 
@@ -422,6 +423,10 @@ long random(void) { return gesher_rand(); }
 void srandom(unsigned int seed) { gesher_srand(seed); }
 
 int setenv(const char* name, const char* value, int overwrite) {
+  // Font keys keep their tracked ownership (font_environment.h).
+  if (auto written = gesher::WriteFontEnvironment(name, value, overwrite)) {
+    return *written == 0 ? 0 : -1;
+  }
   using Fn = int (*)(const char*, const char*, int);
   static Fn fn = gesher::host::Resolve<Fn>("setenv");
   if (fn(name, value, overwrite) < 0) return gesher::FailWithLastError();

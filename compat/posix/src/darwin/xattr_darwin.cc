@@ -6,6 +6,7 @@
 #include <sys/xattr.h>
 
 #include "../internal.h"
+#include "../system_linker.h"
 #include "../ofd_internal.h"
 #include "host_libc.h"
 
@@ -87,6 +88,7 @@ ssize_t fgetxattr(int fd, const char* name, void* value, size_t size) {
 }
 
 int setxattr(const char* path, const char* name, const void* value, size_t size, int flags) {
+  if (gesher::system_linker::RefuseChange(path) != 0) return -1;
   if (!gesher::ValidName(name)) return -1;
   gesher::HostPath host;
   if (!gesher::DiskPath(path, &host, ENOENT)) return -1;
@@ -99,6 +101,7 @@ int setxattr(const char* path, const char* name, const void* value, size_t size,
 }
 
 int lsetxattr(const char* path, const char* name, const void* value, size_t size, int flags) {
+  if (gesher::system_linker::RefuseChange(path) != 0) return -1;
   if (!gesher::ValidName(name)) return -1;
   gesher::HostPath host;
   if (!gesher::DiskPath(path, &host, ENOENT)) return -1;
@@ -111,6 +114,7 @@ int lsetxattr(const char* path, const char* name, const void* value, size_t size
 }
 
 int fsetxattr(int fd, const char* name, const void* value, size_t size, int flags) {
+  if (gesher::system_linker::RefuseChangeHandle(fd) != 0) return -1;
   if (!gesher::ValidName(name)) return -1;
   using Fn = int (*)(int, const char*, const void*, size_t, uint32_t, int);
   static Fn fn = gesher::host::Resolve<Fn>("fsetxattr");
@@ -149,6 +153,7 @@ ssize_t flistxattr(int fd, char* list, size_t size) {
 }
 
 int removexattr(const char* path, const char* name) {
+  if (gesher::system_linker::RefuseChange(path) != 0) return -1;
   if (!gesher::ValidName(name)) return -1;
   gesher::HostPath host;
   if (!gesher::DiskPath(path, &host, ENOENT)) return -1;
@@ -165,6 +170,7 @@ int removexattr(const char* path, const char* name) {
 }
 
 int lremovexattr(const char* path, const char* name) {
+  if (gesher::system_linker::RefuseChange(path) != 0) return -1;
   if (!gesher::ValidName(name)) return -1;
   gesher::HostPath host;
   if (!gesher::DiskPath(path, &host, ENOENT)) return -1;
@@ -181,6 +187,7 @@ int lremovexattr(const char* path, const char* name) {
 }
 
 int fremovexattr(int fd, const char* name) {
+  if (gesher::system_linker::RefuseChangeHandle(fd) != 0) return -1;
   if (!gesher::ValidName(name)) return -1;
   using Fn = int (*)(int, const char*, int);
   static Fn fn = gesher::host::Resolve<Fn>("fremovexattr");

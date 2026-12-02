@@ -12,6 +12,7 @@
 #include <string>
 
 #include "../internal.h"
+#include "../system_linker.h"
 #include "../revocable_internal.h"
 #include "../ofd_internal.h"
 #include "../storage_policy.h"
@@ -129,6 +130,10 @@ int rename(const char* oldpath, const char* newpath) {
 }
 
 int renameat(int olddirfd, const char* oldpath, int newdirfd, const char* newpath) {
+  if (gesher::system_linker::RefuseChange(oldpath) != 0 ||
+      gesher::system_linker::RefuseChange(newpath) != 0) {
+    return -1;
+  }
   std::string old_resolved, new_resolved;
   if (!gesher::ResolveAt(olddirfd, oldpath, &old_resolved)) return -1;
   if (!gesher::ResolveAt(newdirfd, newpath, &new_resolved)) return -1;
@@ -160,6 +165,7 @@ int rmdir(const char* path) {
 }
 
 int unlinkat(int dirfd, const char* path, int flags) {
+  if (gesher::system_linker::RefuseChange(path) != 0) return -1;
   std::string resolved;
   if (!gesher::ResolveAt(dirfd, path, &resolved)) return -1;
   return (flags & AT_REMOVEDIR) ? rmdir(resolved.c_str()) : unlink(resolved.c_str());
@@ -206,6 +212,7 @@ char* getcwd(char* buf, size_t size) {
 }
 
 int chmod(const char* path, mode_t mode) {
+  if (gesher::system_linker::RefuseChange(path) != 0) return -1;
   gesher::HostPath host;
   if (!gesher::Disk(path, &host)) return -1;
   if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kWrite)) return -1;
@@ -214,6 +221,7 @@ int chmod(const char* path, mode_t mode) {
 }
 
 int fchmod(int fd, mode_t mode) {
+  if (gesher::system_linker::RefuseChangeHandle(fd) != 0) return -1;
   // F_SEAL_EXEC: exec bits cannot be added back.
   if ((mode & 0111) && gesher::IsRegisteredMemfd(fd) &&
       (gesher::GetMemfdSeals(fd) & F_SEAL_EXEC)) {
@@ -231,6 +239,7 @@ int fchmod(int fd, mode_t mode) {
 }
 
 int fchmodat(int dirfd, const char* path, mode_t mode, int flags) {
+  if (path != nullptr && gesher::system_linker::RefuseChange(path) != 0) return -1;
   std::string resolved;
   if (!gesher::ResolveAt(dirfd, path, &resolved)) return -1;
   gesher::HostPath host;
@@ -243,6 +252,7 @@ int fchmodat(int dirfd, const char* path, mode_t mode, int flags) {
 }
 
 int chown(const char* path, uid_t owner, gid_t group) {
+  if (gesher::system_linker::RefuseChange(path) != 0) return -1;
   gesher::HostPath host;
   if (!gesher::Disk(path, &host)) return -1;
   if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kWrite)) return -1;
@@ -259,6 +269,7 @@ int lchown(const char* path, uid_t owner, gid_t group) {
 }
 
 int fchown(int fd, uid_t owner, gid_t group) {
+  if (gesher::system_linker::RefuseChangeHandle(fd) != 0) return -1;
   gesher::FileOperationLease lease(fd);
   if (lease.Error()) return errno = lease.Error(), -1;
   if (!gesher::CheckExternalStorageHandle(fd, gesher::AccessKind::kWrite)) return -1;
@@ -267,6 +278,7 @@ int fchown(int fd, uid_t owner, gid_t group) {
 }
 
 int fchownat(int dirfd, const char* path, uid_t owner, gid_t group, int flags) {
+  if (path != nullptr && gesher::system_linker::RefuseChange(path) != 0) return -1;
   std::string resolved;
   if (!gesher::ResolveAt(dirfd, path, &resolved)) return -1;
   gesher::HostPath host;
@@ -288,6 +300,7 @@ int symlink(const char* target, const char* linkpath) {
 }
 
 int symlinkat(const char* target, int newdirfd, const char* linkpath) {
+  if (gesher::system_linker::RefuseChange(linkpath) != 0) return -1;
   std::string resolved;
   if (!gesher::ResolveAt(newdirfd, linkpath, &resolved)) return -1;
   return symlink(target, resolved.c_str());
@@ -348,6 +361,10 @@ int link(const char* oldpath, const char* newpath) {
 }
 
 int linkat(int olddirfd, const char* oldpath, int newdirfd, const char* newpath, int flags) {
+  if (gesher::system_linker::RefuseChange(oldpath) != 0 ||
+      gesher::system_linker::RefuseChange(newpath) != 0) {
+    return -1;
+  }
   std::string old_resolved, new_resolved;
   if (!gesher::ResolveAt(olddirfd, oldpath, &old_resolved)) return -1;
   if (!gesher::ResolveAt(newdirfd, newpath, &new_resolved)) return -1;
@@ -416,6 +433,7 @@ char* realpath(const char* path, char* resolved_path) {
 }
 
 int utimensat(int dirfd, const char* path, const struct timespec times[2], int flags) {
+  if (path != nullptr && gesher::system_linker::RefuseChange(path) != 0) return -1;
   // Linux UTIME_NOW/OMIT are (1<<30)-1/-2; Darwin's are -2/-1.
   struct timespec host_times[2];
   const struct timespec* use = times;
@@ -452,6 +470,7 @@ int utimensat(int dirfd, const char* path, const struct timespec times[2], int f
 }
 
 int futimens(int fd, const struct timespec times[2]) {
+  if (gesher::system_linker::RefuseChangeHandle(fd) != 0) return -1;
   struct timespec host_times[2];
   const struct timespec* use = times;
   if (times != nullptr) {

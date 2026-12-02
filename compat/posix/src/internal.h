@@ -261,6 +261,16 @@ void ForgetSyncFence(int fd);
 void CopySyncFenceRegistration(int from, int to);
 int SyncFenceIoctl(int fd, unsigned long request, void* arg);
 
+// System linker fork hooks (system_linker_darwin.cc).
+namespace system_linker {
+void LinkerForkLock();
+void LinkerForkUnlock();
+}  // namespace system_linker
+
+// Font environment fork hooks (font_environment_darwin.cc).
+void FontEnvironmentForkLock();
+void FontEnvironmentForkUnlock();
+
 // Revocable file fork hooks (revocable_darwin.cc).
 void RevocableForkLock();
 void RevocableForkUnlock();

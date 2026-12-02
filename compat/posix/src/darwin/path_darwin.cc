@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "../internal.h"
+#include "../system_linker.h"
 #include "../ofd_internal.h"
 #include "../storage_policy.h"
 #include "flags_darwin.h"
@@ -181,6 +182,13 @@ int OpenMapped(const char* path, int linux_flags, mode_t mode) {
                                               O_TMPFILE))
                                   ? AccessKind::kWrite
                                   : AccessKind::kRead;
+      // /system is read-only on Android (system_linker.h): the name, and
+      // the same file through another name, refuse writes with EROFS.
+      if (kind == AccessKind::kWrite &&
+          (system_linker::IsName(path) || system_linker::IsFilePath(host, true, true))) {
+        errno = EROFS;
+        return -1;
+      }
       if (!CheckExternalStorageAccess(host, kind)) return -1;
       int fd;
       if (linux_flags & O_TMPFILE) {
@@ -219,6 +227,16 @@ PathKind MapPath(const char* path, HostPath* host) {
   if (path == nullptr || *path == '\0') {
     host->clear();
     return PathKind::kMissing;
+  }
+  // Gesher's ELF loader as Android's dynamic linker (system_linker.h).
+  if (system_linker::IsName(path)) {
+    const std::string& file = system_linker::File();
+    if (file.empty()) {
+      errno = ENOENT;
+      return PathKind::kMissing;
+    }
+    *host = file;
+    return PathKind::kFile;
   }
   if (strcmp(path, "/dev/null") == 0) return PathKind::kNull;
   if (strcmp(path, "/dev/zero") == 0) return PathKind::kZero;

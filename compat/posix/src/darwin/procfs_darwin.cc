@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "../internal.h"
+#include "../system_linker.h"
 #include "../revocable_internal.h"
 #include "../ofd_internal.h"
 #include "host_libc.h"
