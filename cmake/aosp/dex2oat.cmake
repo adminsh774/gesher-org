@@ -83,6 +83,35 @@ else()
     utils/arm64/managed_register_arm64.cc)
 endif()
 list(TRANSFORM _compiler_srcs PREPEND "${_cc}/")
+
+# libvixl (external/vixl/Android.bp: libvixl-defaults + vixl-arm64): ART's
+# arm64 code generator is built on VIXL's macro assembler and disassembler
+# (art/compiler/utils/arm64/assembler_arm64.h includes
+# aarch64/disasm-aarch64.h and aarch64/macro-assembler-aarch64.h). The code
+# buffer runs on malloc, as in AOSP (VIXL_CODE_BUFFER_MALLOC), so no host
+# needs an executable mmap for it.
+set(_vixl "${AOSP_DIR}/external/vixl/src")
+add_library(gesher_vixl STATIC
+  ${_vixl}/code-buffer-vixl.cc ${_vixl}/compiler-intrinsics-vixl.cc
+  ${_vixl}/cpu-features.cc ${_vixl}/utils-vixl.cc
+  ${_vixl}/aarch64/assembler-aarch64.cc ${_vixl}/aarch64/assembler-sve-aarch64.cc
+  ${_vixl}/aarch64/cpu-aarch64.cc ${_vixl}/aarch64/cpu-features-auditor-aarch64.cc
+  ${_vixl}/aarch64/debugger-aarch64.cc ${_vixl}/aarch64/decoder-aarch64.cc
+  ${_vixl}/aarch64/disasm-aarch64.cc ${_vixl}/aarch64/instructions-aarch64.cc
+  ${_vixl}/aarch64/logic-aarch64.cc ${_vixl}/aarch64/macro-assembler-aarch64.cc
+  ${_vixl}/aarch64/macro-assembler-sve-aarch64.cc ${_vixl}/aarch64/operands-aarch64.cc
+  ${_vixl}/aarch64/pointer-auth-aarch64.cc ${_vixl}/aarch64/registers-aarch64.cc
+  ${_vixl}/aarch64/simulator-aarch64.cc)
+target_include_directories(gesher_vixl PUBLIC ${_vixl})
+target_compile_definitions(gesher_vixl PUBLIC
+  VIXL_CODE_BUFFER_MALLOC VIXL_GENERATE_SIMULATOR_INSTRUCTIONS_VALUE=0
+  VIXL_INCLUDE_SIMULATOR_AARCH64 VIXL_INCLUDE_TARGET_A64)
+target_compile_options(gesher_vixl PRIVATE
+  -Wno-unused-parameter
+  -Wno-unused-variable
+  -Wno-sign-compare
+  -Wno-missing-noreturn)
+
 add_library(art_compiler STATIC ${_compiler_srcs} ${compiler_ops})
 target_include_directories(art_compiler PUBLIC
   ${_cc}
@@ -101,7 +130,7 @@ target_compile_options(art_compiler PRIVATE
   -Wno-unused-but-set-variable
   -Wno-macro-redefined
   -Wno-sign-compare)
-target_link_libraries(art_compiler PUBLIC art_runtime)
+target_link_libraries(art_compiler PUBLIC art_runtime gesher_vixl)
 add_dependencies(art_compiler art_asm_support_headers)
 
 # The JIT: the runtime's jit_create() is libart-compiler's (jit/jit_compiler.cc).
