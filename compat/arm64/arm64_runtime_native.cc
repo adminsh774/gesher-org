@@ -12,6 +12,7 @@
 #include <gesher/arm64_runtime.h>
 
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
@@ -39,6 +40,7 @@ void UnbindHostFunction(void*) {}
 void* HostEntry(const void* fn) { return const_cast<void*>(fn); }
 
 uint64_t Call(const void* fn, const uint64_t* args, size_t nargs) {
+  if (fn == nullptr) return 0;
   using Fn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                           uint64_t);
   uint64_t a[8] = {};
@@ -67,14 +69,17 @@ int64_t TlsRegister(size_t total_size, size_t align) {
   module->present = true;
   module->total_size = total_size;
   module->align = align;
+  // Hold the adapter lock across assignment and insertion (adapter lock
+  // outer, tls.cc's lock inner, as in TlsPrepare) so a concurrent
+  // Prepare/Publish/Rollback cannot miss the module in between.
+  std::lock_guard<std::mutex> lock(g_tls_mutex);
   if (!elf::TlsAssignModule(module, false) || !module->is_static) {
     // The public contract has no dynamic-only outcome: a module that does
     // not fit the static area is refused, as on the translator path.
     elf::TlsRollbackModule(module);
     delete module;
-    return -1;
+    return kTlsRegisterFailed;
   }
-  std::lock_guard<std::mutex> lock(g_tls_mutex);
   g_tls_modules[module->tp_offset] = module;
   return module->tp_offset;
 }
@@ -83,19 +88,41 @@ bool TlsPrepare(int64_t offset, const void* image, size_t image_size, size_t tot
   std::lock_guard<std::mutex> lock(g_tls_mutex);
   elf::TlsModule* module = FindModule(offset);
   if (module == nullptr) return false;
+  // The static reservation was sized at registration; a different extent
+  // here would copy past it into the adjacent module.
+  if (total_size != module->total_size || image_size > module->total_size) {
+    std::fprintf(stderr,
+                 "gesher: TLS prepare extent mismatch (registered %zu, got total %zu image %zu)\n",
+                 module->total_size, total_size, image_size);
+    return false;
+  }
+  const void* old_image = module->init_image;
+  const size_t old_size = module->init_size;
   module->init_image = image;
   module->init_size = image_size;
-  module->total_size = total_size;
-  return elf::TlsPrepareModule(module);
+  if (!elf::TlsPrepareModule(module)) {
+    // A failed prepare must not leave the module half-mutated.
+    module->init_image = old_image;
+    module->init_size = old_size;
+    return false;
+  }
+  return true;
 }
 
 void TlsPublish(int64_t offset, const void* image, size_t image_size, size_t total_size) {
   std::lock_guard<std::mutex> lock(g_tls_mutex);
   elf::TlsModule* module = FindModule(offset);
   if (module == nullptr) return;
+  if (total_size != module->total_size || image_size > module->total_size) {
+    // Publish cannot report failure; say so loudly instead of leaving
+    // other threads with an unpublished TLS image and no diagnostic.
+    std::fprintf(stderr,
+                 "gesher: TLS publish extent mismatch (registered %zu, got total %zu image %zu)\n",
+                 module->total_size, total_size, image_size);
+    return;
+  }
   module->init_image = image;
   module->init_size = image_size;
-  module->total_size = total_size;
   elf::TlsPublishModule(module);
 }
 
@@ -124,7 +151,12 @@ void* TlsDescStatic() { return reinterpret_cast<void*>(&gesher_tlsdesc_static); 
 
 #if defined(__aarch64__)
 // Runs `entry` with SP = `block` (the Linux initial stack, 16-byte aligned
-// by the caller), preserving the host's callee-saved registers and SP.
+// by the caller), preserving the host's callee-saved registers (x19-x30,
+// q8-q15, and x18, which shadow-call-stack guest code claims) and SP, so a
+// guest entry that returns without restoring them cannot corrupt the
+// host, under AAPCS64 callee-saved preservation: x19 holds the host SP
+// across the call, so the restore itself relies on the guest honouring
+// the callee-saved contract for x19 (as any AAPCS64 callee must).
 // Returns X0 if the entry returns. Mach-O prefixes the C symbol with an
 // underscore.
 extern "C" uint64_t gesher_arm64_run_program(const void* entry, const uint64_t* block);
@@ -133,27 +165,39 @@ asm(
     ".p2align 4\n"
     ".globl _gesher_arm64_run_program\n"
     "_gesher_arm64_run_program:\n"
-    "  stp x19, x20, [sp, #-96]!\n"
+    "  stp x19, x20, [sp, #-240]!\n"
     "  stp x21, x22, [sp, #16]\n"
     "  stp x23, x24, [sp, #32]\n"
     "  stp x25, x26, [sp, #48]\n"
     "  stp x27, x28, [sp, #64]\n"
     "  stp x29, x30, [sp, #80]\n"
+    "  stp q8, q9, [sp, #96]\n"
+    "  stp q10, q11, [sp, #128]\n"
+    "  stp q12, q13, [sp, #160]\n"
+    "  stp q14, q15, [sp, #192]\n"
+    "  str x18, [sp, #224]\n"
     "  mov x19, sp\n"
     "  mov sp, x1\n"
     "  blr x0\n"
     "  mov sp, x19\n"
+    "  ldr x18, [sp, #224]\n"
+    "  ldp q14, q15, [sp, #192]\n"
+    "  ldp q12, q13, [sp, #160]\n"
+    "  ldp q10, q11, [sp, #128]\n"
+    "  ldp q8, q9, [sp, #96]\n"
     "  ldp x21, x22, [sp, #16]\n"
     "  ldp x23, x24, [sp, #32]\n"
     "  ldp x25, x26, [sp, #48]\n"
     "  ldp x27, x28, [sp, #64]\n"
     "  ldp x29, x30, [sp, #80]\n"
-    "  ldp x19, x20, [sp], #96\n"
+    "  ldp x19, x20, [sp], #240\n"
     "  ret\n");
 #endif
 
 uint64_t RunProgram(const void* entry, const uint64_t* block, size_t /*words*/) {
 #if defined(__aarch64__)
+  if (entry == nullptr || block == nullptr) return 0;
+  if ((reinterpret_cast<uintptr_t>(block) & 15) != 0) return 0;  // guest SP stays 16-aligned
   return gesher_arm64_run_program(entry, block);
 #else
   (void)entry;
@@ -170,7 +214,7 @@ uint64_t CallIfuncResolver(const void* resolver) {
     uint64_t hwcap;
     uint64_t hwcap2;
   };
-  static IfuncArg arg = {sizeof(IfuncArg), kGuestHwcap, 0};
+  IfuncArg arg = {sizeof(IfuncArg), kGuestHwcap, 0};
   uint64_t args[2] = {kGuestHwcap | (1ull << 62), reinterpret_cast<uint64_t>(&arg)};
   return Call(resolver, args, 2);
 }

@@ -3003,7 +3003,7 @@ class LoadTransaction {
 #else
       if (lib->is_aarch64) {
         lib->tls.tp_offset = gesher::arm64::TlsRegister(lib->tls.total_size, lib->tls.align);
-        lib->tls.is_static = lib->tls.tp_offset >= 0;
+        lib->tls.is_static = lib->tls.tp_offset != gesher::arm64::kTlsRegisterFailed;
         if (!lib->tls.is_static) {
           Fail(error, lib->name + ": cannot reserve static ARM64 TLS");
           return false;
