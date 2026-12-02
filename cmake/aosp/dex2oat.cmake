@@ -222,12 +222,18 @@ endif()
 # --- oatdump ---------------------------------------------------------------
 # The pinned host oatdump uses ART's real disassembler and inspects the same
 # oat/vdex/image formats as this runtime (art/oatdump and disassembler/Android.bp).
+# The arm64 disassembler is built on every host: the Windows dex2oat cross-
+# compiles the macOS boot image, and oatdump must be able to disassemble the
+# arm64 oat it produced (the boot-image gate checks the emitted code, not
+# just the headers). The decoder is portable; it needs VIXL (gesher_vixl).
 add_library(art_disassembler STATIC
-  ${_art}/disassembler/disassembler.cc ${_art}/disassembler/disassembler_x86.cc)
+  ${_art}/disassembler/disassembler.cc ${_art}/disassembler/disassembler_x86.cc
+  ${_art}/disassembler/disassembler_arm64.cc)
 
 target_include_directories(art_disassembler PUBLIC ${_art}/disassembler)
-target_compile_definitions(art_disassembler PRIVATE ART_ENABLE_CODEGEN_x86 ART_ENABLE_CODEGEN_x86_64)
-target_link_libraries(art_disassembler PUBLIC art_runtime)
+target_compile_definitions(art_disassembler PRIVATE
+  ART_ENABLE_CODEGEN_x86 ART_ENABLE_CODEGEN_x86_64 ART_ENABLE_CODEGEN_arm64)
+target_link_libraries(art_disassembler PUBLIC art_runtime gesher_vixl)
 
 add_executable(oatdump ${_art}/oatdump/oatdump.cc)
 target_link_libraries(oatdump PRIVATE art_compiler art_disassembler)

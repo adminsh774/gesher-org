@@ -75,6 +75,13 @@ $common = @(
   "--android-root=$(NoDrive "$root/system")",
   "--instruction-set=$InstructionSet", "--image-format=$($ImageFormat.ToLowerInvariant())",
   '--no-generate-mini-debug-info', '--no-watch-dog', '--avoid-storing-invocation', '-j4')
+if ($InstructionSet -eq 'arm64') {
+  # Pin the arm64 baseline explicitly: "runtime" features are meaningless on
+  # the x86_64 host, and a host-derived feature set could SIGILL on older
+  # Apple silicon. dex2oat records the feature string in the oat header;
+  # the boot-image gate asserts it equals this pinned baseline.
+  $common += '--instruction-set-variant=default', '--instruction-set-features=default'
+}
 
 # The boot image profile: the text profiles, concatenated, in binary form for
 # the boot class path's jars (profman --output-profile-type=boot, as Soong's
