@@ -57,6 +57,7 @@ if(APPLE)
     optimizing/code_generator_vector_arm64_sve.cc
     optimizing/jit_patches_arm64.cc optimizing/scheduler_arm64.cc
     optimizing/intrinsics_arm64.cc optimizing/instruction_simplifier_arm64.cc
+    optimizing/instruction_simplifier_shared.cc optimizing/nodes_shared.cc
     optimizing/fast_compiler_arm64.cc
     utils/arm64/assembler_arm64.cc utils/arm64/jni_macro_assembler_arm64.cc
     utils/arm64/managed_register_arm64.cc)
@@ -82,6 +83,7 @@ else()
     optimizing/code_generator_vector_arm64_sve.cc
     optimizing/jit_patches_arm64.cc optimizing/scheduler_arm64.cc
     optimizing/intrinsics_arm64.cc optimizing/instruction_simplifier_arm64.cc
+    optimizing/instruction_simplifier_shared.cc optimizing/nodes_shared.cc
     optimizing/fast_compiler_arm64.cc
     utils/arm64/assembler_arm64.cc utils/arm64/jni_macro_assembler_arm64.cc
     utils/arm64/managed_register_arm64.cc)
