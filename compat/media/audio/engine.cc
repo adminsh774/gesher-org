@@ -2,15 +2,18 @@
 
 #include "engine.h"
 
-#include <windows.h>
+#include "platform.h"
+
+#ifdef _WIN32
 #include <objbase.h>
+#endif
 #include <time.h>
-#include <gesher/clocks.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <chrono>
 #include <thread>
 
 #include "log.h"
@@ -184,7 +187,12 @@ struct Track::Resampler {
 
 // --- Engine ------------------------------------------------------------------------------
 
+#ifdef _WIN32
 void Sink::WaitForRefill(void* timer) { WaitForSingleObject(timer, 100); }
+#else
+// No waitable timer: the engine's period (Engine::kPeriodMs).
+void Sink::WaitForRefill(void*) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+#endif
 
 class Engine : public Mixer {
  public:
@@ -252,8 +260,8 @@ class Engine : public Mixer {
     for (auto& t : tracks) {
       if (t->MixInto(out, frames, info_.sample_rate, ch)) {
         played = true;
-        group_last_ms_[group] = GetTickCount64();
-        MarkStreamActive(t->params().stream_type, GetTickCount64() + 50);
+        group_last_ms_[group] = TickMs();
+        MarkStreamActive(t->params().stream_type, TickMs() + 50);
       }
     }
     float master = GetMasterMute() ? 0.0f : GetMasterVolume();
@@ -264,7 +272,7 @@ class Engine : public Mixer {
   }
 
   bool GroupWanted(int group) override {
-    if (GetTickCount64() < group_last_ms_[group] + 1000) return true;
+    if (TickMs() < group_last_ms_[group] + 1000) return true;
     std::lock_guard<std::mutex> lock(mu_);
     for (auto& w : tracks_) {
       auto t = w.lock();
@@ -286,14 +294,15 @@ class Engine : public Mixer {
 
   std::unique_ptr<Sink> OpenSink(bool first) {
     std::string error;
-    const wchar_t* capture = _wgetenv(L"GESHER_AUDIO_CAPTURE");
-    if (capture != nullptr && *capture != 0) {
+    const PathString capture = CaptureEnv();
+    if (!capture.empty()) {
       auto s = OpenCaptureSink(capture, &error);
       if (s != nullptr) return s;
       MEDIA_LOGE("audio capture: %s", error.c_str());
     }
     const char* mode = getenv("GESHER_AUDIO");
     if (mode != nullptr && strcmp(mode, "null") == 0) return OpenNullSink("GESHER_AUDIO=null");
+#ifdef _WIN32
     std::u16string name;
     {
       std::lock_guard<std::mutex> lock(mu_);
@@ -301,35 +310,61 @@ class Engine : public Mixer {
     }
     auto s = OpenWasapiSink(name, &error);
     if (s != nullptr) return s;
+#else
+    // Darwin: CoreAudio arrives in a later slice (docs/media.md audio design).
+    // Never a crash, never silence pretending to be a device: the Null sink
+    // says why it is one.
+    error = "CoreAudio sink not yet implemented";
+#endif
     if (first || error != last_error_) MEDIA_LOGW("audio output: %s", error.c_str());
     last_error_ = error;
     return OpenNullSink(error);
   }
 
+  // GESHER_AUDIO_CAPTURE, or empty.
+  static PathString CaptureEnv() {
+#ifdef _WIN32
+    const wchar_t* v = _wgetenv(L"GESHER_AUDIO_CAPTURE");
+#else
+    const char* v = getenv("GESHER_AUDIO_CAPTURE");
+#endif
+    return v != nullptr ? PathString(v) : PathString();
+  }
+
   void Run() {
+#ifdef _WIN32
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+#endif
     std::unique_ptr<Sink> sink = OpenSink(true);
+#ifdef _WIN32
     bool wasapi_wanted = true;
+#else
+    bool wasapi_wanted = false;  // no device sink to retry for on Darwin yet
+#endif
     {
-      const wchar_t* capture = _wgetenv(L"GESHER_AUDIO_CAPTURE");
+      const PathString capture = CaptureEnv();
       const char* mode = getenv("GESHER_AUDIO");
-      if ((capture != nullptr && *capture != 0) || (mode != nullptr && strcmp(mode, "null") == 0)) {
+      if (!capture.empty() || (mode != nullptr && strcmp(mode, "null") == 0)) {
         wasapi_wanted = false;
       }
     }
     PublishInfo(sink.get());
     MEDIA_LOGI("audio output: %s", sink->Describe().c_str());
 
+#ifdef _WIN32
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                           TIMER_ALL_ACCESS);
     if (timer == nullptr) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
     LARGE_INTEGER due;
     due.QuadPart = -static_cast<LONGLONG>(kPeriodMs) * 10000;
     SetWaitableTimer(timer, &due, kPeriodMs, nullptr, nullptr, FALSE);
+#else
+    void* timer = nullptr;
+#endif
 
     uint32_t generation = Generation() - 1;
-    uint64_t last_retry = GetTickCount64();
+    uint64_t last_retry = TickMs();
     bool null_sink = sink->Describe().rfind("none", 0) == 0;
     for (;;) {
       sink->WaitForRefill(timer);
@@ -339,7 +374,7 @@ class Engine : public Mixer {
         sink->OnVolumesChanged();
       }
       bool ok = sink->Tick(this);
-      uint64_t now = GetTickCount64();
+      uint64_t now = TickMs();
       if (!ok || (null_sink && wasapi_wanted && now - last_retry > 5000)) {
         last_retry = now;
         auto next = OpenSink(false);
@@ -409,8 +444,12 @@ class Engine : public Mixer {
 OutputInfo GetOutputInfo() { return Engine::Get()->Info(); }
 
 void RaiseAudioThreadPriority(bool urgent) {
+#ifdef _WIN32
   SetThreadPriority(GetCurrentThread(),
                     urgent ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_ABOVE_NORMAL);
+#else
+  (void)urgent;  // Darwin: thread QoS arrives with the CoreAudio sink
+#endif
 }
 
 void PostEvent(std::function<void()> fn) { Engine::Get()->Post(std::move(fn)); }
