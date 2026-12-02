@@ -520,6 +520,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # The java contracts compile against the pinned android-all jar;
+      # caching it keeps Maven Central rate limits (HTTP 429) from
+      # flaking the gate. jar() re-verifies the SHA-256 on every use,
+      # so a stale or tampered cache entry cannot pass.
+      - name: Cache android-all jar
+        if: matrix.group == 'java'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/gesher
+          key: android-all-${{ hashFiles('tools/android_all.py') }}
       - name: Install media contract encoder and decoder tools
         run: |
           # FFmpeg comes from Ubuntu. Keep third-party repositories out of this update.
