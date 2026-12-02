@@ -53,7 +53,8 @@ if(APPLE)
   # codegen: arm64 (native JIT + AOT for the guest ABI)
   list(APPEND _compiler_srcs
     jni/quick/arm64/calling_convention_arm64.cc
-    optimizing/code_generator_arm64.cc optimizing/code_generator_vector_arm64.cc
+    optimizing/code_generator_arm64.cc optimizing/code_generator_vector_arm64_neon.cc
+    optimizing/code_generator_vector_arm64_sve.cc
     optimizing/intrinsics_arm64.cc optimizing/instruction_simplifier_arm64.cc
     utils/arm64/assembler_arm64.cc utils/arm64/jni_macro_assembler_arm64.cc
     utils/arm64/managed_register_arm64.cc)

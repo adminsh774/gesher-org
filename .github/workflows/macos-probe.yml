@@ -132,7 +132,7 @@ jobs:
             echo ""
             echo "### cmake configure log (tail)"
             echo '```'
-            tail -n 30 "$RUNNER_TEMP/probe-logs/cmake-configure.log"
+            tail -n 80 "$RUNNER_TEMP/probe-logs/cmake-configure.log"
             echo '```'
             echo ""
             echo "### AOSP fetch log (tail)"
