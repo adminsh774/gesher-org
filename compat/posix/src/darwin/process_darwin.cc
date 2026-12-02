@@ -183,12 +183,19 @@ void StartJobDeathWatch() {
           saw_byte = true;
         } else if (n == 0) {
           if (saw_byte) exit_fn(137);
-          // No writer yet (adoption): keep waiting for the owner.
+          // No writer yet (adoption): poll reports POLLHUP at once and read
+          // returns 0, so without a sleep this loop spins on a core until
+          // the owner opens the FIFO and writes the byte.
+          if (usleep_fn != nullptr) usleep_fn(250 * 1000);
         } else if (error_fn == nullptr || *error_fn() != kEagain) {
           break;  // reopen
+        } else if (usleep_fn != nullptr) {
+          usleep_fn(50 * 1000);  // EAGAIN despite poll: do not spin
         }
       }
       if (close_fn != nullptr) close_fn(fd);
+      // A reopen that keeps failing on read must not spin either.
+      if (usleep_fn != nullptr) usleep_fn(250 * 1000);
     }
   };
   void* thread = nullptr;

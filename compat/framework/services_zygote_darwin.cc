@@ -52,6 +52,7 @@ namespace {
 // ones in gesher-base's shadow headers. Only the values this file compares
 // against or passes to host calls are spelled out.
 constexpr int kHostEINTR = 4;
+constexpr int kHostEIO = 5;
 constexpr int kHostEAGAIN = 35;
 constexpr int kHostEEXIST = 17;
 constexpr int kHostECONNREFUSED = 61;
@@ -90,6 +91,12 @@ int HostErrno() {
   using Fn = int* (*)();
   static Fn fn = Host<Fn>("__error");
   return fn != nullptr ? *fn() : 0;
+}
+
+void SetHostErrno(int error) {
+  using Fn = int* (*)();
+  static Fn fn = Host<Fn>("__error");
+  if (fn != nullptr) *fn() = error;
 }
 
 struct HostPollFd {
@@ -717,6 +724,8 @@ int ForkExec(const SpawnPlan& plan) {
   HostClose(error_pipe[1]);
   int child_error = 0;
   size_t got = 0;
+  bool read_failed = false;
+  int read_errno = 0;
   while (got < sizeof(child_error)) {
     long n = HostRead(error_pipe[0], reinterpret_cast<char*>(&child_error) + got,
                       sizeof(child_error) - got);
@@ -725,6 +734,8 @@ int ForkExec(const SpawnPlan& plan) {
     } else if (n == 0) {
       break;  // EOF: the exec closed the pipe
     } else if (HostErrno() != kHostEINTR) {
+      read_failed = true;
+      read_errno = HostErrno();
       break;
     }
   }
@@ -735,6 +746,15 @@ int ForkExec(const SpawnPlan& plan) {
     }
     return -child_error;
   }
+  if (read_failed || got > 0) {
+    // The error pipe broke mid-report (or after a partial errno): the exec
+    // state is unknown, so do not report a child we cannot vouch for.
+    HostKill(pid, kHostSIGKILL);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    return -(read_errno != 0 ? read_errno : kHostEIO);
+  }
   return static_cast<int>(pid);
 }
 
@@ -742,8 +762,12 @@ int ForkExec(const SpawnPlan& plan) {
 int AboveStderr(int fd) {
   if (fd > 2) return fd;
   int moved = HostFcntl(fd, kHostF_DUPFD, 3);
-  if (moved < 0) return -1;
-  HostClose(fd);
+  const int error = HostErrno();
+  HostClose(fd);  // consumed either way; callers treat -1 as "no fd"
+  if (moved < 0) {
+    SetHostErrno(error);
+    return -1;
+  }
   return moved;
 }
 
@@ -846,6 +870,7 @@ int SpawnImpl(const std::u16string& command_line, std::vector<std::u16string> se
   int log = HostOpen(ToUtf8(log_path).c_str(), kHostO_WRONLY | kHostO_CREAT | kHostO_APPEND, 0644);
   if (log < 0) return -HostErrno();
   log = AboveStderr(log);
+  if (log < 0) return -HostErrno();
   int nul = HostOpen("/dev/null", 0, 0);
   if (nul < 0) {
     int error = HostErrno();
@@ -853,10 +878,9 @@ int SpawnImpl(const std::u16string& command_line, std::vector<std::u16string> se
     return -error;
   }
   nul = AboveStderr(nul);
-  if (log < 0 || nul < 0) {
+  if (nul < 0) {
     int error = HostErrno();
-    if (log >= 0) HostClose(log);
-    if (nul >= 0) HostClose(nul);
+    HostClose(log);
     return -error;
   }
   plan.stdin_fd = nul;
@@ -1178,7 +1202,10 @@ int WaitChild(int pid, int64_t start_time, int timeout_ms, intptr_t cancel_event
     } else {
       SleepMs(static_cast<int>(remaining < 5 ? remaining : 5));
     }
-    if (stop_on_low_memory && AvailableMemory() < 32 * 1024 * 1024) {
+    // AvailableMemory returns 0 when it cannot resolve the host counters;
+    // that is "unknown", not "empty" — never stop a child on it.
+    const uint64_t available = stop_on_low_memory ? AvailableMemory() : 0;
+    if (stop_on_low_memory && available != 0 && available < 32 * 1024 * 1024) {
       result = -3;
       break;
     }
