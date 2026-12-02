@@ -109,6 +109,14 @@ jobs:
           python3 tests/mac/make_probe_so.py "$RUNNER_TEMP/libprobe.so" 2>&1 | tee "$RUNNER_TEMP/probe-logs/elf-probe.log"
           ./out-macos-probe/elf_loader_probe "$RUNNER_TEMP/libprobe.so" 2>&1 | tee -a "$RUNNER_TEMP/probe-logs/elf-probe.log"
           echo "elf_loader_probe exit: ${PIPESTATUS[0]}" | tee -a "$RUNNER_TEMP/probe-logs/elf-probe.log"
+      - name: Build and run system_cacerts test (F33)
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/probe-logs"
+          clang++ -std=c++17 -Wall -Wextra -Werror -Icompat/bionic tests/mac/system_cacerts_test.cc -o "$RUNNER_TEMP/system_cacerts_test" 2>&1 | tee "$RUNNER_TEMP/probe-logs/system-cacerts-build.log"
+          echo "system_cacerts_test build exit: ${PIPESTATUS[0]}" | tee -a "$RUNNER_TEMP/probe-logs/system-cacerts-build.log"
+          "$RUNNER_TEMP/system_cacerts_test" 2>&1 | tee "$RUNNER_TEMP/probe-logs/system-cacerts.log"
+          echo "system_cacerts_test exit: ${PIPESTATUS[0]}" | tee -a "$RUNNER_TEMP/probe-logs/system-cacerts.log"
       - name: Build and run gesher-base smoke test
         run: |
           set +e
