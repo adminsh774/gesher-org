@@ -82,6 +82,13 @@ void SignalSyncFence(int fd, int status) {
   host::write()(state->write_fd, &byte, 1);
 }
 
+int RegisterFenceFd(int fd) {
+  RegisterOfd(fd, O_RDONLY);
+  std::lock_guard<std::mutex> lock(fences_mutex);
+  fences[fd] = true;
+  return fd;
+}
+
 bool IsSyncFence(int fd) { return LookupFence(fd) != nullptr; }
 
 void ForgetSyncFence(int fd) {

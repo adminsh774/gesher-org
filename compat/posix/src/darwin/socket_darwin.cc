@@ -318,6 +318,26 @@ int GuestMsgFlags(int host_flags) {
 
 }  // namespace
 
+int RegisterSocketFd(int fd) {
+  RegisterOfd(fd, O_RDWR);
+  RegisterMemfdIfSealed(fd, fd);
+  int sock_type = 0;
+  unsigned int opt_len = sizeof(sock_type);
+  if (host::getsockopt()(fd, SOL_SOCKET, 0x1008 /* SO_TYPE */, &sock_type, &opt_len) == 0) {
+    int domain = AF_UNSPEC;
+    unsigned char name_bytes[128];
+    socklen_t name_len = sizeof(name_bytes);
+    using Fn = int (*)(int, struct sockaddr*, socklen_t*);
+    static Fn getsockname_fn = host::Resolve<Fn>("getsockname");
+    if (getsockname_fn(fd, reinterpret_cast<struct sockaddr*>(name_bytes), &name_len) == 0 &&
+        name_len >= 2) {
+      domain = GuestFamily(name_bytes[1]);
+    }
+    RegisterSocket(fd, domain, sock_type, 0);
+  }
+  return fd;
+}
+
 void RegisterSocket(int fd, int domain, int type, int protocol) {
   auto state = std::make_shared<SocketState>();
   state->domain = domain;

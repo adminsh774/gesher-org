@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "../internal.h"
+#include "../binder_internal.h"
 #include "../revocable_internal.h"
 #include "../ofd_internal.h"
 #include "flags_darwin.h"
@@ -47,6 +48,7 @@ int DupTo(int old_fd, int new_fd, bool cloexec) {
   CopyInotifyRegistration(old_fd, new_fd);
   CopySyncFenceRegistration(old_fd, new_fd);
   CopyNetlinkRegistration(old_fd, new_fd);
+  DupBinder(old_fd, new_fd);
   return result;
 }
 
@@ -88,6 +90,7 @@ extern "C" {
 int gesher_is_device_fd(int) { return 0; }  // Darwin devices are real fds
 
 int close(int fd) {
+  gesher::ForgetBinder(fd);
   gesher::ForgetOfd(fd);
   gesher::ForgetMemfd(fd);
   gesher::ForgetSocket(fd);
@@ -101,6 +104,10 @@ int close(int fd) {
 }
 
 ssize_t read(int fd, void* buf, size_t count) {
+  if (gesher::IsBinderFd(fd)) {
+    errno = EINVAL;
+    return -1;
+  }
   if (gesher::RefuseIo(fd)) return -1;
   gesher::FileOperationLease lease(fd);
   if (lease.Error()) return errno = lease.Error(), -1;
@@ -113,6 +120,10 @@ ssize_t read(int fd, void* buf, size_t count) {
 }
 
 ssize_t write(int fd, const void* buf, size_t count) {
+  if (gesher::IsBinderFd(fd)) {
+    errno = EINVAL;
+    return -1;
+  }
   if (gesher::RefuseIo(fd)) return -1;
   gesher::FileOperationLease lease(fd);
   if (lease.Error()) return errno = lease.Error(), -1;

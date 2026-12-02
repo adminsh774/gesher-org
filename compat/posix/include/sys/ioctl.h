@@ -79,6 +79,12 @@ extern "C" {
 #define FICLONE    0x40049409
 #define FICLONERANGE 0x4020940d
 #define FIDEDUPERANGE 0xc0189436
+// Linux ioctl request encoding (asm-generic/ioctl.h), which AOSP headers
+// such as linux/android/binder.h build their requests with.
+#ifndef _IOC_NRBITS
+#include <linux/ioctl.h>
+#endif
+
 #define FS_IOC_GETFLAGS 0x80086601
 #define FS_IOC_SETFLAGS 0x40086602
 #define FS_IOC_GETVERSION 0x80087601

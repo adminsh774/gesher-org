@@ -16,6 +16,7 @@
 #include <mutex>
 
 #include "../internal.h"
+#include "../binder_internal.h"
 #include "../revocable_internal.h"
 #include "../ofd_internal.h"
 #include "host_libc.h"
@@ -154,6 +155,18 @@ void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset)
   if (anonymous) host_flags |= gesher::kHostMapAnon;
   if (jit) host_flags |= gesher::kHostMapJit;
 
+  // mmap of a binder fd is the receive buffer (binder_internal.h): an
+  // anonymous mapping the broker's transactions are copied into.
+  const bool binder_mapping = !anonymous && gesher::IsBinderFd(fd);
+  if (binder_mapping && !gesher::BinderFdOwnedHere(fd)) {
+    errno = EINVAL;
+    return MAP_FAILED;
+  }
+  if (binder_mapping) {
+    anonymous = true;
+    host_flags |= gesher::kHostMapAnon;
+  }
+
   bool deny_write = false;
   std::shared_ptr<void> lease;
   int pinned_fd = -1;
@@ -209,6 +222,7 @@ void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset)
     pthread_jit_write_protect_np(1);
   }
   gesher::RegisterMapping(result, length, prot, flags, pinned_fd, jit, deny_write, lease);
+  if (binder_mapping) gesher::SetBinderMapping(fd, result, length);
   return result;
 }
 

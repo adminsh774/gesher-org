@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "../internal.h"
+#include "../binder_internal.h"
 #include "../ofd_internal.h"
 #include "host_libc.h"
 
@@ -71,6 +72,15 @@ int IoctlFile(int fd, unsigned long request, void* arg);
 extern "C" {
 
 int ioctl(int fd, unsigned long request, ...) {
+  // /dev/binder ioctls go to the broker (binder_internal.h).
+  {
+    va_list peek;
+    va_start(peek, request);
+    void* arg = va_arg(peek, void*);
+    va_end(peek);
+    int result = -1;
+    if (gesher::BinderIoctl(fd, request, arg, &result)) return result;
+  }
   va_list ap;
   va_start(ap, request);
   void* arg = va_arg(ap, void*);

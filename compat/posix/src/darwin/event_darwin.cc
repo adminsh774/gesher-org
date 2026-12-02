@@ -229,6 +229,8 @@ void EpollOnClose(int fd) {
   }
 }
 
+bool IsEpollFd(int fd) { return LookupEpoll(fd) != nullptr; }
+
 bool IsEventfd(int fd) { return LookupEventfd(fd) != nullptr; }
 bool IsTimerfd(int fd) { return LookupTimerfd(fd) != nullptr; }
 

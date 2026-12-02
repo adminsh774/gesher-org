@@ -277,6 +277,17 @@ void PtraceForkLock();
 void PtraceForkUnlock();
 }  // namespace ptrace
 
+// Binder fd classification/adoption (fd_darwin.cc, socket_darwin.cc,
+// fence_darwin.cc) and fork hooks (binder_darwin.cc).
+bool IsSocketFd(int fd);
+int RegisterSocketFd(int fd);
+int RegisterFenceFd(int fd);
+bool IsEpollFd(int fd);
+bool FdIsHostBacked(int fd);
+int AdoptBinderFd(int host_fd, uint32_t kind, uint32_t metadata);
+void BinderForkLock();
+void BinderForkUnlock();
+
 // Revocable file fork hooks (revocable_darwin.cc).
 void RevocableForkLock();
 void RevocableForkUnlock();

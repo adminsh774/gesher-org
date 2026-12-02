@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "../internal.h"
+#include "../binder_internal.h"
 #include "../system_linker.h"
 #include "../ofd_internal.h"
 #include "../storage_policy.h"
@@ -215,6 +216,7 @@ int OpenMapped(const char* path, int linux_flags, mode_t mode) {
     case PathKind::kVirtual:
       return procfs::Open(host, linux_flags);
     case PathKind::kBinder:
+      return OpenBinder(linux_flags);
     case PathKind::kMissing:
       errno = ENOENT;
       return -1;
