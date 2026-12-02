@@ -56,13 +56,6 @@ asm(".text\n"
     "  mov x30, #0\n"
     "  br x16\n");
 
-// Sets the guest thread pointer: guest arm64 code reads TPIDR_EL0 for its
-// thread-local accesses, and Darwin leaves that register to user code
-// (its own TSD lives in TPIDRRO_EL0).
-static void SetGuestThreadPointer(uintptr_t tp) {
-  asm volatile("msr tpidr_el0, %0" ::"r"(tp));
-}
-
 namespace {
 
 const char* g_name = "gesher-exec";  // for messages: the program's argv[0]
@@ -179,7 +172,9 @@ std::vector<std::string> LibraryPath(const std::string& value) {
 void* ProgramThread(void*) {
   ProgramState& p = *g_program;
   if (!elf::SetupThreadTls()) Die(1, "%s: no TLS block for the program's thread\n", g_name);
-  SetGuestThreadPointer(elf::TlsCurrentThreadPointer());
+  // No TPIDR_EL0 write: XNU owns that register. SetupThreadTls installed
+  // the guest thread block in its TSD slot, and the loader rewrote the
+  // guest's mrs tpidr_el0 sites to read it from there.
 
   gesher::bionic::InstallBionicShim();
   // The program is the whole process, so the shim owns every signal: a

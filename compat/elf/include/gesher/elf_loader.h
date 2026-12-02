@@ -227,6 +227,13 @@ void SetUnloadObserver(UnloadObserver observer);
 // false only if no inline TLS slot or memory is available.
 bool SetupThreadTls();
 
+// Native arm64 (Darwin): XNU owns TPIDR_EL0, so the guest thread pointer
+// lives in a pthread TSD slot instead. The loader rewrites guest
+// mrs/msr tpidr_el0 sites to stubs calling these; code Gesher builds
+// itself (ART, bionic) reaches its thread pointer the same way.
+uintptr_t GesherThreadBlock();
+void GesherSetThreadBlock(uintptr_t tp);
+
 // What the loader's %fs rewrite did to an object (fs_rewrite.h).
 struct FsRewriteCounts {
   size_t stack_guard = 0;      // %fs:0x28 -> %gs:0x30

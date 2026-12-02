@@ -42,6 +42,17 @@ INIT = b"\x00" * 20
 #   mov  w0, w1
 #   ret
 TLS_BUMP = b"\x00" * 44
+# msr roundtrip: mrs x0, tpidr_el0; msr tpidr_el0, x0; mrs x1, tpidr_el0;
+# cmp x0, x1; cset w0, eq; ret  -> 1 when both sites see the same TP
+MSR_ROUNDTRIP = struct.pack(
+    "<IIIIII",
+    0xD53BD040,  # mrs x0, tpidr_el0
+    0xD51BD040,  # msr tpidr_el0, x0
+    0xD53BD041,  # mrs x1, tpidr_el0
+    0xEB01001F,  # cmp x0, x1
+    0x1A9F17E0,  # cset w0, eq
+    0xD65F03C0,  # ret
+)
 
 
 def adrp(rd, pc, target):
@@ -70,23 +81,25 @@ def main():
     resolver_addr = ifunc_target_addr + len(IFUNC_TARGET)
     init_addr = resolver_addr + len(RESOLVER)
     tls_bump_addr = init_addr + len(INIT)
-    code_end = tls_bump_addr + len(TLS_BUMP)
+    msr_addr = tls_bump_addr + len(TLS_BUMP)
+    code_end = msr_addr + len(MSR_ROUNDTRIP)
 
     dynsym_off = (code_end + 7) & ~7
-    # symbols: 0 null, 1 add, 2 tls_bump, 3 ifunc, 4 counter(TLS), 5 flag
-    strtab_off = dynsym_off + 6 * 24
-    strtab = b"\x00gesher_probe_add\x00gesher_probe_tls_bump\x00gesher_probe_ifunc\x00counter\x00gesher_probe_init_flag\x00"
+    # symbols: 0 null, 1 add, 2 tls_bump, 3 ifunc, 4 counter(TLS), 5 flag,
+    # 6 msr_roundtrip
+    strtab_off = dynsym_off + 7 * 24
+    strtab = b"\x00gesher_probe_add\x00gesher_probe_tls_bump\x00gesher_probe_ifunc\x00counter\x00gesher_probe_init_flag\x00gesher_probe_msr_roundtrip\x00"
     name_off = {}
     pos = 1
     for name in (b"gesher_probe_add", b"gesher_probe_tls_bump", b"gesher_probe_ifunc",
-                 b"counter", b"gesher_probe_init_flag"):
+                 b"counter", b"gesher_probe_init_flag", b"gesher_probe_msr_roundtrip"):
         name_off[name] = pos
         pos += len(name) + 1
 
     hash_off = (strtab_off + len(strtab) + 3) & ~3
-    # SysV hash: nbucket=1, nchain=6, bucket[0]=5, chain links 5->4->3->2->1->0
-    sysv_hash = struct.pack("<II", 1, 6) + struct.pack("<I", 5) + struct.pack(
-        "<6I", 0, 0, 1, 2, 3, 4)
+    # SysV hash: nbucket=1, nchain=7, bucket[0]=6, chain links 6->5->...->1->0
+    sysv_hash = struct.pack("<II", 1, 7) + struct.pack("<I", 6) + struct.pack(
+        "<7I", 0, 0, 1, 2, 3, 4, 5)
 
     rela_off = (hash_off + len(sysv_hash) + 7) & ~7
     tlsdesc_off = rela_off + 3 * 24
@@ -141,6 +154,7 @@ def main():
         sym(b"gesher_probe_ifunc", 1, 10, 1, ifunc_target_addr, len(IFUNC_TARGET)),
         sym(b"counter", 1, 6, 1, 0, 4),  # TLS: st_value = offset in module
         sym(b"gesher_probe_init_flag", 1, 1, 1, flag_addr, 4),
+        sym(b"gesher_probe_msr_roundtrip", 1, 2, 1, msr_addr, len(MSR_ROUNDTRIP)),
     ])
 
     # Relocations: IRELATIVE (ifunc GOT), TLSDESC (counter), RELATIVE (init array)
@@ -210,6 +224,7 @@ def main():
     image[resolver_addr:resolver_addr + 12] = resolver
     image[init_addr:init_addr + 20] = init
     image[tls_bump_addr:tls_bump_addr + 44] = tls_bump
+    image[msr_addr:msr_addr + len(MSR_ROUNDTRIP)] = MSR_ROUNDTRIP
     image[dynsym_off:dynsym_off + len(dynsym)] = dynsym
     image[strtab_off:strtab_off + len(strtab_full)] = strtab_full
     image[hash_off:hash_off + len(sysv_hash)] = sysv_hash

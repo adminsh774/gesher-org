@@ -127,6 +127,9 @@ DWORD g_fls = FLS_OUT_OF_INDEXES;  // per-thread Arena*, freed at thread exit
 #else
 pthread_once_t g_once = PTHREAD_ONCE_INIT;
 pthread_key_t g_arena_key = 0;
+// Guest-set thread pointer override (__set_tls / rewritten msr sites):
+// nonzero wins over the loader arena's TP in GesherThreadBlock.
+pthread_key_t g_tp_override_key = 0;
 bool g_slots_ready = false;
 #endif
 
@@ -206,7 +209,8 @@ bool EnsureSlots() {
 }
 #else
 void InitSlots() {
-  g_slots_ready = pthread_key_create(&g_arena_key, ArenaDestructor) == 0;
+  g_slots_ready = pthread_key_create(&g_arena_key, ArenaDestructor) == 0 &&
+                  pthread_key_create(&g_tp_override_key, nullptr) == 0;
 }
 
 bool EnsureSlots() {
@@ -400,6 +404,30 @@ uintptr_t TlsCurrentThreadPointer() {
 #endif
 }
 
+bool TlsSetupThread();
+
+uintptr_t GesherThreadBlock() {
+  if (!EnsureSlots()) return 0;
+#ifndef _WIN32
+  if (uintptr_t override_tp =
+          reinterpret_cast<uintptr_t>(pthread_getspecific(g_tp_override_key));
+      override_tp != 0) {
+    return override_tp;
+  }
+#endif
+  if (!TlsSetupThread()) return 0;
+  return TlsCurrentThreadPointer();
+}
+
+void GesherSetThreadBlock(uintptr_t tp) {
+  if (!EnsureSlots()) return;
+#ifndef _WIN32
+  pthread_setspecific(g_tp_override_key, reinterpret_cast<void*>(tp));
+#else
+  (void)tp;
+#endif
+}
+
 bool TlsAssignModule(TlsModule* m, bool executable) {
   if (m == nullptr) return false;
   if (!m->present) return true;
@@ -562,11 +590,11 @@ bool TlsSetupThread() {
   }
 #ifdef _WIN32
   TlsSetValue(g_slot_index, reinterpret_cast<void*>(a->tp));
-#else
-  // Guest arm64 code reads its thread pointer from TPIDR_EL0; Darwin
-  // leaves that register to user code (its TSD lives in TPIDRRO_EL0).
-  asm volatile("msr tpidr_el0, %0" ::"r"(a->tp));
 #endif
+  // Native arm64: TPIDR_EL0 belongs to XNU (rewritten per context switch
+  // with per-CPU info), so the guest thread pointer lives in the TSD
+  // arena slot above; the loader rewrites guest mrs/msr tpidr_el0 sites
+  // to stubs calling GesherThreadBlock/GesherSetThreadBlock.
   return true;
 }
 

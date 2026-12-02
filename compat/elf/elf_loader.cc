@@ -317,6 +317,13 @@ struct Library {
   uint8_t* base = nullptr;   // where the first PT_LOAD landed
   uint8_t* load_bias = nullptr;  // base - first PT_LOAD p_vaddr
   size_t map_size = 0;       // total reserved span
+#ifdef GESHER_ELF_NATIVE_ARM64
+  // Stub island for rewritten mrs/msr tpidr_el0 sites, appended to the
+  // reservation after the segments (RewriteThreadPointerAccess).
+  size_t island_offset = 0;  // from base
+  size_t island_size = 0;
+  size_t tp_rewrites = 0;
+#endif
   // [base, base + map_size) is part of the caller's reservation
   // (LoadOptions::reserved_addr): given back PROT_NONE, never unmapped.
   bool mapped_by_caller = false;
@@ -1094,7 +1101,17 @@ bool MakeWritable(Library* lib, uintptr_t addr, size_t n) {
         prot |= LoadProt(lib, ph.p_flags);  // code stays executable (IFUNC resolvers)
       }
     }
-    if (mprotect(reinterpret_cast<void*>(page), host_page, prot) != 0) return false;
+    if (mprotect(reinterpret_cast<void*>(page), host_page, prot) != 0) {
+#ifdef GESHER_ELF_NATIVE_ARM64
+      // W^X: an executable page cannot gain write access on Darwin.
+      // Patch with EXEC dropped; ProtectSegments restores the final
+      // protection afterwards (IFUNC resolvers already ran during Link).
+      if (mprotect(reinterpret_cast<void*>(page), host_page, PROT_READ | PROT_WRITE) != 0)
+        return false;
+#else
+      return false;
+#endif
+    }
     lib->made_writable.insert(page);
   }
   return true;
@@ -1110,6 +1127,161 @@ inline bool EnsureWritable(Library* lib, const void* where, size_t n) {
 
 bool ProtectSegments(Library* lib, const uint8_t* data, std::string* error);
 
+#ifdef GESHER_ELF_NATIVE_ARM64
+// --- TPIDR_EL0 rewriting ---------------------------------------------------
+// XNU rewrites TPIDR_EL0 on every context switch (per-CPU info), so guest
+// arm64 code cannot read its thread pointer from it. The guest TP lives
+// in a pthread TSD slot (tls.cc); every guest `mrs Xt, tpidr_el0` /
+// `msr tpidr_el0, Xt` site is rewritten to branch to a per-site stub in
+// an island appended to the load reservation. A stub preserves every
+// register except the mrs destination (x16 is restored too) and calls
+// GesherThreadBlock / GesherSetThreadBlock. Data words inside .text that
+// happen to match the encoding are a false-positive risk (rare; mapping
+// symbols would refine this later).
+constexpr size_t kTpStubSlot = 208;     // code (<=176) + literal + padding
+constexpr size_t kTpStubLiteral = 192;  // helper address within the slot
+constexpr uint32_t kMrsTpidrEl0 = 0xD53BD040u;
+constexpr uint32_t kMsrTpidrEl0 = 0xD51BD040u;
+constexpr uint32_t kNop = 0xD503201Fu;
+
+#ifdef __APPLE__
+extern "C" void sys_icache_invalidate(void* start, size_t len);
+#endif
+void FlushInstructionCache(void* at, size_t n) {
+#ifdef __APPLE__
+  sys_icache_invalidate(at, n);
+#else
+  __builtin___clear_cache(static_cast<char*>(at), static_cast<char*>(at) + n);
+#endif
+}
+
+uint32_t TpEncB(const uint8_t* from, const uint8_t* to) {
+  int64_t off = (reinterpret_cast<intptr_t>(to) - reinterpret_cast<intptr_t>(from)) / 4;
+  return 0x14000000u | static_cast<uint32_t>(off & 0x3FFFFFF);
+}
+uint32_t TpEncStp(uint32_t rt1, uint32_t rt2, int imm) {
+  return 0xA9000000u | (static_cast<uint32_t>(imm / 8) << 15) | (rt2 << 10) |
+         (31u << 5) | rt1;
+}
+uint32_t TpEncLdp(uint32_t rt1, uint32_t rt2, int imm) {
+  return 0xA9400000u | (static_cast<uint32_t>(imm / 8) << 15) | (rt2 << 10) |
+         (31u << 5) | rt1;
+}
+uint32_t TpEncStr(uint32_t rt, int imm) {
+  return 0xF9000000u | (static_cast<uint32_t>(imm / 8) << 10) | (31u << 5) | rt;
+}
+uint32_t TpEncLdr(uint32_t rt, int imm) {
+  return 0xF9400000u | (static_cast<uint32_t>(imm / 8) << 10) | (31u << 5) | rt;
+}
+uint32_t TpEncMov(uint32_t rd, uint32_t rn) { return 0xAA0003E0u | (rn << 16) | rd; }
+
+void EmitTpStub(uint8_t* stub, const uint8_t* site, uint32_t rt, bool is_mrs) {
+  uint32_t code[48];
+  size_t n = 0;
+  code[n++] = 0xD10403FFu;  // sub sp, sp, #256
+  for (uint32_t r = 0; r < 30; r += 2) code[n++] = TpEncStp(r, r + 1, static_cast<int>(r * 8));
+  code[n++] = TpEncStr(30, 240);
+  // NZCV too: mrs/msr leave the flags alone, the helper call does not,
+  // and guest code may hold flags live across the site.
+  code[n++] = 0xD53B4200u | 16u;   // mrs x16, nzcv
+  code[n++] = TpEncStr(16, 248);
+  size_t ldr_literal = n;
+  code[n++] = 0x58000000u | (16u);  // ldr x16, literal (offset patched below)
+  if (!is_mrs) code[n++] = TpEncLdr(0, static_cast<int>(rt * 8));  // saved Xt -> x0
+  code[n++] = 0xD63F0200u;                                       // blr x16
+  if (is_mrs) {
+    code[n++] = TpEncMov(16, 0);  // result survives the restores in x16
+    for (uint32_t r = 0; r < 30; r += 2) {
+      if (r == 16) {
+        code[n++] = TpEncLdr(17, 136);  // x16 keeps the result for now
+      } else {
+        code[n++] = TpEncLdp(r, r + 1, static_cast<int>(r * 8));
+      }
+    }
+    code[n++] = TpEncLdr(30, 240);
+    code[n++] = TpEncMov(rt, 16);
+    // Restore NZCV through a scratch that is then reloaded from the frame.
+    uint32_t scratch = rt == 17 ? 16 : 17;
+    code[n++] = TpEncLdr(scratch, 248);
+    code[n++] = 0xD51B4200u | scratch;  // msr nzcv, scratch
+    code[n++] = TpEncLdr(scratch, static_cast<int>(scratch * 8));
+    if (rt != 16) code[n++] = TpEncLdr(16, 128);  // restore guest x16
+  } else {
+    for (uint32_t r = 0; r < 30; r += 2) code[n++] = TpEncLdp(r, r + 1, static_cast<int>(r * 8));
+    code[n++] = TpEncLdr(30, 240);
+    code[n++] = TpEncLdr(16, 248);
+    code[n++] = 0xD51B4200u | 16u;  // msr nzcv, x16
+    code[n++] = TpEncLdr(16, 128);
+  }
+  code[n++] = 0x910403FFu;  // add sp, sp, #256
+  size_t b_back = n;
+  code[n++] = TpEncB(stub + b_back * 4, site + 4);
+  // ldr x16, [pc, #off]: off = literal - instruction address.
+  int64_t lit_off = static_cast<int64_t>(kTpStubLiteral) - static_cast<int64_t>(ldr_literal * 4);
+  code[ldr_literal] =
+      0x58000000u | (static_cast<uint32_t>((lit_off / 4) & 0x7FFFF) << 5) | 16u;
+  std::memset(stub, 0, kTpStubSlot);
+  std::memcpy(stub, code, n * 4);
+  uint64_t helper = is_mrs
+                        ? reinterpret_cast<uint64_t>(&GesherThreadBlock)
+                        : reinterpret_cast<uint64_t>(&GesherSetThreadBlock);
+  std::memcpy(stub + kTpStubLiteral, &helper, 8);
+}
+
+bool RewriteThreadPointerAccess(Library* lib, std::string* error) {
+  if (lib->island_size == 0) return true;
+  uint8_t* island = lib->base + lib->island_offset;
+  // Writable island (the copy path already mapped it RW; the file-view
+  // path left placeholders). MAP_FIXED over our own reservation.
+  if (mmap(island, lib->island_size, PROT_READ | PROT_WRITE,
+           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+    Fail(error, lib->name + ": cannot map the thread-pointer stub island");
+    return false;
+  }
+  size_t stub_at = 0;
+  for (uint16_t i = 0; i < lib->file_phnum; ++i) {
+    const Elf64_Phdr& ph = lib->file_phdr[i];
+    if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_X)) continue;
+    uint8_t* seg = lib->load_bias + ph.p_vaddr;
+    for (uint64_t at = 0; at + 4 <= ph.p_filesz; at += 4) {
+      uint8_t* site = seg + at;
+      uint32_t w;
+      std::memcpy(&w, site, 4);
+      bool is_mrs = (w & ~0x1Fu) == kMrsTpidrEl0;
+      bool is_msr = (w & ~0x1Fu) == kMsrTpidrEl0;
+      if (!is_mrs && !is_msr) continue;
+      uint32_t rt = w & 0x1F;
+      if (!EnsureWritable(lib, site, 4)) {
+        Fail(error, lib->name + ": cannot make a thread-pointer site writable");
+        return false;
+      }
+      if (rt == 31) {  // mrs/msr with xzr: no observable effect
+        std::memcpy(site, &kNop, 4);
+      } else {
+        if (stub_at + kTpStubSlot > lib->island_size) {
+          Fail(error, lib->name + ": thread-pointer stub island overflow");
+          return false;
+        }
+        uint8_t* stub = island + stub_at;
+        stub_at += kTpStubSlot;
+        EmitTpStub(stub, site, rt, is_mrs);
+        uint32_t b = TpEncB(site, stub);
+        std::memcpy(site, &b, 4);
+      }
+      ++lib->tp_rewrites;
+    }
+    FlushInstructionCache(seg, static_cast<size_t>(ph.p_filesz));
+  }
+  if (mprotect(island, lib->island_size, PROT_READ | PROT_EXEC) != 0) {
+    Fail(error, lib->name + ": cannot make the thread-pointer stub island executable");
+    return false;
+  }
+  FlushInstructionCache(island, lib->island_size);
+  return true;
+}
+#endif  // GESHER_ELF_NATIVE_ARM64
+
+
 // Makes the pages of [base, base + map_size) that no PT_LOAD segment covers
 // inaccessible and uncommitted (an anonymous PROT_NONE mapping over them).
 bool ProtectGaps(Library* lib, const Elf64_Phdr* phdr, int phnum, std::string* error) {
@@ -1120,6 +1292,13 @@ bool ProtectGaps(Library* lib, const Elf64_Phdr* phdr, int phnum, std::string* e
     used.emplace_back(bias + PageDown(phdr[i].p_vaddr),
                       bias + PageUp(phdr[i].p_vaddr + phdr[i].p_memsz));
   }
+#ifdef GESHER_ELF_NATIVE_ARM64
+  if (lib->island_size > 0) {
+    used.emplace_back(reinterpret_cast<uintptr_t>(lib->base) + lib->island_offset,
+                      reinterpret_cast<uintptr_t>(lib->base) + lib->island_offset +
+                          lib->island_size);
+  }
+#endif
   std::sort(used.begin(), used.end());
   uintptr_t at = reinterpret_cast<uintptr_t>(lib->base);
   const uintptr_t end = at + lib->map_size;
@@ -1269,6 +1448,28 @@ bool MapSegments(Library* lib, const uint8_t* data, size_t size, int fd, uint64_
   min_vaddr = PageDown(min_vaddr);
   max_vaddr = PageUp(max_vaddr);
   lib->map_size = max_vaddr - min_vaddr;
+#ifdef GESHER_ELF_NATIVE_ARM64
+  // Size the tpidr_el0 stub island from a pre-scan of the executable
+  // segments' file bytes (the rewrite itself runs after relocation).
+  {
+    size_t sites = 0;
+    for (int i = 0; i < ehdr->e_phnum; ++i) {
+      const Elf64_Phdr& ph = phdr[i];
+      if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_X)) continue;
+      const uint8_t* seg = data + ph.p_offset;
+      for (uint64_t at = 0; at + 4 <= ph.p_filesz; at += 4) {
+        uint32_t w;
+        std::memcpy(&w, seg + at, 4);
+        if ((w & ~0x1Fu) == 0xD53BD040u || (w & ~0x1Fu) == 0xD51BD040u) ++sites;
+      }
+    }
+    if (sites > 0) {
+      lib->island_offset = HostPageUp(lib->map_size);
+      lib->island_size = HostPageUp(sites * kTpStubSlot);
+      lib->map_size = lib->island_offset + lib->island_size;
+    }
+  }
+#endif
 
   uint8_t* reserved = nullptr;
   if (options.use_reserved) {
@@ -1493,6 +1694,13 @@ bool ProtectSegments(Library* lib, const uint8_t* data, std::string* error) {
           reinterpret_cast<uintptr_t>(lib->load_bias) + PageUp(phdr[i].p_vaddr + phdr[i].p_memsz);
       if (page < seg_end && page + host_page > seg_start) prot |= LoadProt(lib, phdr[i].p_flags);
     }
+#ifdef GESHER_ELF_NATIVE_ARM64
+    // The tpidr_el0 stub island sits past the segments; it stays RX.
+    if (lib->island_size > 0 && page >= base + lib->island_offset &&
+        page < base + lib->island_offset + lib->island_size) {
+      prot = PROT_READ | PROT_EXEC;
+    }
+#endif
     if (prot != run_prot) {
       if (!flush(page)) {
         Fail(error, "mprotect of a segment failed");
@@ -1867,7 +2075,14 @@ bool ApplyRelaAarch64(Library* lib, const Elf64_Rela& r, std::string* error) {
       *where = v;
       break;
     }
-    case R_AARCH64_GLOB_DAT:
+    case R_AARCH64_GLOB_DAT: {
+      // bionic does not add the addend for GLOB_DAT (linker_relocate.cpp);
+      // lld emits zero addends here, but keep the quirk for parity.
+      uint64_t v;
+      if (!resolve_value(false, &v)) return false;
+      *where = v;
+      break;
+    }
     case R_AARCH64_ABS64: {
       uint64_t v;
       if (!resolve_value(false, &v)) return false;
@@ -2431,6 +2646,9 @@ class LoadTransaction {
     if (!Link(root, error)) return nullptr;
     for (const auto& node : nodes_) {
       Library* lib = node->library.get();
+#ifdef GESHER_ELF_NATIVE_ARM64
+      if (!RewriteThreadPointerAccess(lib, error)) return nullptr;
+#endif
       if (!ProtectSegments(lib, node->data, error)) return nullptr;
 #ifndef GESHER_ELF_NATIVE_ARM64
       if (!lib->is_aarch64 && lib->fs.self_unpacking &&

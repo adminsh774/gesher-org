@@ -1146,11 +1146,11 @@ void* BIONIC_SYSV TlsGetAddr(TlsIndex* ti) {
 }
 
 #ifdef __APPLE__
-// __set_tls(tp): guest code taking over its thread pointer (bionic's
-// libc init does this; Gesher's exec path sets TPIDR_EL0 to the loader's
-// block instead, so this serves guest code that manages its own TCB).
+// __set_tls(tp): guest code taking over its thread pointer. TPIDR_EL0
+// belongs to XNU on Darwin, so the value is recorded in the loader's
+// TSD thread-block slot, which the rewritten guest mrs sites read.
 int BIONIC_SYSV SetTls(void* tp) {
-  asm volatile("msr tpidr_el0, %0" ::"r"(tp));
+  gesher::elf::GesherSetThreadBlock(reinterpret_cast<uintptr_t>(tp));
   return 0;
 }
 #endif
