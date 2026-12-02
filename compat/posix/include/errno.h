@@ -57,6 +57,63 @@
 #undef ENOTRECOVERABLE
 #undef ETXTBSY
 
+#undef ENOTBLK
+#undef ECHRNG
+#undef EL2NSYNC
+#undef EL3HLT
+#undef EL3RST
+#undef ELNRNG
+#undef EUNATCH
+#undef ENOCSI
+#undef EL2HLT
+#undef EBADE
+#undef EBADR
+#undef EXFULL
+#undef ENOANO
+#undef EBADRQC
+#undef EBADSLT
+#undef EDEADLOCK
+#undef EBFONT
+#undef ENONET
+#undef ENOPKG
+#undef EREMOTE
+#undef EADV
+#undef ESRMNT
+#undef ECOMM
+#undef EMULTIHOP
+#undef EDOTDOT
+#undef ENOTUNIQ
+#undef EBADFD
+#undef EREMCHG
+#undef ELIBACC
+#undef ELIBBAD
+#undef ELIBSCN
+#undef ELIBMAX
+#undef ELIBEXEC
+#undef ERESTART
+#undef ESTRPIPE
+#undef EUSERS
+#undef ESOCKTNOSUPPORT
+#undef EPFNOSUPPORT
+#undef ESHUTDOWN
+#undef ETOOMANYREFS
+#undef EHOSTDOWN
+#undef ESTALE
+#undef EUCLEAN
+#undef ENOTNAM
+#undef ENAVAIL
+#undef EISNAM
+#undef EREMOTEIO
+#undef EDQUOT
+#undef ENOMEDIUM
+#undef EMEDIUMTYPE
+#undef ENOKEY
+#undef EKEYEXPIRED
+#undef EKEYREVOKED
+#undef EKEYREJECTED
+#undef ERFKILL
+#undef EHWPOISON
+
 #define ENOTBLK         15
 #define ETXTBSY         26
 #define EDEADLK         35
