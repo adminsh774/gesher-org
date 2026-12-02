@@ -1,6 +1,7 @@
 // Gesher on macOS: Android's EGL meanings over ANGLE-Metal. See
 // gesher_egl_mac.h for the contract and the threading labels.
 #include "gesher_egl_mac.h"
+#include "gesher_egl_mac_interop.h"
 
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
@@ -133,6 +134,13 @@ EGLContext gesher_egl_mac_create_context(EGLDisplay dpy, EGLConfig config, EGLCo
       out[n++] = key;
       out[n++] = value;
     }
+  }
+  if (share != EGL_NO_CONTEXT) {
+    // One-context discipline (docs/angle.md): ANGLE contexts are not shared on
+    // macOS (a share group can deadlock). Refuse explicitly and count it.
+    gesher_egl_mac_note_share_request();
+    const EGLint bad[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 1, EGL_NONE};
+    return eglCreateContext(dpy, config, EGL_NO_CONTEXT, bad);  // ANGLE sets EGL_BAD_MATCH
   }
   if (major > 3 || (major == 3 && minor > 0)) {
     // The declared-version policy: ES 3.1+ is refused, as on the Windows port.
