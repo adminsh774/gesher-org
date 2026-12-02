@@ -1,0 +1,151 @@
+diff --git a/runtime/fault_handler.cc b/runtime/fault_handler.cc
+index e8414c5..54fd279 100644
+--- a/runtime/fault_handler.cc
++++ b/runtime/fault_handler.cc
+@@ -68,6 +68,16 @@ static bool art_sigbus_handler(int sig, siginfo_t* info, void* context) {
+   return fault_manager.HandleSigbusFault(sig, info, context);
+ }
+ 
++#if defined(__APPLE__)
++// Signal handler called on SIGBUS on Darwin. The kernel reports an access that fails on
++// protection (PROT_NONE pages such as ART's stack guard region) as SIGBUS, where Linux
++// reports SIGSEGV (xnu ux_exception: KERN_PROTECTION_FAILURE -> SIGBUS); the implicit
++// stack overflow and null checks must see those faults. Same handler chain as SIGSEGV.
++static bool art_darwin_sigbus_handler(int sig, siginfo_t* info, void* context) {
++  return fault_manager.HandleSigsegvFault(sig, info, context);
++}
++#endif  // __APPLE__
++
+ // Signal handler called on SIGSYS.
+ static bool art_sigsys_handler(int sig, siginfo_t* info, void* context) {
+   return fault_manager.HandleSigsysFault(sig, info, context);
+@@ -153,6 +163,12 @@ void FaultManager::Init(bool use_sig_chain) {
+     };
+ 
+     AddSpecialSignalHandlerFn(SIGSEGV, &sa);
++#if defined(__APPLE__)
++    // gUseUserfaultfd is never set on Darwin, so SIGBUS is free for the implicit checks.
++    CHECK(!gUseUserfaultfd);
++    sa.sc_sigaction = art_darwin_sigbus_handler;
++    AddSpecialSignalHandlerFn(SIGBUS, &sa);
++#endif  // __APPLE__
+     if (gUseUserfaultfd) {
+       sa.sc_sigaction = art_sigbus_handler;
+       AddSpecialSignalHandlerFn(SIGBUS, &sa);
+@@ -161,12 +177,15 @@ void FaultManager::Init(bool use_sig_chain) {
+       AddSpecialSignalHandlerFn(SIGSYS, &sa);
+     }
+ 
++#if !defined(__APPLE__)
+     // Notify the kernel that we intend to use a specific `membarrier()` command.
++    // (macOS has no membarrier(); it would only log a warning.)
+     int result = art::membarrier(MembarrierCommand::kRegisterPrivateExpedited);
+     if (result != 0) {
+       LOG(WARNING) << "FaultHandler: MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED failed: "
+                    << errno << " " << strerror(errno);
+     }
++#endif  // !__APPLE__
+ 
+     {
+       MutexLock lock(Thread::Current(), generated_code_ranges_lock_);
+@@ -210,6 +229,9 @@ void FaultManager::Init(bool use_sig_chain) {
+ void FaultManager::Release() {
+   if (initialized_) {
+     RemoveSpecialSignalHandlerFn(SIGSEGV, art_sigsegv_handler);
++#if defined(__APPLE__)
++    RemoveSpecialSignalHandlerFn(SIGBUS, art_darwin_sigbus_handler);
++#endif  // __APPLE__
+     if (gUseUserfaultfd) {
+       RemoveSpecialSignalHandlerFn(SIGBUS, art_sigbus_handler);
+       RemoveSpecialSignalHandlerFn(SIGSYS, art_sigsys_handler);
+diff --git a/runtime/jit/jit_memory_region.cc b/runtime/jit/jit_memory_region.cc
+index 58c49c1..4c3cc97 100644
+--- a/runtime/jit/jit_memory_region.cc
++++ b/runtime/jit/jit_memory_region.cc
+@@ -19,6 +19,11 @@
+ #include <fcntl.h>
+ #include <unistd.h>
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++#include <libkern/OSCacheControl.h>
++#include <sys/sysctl.h>
++#endif
++
+ #include <android-base/stringprintf.h>
+ #include <android-base/unique_fd.h>
+ #include <log/log.h>
+@@ -448,6 +453,37 @@ void* JitMemoryRegion::MoreCore(const void* mspace, intptr_t increment) NO_THREA
+   }
+ }
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++// Publication sequence for code written into the MAP_JIT region (B5 R16/R20), in this order:
++//   dc cvau (every line) -> dsb ish -> sys_icache_invalidate -> dsb ish -> isb
++// The data cache is cleaned to the point of unification first (R20: never reorder), then the
++// instruction cache is invalidated (broadcast, inner shareable), and the trailing isb
++// synchronizes this thread's pipeline. The isb does not reach other cores' pipelines: macOS has
++// no public cross-core context-sync (no membarrier SYNC_CORE). That is safe at first
++// publication to a fresh address (nothing there can be in another pipeline); reuse of a freed
++// address relies on the code GC's checkpoint quiescence (see CommitCode and the F34 PR; T-04).
++static bool DarwinPublishCode(uint8_t* begin, size_t size) {
++  static const size_t line = []() {
++    int64_t value = 0;
++    size_t len = sizeof(value);
++    if (sysctlbyname("hw.cachelinesize", &value, &len, nullptr, 0) == 0 && value >= 16 &&
++        value <= 256 && IsPowerOfTwo(static_cast<uint64_t>(value))) {
++      return static_cast<size_t>(value);
++    }
++    return static_cast<size_t>(64);  // Smaller than the real line is always safe for dc cvau.
++  }();
++  uintptr_t start = RoundDown(reinterpret_cast<uintptr_t>(begin), line);
++  uintptr_t end = reinterpret_cast<uintptr_t>(begin) + size;
++  for (uintptr_t p = start; p < end; p += line) {
++    __asm__ __volatile__("dc cvau, %0" : : "r"(p) : "memory");
++  }
++  __asm__ __volatile__("dsb ish" : : : "memory");
++  sys_icache_invalidate(begin, size);
++  __asm__ __volatile__("dsb ish\n\tisb" : : : "memory");
++  return true;
++}
++#endif  // __APPLE__ && __aarch64__
++
+ const uint8_t* JitMemoryRegion::CommitCode(ArrayRef<const uint8_t> reserved_code,
+                                            ArrayRef<const uint8_t> code,
+                                            const uint8_t* stack_map) {
+@@ -497,13 +533,20 @@ const uint8_t* JitMemoryRegion::CommitCode(ArrayRef<const uint8_t> reserved_code
+   // write window; the entry point is published only after ScopedCodeCacheWrite re-enables
+   // execution and the caller has stored it with release semantics.
+   bool cache_flush_success = true;
++#if defined(__APPLE__) && defined(__aarch64__)
++  if (is_map_jit_) {
++    // One MAP_JIT view: the explicit R16/R20 sequence instead of FlushCpuCaches(). A failure
++    // discards the compilation below (R18); nothing here recovers from a fault (R17).
++    cache_flush_success = DarwinPublishCode(x_memory, total_size);
++  } else
++#endif  // __APPLE__ && __aarch64__
+   if (HasDualCodeMapping()) {
+     // Flush d-cache for the non-executable mapping.
+     cache_flush_success = FlushCpuCaches(w_memory, w_memory + total_size);
+   }
+ 
+   // Invalidate i-cache for the executable mapping.
+-  if (cache_flush_success) {
++  if (cache_flush_success && !IsMapJit()) {
+     cache_flush_success = FlushCpuCaches(x_memory, x_memory + total_size);
+   }
+ 
+@@ -523,6 +566,14 @@ const uint8_t* JitMemoryRegion::CommitCode(ArrayRef<const uint8_t> reserved_code
+   // based TLB shootdown. The sync-core flavor of membarrier was introduced in Linux 4.16 to
+   // address this (see mbarrier(2)). The membarrier here will fail on prior kernels and on
+   // platforms lacking the appropriate support.
++  //
++  // On macOS there is no such call (membarrier() fails with ENOSYS). The hazard there is the
++  // reuse of a freed code-cache address, not first publication at a fresh one. Reuse happens
++  // only after JitCodeCache::DoCollection() has stopped every thread at a checkpoint
++  // (MarkCompiledCodeOnThreadStacks: RunCheckpoint + barrier) and found no frame in the freed
++  // code, after the zombie code's entry points were already redirected; no thread can reach
++  // the old code, so no pipeline can hold it except from before that checkpoint. This is
++  // thread-level, not per-core, quiescence: to be validated on a Mac (B5 T-04).
+   art::membarrier(art::MembarrierCommand::kPrivateExpeditedSyncCore);
+ 
+   return result;
