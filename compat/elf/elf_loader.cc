@@ -1141,8 +1141,10 @@ bool ProtectSegments(Library* lib, const uint8_t* data, std::string* error);
 // register except the mrs destination (x16 is restored too) and calls
 // GesherThreadBlock / GesherSetThreadBlock. Data words inside .text that
 // happen to match the encoding are skipped where $d mapping symbols mark
-// them (CollectTextDataRanges); without mapping symbols the scan covers
-// the whole segment, as before.
+// them (CollectTextDataRanges). Mapping symbols exist only in unstripped
+// libraries: a stripped library (no .symtab) is still scanned in full, so
+// it keeps the risk that a data word matching the encoding is rewritten
+// (Hark review finding 8). This narrows the risk; it does not close it.
 constexpr size_t kTpStubSlot = 208;     // code (<=176) + literal + padding
 constexpr size_t kTpStubLiteral = 192;  // helper address within the slot
 constexpr uint32_t kMrsTpidrEl0 = 0xD53BD040u;
@@ -1293,6 +1295,7 @@ void CollectTextDataRanges(Library* lib, const uint8_t* data, size_t size) {
   }
   if (marks.empty()) return;
   std::sort(marks.begin(), marks.end());
+  auto& ranges = lib->text_data_ranges;
   for (size_t i = 0; i < marks.size(); ++i) {
     if (!marks[i].second) continue;
     uint64_t end = i + 1 < marks.size() ? marks[i + 1].first : UINT64_MAX;
@@ -1304,14 +1307,35 @@ void CollectTextDataRanges(Library* lib, const uint8_t* data, size_t size) {
         break;
       }
     }
-    if (end > marks[i].first) lib->text_data_ranges.emplace_back(marks[i].first, end);
+    if (end > marks[i].first) ranges.emplace_back(marks[i].first, end);
   }
+  // Sorted by start with overlapping/adjacent ranges merged, so
+  // InTextDataRange can binary-search (it runs per word over every
+  // executable segment).
+  std::sort(ranges.begin(), ranges.end());
+  size_t out = 0;
+  for (size_t i = 1; i < ranges.size(); ++i) {
+    if (ranges[i].first <= ranges[out].second) {
+      ranges[out].second = std::max(ranges[out].second, ranges[i].second);
+    } else {
+      ranges[++out] = ranges[i];
+    }
+  }
+  if (!ranges.empty()) ranges.resize(out + 1);
 }
 
+// text_data_ranges is sorted by start and non-overlapping
+// (CollectTextDataRanges): the only candidate is the last range starting at
+// or before vaddr.
 bool InTextDataRange(const Library* lib, uint64_t vaddr) {
-  for (const auto& r : lib->text_data_ranges)
-    if (vaddr >= r.first && vaddr < r.second) return true;
-  return false;
+  const auto& ranges = lib->text_data_ranges;
+  auto it = std::upper_bound(ranges.begin(), ranges.end(), vaddr,
+                             [](uint64_t v, const std::pair<uint64_t, uint64_t>& r) {
+                               return v < r.first;
+                             });
+  if (it == ranges.begin()) return false;
+  --it;
+  return vaddr < it->second;
 }
 
 bool RejectShadowCallStack(Library* lib, std::string* error) {

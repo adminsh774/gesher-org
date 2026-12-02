@@ -161,14 +161,19 @@ thread_local Arena* g_building_arena = nullptr;
 // pthread-key destructor passes that touches TLS must not rebuild a
 // per-thread arena: POSIX stops calling destructors after
 // PTHREAD_DESTRUCTOR_ITERATIONS passes, so a rebuilt arena could leak.
-// Exiting threads share one fallback arena instead (built once, kept in
-// g_arenas so module publication keeps its images current, never freed;
-// writes from a dying thread are unobservable).
+// An exiting thread gets its OWN fallback arena instead (built once per
+// thread, kept in g_arenas so module publication keeps its images current,
+// never freed: a small leak on this re-entrant exit path). One arena per
+// exiting thread, never shared, so concurrent destructors on different
+// threads never write the same TLS storage.
 thread_local bool g_thread_exiting = false;
-std::atomic<Arena*> g_fallback_arena{nullptr};
+thread_local Arena* t_fallback_arena = nullptr;
 #endif
 
-Arena* BuildArenaLocked();  // defined below; the arena destructor builds the fallback
+// keep_stash: leave g_building_arena set on return (the caller clears it
+// once the arena is published, see TlsSetupThread). Whatever the value,
+// every other exit clears it, so a failed build cannot leave a stale stash.
+Arena* BuildArenaLocked(bool keep_stash);  // defined below; the arena destructor builds the fallback
 
 // Under g_mutex.
 void RemoveArenaLocked(Arena* a) {
@@ -209,11 +214,9 @@ void ArenaDestructor(void* p) {
     return;
   }
 #ifndef _WIN32
-  // Later destructor passes on this thread share the fallback arena
-  // (see g_thread_exiting); build it now, while the mutex is held.
-  if (g_fallback_arena.load(std::memory_order_relaxed) == nullptr) {
-    if (Arena* fb = BuildArenaLocked()) g_fallback_arena.store(fb, std::memory_order_release);
-  }
+  // Later destructor passes on this thread use this thread's own fallback
+  // arena (see g_thread_exiting); build it now, while the mutex is held.
+  if (t_fallback_arena == nullptr) t_fallback_arena = BuildArenaLocked(false);
 #endif
   RemoveArenaLocked(a);
   FreeRetiredArenasLocked();
@@ -295,8 +298,24 @@ void CopyImage(uint8_t* dst, const TlsModule* m) {
   }
 }
 
+#ifndef _WIN32
+// Clears g_building_arena on every exit from a build unless the caller asked
+// to keep it (and the build succeeded).
+struct BuildStashGuard {
+  bool keep = false;
+  ~BuildStashGuard() {
+    if (!keep) g_building_arena = nullptr;
+  }
+};
+#endif
+
 // Under g_mutex.
-Arena* BuildArenaLocked() {
+Arena* BuildArenaLocked(bool keep_stash) {
+#ifndef _WIN32
+  BuildStashGuard stash_guard;
+#else
+  (void)keep_stash;
+#endif
   auto* a = new Arena();
 #ifdef _WIN32
   a->reservation = static_cast<uint8_t*>(
@@ -356,19 +375,23 @@ Arena* BuildArenaLocked() {
   }
   FreeRetiredArenasLocked();
   g_arenas.push_back(a);
+#ifndef _WIN32
+  stash_guard.keep = keep_stash;
+#endif
   return a;
 }
 
 Arena* BuildArena() {
   std::lock_guard<std::mutex> lock(g_mutex);
 #ifndef _WIN32
-  // A thread that left while a fork held the mutex could not build the
+  // A thread that left while a fork held the mutex could not build its
   // fallback arena; build it at this first locked opportunity.
-  if (g_fallback_arena.load(std::memory_order_relaxed) == nullptr && g_thread_exiting) {
-    if (Arena* fb = BuildArenaLocked()) g_fallback_arena.store(fb, std::memory_order_release);
+  if (g_thread_exiting) {
+    if (t_fallback_arena == nullptr) t_fallback_arena = BuildArenaLocked(false);
+    return t_fallback_arena;
   }
 #endif
-  return BuildArenaLocked();
+  return BuildArenaLocked(true);
 }
 
 Arena* CurrentArena() {
@@ -378,8 +401,7 @@ Arena* CurrentArena() {
 #else
   if (!g_slots_ready) return nullptr;
   Arena* a = static_cast<Arena*>(pthread_getspecific(g_arena_key));
-  if (a == nullptr && g_thread_exiting)
-    a = g_fallback_arena.load(std::memory_order_acquire);
+  if (a == nullptr && g_thread_exiting) a = t_fallback_arena;
   return a;
 #endif
 }
@@ -675,21 +697,30 @@ bool TlsRollbackModule(TlsModule* m) {
 
 int64_t TlsTpOffset(const TlsModule& m) { return m.tp_offset; }
 
+#ifndef _WIN32
+// Clears the building-arena stash on every exit from the arena setup below
+// (success, failure), so it never outlives the build it covered.
+struct BuildingArenaScope {
+  ~BuildingArenaScope() { g_building_arena = nullptr; }
+};
+#endif
+
 bool TlsSetupThread() {
   if (!EnsureSlots()) return false;
   Arena* a = CurrentArena();
   if (a == nullptr) {
+#ifndef _WIN32
+    BuildingArenaScope building_scope;
+#endif
     a = BuildArena();
     if (a == nullptr) return false;
 #ifdef _WIN32
     FlsSetValue(g_fls, a);
 #else
-    // An exiting thread whose fallback arena exists uses it through
-    // CurrentArena; setting the key again would only schedule another
-    // destructor pass for an arena that must not be freed.
-    if (!(g_thread_exiting && a == g_fallback_arena.load(std::memory_order_relaxed)))
-      pthread_setspecific(g_arena_key, a);
-    g_building_arena = nullptr;
+    // An exiting thread uses its own fallback arena through CurrentArena;
+    // setting the key again would only schedule another destructor pass for
+    // an arena that must not be freed.
+    if (!g_thread_exiting) pthread_setspecific(g_arena_key, a);
 #endif
     CommitStack();
   }
