@@ -318,6 +318,8 @@ int GuestMsgFlags(int host_flags) {
 
 }  // namespace
 
+bool IsSocketFd(int fd) { return LookupSocket(fd) != nullptr; }
+
 int RegisterSocketFd(int fd) {
   RegisterOfd(fd, O_RDWR);
   RegisterMemfdIfSealed(fd, fd);

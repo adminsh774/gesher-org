@@ -94,7 +94,11 @@ int memfd_create(const char* name, unsigned int flags);
 
 void* mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...);
 
+#if defined(__APPLE__)
+int shm_open(const char* name, int oflag, mode_t mode);
+#else
 int shm_open(const char* name, int oflag, ...);
+#endif
 int shm_unlink(const char* name);
 
 #ifdef __cplusplus

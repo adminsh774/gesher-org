@@ -272,7 +272,7 @@ void Prune(const std::string& root, const std::string& keep) {
       closedir_fn(temps);
       continue;
     }
-    int64_t written = st.st_mtimespec.tv_sec;
+    int64_t written = st.st_mtim.tv_sec;
     if (now < written || now - written < kWeek) continue;
     DIR* files = opendir_fn(sub.c_str());
     if (files != nullptr) {

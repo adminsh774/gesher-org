@@ -54,6 +54,34 @@ int DupTo(int old_fd, int new_fd, bool cloexec) {
 
 }  // namespace
 
+bool FdIsHostBacked(int fd) {
+  // A binder fd travels only when a real host descriptor backs it (binder.cc
+  // sends handle 0 otherwise, which the broker refuses).
+  if (IsEventfd(fd) || IsTimerfd(fd) || IsInotify(fd) || IsEpollFd(fd) || IsBinderFd(fd)) {
+    return false;
+  }
+  if (IsSocketFd(fd) || IsSyncFence(fd)) return true;
+  std::shared_ptr<OpenFileDescription> ofd;
+  if (!LookupOfd(fd, &ofd)) return false;
+  return (ofd->local_flags.load() & O_PATH) == 0;
+}
+
+int AdoptBinderFd(int host_fd, uint32_t kind, uint32_t metadata) {
+  (void)metadata;
+  if (kind == 4 /* kSocketFileDescription */) return RegisterSocketFd(host_fd);
+  if (kind == 5 /* kNativeFenceFileDescription */) return RegisterFenceFd(host_fd);
+  int host_flags = host::fcntl()(host_fd, F_GETFL);
+  if (host_flags < 0) return -1;
+  int linux_flags = host_flags & 3;  // access mode coincides
+  if (host_flags & 0x0008) linux_flags |= O_APPEND;
+  if (host_flags & 0x0004) linux_flags |= O_NONBLOCK;
+  if (host_flags & 0x0010) linux_flags |= O_ASYNC;
+  RegisterOfd(host_fd, linux_flags);
+  RegisterMemfdIfSealed(host_fd, host_fd);
+  return host_fd;
+}
+
+
 gesher_handle HandleFromFd(int fd) {
   int pinned = host::dup()(fd);
   return pinned < 0 ? kInvalidHandle : pinned;

@@ -275,8 +275,9 @@ std::string CmdlineContent(pid_t pid) {
 std::string EnvironContent(pid_t pid) {
   if (pid != getpid()) return {};
   std::string out;
-  extern char** environ;
-  for (char** entry = environ; *entry != nullptr; ++entry) {
+  using EnvironFn = char*** (*)();
+  static EnvironFn environ_fn = host::Resolve<EnvironFn>("_NSGetEnviron");
+  for (char** entry = *environ_fn(); *entry != nullptr; ++entry) {
     out += *entry;
     out += '\0';
   }

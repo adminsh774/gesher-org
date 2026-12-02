@@ -248,8 +248,7 @@ inline Identity Read() {
   id.manufacturer = "Apple";
   char model[128] = {};
   size_t size = sizeof(model);
-  extern int sysctlbyname(const char*, void*, size_t*, void*, size_t);
-  if (sysctlbyname("hw.model", model, &size, nullptr, 0) == 0) {
+  if (::sysctlbyname("hw.model", model, &size, nullptr, 0) == 0) {
     id.model = Clean(model);
   }
   if (Placeholder(id.model)) id.model = kFallbackModel;

@@ -267,16 +267,11 @@ void RenewMemfdWriteLeaseInChild(void*) {
 
 extern "C" {
 
-int shm_open(const char* name, int oflag, ...) {
-  using Fn = int (*)(const char*, int, ...);
+// Darwin declares shm_open with a mode_t third parameter (not variadic);
+// callers pass the mode only with O_CREAT, as on Linux.
+int shm_open(const char* name, int oflag, mode_t mode) {
+  using Fn = int (*)(const char*, int, mode_t);
   static Fn fn = gesher::host::Resolve<Fn>("shm_open");
-  mode_t mode = 0;
-  if (oflag & O_CREAT) {
-    va_list ap;
-    va_start(ap, oflag);
-    mode = static_cast<mode_t>(va_arg(ap, int));
-    va_end(ap);
-  }
   int fd = fn(name, oflag, mode);
   if (fd < 0) return gesher::FailWithLastError();
   gesher::RegisterOfd(fd, oflag & O_ACCMODE);

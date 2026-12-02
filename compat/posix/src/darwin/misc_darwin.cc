@@ -603,3 +603,15 @@ void closelog(void) {
 }
 
 }  // extern "C"
+
+namespace gesher {
+// The POSIX environment table (stdlib.h's environ macro): Darwin's own,
+// reached through _NSGetEnviron so no shadow table is needed.
+char*** EnvironmentSlot() {
+  using Fn = char*** (*)();
+  static Fn fn = host::Resolve<Fn>("_NSGetEnviron");
+  return fn();
+}
+}  // namespace gesher
+
+extern "C" char*** gesher_environment_slot() { return gesher::EnvironmentSlot(); }

@@ -83,9 +83,17 @@ void SignalSyncFence(int fd, int status) {
 }
 
 int RegisterFenceFd(int fd) {
+  // A fence received over binder: its pipe already carries the signal byte
+  // (only completed fences travel), so the state starts signaled.
+  auto state = std::make_shared<FenceState>();
+  state->read_fd = fd;
+  state->signaled.store(true);
+  state->status.store(1);
+  state->timestamp_ns.store(NowNs());
+  state->name = "gesher-fence";
   RegisterOfd(fd, O_RDONLY);
-  std::lock_guard<std::mutex> lock(fences_mutex);
-  fences[fd] = true;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_fences[fd] = state;
   return fd;
 }
 

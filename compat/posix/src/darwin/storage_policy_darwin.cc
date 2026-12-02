@@ -318,8 +318,8 @@ SmallFile ReadSmallFile(const std::string& path) {
     host::close()(fd);
     return result;
   }
-  result.mtime_sec = st.st_mtimespec.tv_sec;
-  result.mtime_nsec = st.st_mtimespec.tv_nsec;
+  result.mtime_sec = st.st_mtim.tv_sec;
+  result.mtime_nsec = st.st_mtim.tv_nsec;
   result.size = st.st_size;
   struct timespec now;
   clock_gettime(CLOCK_REALTIME, &now);
