@@ -1237,7 +1237,33 @@ void EmitTpStub(uint8_t* stub, const uint8_t* site, uint32_t rt, bool is_mrs) {
   std::memcpy(stub + kTpStubLiteral, &helper, 8);
 }
 
+// ShadowCallStack prologue/epilogue: str x30, [x18], #8 / ldr x30, [x18, #-8]!
+// Darwin reserves x18 and the OS may clobber it, so a guest library built
+// with SCS would write through a clobbered register. Refuse loudly instead
+// of corrupting silently (SCS guest libraries are unsupported in v1).
+constexpr uint32_t kScsPush = 0xF800865Eu;
+constexpr uint32_t kScsPop = 0xF85F8E5Eu;
+
+bool RejectShadowCallStack(Library* lib, std::string* error) {
+  for (uint16_t i = 0; i < lib->file_phnum; ++i) {
+    const Elf64_Phdr& ph = lib->file_phdr[i];
+    if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_X)) continue;
+    const uint8_t* seg = lib->load_bias + ph.p_vaddr;
+    for (uint64_t at = 0; at + 4 <= ph.p_filesz; at += 4) {
+      uint32_t w;
+      std::memcpy(&w, seg + at, 4);
+      if (w == kScsPush || w == kScsPop) {
+        Fail(error, lib->name +
+                        ": built with ShadowCallStack (x18 is reserved on Darwin); unsupported");
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool RewriteThreadPointerAccess(Library* lib, std::string* error) {
+  if (!RejectShadowCallStack(lib, error)) return false;
   if (lib->island_size == 0) return true;
   uint8_t* island = lib->base + lib->island_offset;
   // Writable island (the copy path already mapped it RW; the file-view

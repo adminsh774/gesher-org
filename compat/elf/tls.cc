@@ -130,6 +130,7 @@ pthread_key_t g_arena_key = 0;
 // Guest-set thread pointer override (__set_tls / rewritten msr sites):
 // nonzero wins over the loader arena's TP in GesherThreadBlock.
 pthread_key_t g_tp_override_key = 0;
+pthread_key_t g_tp_override_set_key = 0;  // distinguishes TP=0 from no override
 bool g_slots_ready = false;
 #endif
 
@@ -210,7 +211,8 @@ bool EnsureSlots() {
 #else
 void InitSlots() {
   g_slots_ready = pthread_key_create(&g_arena_key, ArenaDestructor) == 0 &&
-                  pthread_key_create(&g_tp_override_key, nullptr) == 0;
+                  pthread_key_create(&g_tp_override_key, nullptr) == 0 &&
+                  pthread_key_create(&g_tp_override_set_key, nullptr) == 0;
 }
 
 bool EnsureSlots() {
@@ -406,14 +408,23 @@ uintptr_t TlsCurrentThreadPointer() {
 
 bool TlsSetupThread();
 
+#ifndef _WIN32
+// The thread pointer guest code sees: the __set_tls override when one is
+// set, else the arena's. Static TLS addressing must derive from this, or
+// mrs-based accesses and __tls_get_addr would name two addresses for one
+// variable after a guest __set_tls.
+uintptr_t EffectiveTp(Arena* a) {
+  if (pthread_getspecific(g_tp_override_set_key) != nullptr)
+    return reinterpret_cast<uintptr_t>(pthread_getspecific(g_tp_override_key));
+  return a != nullptr ? a->tp : 0;
+}
+#endif
+
 uintptr_t GesherThreadBlock() {
   if (!EnsureSlots()) return 0;
 #ifndef _WIN32
-  if (uintptr_t override_tp =
-          reinterpret_cast<uintptr_t>(pthread_getspecific(g_tp_override_key));
-      override_tp != 0) {
-    return override_tp;
-  }
+  if (pthread_getspecific(g_tp_override_set_key) != nullptr)
+    return reinterpret_cast<uintptr_t>(pthread_getspecific(g_tp_override_key));
 #endif
   if (!TlsSetupThread()) return 0;
   return TlsCurrentThreadPointer();
@@ -422,7 +433,38 @@ uintptr_t GesherThreadBlock() {
 void GesherSetThreadBlock(uintptr_t tp) {
   if (!EnsureSlots()) return;
 #ifndef _WIN32
+  if (!TlsSetupThread()) return;
+  Arena* a = CurrentArena();
+  if (a == nullptr) return;
+  const uintptr_t current = EffectiveTp(a);
+  if (tp == current && pthread_getspecific(g_tp_override_set_key) != nullptr) return;
+  if (tp != current) {
+    // The guest takes over its thread block (bionic thread setup, an ELF
+    // executable's own TLS layout): static TLS follows the new pointer.
+    // Copy the static region so variable values survive the switch, and
+    // drop cached static bases so they are recomputed from the new TP.
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_static_size != 0 && tp >= g_static_size) {
+      std::memcpy(reinterpret_cast<void*>(tp - g_static_size),
+                  reinterpret_cast<const void*>(current - g_static_size), g_static_size);
+    }
+    for (auto it = a->module_base.begin(); it != a->module_base.end();) {
+      auto entry = g_modules.find(it->first);
+      if (entry != g_modules.end() && entry->second.module->is_static)
+        it = a->module_base.erase(it);
+      else
+        ++it;
+    }
+    for (auto it = a->published_base.begin(); it != a->published_base.end();) {
+      auto entry = g_modules.find(it->first);
+      if (entry != g_modules.end() && entry->second.module->is_static)
+        it = a->published_base.erase(it);
+      else
+        ++it;
+    }
+  }
   pthread_setspecific(g_tp_override_key, reinterpret_cast<void*>(tp));
+  pthread_setspecific(g_tp_override_set_key, reinterpret_cast<void*>(uintptr_t{1}));
 #else
   (void)tp;
 #endif
@@ -512,7 +554,11 @@ bool TlsPrepareModule(TlsModule* m) {
   // prepared image. Foreign Arenas remain excluded until graph publication.
   Arena* a = CurrentArena();
   if (m->is_static && a != nullptr && a->module_base.count(m->module_id) == 0) {
+#ifndef _WIN32
+    auto* base = reinterpret_cast<uint8_t*>(static_cast<intptr_t>(EffectiveTp(a)) + m->tp_offset);
+#else
     auto* base = reinterpret_cast<uint8_t*>(a->tp + m->tp_offset);
+#endif
     CopyImage(base, m);
     a->module_base.emplace(m->module_id, base);
   }
@@ -621,7 +667,11 @@ void* TlsGetAddr(size_t module_id, size_t offset) {
   }
   uint8_t* base;
   if (m->is_static) {
+#ifndef _WIN32
+    base = reinterpret_cast<uint8_t*>(static_cast<intptr_t>(EffectiveTp(a)) + m->tp_offset);
+#else
     base = reinterpret_cast<uint8_t*>(a->tp + m->tp_offset);
+#endif
     // General-dynamic access during the owner's relocation uses the initial
     // image, like a dynamic-only module. Caching preserves resolver writes
     // across later preparation and publication.
