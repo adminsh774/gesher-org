@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""Negative controls for tools/boot-image/gate.py (F25).
+
+A gate that has never failed is not a gate.  This builds a synthetic but
+format-faithful arm64 boot image (ELF64 oats with an oatdata symbol, OatHeader
+r4 layout, ImageHeader r4 layout, vdex, jars with real zip CRCs) plus a fake
+oatdump, proves the gate PASSES it, and then proves each required control
+fails with the named check:
+
+  (i)   the x86_64 image passed as the arm64 image       -> elf (e_machine)
+  (ii)  one byte flipped in the oat header features      -> oat-header (features)
+  (iii) a Windows path injected into the string dump     -> strings
+and more: 4 KiB alignment, wrong boot-image chain, stale vdex checksum, an
+oatdump that cannot disassemble arm64, class-set delta, nondeterministic
+rebuild, build-info parity, wrong ISA in the oatdump header.
+
+  python tools/boot-image/test_gate.py          # exit 0 when every control behaves
+"""
+import contextlib
+import io
+import json
+import os
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import gate  # noqa: E402
+
+PAGE = 16384
+JARS = gate.DEFAULT_JARS
+CHUNKS = [3, 1, 1]
+STEMS = gate.CHUNK_STEMS
+FILTERS = gate.DEFAULT_FILTERS
+
+
+def rnd(seed, n):
+    x = seed * 2654435761 & 0xFFFFFFFF
+    out = []
+    for _ in range(n):
+        x = (x * 1103515245 + 12345) & 0xFFFFFFFF
+        out.append(x)
+    return out
+
+
+def cstr(s):
+    return s.encode() + b'\0'
+
+
+def make_jar(path, seed):
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('classes.dex', b'dex\n035\0' + bytes(rnd(seed, 40) and [x & 255 for x in rnd(seed, 200)]))
+        z.writestr('classes2.dex', b'dex\n035\0' + bytes([x & 255 for x in rnd(seed + 99, 120)]))
+
+
+def jar_crcs(path):
+    return gate.jar_dex_crcs(path)
+
+
+def make_oat(path, *, machine=gate.EM_AARCH64, align=PAGE, isa=gate.ISA_ARM64, features=gate.DEFAULT_BITMAP,
+             checksum=0, kv=None, dex_count=1, version=gate.OAT_VERSION):
+    kvb = b''
+    for k in sorted(kv):
+        v = kv[k]
+        kvb += cstr(k) + cstr(v)
+        pad = gate.NON_DETERMINISTIC_PAD.get(k.encode())
+        if pad:
+            kvb += b'\0' * (pad - len(v))
+    oat_off = 0x4000
+    hdr = gate.OAT_MAGIC + version + struct.pack('<16I', checksum, isa, features, dex_count, 0, 0, oat_off,
+                                                 0x8000, 0, 0, 0, 0, 0, 0, 0, len(kvb)) + kvb
+    # layout: ehdr(64) phdr(56) shdr(3*64) dynsym(48) dynstr
+    dynstr = b'\0oatdata\0'
+    ehdr_size, ph_off, sh_off = 64, 64, 64 + 56
+    dynsym_off = sh_off + 3 * 64
+    dynstr_off = dynsym_off + 48
+    assert dynstr_off + len(dynstr) < oat_off
+    total = oat_off + len(hdr)
+    ehdr = b'\x7fELF' + bytes([2, 1, 1, 0]) + b'\0' * 8
+    ehdr += struct.pack('<HHIQQQIHHHHHH', 3, machine, 1, 0, ph_off, sh_off, 0, 64, 56, 1, 64, 3, 0)
+    phdr = struct.pack('<IIQQQQQQ', 1, 5, 0, 0, 0, total, total, align)
+    sh_null = b'\0' * 64
+    sh_dynsym = struct.pack('<IIQQQQIIQQ', 0, 11, 2, 0, dynsym_off, 48, 2, 1, 8, 24)
+    sh_dynstr = struct.pack('<IIQQQQIIQQ', 0, 3, 2, 0, dynstr_off, len(dynstr), 0, 0, 1, 0)
+    sym0 = b'\0' * 24
+    sym1 = struct.pack('<IBBHQQ', 1, 0x11, 0, 1, oat_off, 64)
+    blob = bytearray(total)
+    blob[0:len(ehdr)] = ehdr
+    blob[ph_off:ph_off + 56] = phdr
+    blob[sh_off:sh_off + 192] = sh_null + sh_dynsym + sh_dynstr
+    blob[dynsym_off:dynsym_off + 48] = sym0 + sym1
+    blob[dynstr_off:dynstr_off + len(dynstr)] = dynstr
+    # base_oat_offset must equal the oatdata file offset
+    blob[oat_off:oat_off + len(hdr)] = hdr
+    struct.pack_into('<I', blob, oat_off + 8 + 4 * 6, oat_off)
+    with open(path, 'wb') as f:
+        f.write(blob)
+
+
+def make_art(path, **h):
+    d = dict(reservation=0, components=0, image_begin=0x60000000, image_size=0x8000, image_checksum=1,
+             oat_checksum=0, oat_file_begin=0x70000000, oat_data_begin=0x70004000, oat_data_end=0x70040123,
+             oat_file_end=0x70080000, boot_begin=0, boot_size=0, boot_components=0, boot_checksum=0,
+             roots=0, pointer_size=8, magic=gate.IMAGE_MAGIC, version=gate.IMAGE_VERSION)
+    d.update(h)
+    body = struct.pack('<16I', d['reservation'], d['components'], d['image_begin'], d['image_size'],
+                       d['image_checksum'], d['oat_checksum'], d['oat_file_begin'], d['oat_data_begin'],
+                       d['oat_data_end'], d['oat_file_end'], d['boot_begin'], d['boot_size'],
+                       d['boot_components'], d['boot_checksum'], d['roots'], d['pointer_size'])
+    with open(path, 'wb') as f:
+        f.write(d['magic'] + d['version'] + body + b'\0' * 4096)
+
+
+def make_vdex(path, checksums, version=gate.VDEX_VERSION):
+    hdr = gate.VDEX_MAGIC + version + struct.pack('<I', 4)
+    secs_off = len(hdr) + 4 * 12
+    cs = struct.pack('<%dI' % len(checksums), *checksums)
+    secs = struct.pack('<III', 0, secs_off, len(cs)) + struct.pack('<III', 1, 0, 0) * 1 + \
+        struct.pack('<III', 2, 0, 0) + struct.pack('<III', 3, 0, 0)
+    with open(path, 'wb') as f:
+        f.write(hdr + secs + cs)
+
+
+def build_image(root, name, **opt):
+    """A complete good arm64 image dir (or one with the named defect)."""
+    d = os.path.join(root, name)
+    jars = os.path.join(root, 'jars')
+    os.makedirs(d)
+    os.makedirs(jars, exist_ok=True)
+    for i, j in enumerate(JARS):
+        p = os.path.join(jars, j + '.jar')
+        if not os.path.exists(p):
+            make_jar(p, i + 1)
+    crcs = {j: jar_crcs(os.path.join(jars, j + '.jar')) for j in JARS}
+    lay_pos = 0
+    first_hdrs = []
+    img_no = 0
+    for ci, (stem, n, flt) in enumerate(zip(STEMS, CHUNKS, FILTERS)):
+        cjars = JARS[lay_pos:lay_pos + n]
+        bcp = ':'.join(j + '.jar' for j in JARS[:lay_pos + n])
+        for ii, jar in enumerate(cjars):
+            img = stem if ii == 0 else 'boot-' + jar
+            checksum = 0x1000 + img_no
+            image_checksum = 0xA000 + img_no * 7
+            entries = []
+            for pi in range(ci):
+                entries.append('i;%d/%08x' % (CHUNKS[pi], first_hdrs[pi]['image_checksum']))
+            for j in JARS[lay_pos:lay_pos + n]:
+                entries.append('d/%08x' % gate.multidex_checksum(crcs[j]))
+            if ci == 0:
+                entries = ['d/%08x' % gate.multidex_checksum(crcs[j]) for j in JARS[:n]]
+            kv = {'dex2oat-cmdline': 'x', 'bootclasspath': bcp, 'bootclasspath-checksums': ':'.join(entries),
+                  'compiler-filter': flt, 'concurrent-copying': 'false', 'debuggable': 'false'}
+            make_oat(os.path.join(d, img + '.oat'), checksum=checksum, kv=kv,
+                     machine=opt.get('machine', gate.EM_AARCH64), align=opt.get('align', PAGE))
+            make_vdex(os.path.join(d, img + '.vdex'), crcs[jar])
+            begin = 0x60000000 + ci * 0x40000 + ii * 0x10000
+            h = dict(components=n if ii == 0 else 0, reservation=0x30000 if ci == 0 and ii == 0 else
+                     (0x10000 if ii == 0 else 0), image_begin=begin, image_checksum=image_checksum,
+                     oat_checksum=checksum, oat_file_begin=0x70000000 + img_no * 0x100000,
+                     oat_data_begin=0x70000000 + img_no * 0x100000 + 0x4000,
+                     oat_data_end=0x70000000 + img_no * 0x100000 + 0x40123,
+                     oat_file_end=0x70000000 + img_no * 0x100000 + 0x80000)
+            if ci > 0 and ii == 0:
+                chk = 0
+                for f in first_hdrs:
+                    chk ^= f['image_checksum']
+                h.update(boot_begin=0x60000000, boot_size=sum(f['reservation'] for f in first_hdrs),
+                         boot_components=sum(CHUNKS[:ci]), boot_checksum=chk)
+                if opt.get('bad_chain') and ci == 1:
+                    h['boot_checksum'] ^= 1
+            if ii == 0:
+                first_hdrs.append(dict(h))
+            if opt.get('four_k_image_begin') and img_no == 0:
+                h['image_begin'] = 0x60001000
+            make_art(os.path.join(d, img + '.art'), **h)
+            img_no += 1
+        lay_pos += n
+    if opt.get('stale_vdex'):
+        make_vdex(os.path.join(d, 'boot-framework.vdex'), [0xDEADBEEF])
+    return d
+
+
+FAKE_OATDUMP = r'''#!%(py)s
+import json, sys, os
+cfg = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fake_oatdump.json')))
+a = sys.argv[1:]
+def has(p): return any(x.startswith(p) for x in a)
+if has('--header-only'):
+    print('MAGIC:\noat\n\nINSTRUCTION SET:\n%%s\n\nINSTRUCTION SET FEATURES:\n%%s\n' %% (cfg['isa'], cfg['features']))
+elif has('--list-classes'):
+    oat = [x for x in a if x.startswith('--oat-file=')][0].split('=', 1)[1]
+    for i, c in enumerate(cfg['classes'].get(os.path.basename(oat), cfg['classes']['*'])):
+        print('%%d: %%s (offset=0x0000%%x) (type_idx=%%d) (Initialized) (AllCompiled)' %% (i, c, i, i))
+elif has('--class-filter='):
+    for m in range(cfg['methods']):
+        print('    CODE: (code_offset=0x00001000 size=32)...')
+        if cfg['disassemble']:
+            for k in range(4):
+                print('      0x%%08x: d10083ff\tsub sp, sp, #0x20 (32)' %% (0x1000 + 4 * k))
+            print('      0x00001010: f9400a73\tldr x19, [x19, #16]')
+        else:
+            print('      NO CODE!')
+elif has('--image='):
+    sys.stdout.write(open(cfg['strings']).read())
+else:
+    sys.exit(2)
+'''
+
+
+def make_oatdump(root, **over):
+    cfg = dict(isa='Arm64', features='a53,crc,-lse,-fp16,-dotprod,-sve', methods=10, disassemble=True,
+               classes={'*': ['Ljava/lang/Object;', 'Ljava/lang/String;', 'Ljava/util/List;']},
+               strings=os.path.join(root, 'strings.txt'))
+    cfg.update(over)
+    with open(cfg['strings'], 'w') as f:
+        f.write(cfg.pop('strings_text', None) or 'String "hello" \nString "Mac OS X"\nString "aarch64"\n')
+    path = os.path.join(root, 'fake_oatdump.py')
+    with open(path, 'w') as f:
+        f.write(FAKE_OATDUMP % {'py': sys.executable})
+    os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
+    with open(os.path.join(root, 'fake_oatdump.json'), 'w') as f:
+        json.dump(cfg, f)
+    return path
+
+
+def run_gate(*argv):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = gate.main(list(argv))
+    return code, buf.getvalue()
+
+
+def main():
+    results = []
+    root = tempfile.mkdtemp(prefix='gate-test-')
+    try:
+        good = build_image(root, 'good')
+        jars = os.path.join(root, 'jars')
+        oatdump = make_oatdump(root)
+        base = ['--image-dir', good, '--jars-dir', jars, '--oatdump', oatdump, '--strings-dump', os.path.join(root, 'strings.txt')]
+
+        def control(label, expect_check, argv, *, expect_pass=False):
+            code, out = run_gate(*argv)
+            if expect_pass:
+                okk = code == 0 and 'GATE PASS' in out
+            else:
+                okk = code == 1 and ('GATE FAIL: %s:' % expect_check) in out
+            line = [l for l in out.splitlines() if l.startswith('GATE FAIL') or l.startswith('GATE PASS')]
+            results.append((label, okk))
+            print('%s %-62s %s' % ('PASS' if okk else 'FAIL', label, line[0] if line else out.strip()[-200:]))
+            if not okk:
+                print(out)
+
+        control('baseline: good arm64 image passes', None, base, expect_pass=True)
+
+        # (i) the x86_64 image passed as the arm64 image
+        x86 = build_image(root, 'x86', machine=62)
+        control('(i) x86_64 image as the arm64 image (e_machine)', 'elf',
+                ['--image-dir', x86] + base[2:])
+
+        # (ii) one byte flipped in the oat header features
+        flipped = os.path.join(root, 'flip')
+        shutil.copytree(good, flipped)
+        p = os.path.join(flipped, 'boot.oat')
+        with open(p, 'rb') as f:
+            data = bytearray(f.read())
+        off = data.index(gate.OAT_MAGIC, 0x4000)
+        data[off + 8 + 4 * 2] ^= 0x04        # instruction_set_features bitmap: toggles lse
+        with open(p, 'wb') as f:
+            f.write(data)
+        control('(ii) one byte flipped in the oat header features', 'oat-header',
+                ['--image-dir', flipped] + base[2:])
+
+        # (iii) a Windows path injected into the string dump
+        bad = os.path.join(root, 'strings-bad.txt')
+        with open(bad, 'w') as f:
+            f.write('String "hello"\nString "C:\\Users\\runneradmin\\boot-image"\n')
+        control('(iii) Windows path in the string dump', 'strings', base[:-1] + [bad])
+        for text, label in (('String "gesher.exe"\n', '".exe" in the string dump'),
+                            ('String "Windows 10"\n', '"windows" in the string dump'),
+                            ('String "amd64"\n', 'os.arch amd64 in the string dump')):
+            with open(bad, 'w') as f:
+                f.write(text)
+            control(label, 'strings', base[:-1] + [bad])
+
+        control('4 KiB-aligned oat segments', 'elf', ['--image-dir', build_image(root, 'align4k', align=4096)] + base[2:])
+        control('image_begin not 16 KiB aligned', 'image-header',
+                ['--image-dir', build_image(root, 'img4k', four_k_image_begin=True)] + base[2:])
+        control('boot image checksum chain broken', 'image-header',
+                ['--image-dir', build_image(root, 'chain', bad_chain=True)] + base[2:])
+        control('vdex checksums do not match the jars', 'vdex',
+                ['--image-dir', build_image(root, 'vdex', stale_vdex=True)] + base[2:])
+        control('wrong feature baseline pinned', 'oat-header', base + ['--expect-features', 'a53,crc,lse'])
+        control('oatdump reports x86_64 instead of Arm64', 'oatdump',
+                ['--image-dir', good, '--jars-dir', jars, '--oatdump', make_oatdump(root, isa='X86_64'),
+                 '--strings-dump', os.path.join(root, 'strings.txt')])
+        control('oatdump cannot disassemble arm64 (no skip)', 'disassembly',
+                ['--image-dir', good, '--jars-dir', jars, '--oatdump', make_oatdump(root, disassemble=False),
+                 '--strings-dump', os.path.join(root, 'strings.txt')])
+        oatdump = make_oatdump(root)   # restore
+        # a reference with fewer classes (the fake lists the same classes for every oat, so use a saved list)
+        ref = os.path.join(root, 'ref-classes.txt')
+        with open(ref, 'w') as f:
+            f.write('0: Ljava/lang/Object; (offset=0x00000001) (type_idx=0) (Initialized) (AllCompiled)\n')
+        control('class set differs from a saved reference list', 'classes', base + ['--compare-classes', ref])
+        control('same class set passes (--compare-classes dir)', None, base + ['--compare-classes', good], expect_pass=True)
+
+        twin = os.path.join(root, 'twin')
+        shutil.copytree(good, twin)
+        control('determinism: identical rebuild passes', None, base + ['--compare-dir', twin], expect_pass=True)
+        with open(os.path.join(twin, 'boot-framework.vdex'), 'ab') as f:
+            f.write(b'\0')
+        control('determinism: one differing file fails', 'determinism', base + ['--compare-dir', twin])
+
+        a, b = os.path.join(root, 'bi-a.json'), os.path.join(root, 'bi-b.json')
+        run_gate('--write-build-info', a, '--art-commit', 'abc', '--gc', 'CMC')
+        run_gate('--write-build-info', b, '--art-commit', 'abc', '--gc', 'CMC')
+        control('parity: equal build info passes', None, base + ['--build-info-a', a, '--build-info-b', b], expect_pass=True)
+        run_gate('--write-build-info', b, '--art-commit', 'abc', '--gc', 'CC')
+        control('parity: GC type differs', 'parity', base + ['--build-info-a', a, '--build-info-b', b])
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+    failed = [l for l, ok in results if not ok]
+    print('\n%d controls, %d behaved, %d did not' % (len(results), len(results) - len(failed), len(failed)))
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

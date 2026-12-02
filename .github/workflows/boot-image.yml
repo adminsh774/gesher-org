@@ -170,3 +170,52 @@ jobs:
           name: boot-image-arm64
           path: boot-image/framework/arm64/
           if-no-files-found: error
+
+      # ---- F25: the arm64 boot image gate (tools/boot-image/gate.py) ----
+      # "dex2oat exited 0" proves nothing about the image. The gate checks what
+      # the Mac will need: 16 KiB ELF segments, arm64 oat/image/vdex headers
+      # against the pinned ART r4 layouts, the pinned feature baseline, the
+      # boot image checksum chain, arm64 disassembly, the class set against the
+      # x86_64 image, no host state in the strings, and byte-identical rebuilds.
+      # A gate failure fails the job; the arm64 artifact above stays downloadable.
+
+      # A gate that has never failed is not a gate: the negative controls run
+      # first, against fixtures the test builds (x86_64 image as arm64, a flipped
+      # features byte, a Windows path in the string dump, and more).
+      - name: Boot image gate negative controls
+        shell: pwsh
+        run: |
+          python tools/boot-image/test_gate.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The same arm64 image again, into its own directory, for the determinism check.
+      - name: Compile the arm64 boot image again (determinism)
+        shell: pwsh
+        run: >-
+          pwsh -NoProfile -File tools/boot-image/compile.ps1 -Dist dist -Out boot-image-b
+          -InstructionSet arm64
+          -Filter speed-profile -ExtensionFilter speed-profile -AppFilter speed
+          -BootProfiles boot-image/profiles/art-boot-image-profile.txt,boot-image/profiles/framework-boot-image-profile.txt,tools/boot-image/gesher-startup-profile.txt
+          -TimeoutMinutes 15
+
+      - name: arm64 boot image gate
+        shell: pwsh
+        run: |
+          $tag = (Select-String -Path aosp.lock -Pattern '^tag\s+(\S+)').Matches[0].Groups[1].Value
+          python tools/boot-image/gate.py --write-build-info boot-image/build-info-arm64.json --art-commit $tag --gc CMC --read-barrier false --page-size-agnostic true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/boot-image/gate.py --image-dir boot-image/framework/arm64 --jars-dir dist --oatdump dist/oatdump.exe `
+            --expect-features default `
+            --compare-classes boot-image/framework/x86_64 `
+            --compare-dir boot-image-b/framework/arm64 | Tee-Object -FilePath boot-image/gate-arm64.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content boot-image/gate-arm64.txt | Out-File -Append $env:GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: boot-image-gate
+          path: |
+            boot-image/gate-arm64.txt
+            boot-image/build-info-arm64.json
+          if-no-files-found: ignore
