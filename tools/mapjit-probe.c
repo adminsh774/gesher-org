@@ -284,21 +284,19 @@ static int RunEnforcement(int mode, const char* what) {
   return faulted;
 }
 
-// Cross-thread test under a shared depth-counted toggle (the F32
-// discipline): a worker thread executes region A's function in a loop
-// while the main thread rewrites region B under the shared toggle, and
-// vice versa. Returns 1 on success.
-static pthread_mutex_t g_toggle_mutex = PTHREAD_MUTEX_INITIALIZER;
-static int g_toggle_depth = 0;
+// Cross-thread test under per-thread depth-counted toggles (the F32
+// discipline): pthread_jit_write_protect_np flips the CALLING thread
+// only, so the depth counter is thread-local — each thread counts its
+// own toggles. A worker thread executes region A's function in a loop
+// (staying in EXEC mode on its own thread) while the main thread
+// rewrites region B under its own toggle, and vice versa. Returns 1
+// on success.
+static _Thread_local int g_toggle_depth = 0;
 static void ToggleAcquire(void) {
-  pthread_mutex_lock(&g_toggle_mutex);
   if (g_toggle_depth++ == 0) pthread_jit_write_protect_np(0);
-  pthread_mutex_unlock(&g_toggle_mutex);
 }
 static void ToggleRelease(void) {
-  pthread_mutex_lock(&g_toggle_mutex);
   if (--g_toggle_depth == 0) pthread_jit_write_protect_np(1);
-  pthread_mutex_unlock(&g_toggle_mutex);
 }
 
 static volatile int g_stop = 0;
@@ -530,7 +528,7 @@ int main(int argc, char** argv) {
          control ? "PASS" : "FAIL");
   printf("VERDICT toggle enforcement (write/exec faults): %s\n",
          (enforce_w && enforce_x) ? "PASS" : "FAIL");
-  printf("VERDICT cross-thread (shared toggle): %s\n",
+  printf("VERDICT cross-thread (per-thread toggles): %s\n",
          xthread ? "PASS" : "FAIL");
   printf("VERDICT real stub (32-byte, literal pool, branch-out): %s\n",
          stub ? "PASS" : "FAIL");
