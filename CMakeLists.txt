@@ -103,12 +103,13 @@ include(cmake/aosp/boringssl.cmake)
 include(cmake/aosp/libcore_native.cmake)
 include(cmake/aosp/brotli.cmake)
 
+# Conscrypt's libjavacrypto and compat/net: TLS, the host's trusted roots (docs/network.md).
+include(cmake/aosp/conscrypt.cmake)
+
 if(GESHER_PLATFORM STREQUAL "darwin")
-  message(STATUS "Gesher macOS port: Darwin configure stops after libcore; next blockers are conscrypt and the framework (Phase 4)")
+  message(STATUS "Gesher macOS port: Darwin configure stops after conscrypt; next blocker is the framework (Phase 4)")
   return()
 endif()
-# Conscrypt's libjavacrypto and compat/net: TLS, Windows' trusted roots (docs/network.md).
-include(cmake/aosp/conscrypt.cmake)
 include(cmake/aosp/binder.cmake)
 include(cmake/aosp/servicemanager.cmake)
 include(cmake/aosp/framework.cmake)
