@@ -489,7 +489,7 @@ int pipe2(int fds[2], int flags) {
   if (fn(pair) < 0) return gesher::FailWithLastError();
   for (int i = 0; i < 2; ++i) {
     if (flags & O_CLOEXEC) gesher::host::fcntl()(pair[i], F_SETFD, FD_CLOEXEC);
-    if (flags & O_NONBLOCK) gesher::host::fcntl()(pair[i], F_SETFL, O_NONBLOCK);
+    if (flags & O_NONBLOCK) gesher::host::fcntl()(pair[i], F_SETFL, darwin_flags::kHostNonblock);
     gesher::RegisterOfd(pair[i], (i == 0 ? O_RDONLY : O_WRONLY) |
                                      (flags & O_NONBLOCK ? O_NONBLOCK : 0));
     fds[i] = pair[i];
