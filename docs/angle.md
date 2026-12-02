@@ -249,8 +249,56 @@ what goes into them.
   `angle.egl_mac.*` lines in the job summary: a hosted runner's GPU is
   paravirtual, so steps it cannot do print `unavailable (...)` rather than fail.
 
-Not in this slice: the EGL_ANDROID_* extensions, `GL_OES_EGL_image_external`
-and the native fence/AHardwareBuffer synthesis (slices 3 and later).
+### Interop, fences, formats (Phase 3 slices 3 and 4)
+
+`gesher_egl_mac_interop.h/.m` next to the adapter; probe
+`probes/angle/angle_egl_mac_interop_probe.m` (CI step "angle_egl_mac_interop_probe",
+best effort like the others). The header's design block is the contract; the
+decisions:
+
+- **One producer per image.** The guest's `eglCreateImageKHR(EGL_NATIVE_BUFFER_ANDROID)`
+  is resolved by the adapter to a Gesher buffer (an IOSurface); ANGLE only ever
+  receives `EGL_METAL_TEXTURE_ANGLE` (0x34A7) over an `MTLTexture` that views the
+  IOSurface, created on ANGLE's own device (`EGL_ANGLE_device_metal`). The
+  `EGL_IOSURFACE_ANGLE` pbuffer route is a different producer and is not used.
+  In-process only: no Mach port or IOSurface-ID round trip.
+- **Lifetime.** The image retains the IOSurface and the texture;
+  `eglDestroyImageKHR` (`gesher_egl_mac_image_destroy`) is the release point.
+- **Pixel formats** are fixed at allocation (table in the .m, printed as
+  `angle.egl_mac.caps.format.*`): RGBA8, RGBX8, BGRA8 (private), RGBA16F, R8,
+  RGB10A2 zero-copy; RGB888 and RGB565 fallback only; YUV unsupported (one
+  plane per Metal-texture image). A view with a different pixel format than the
+  surface is refused (negative control), never reinterpreted.
+- **Fences.** The adapter makes one `MTLSharedEvent` per slot, each use takes the
+  next value; `EGL_ANGLE_metal_shared_event_sync` (`EGL_SYNC_METAL_SHARED_EVENT_ANGLE`
+  with our event and value) puts the signal into the GL stream; a pipe fd (or an
+  `on_signal` callback, for `SignalSyncFence`) fires at that value. Per-slot event,
+  per-frame value and fd. `dup` = `eglDupNativeFenceFDANDROID`. An imported fd is
+  waited on the CPU before more GL is issued; a GPU-side wait and fd merge
+  (`SYNC_IOC_MERGE`) are not built here and stay in `fence_darwin.cc`.
+- **One context.** Share groups are refused (`EGL_BAD_MATCH`, logged, counted):
+  ANGLE-Metal contexts are unshared on macOS. A context is current on one thread at
+  a time; hand-off is `gesher_egl_mac_context_handoff_release` (glFlush + release)
+  then `eglMakeCurrent` on the new thread. GL-touching helpers fail without a
+  current context.
+- **Fallback.** `glTexImage2D` / `glReadPixels` through the IOSurface, logged on
+  first use (`angle.egl_mac.fallback`), counted, context thread only.
+- **`GL_OES_EGL_image_external`.** ANGLE is not patched.
+  `gesher_egl_mac_rewrite_external_shader` rewrites `samplerExternalOES` to
+  `sampler2D` and comments out the `#extension GL_OES_EGL_image_external[_essl3]`
+  line, only for shaders that use the sampler. It does not do the texture
+  matrix or YUV conversion (the decode path's job), and `GL_TEXTURE_EXTERNAL_OES`
+  as a bind target still has to be mapped to `GL_TEXTURE_2D` by the caller.
+- **GLES1.** `gesher_egl_mac_report_gles1_gaps` lists entry points
+  `eglGetProcAddress` cannot resolve, classified hard-error (fixed-function
+  drawing) vs warn (state/queries). Checked at run time against the built ANGLE;
+  not yet cross-checked against chromium/8127's GLES1 sources.
+- **Frame pacing** (CVDisplayLink 120 Hz -> AChoreographer, 60 Hz kqueue
+  fallback) is composer work: the probe only notes it.
+
+Open: whether the hosted runner's paravirtual GPU accepts IOSurface-backed
+textures, RGBA16F and RGB10A2 views is exactly what the probe's summary
+records; lines that print `unavailable` are data, not a pass.
 
 ## Licensing
 

@@ -215,6 +215,36 @@ jobs:
             -framework Foundation -framework QuartzCore -framework Metal
           otool -L dist-angle-macos/angle_egl_mac_probe
 
+      # Phase 3 slices 3+4: interop (IOSurface/EGLImage/fences), formats, caps.
+      - name: Build angle_egl_mac_interop_probe
+        run: |
+          set -euo pipefail
+          clang -std=gnu11 -fobjc-arc -O2 -Wall -Wextra -Werror -arch arm64 \
+            -Iangle-sdk-macos/include -Icompat/angle/egl_mac \
+            -o dist-angle-macos/angle_egl_mac_interop_probe \
+            probes/angle/angle_egl_mac_interop_probe.m compat/angle/egl_mac/gesher_egl_mac.m \
+            compat/angle/egl_mac/gesher_egl_mac_interop.m \
+            -Langle-sdk-macos/lib -lEGL -lGLESv2 -Wl,-rpath,@executable_path \
+            -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface
+          otool -L dist-angle-macos/angle_egl_mac_interop_probe
+
+      - name: Run angle_egl_mac_interop_probe (best effort)
+        run: |
+          set +e
+          cd dist-angle-macos
+          ./angle_egl_mac_interop_probe 2>../angle-egl-mac-interop-stderr.txt | tee ../angle-egl-mac-interop-caps.txt
+          rc=${PIPESTATUS[0]}
+          {
+            echo "### angle_egl_mac_interop_probe on ${{ runner.name }} (exit $rc)"
+            echo '```'
+            grep -E '^angle\.egl_mac\.' ../angle-egl-mac-interop-caps.txt || true
+            echo '--- stderr ---'
+            head -20 ../angle-egl-mac-interop-stderr.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "angle_egl_mac_interop_probe exit code: $rc"
+          [ "$rc" -le 2 ]
+
       # Best effort, like angle_probe_mac: exit 0 and 2 are data (2 = no Metal
       # display); only 1 (an adapter contract violation) fails the step.
       - name: Run angle_egl_mac_probe (best effort)
@@ -261,4 +291,6 @@ jobs:
             dist-angle-macos/
             angle-caps-macos.txt
             angle-egl-mac-caps.txt
+            angle-egl-mac-interop-caps.txt
+            angle-egl-mac-interop-stderr.txt
           if-no-files-found: warn
