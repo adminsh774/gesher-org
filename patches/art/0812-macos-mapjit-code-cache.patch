@@ -1,15 +1,17 @@
-From 7bc24030dd1711d625153ec3897cb899352bfaf4 Mon Sep 17 00:00:00 2001
+From 287a4bdb2a60988a39f904af718f4f6ae64d18e2 Mon Sep 17 00:00:00 2001
 From: Eagle <eagle@gesher.local>
-Date: Wed, 2 Dec 2026 02:20:08 +0200
+Date: Wed, 2 Dec 2026 02:55:37 +0000
 Subject: [PATCH] macos: MAP_JIT code cache with per-thread write toggle
 
+The JIT data cache must end at or below 4 GiB because arm64 JIT code embeds the
+root table address in a 32-bit literal; fail JIT creation cleanly otherwise.
 ---
- libartbase/base/mem_map.cc                | 32 ++++++++
- libartbase/base/mem_map.h                 | 10 +++
- runtime/jit/jit_memory_region.cc          | 90 ++++++++++++++++++++++-
- runtime/jit/jit_memory_region.h           |  9 +++
- runtime/jit/jit_scoped_code_cache_write.h | 31 ++++++++
- 5 files changed, 169 insertions(+), 3 deletions(-)
+ libartbase/base/mem_map.cc                |  32 +++++++
+ libartbase/base/mem_map.h                 |  10 ++
+ runtime/jit/jit_memory_region.cc          | 108 +++++++++++++++++++++-
+ runtime/jit/jit_memory_region.h           |   9 ++
+ runtime/jit/jit_scoped_code_cache_write.h |  31 +++++++
+ 5 files changed, 187 insertions(+), 3 deletions(-)
 
 diff --git a/libartbase/base/mem_map.cc b/libartbase/base/mem_map.cc
 index fabc70b..9b96246 100644
@@ -76,14 +78,25 @@ index 89d4cd9..b986d20 100644
    // "start" offset is absolute, not relative.
    //
 diff --git a/runtime/jit/jit_memory_region.cc b/runtime/jit/jit_memory_region.cc
-index 492b93e..a12fa5c 100644
+index 492b93e..58c49c1 100644
 --- a/runtime/jit/jit_memory_region.cc
 +++ b/runtime/jit/jit_memory_region.cc
-@@ -42,6 +42,55 @@ namespace jit {
+@@ -19,6 +19,7 @@
+ #include <fcntl.h>
+ #include <unistd.h>
+ 
++#include <android-base/stringprintf.h>
+ #include <android-base/unique_fd.h>
+ #include <log/log.h>
+ #include "base/bit_utils.h"  // For RoundDown, RoundUp
+@@ -42,6 +43,72 @@ namespace jit {
  // TODO: Make this adjustable. Currently must be 2. JitCodeCache relies on that.
  static constexpr size_t kCodeAndDataCapacityDivider = 2;
  
 +#ifdef ART_JIT_USE_MAP_JIT
++// The JIT data cache must end at or below this address (see MapJitCodeAndData).
++static constexpr uintptr_t kJitDataLimit = UINT64_C(1) << 32;
++
 +// Maps the code cache (one MAP_JIT mapping) and the data cache (plain RW memory).
 +//
 +// ART stores the distance from a method's code to its stack map as an unsigned 32-bit value
@@ -107,9 +120,11 @@ index 492b93e..a12fa5c 100644
 +    }
 +    std::string ignored;
 +    // Arm64 JIT code embeds the address of its root table in a 32-bit literal
-+    // (JitPatchesARM64), which needs the data cache below 4 GiB: either keep that so (and map
-+    // with low_4gb on an entitled process, see the design doc) or widen the literals to 64 bits.
-+    // Neither is possible to do with MAP_FIXED, so low_4gb stays false here.
++    // (JitPatchesARM64), so the whole data cache must end at or below 4 GiB. A MAP_JIT mapping
++    // cannot be MAP_FIXED and an ordinary process on Apple silicon has no free address space
++    // below 4 GiB (__PAGEZERO), so ask for the data mapping directly below the code mapping and
++    // verify the result instead of assuming it. low_4gb stays false: it would place the data
++    // cache far from the code cache and break the uint32 code-to-stack-map offset above.
 +    MemMap data = MemMap::MapAnonymous(data_name,
 +                                       exec.Begin() - data_capacity,
 +                                       data_capacity,
@@ -121,6 +136,18 @@ index 492b93e..a12fa5c 100644
 +    if (data.IsValid() &&
 +        data.Begin() + data_capacity <= exec.Begin() &&
 +        exec.Begin() - data.Begin() < 1 * GB) {
++      if (reinterpret_cast<uintptr_t>(data.Begin()) + data_capacity > kJitDataLimit) {
++        // The 32-bit root-table literals cannot address this data cache. Retrying cannot help
++        // unless the kernel hands out a code cache below 4 GiB, which it does not for MAP_JIT
++        // under __PAGEZERO, so unmap both (scope exit) and report no JIT: the runtime keeps
++        // interpreting and running AOT code.
++        *error_msg = android::base::StringPrintf(
++            "JIT data cache [%p, %p) is not entirely below 4 GiB; arm64 JIT code embeds its root "
++            "table address in a 32-bit literal",
++            data.Begin(),
++            data.Begin() + data_capacity);
++        return false;
++      }
 +      *data_pages = std::move(data);
 +      *exec_pages = std::move(exec);
 +      return true;
@@ -135,7 +162,7 @@ index 492b93e..a12fa5c 100644
  bool JitMemoryRegion::Initialize(size_t initial_capacity,
                                   size_t max_capacity,
                                   bool rwx_memory_allowed,
-@@ -72,7 +121,21 @@ bool JitMemoryRegion::Initialize(size_t initial_capacity,
+@@ -72,7 +139,21 @@ bool JitMemoryRegion::Initialize(size_t initial_capacity,
    MemMap non_exec_pages;
    MemMap writable_data_pages;
  
@@ -157,7 +184,7 @@ index 492b93e..a12fa5c 100644
      android_errorWriteLog(0x534e4554, "200284993");  // Report to SafetyNet.
      // Because we are not going to GC code generated by the zygote, just use all available.
      current_capacity_ = max_capacity;
-@@ -106,8 +169,23 @@ bool JitMemoryRegion::Initialize(size_t initial_capacity,
+@@ -106,8 +187,23 @@ bool JitMemoryRegion::Initialize(size_t initial_capacity,
    std::string exec_cache_name = is_zygote ? "zygote-jit-code-cache" : "jit-code-cache";
  
    std::string error_str;
@@ -183,7 +210,7 @@ index 492b93e..a12fa5c 100644
      // Dual view of JIT code cache case. Create an initial mapping of data pages large enough
      // for data and non-writable view of JIT code pages. We use the memory file descriptor to
      // enable dual mapping - we'll create a second mapping using the descriptor below. The
-@@ -229,7 +307,9 @@ bool JitMemoryRegion::Initialize(size_t initial_capacity,
+@@ -229,7 +325,9 @@ bool JitMemoryRegion::Initialize(size_t initial_capacity,
      return false;
    }
  
@@ -194,7 +221,7 @@ index 492b93e..a12fa5c 100644
      uint8_t* const divider = data_pages.Begin() + data_capacity;
      // Set initial permission for executable view to catch any SELinux permission problems early
      // (for processes that cannot map WX pages). Otherwise, this region does not need to be
-@@ -394,6 +474,10 @@ const uint8_t* JitMemoryRegion::CommitCode(ArrayRef<const uint8_t> reserved_code
+@@ -394,6 +492,10 @@ const uint8_t* JitMemoryRegion::CommitCode(ArrayRef<const uint8_t> reserved_code
    // For reference, this behavior is caused by this commit:
    // https://android.googlesource.com/kernel/msm/+/3fbe6bc28a6b9939d0650f2f17eb5216c719950c
    //
@@ -295,5 +322,5 @@ index ed21cf9..c735d72 100644
        ScopedTrace trace("mprotect code");
        const MemMap* const updatable_pages = region_.GetUpdatableCodeMapping();
 -- 
-2.43.0
+2.47.3
 
