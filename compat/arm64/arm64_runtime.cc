@@ -143,7 +143,13 @@ uint64_t Call(const void* fn, const uint64_t* args, size_t nargs) {
 }
 
 int64_t TlsRegister(size_t total_size, size_t align) {
-  return g_api ? g_api->tls_register(total_size, align) : -1;
+  if (!g_api) return kTlsRegisterFailed;
+  // The DLL reports failure as -1; successful variant-I offsets start
+  // at kTcbSize (64) or above, so no non-positive value is a success.
+  // Map every non-positive return to the sentinel: passing one through
+  // would make elf_loader treat it as a TP offset.
+  const int64_t offset = g_api->tls_register(total_size, align);
+  return offset <= 0 ? kTlsRegisterFailed : offset;
 }
 
 bool TlsPrepare(int64_t offset, const void* image, size_t image_size, size_t total_size) {

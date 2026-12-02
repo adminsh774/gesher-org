@@ -43,8 +43,13 @@ void* HostEntry(const void* fn);
 // returns X0. For init functions and IFUNC resolvers during loading.
 uint64_t Call(const void* fn, const uint64_t* args, size_t nargs);
 
-// Guest TLS (variant I). Registers a PT_TLS module of `total_size`/`align` and
-// returns its offset from the thread pointer, or -1 if the static area is full.
+// Guest TLS. Registers a PT_TLS module of `total_size`/`align` and returns
+// its signed offset from the thread pointer: positive on the translator
+// path (variant I, data above TP), negative on the native Apple path
+// (variant II, data below TP). Failure (the static area is full) returns
+// kTlsRegisterFailed, which no successful registration can produce on
+// either path.
+inline constexpr int64_t kTlsRegisterFailed = INT64_MIN;
 int64_t TlsRegister(size_t total_size, size_t align);
 // Makes a relocated pending image available only to its loader thread, so a
 // dependent IFUNC can use it before the complete graph is published.
