@@ -260,6 +260,12 @@ void ForgetSyncFence(int fd);
 void CopySyncFenceRegistration(int from, int to);
 int SyncFenceIoctl(int fd, unsigned long request, void* arg);
 
+// Structured logging fork hooks (logging_darwin.cc).
+namespace logging {
+void LoggingForkLock();
+void LoggingForkUnlock();
+}  // namespace logging
+
 // Darwin inotify (inotify_darwin.cc).
 bool IsInotify(int fd);
 ssize_t InotifyRead(int fd, void* buf, size_t count);
