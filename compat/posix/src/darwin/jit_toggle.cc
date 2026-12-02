@@ -61,7 +61,8 @@ JitRangeKind JitClassifyRange(const std::vector<JitRange>& regions, uintptr_t ad
       touches_jit = true;
       if (region.base <= addr && region_end >= end) whole_jit = true;
     }
-    if (region.base > covered) break;  // gap
+    // No early exit at a gap: a JIT region past the gap still makes the
+    // range touch JIT, and the shim must route it through the service.
     if (region_end > covered) covered = region_end;
   }
   if (touches_jit) return whole_jit ? JitRangeKind::kWholeInJit : JitRangeKind::kPartialJit;

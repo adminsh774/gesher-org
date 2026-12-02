@@ -144,6 +144,14 @@ void TestRanges() {
   CHECK(gesher::JitClassifyRange(r, 0x27000, 0x2000) == JitRangeKind::kPartialJit);  // spills out
   CHECK(gesher::JitClassifyRange(r, 0x1f000, 0x2000) == JitRangeKind::kPartialJit);  // spills in
   CHECK(gesher::JitClassifyRange(r, 0x1f000, 0x20000) == JitRangeKind::kPartialJit);
+  CHECK(gesher::JitClassifyRange(r, 0x14000, 0xC000) == JitRangeKind::kNotJit);  // the gap itself
+  // A gap before a later non-JIT region must not hide the JIT region
+  // behind it (F32-1: the scan used to stop at the first gap).
+  std::vector<gesher::JitRange> g = {{0x10000, 0x4000, false},
+                                     {0x18000, 0x4000, false},
+                                     {0x20000, 0x8000, true}};
+  CHECK(gesher::JitClassifyRange(g, 0x10000, 0x18000) == JitRangeKind::kPartialJit);
+  CHECK(gesher::JitClassifyRange(g, 0x10000, 0xC000) == JitRangeKind::kNotJit);
   CHECK(gesher::JitClassifyRange(r, 0x10000, 0x4000) == JitRangeKind::kNotJit);
   CHECK(gesher::JitClassifyRange(r, 0x40000, 0x1000) == JitRangeKind::kNotJit);  // host reports
   CHECK(gesher::JitClassifyRange(r, 0x20000, 0) == JitRangeKind::kUnknown);

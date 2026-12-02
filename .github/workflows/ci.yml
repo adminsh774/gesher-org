@@ -106,6 +106,7 @@ jobs:
           python3 -m unittest discover -s tools/ci -p test_preflight_plan.py
           python3 tools/test_android_all.py
           python3 tools/test_tls_register.py
+          python3 tools/test_jit_toggle.py
   # The hosted Server images can expose NLM without its cost backend. Their
   # contracts below prove that absence independently and check failed-start
   # cleanup. This client job unconditionally requires the real subscription.
