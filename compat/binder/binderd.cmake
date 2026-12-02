@@ -7,6 +7,11 @@ set(_binderd_uapi "${AOSP_DIR}/bionic/libc/kernel/uapi")
 if(APPLE)
   add_executable(binderd ${CMAKE_SOURCE_DIR}/compat/binder/binderd.cc
     ${CMAKE_SOURCE_DIR}/compat/binder/binderd_darwin.cc)
+  # binderd.cc starts the job-death watch (gesher_start_job_death_watch,
+  # compat/posix/src/darwin/process_darwin.cc). Explicit link,
+  # belt-and-braces over the directory-wide link_libraries(gesher_posix)
+  # in compat/posix/posix.cmake.
+  target_link_libraries(binderd PRIVATE gesher_posix)
 else()
   add_executable(binderd ${CMAKE_SOURCE_DIR}/compat/binder/binderd.cc
     ${CMAKE_SOURCE_DIR}/compat/binder/binderd_win32.cc

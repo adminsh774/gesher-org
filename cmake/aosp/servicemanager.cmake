@@ -20,6 +20,13 @@ target_include_directories(servicemanager PRIVATE ${_sm} ${CMAKE_SOURCE_DIR}/com
 target_compile_definitions(servicemanager PRIVATE VENDORSERVICEMANAGER
   ANDROID_UTILS_REF_BASE_DISABLE_IMPLICIT_CONSTRUCTION)
 target_link_libraries(servicemanager PRIVATE binder)
+if(APPLE)
+  # servicemanager_main.cc starts the job-death watch
+  # (gesher_start_job_death_watch, compat/posix/src/darwin/process_darwin.cc).
+  # Explicit link, belt-and-braces over the directory-wide
+  # link_libraries(gesher_posix) in compat/posix/posix.cmake.
+  target_link_libraries(servicemanager PRIVATE gesher_posix)
+endif()
 # libbinder's headers reach cutils/trace.h's <stdatomic.h> (C++23, as libbinder).
 set_target_properties(servicemanager PROPERTIES CXX_STANDARD 23)
 target_compile_options(servicemanager PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
