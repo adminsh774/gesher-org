@@ -21,9 +21,13 @@
 //   else $ANDROID_ROOT's (so the lookup fails with ENOENT).
 //
 // Only an exact component prefix is mapped ("/system/etc/security/cacertsX"
-// is not); a name under it with "..", a backslash, a colon (drive or
-// alternate data stream), a trailing dot or space, or a Win32 device name
-// fails with ENOENT rather than escaping the directory. Relative names and
+// is not); a name under it with ".." fails with ENOENT rather than escaping
+// the directory, on both platforms. On Windows so do a backslash, a colon
+// (drive or alternate data stream), a trailing dot or space, and a Win32
+// device name; on Darwin those are ordinary file-name bytes and are passed on
+// (the Darwin build, B7 shadow root: $ANDROID_ROOT/etc/security/cacerts, then
+// cacerts/ next to the executable via _NSGetExecutablePath). A symlink inside
+// the directory is followed by the OS, as on Android; the mapping is lexical. Relative names and
 // *at() calls with a real dirfd are untouched: a dirfd opened on the mapped
 // directory already is the Windows directory.
 //
@@ -34,9 +38,28 @@
 #ifndef GESHER_BIONIC_SYSTEM_CACERTS_H_
 #define GESHER_BIONIC_SYSTEM_CACERTS_H_
 
+// GESHER_CACERTS_TEST (tests/mac/system_cacerts_test.cc) builds this header
+// alone, on the POSIX (Darwin) rules, with a stub symbol table: no shim, no
+// Win32. It is never defined by the product build.
+#if defined(GESHER_CACERTS_TEST)
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#define BIONIC_SYSV
+namespace gesher::bionic {
+using SymbolTable = std::unordered_map<std::string, void*>;
+}
+#else
 #include "shim_internal.h"
+#endif
 
-#if !defined(__APPLE__)
+// The POSIX rules (Darwin): "/" is the only separator and every other byte is
+// an ordinary name character. The Win32 rules below apply only to Windows.
+#if defined(__APPLE__) || defined(GESHER_CACERTS_TEST)
+#define GESHER_CACERTS_POSIX 1
+#endif
+
+#if !defined(GESHER_CACERTS_POSIX)
 #include <windows.h>
 #else
 extern "C" int _NSGetExecutablePath(char* buf, uint32_t* bufsize);
@@ -71,9 +94,14 @@ bool UnderName(std::string_view path, std::string_view* suffix) {
   return false;
 }
 
-// A suffix ("" or "/a/b") that stays inside the directory on Windows.
+// A suffix ("" or "/a/b") that stays inside the directory. Darwin: only ".."
+// can leave it (backslash, colon, trailing dot/space and device names are
+// ordinary file names there, so those Win32 rules are dropped); Windows keeps
+// every rule.
 bool SafeSuffix(std::string_view suffix) {
+#if !defined(GESHER_CACERTS_POSIX)
   if (suffix.find_first_of("\\:") != std::string_view::npos) return false;
+#endif
   size_t i = 0;
   while (i < suffix.size()) {
     if (suffix[i] == '/') {
@@ -86,6 +114,7 @@ bool SafeSuffix(std::string_view suffix) {
     i = end;
     if (part == ".") continue;
     if (part == "..") return false;
+#if !defined(GESHER_CACERTS_POSIX)
     if (part.back() == '.' || part.back() == ' ') return false;
     // Win32 opens these basenames as devices, even with an extension.
     std::string stem(part.substr(0, part.find('.')));
@@ -106,6 +135,7 @@ bool SafeSuffix(std::string_view suffix) {
         if (e == 0xb9 || e == 0xb2 || e == 0xb3) return false;
       }
     }
+#endif
   }
   return true;
 }
@@ -117,7 +147,7 @@ bool IsDirectory(const std::string& path) {
 
 // cacerts\ next to the executable, as a Gesher path ("/mnt/c/..." for a
 // drive, "//server/share/..." for UNC); "" if the image path is unknown.
-#if defined(__APPLE__)
+#if defined(GESHER_CACERTS_POSIX)
 std::string BundledDirectory() {
   char image[4096];
   uint32_t size = sizeof(image);
