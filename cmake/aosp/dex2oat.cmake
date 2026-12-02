@@ -224,8 +224,8 @@ endif()
 # oat/vdex/image formats as this runtime (art/oatdump and disassembler/Android.bp).
 # The arm64 disassembler is built on every host: the Windows dex2oat cross-
 # compiles the macOS boot image, and oatdump must be able to disassemble the
-# arm64 oat it produced (the boot-image gate checks the emitted code, not
-# just the headers). The decoder is portable; it needs VIXL (gesher_vixl).
+# arm64 oat it produced (for the Mac-side check / the F25 gate). The decoder
+# is portable; it needs VIXL (gesher_vixl).
 add_library(art_disassembler STATIC
   ${_art}/disassembler/disassembler.cc ${_art}/disassembler/disassembler_x86.cc
   ${_art}/disassembler/disassembler_arm64.cc)
