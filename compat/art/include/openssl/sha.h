@@ -1,5 +1,6 @@
 // Gesher: the part of BoringSSL's <openssl/sha.h> dex2oat uses (the oat
-// file's build ID), implemented over Windows' BCrypt (compat/art/sha1_bcrypt.cc).
+// file's build ID): over Windows' BCrypt (compat/art/sha1_bcrypt.cc) or
+// Darwin's CommonCrypto (compat/art/sha1_darwin.cc).
 #ifndef GESHER_OPENSSL_SHA_H_
 #define GESHER_OPENSSL_SHA_H_
 
@@ -13,7 +14,7 @@ extern "C" {
 #define SHA_DIGEST_LENGTH 20
 
 typedef struct sha_state_st {
-  void* hash;  // BCRYPT_HASH_HANDLE
+  void* hash;  // BCRYPT_HASH_HANDLE on Windows, CC_SHA1_CTX* on Darwin
 } SHA_CTX;
 
 int SHA1_Init(SHA_CTX* sha);

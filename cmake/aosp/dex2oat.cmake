@@ -176,7 +176,8 @@ else()
 endif()
 list(TRANSFORM _dex2oat_srcs PREPEND "${_d2o}/")
 add_library(art_dex2oat STATIC ${_dex2oat_srcs} ${dex2oat_ops})
-# <openssl/sha.h>: the build ID's SHA-1 (libcrypto_static in Soong), over BCrypt.
+# <openssl/sha.h>: the build ID's SHA-1 (libcrypto_static in Soong): BCrypt on
+# Windows (compat/art/sha1_bcrypt.cc), CommonCrypto on Darwin (sha1_darwin.cc).
 target_include_directories(art_dex2oat PUBLIC ${_d2o} ${CMAKE_SOURCE_DIR}/compat/art/include)
 target_link_libraries(art_dex2oat PUBLIC art_compiler)
 
@@ -189,8 +190,13 @@ set_property(SOURCE ${_d2o}/dex2oat.cc APPEND PROPERTY COMPILE_DEFINITIONS
   main=gesher_art_tool_main)
 add_executable(dex2oat ${_d2o}/dex2oat.cc ${_d2o}/dex2oat_options.cc
   ${CMAKE_SOURCE_DIR}/compat/art/art_tool_main.cc
-  ${CMAKE_SOURCE_DIR}/compat/art/sha1_bcrypt.cc
   ${CMAKE_SOURCE_DIR}/compat/art/disassembler_standin.cc)
+# SHA-1 for dex2oat's build IDs: BCrypt on Windows, CommonCrypto on Darwin.
+if(APPLE)
+  target_sources(dex2oat PRIVATE ${CMAKE_SOURCE_DIR}/compat/art/sha1_darwin.cc)
+else()
+  target_sources(dex2oat PRIVATE ${CMAKE_SOURCE_DIR}/compat/art/sha1_bcrypt.cc)
+endif()
 target_link_libraries(dex2oat PRIVATE art_dex2oat)
 if(NOT APPLE)
   target_link_libraries(dex2oat PRIVATE bcrypt)
@@ -231,4 +237,8 @@ target_link_libraries(art_disassembler PUBLIC art_runtime)
 
 add_executable(oatdump ${_art}/oatdump/oatdump.cc)
 target_link_libraries(oatdump PRIVATE art_compiler art_disassembler)
-target_link_options(oatdump PRIVATE -Wl,-Map,${CMAKE_BINARY_DIR}/oatdump.map)
+if(APPLE)
+  target_link_options(oatdump PRIVATE -Wl,-map,${CMAKE_BINARY_DIR}/oatdump.map)
+else()
+  target_link_options(oatdump PRIVATE -Wl,-Map,${CMAKE_BINARY_DIR}/oatdump.map)
+endif()
