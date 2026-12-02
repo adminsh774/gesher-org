@@ -287,13 +287,14 @@ constexpr size_t kStubPageSize = 0x10000;
 // cumulative, with high-water logs at 75% and 90%.
 //
 // COEXISTENCE: ART's JIT code cache is a second MAP_JIT region in this
-// process (the mman shim turns ART's RWX request into one). Whether macOS
-// enforces one MAP_JIT region per process is gated on the CI probe
-// (map_jit_coexistence: both regions, both orders, macos-26 leg). If the
-// probe shows enforcement, the fix is a shared arena service both
-// components allocate from - not a stub-local change. Until then the
-// errno log below makes a second-region failure diagnosable instead of
-// silently breaking every JNI native.
+// process (the mman shim turns ART's RWX request into one). The F28
+// probe passed on unentitled CI (both regions, both orders, cross-thread,
+// real stub), so coexistence is settled; whether macOS enforces one
+// MAP_JIT region per process on a signed build is carried to the
+// signed-build check under F32. If that check shows enforcement, the fix
+// is a shared arena service both components allocate from - not a
+// stub-local change. Until then the errno log below makes a second-region
+// failure diagnosable instead of silently breaking every JNI native.
 constexpr size_t kStubArenaSize = 16 * 1024 * 1024;
 #endif
 std::unordered_map<void*, void*> g_native_stubs;  // under g_stub_mutex
