@@ -80,12 +80,13 @@ include(compat/posix/posix.cmake)
 # gesher: the ELF loader for x86-64 Android .so files (Phase 6).
 include(compat/elf/elf.cmake)
 
-if(GESHER_PLATFORM STREQUAL "darwin")
-  message(STATUS "Gesher macOS port: Darwin configure stops after compat/elf; next blocker is the compat/bionic Darwin audit (see mac-port-status.md)")
-  return()
-endif()
 # gesher: the bionic shim the loaded .so files link against (Phase 6).
 include(compat/bionic/bionic.cmake)
+
+if(GESHER_PLATFORM STREQUAL "darwin")
+  message(STATUS "Gesher macOS port: Darwin configure stops after compat/bionic; next blockers are the AOSP library Darwin builds (log/base/icu/ziparchive) and the arm64 ELF loader")
+  return()
+endif()
 
 include(cmake/aosp/third_party.cmake)
 include(cmake/aosp/system.cmake)

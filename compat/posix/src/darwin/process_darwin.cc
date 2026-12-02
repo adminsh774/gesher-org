@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "../internal.h"
+#include <gesher/fork.h>
 #include <gesher/ptrace_state.h>
 #include <gesher/storage_policy.h>
 #include "../ofd_internal.h"
@@ -37,6 +38,9 @@ namespace {
 
 // The fork set, in lock order. Unlock runs in reverse.
 void LockForkSet() {
+  // The fork.h registry (bionic/elf locks) first: its orders (Loader 100,
+  // Descriptors 200, Process 300) sit outside the posix subsystem band.
+  AcquireForkLocks(nullptr, nullptr, 5000);
   SignalForkLock();
   OfdForkLock();
   RecordLockForkLock();
@@ -50,9 +54,27 @@ void LockForkSet() {
   MmanForkLock();
   ProcfsForkLock();
   PthreadForkLock();
+  logging::LoggingForkLock();
+  properties::PropertiesForkLock();
+  StoragePolicyForkLock();
+  stdio::StdioForkLock();
+  RevocableForkLock();
+  system_linker::LinkerForkLock();
+  FontEnvironmentForkLock();
+  ptrace::PtraceForkLock();
+  BinderForkLock();
 }
 
-void UnlockForkSet() {
+void UnlockForkSet(bool child = false) {
+  BinderForkUnlock();
+  ptrace::PtraceForkUnlock();
+  FontEnvironmentForkUnlock();
+  system_linker::LinkerForkUnlock();
+  RevocableForkUnlock();
+  stdio::StdioForkUnlock();
+  StoragePolicyForkUnlock();
+  properties::PropertiesForkUnlock();
+  logging::LoggingForkUnlock();
   PthreadForkUnlock();
   ProcfsForkUnlock();
   MmanForkUnlock();
@@ -66,6 +88,7 @@ void UnlockForkSet() {
   RecordLockForkUnlock();
   OfdForkUnlock();
   SignalForkUnlock();
+  ReleaseForkLocks(child);
 }
 
 void RunAfterForkChild() {
@@ -346,7 +369,7 @@ pid_t fork(void) {
   pid_t pid = gesher::HostFork();
   if (pid == 0) {
     gesher::RunAfterForkChild();
-    gesher::UnlockForkSet();
+    gesher::UnlockForkSet(true);
     return 0;
   }
   gesher::UnlockForkSet();

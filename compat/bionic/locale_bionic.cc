@@ -663,21 +663,38 @@ int64_t BIONIC_SYSV Wcstol(const wchar32* s, wchar32** end, int base) {
 uint64_t BIONIC_SYSV Wcstoul(const wchar32* s, wchar32** end, int base) {
   return WideInteger<false>(s, end, base);
 }
+#if defined(__APPLE__)
+locale_t NumericLocale() {
+  // bionic's supported locales all have C numeric syntax. Keep host CRT
+  // language changes from changing the parser's decimal separator.
+  static locale_t locale = newlocale(LC_ALL_MASK, "C", nullptr);
+  return locale;
+}
+#else
 _locale_t NumericLocale() {
   // bionic's supported locales all have C numeric syntax. Keep host CRT
   // language changes from changing the parser's decimal separator.
   static _locale_t locale = _create_locale(LC_ALL, "C");
   return locale;
 }
+#endif
 
 double BIONIC_SYSV Wcstod(const wchar32* s, wchar32** end) {
   return WideParse<double>(s, end, [](const char* b, char** e) {
+    #if defined(__APPLE__)
+    return strtod_l(b, e, NumericLocale());
+#else
     return _strtod_l(b, e, NumericLocale());
+#endif
   });
 }
 float BIONIC_SYSV Wcstof(const wchar32* s, wchar32** end) {
   return WideParse<float>(s, end, [](const char* b, char** e) {
+    #if defined(__APPLE__)
+    return strtof_l(b, e, NumericLocale());
+#else
     return _strtof_l(b, e, NumericLocale());
+#endif
   });
 }
 Quad BIONIC_SYSV Wcstold(const wchar32* s, wchar32** end) {

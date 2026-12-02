@@ -18,7 +18,14 @@
 // itself held, handed to the child's thread).
 #pragma once
 
+#if defined(__APPLE__)
+// Darwin has a real fork: no process clone, no spawn broker. The fork-lock
+// registry below is shared; fork_darwin.cc implements it over the same
+// try-loop, and process_darwin.cc drains it around fork().
+#include <sched.h>
+#else
 #include <windows.h>
+#endif
 
 #include <mutex>
 #include <new>
@@ -36,6 +43,7 @@ namespace gesher {
 // parent, the child's signal mailbox exists before this returns, so a signal
 // sent to the new pid at once is delivered to it. The caller holds the fork
 // set (AcquireForkLocks).
+#if !defined(__APPLE__)
 int CloneProcess(HANDLE* process, DWORD* pid);
 
 // Gesher's spawns hold this (shared) around CreateProcess; a fork holds it
@@ -78,17 +86,26 @@ void ForgetChildMailbox(DWORD pid);
 // lets another thread unmap and seal (ADR 0092).
 bool ForkHasMemfdWriteLeases();
 
+#endif
+
 // Before a fork takes the fork set: what CloneProcess needs from outside it
 // (the user's profile folder, read once).
 void PrepareFork();
 
 // True in a process CloneProcess made. The ntdll thread pool of the parent
 // does not exist there: code that would use it takes another path or fails.
+#if defined(__APPLE__)
+// A Darwin forked child is an ordinary process; the clone limitations the
+// Win32 path works around do not exist.
+inline bool InForkedChild() { return false; }
+#else
 bool InForkedChild();
+#endif
 // In a forked child: whether `handle` is one it inherited at the clone (the
 // value was open in it when the clone returned). A handle value the parent
 // stored but opened after its handles were made inheritable is not, and may
 // name another of the child's handles later: such a value is never closed.
+#if !defined(__APPLE__)
 bool InheritedAtFork(HANDLE handle);
 
 // In the child, after CloneProcess: gesher-base's per-process state named by
@@ -119,6 +136,8 @@ inline int ForkedWaitStatusOf(DWORD code, int (*windows_status)(DWORD)) {
 }
 // Whether the process `pid` is a forked child (its mailbox says so).
 bool IsForkedChild(DWORD pid);
+
+#endif
 
 // --- the fork-lock registry -------------------------------------------------------
 
@@ -174,8 +193,10 @@ std::mutex& ForkHelperLock();
 // initialisation, which allocates, is over), with its id in `thread_id` when
 // given. false if it could not start or, in a forked child, did not get
 // there within 5 s (logged, ERROR_TIMEOUT; it then never runs `routine`).
+#if !defined(__APPLE__)
 bool StartHelperThread(LPTHREAD_START_ROUTINE routine, void* argument, SIZE_T stack,
                        DWORD* thread_id = nullptr);
+#endif
 
 // For code that runs as a thread leaves: takes `lock`, or returns false
 // without it while a fork holds the whole set (the caller then defers what it
@@ -185,7 +206,11 @@ template <typename Lock>
 bool LockUnlessForkHolds(Lock& lock) {
   while (!lock.try_lock()) {
     if (ForkSetHeld()) return false;
+#if defined(__APPLE__)
+    sched_yield();
+#else
     SwitchToThread();
+#endif
   }
   return true;
 }
@@ -207,12 +232,14 @@ struct ForkLockTraits<std::shared_mutex> {
   static void Unlock(void* l) { static_cast<std::shared_mutex*>(l)->unlock(); }
   static void Child(void* l) { new (l) std::shared_mutex(); }
 };
+#if !defined(__APPLE__)
 template <>
 struct ForkLockTraits<SRWLOCK> {
   static bool TryLock(void* l) { return TryAcquireSRWLockExclusive(static_cast<SRWLOCK*>(l)) != 0; }
   static void Unlock(void* l) { ReleaseSRWLockExclusive(static_cast<SRWLOCK*>(l)); }
   static void Child(void* l) { InitializeSRWLock(static_cast<SRWLOCK*>(l)); }
 };
+#endif
 // std::recursive_mutex is a CRITICAL_SECTION (libc++ on Windows). The forking
 // thread may itself hold it in outer frames: the child's copy is rebuilt
 // owned by the child's thread at that same depth, so those frames' guards

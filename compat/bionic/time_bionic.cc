@@ -11,7 +11,10 @@
 
 #include "shim_internal.h"
 
+#if !defined(__APPLE__)
 #include <windows.h>
+#endif
+#include <dlfcn.h>
 #include <errno.h>
 #include <gesher/timerfd.h>
 #include <time.h>
@@ -52,6 +55,33 @@ const char kUtc[] = "UTC";
 // The CRT's zone name is Windows' (GetTimeZoneInformation's), in the ANSI code page:
 // on a Hebrew Windows "שעון רגיל של ישראל" in windows-1255. Apps take tzname and
 // tm_zone as UTF-8 (Dart's DateTime.timeZoneName aborted on it: Otzaria crashed).
+#if defined(__APPLE__)
+// Darwin's tzname is already UTF-8; the host tzset/tzname/timezone/daylight
+// are resolved directly (gesher_posix does not shadow them).
+void CrtZoneName(int index, char* out, size_t size) {
+  using Tzname = char**;
+  static Tzname host_tzname = [] {
+    void* p = dlsym(RTLD_NEXT, "tzname");
+    return p != nullptr ? static_cast<Tzname>(p) : nullptr;
+  }();
+  const char* name = host_tzname != nullptr ? host_tzname[index] : nullptr;
+  if (name == nullptr || name[0] == '\0') name = "UTC";
+  std::strncpy(out, name, size - 1);
+  out[size - 1] = '\0';
+}
+
+void BIONIC_SYSV Tzset() {
+  using Fn = void (*)();
+  static Fn host_tzset = reinterpret_cast<Fn>(dlsym(RTLD_NEXT, "tzset"));
+  if (host_tzset != nullptr) host_tzset();
+  static long* host_timezone = static_cast<long*>(dlsym(RTLD_NEXT, "timezone"));
+  static int* host_daylight = static_cast<int*>(dlsym(RTLD_NEXT, "daylight"));
+  g_timezone = host_timezone != nullptr ? *host_timezone : 0;
+  g_daylight = host_daylight != nullptr ? *host_daylight : 0;
+  CrtZoneName(0, g_std_name, sizeof(g_std_name));
+  CrtZoneName(1, g_dst_name, sizeof(g_dst_name));
+}
+#else
 void CrtZoneName(int index, char* out, size_t size) {
   char ansi[128];
   size_t n = 0;
@@ -75,6 +105,7 @@ void BIONIC_SYSV Tzset() {
   CrtZoneName(0, g_std_name, sizeof(g_std_name));
   CrtZoneName(1, g_dst_name, sizeof(g_dst_name));
 }
+#endif
 
 void FromCrt(const struct tm& in, BionicTm* out) {
   out->tm_sec = in.tm_sec;
@@ -171,11 +202,19 @@ BionicTm* BIONIC_SYSV GmtimeR(const int64_t* t, BionicTm* out) {
 
 BionicTm* BIONIC_SYSV LocaltimeR(const int64_t* t, BionicTm* out) {
   struct tm crt;
+#if defined(__APPLE__)
+  time_t v = static_cast<time_t>(*t);
+  if (localtime_r(&v, &crt) == nullptr) return errno = 75 /* EOVERFLOW */, nullptr;
+  FromCrt(crt, out);
+  // The offset east of UTC: the local fields read as UTC, minus the time.
+  out->tm_gmtoff = static_cast<int64_t>(timegm(&crt)) - *t;
+#else
   __time64_t v = *t;
   if (_localtime64_s(&crt, &v) != 0) return errno = 75 /* EOVERFLOW */, nullptr;
   FromCrt(crt, out);
   // The offset east of UTC: the local fields read as UTC, minus the time.
   out->tm_gmtoff = static_cast<int64_t>(_mkgmtime64(&crt)) - *t;
+#endif
   out->tm_zone = crt.tm_isdst > 0 ? g_dst_name : g_std_name;
   return out;
 }
@@ -187,7 +226,11 @@ BionicTm* BIONIC_SYSV Localtime(const int64_t* t) { return LocaltimeR(t, &t_tm);
 
 int64_t BIONIC_SYSV Mktime(BionicTm* tm) {
   struct tm crt = ToCrt(tm);
+#if defined(__APPLE__)
+  time_t t = mktime(&crt);
+#else
   __time64_t t = _mktime64(&crt);
+#endif
   if (t == -1) return errno = 75, -1;
   int64_t result = t;
   LocaltimeR(&result, tm);
@@ -390,7 +433,11 @@ std::string Strftime(const char* fmt, const BionicTm* tm) {
       case 's': {
         BionicTm copy = *tm;
         struct tm crt = ToCrt(&copy);
+#if defined(__APPLE__)
+        num(static_cast<int64_t>(mktime(&crt)), 1, '0');
+#else
         num(static_cast<int64_t>(_mktime64(&crt)), 1, '0');
+#endif
         break;
       }
       case 'S': num(tm->tm_sec, 2, '0'); break;

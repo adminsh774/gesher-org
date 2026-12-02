@@ -25,10 +25,16 @@
 
 #include <gesher/resource_limits.h>
 
+#if !defined(__APPLE__)
 #include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
 
 #include <errno.h>
+#if !defined(__APPLE__)
 #include <io.h>
+#endif
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -188,6 +194,19 @@ int64_t BIONIC_SYSV FcntlLimited(uint64_t a, uint64_t b, uint64_t c, uint64_t d,
 
 rlim_t FileSizeLimit() { return CurrentLimit(RLIMIT_FSIZE); }
 
+#if defined(__APPLE__)
+// The fd itself is the handle; -1 when it is not a regular file.
+int RegularFileHandle(int fd) {
+  struct stat st {};
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+  return fd;
+}
+
+int64_t FileSize(int fd) {
+  struct stat st {};
+  return fstat(fd, &st) == 0 ? static_cast<int64_t>(st.st_size) : -1;
+}
+#else
 HANDLE RegularFileHandle(int fd) {
   const int saved = errno;  // a descriptor without a handle sets EBADF
   const intptr_t raw = _get_osfhandle(fd);
@@ -206,6 +225,7 @@ int64_t FileSize(HANDLE h) {
   LARGE_INTEGER size{};
   return GetFileSizeEx(h, &size) ? size.QuadPart : -1;
 }
+#endif
 
 void RaiseXfsz() {
   const int saved = errno;
@@ -221,8 +241,13 @@ void RaiseXfsz() {
 bool AllowedCount(int fd, int64_t position, uint64_t* count) {
   const rlim_t limit = FileSizeLimit();
   if (limit == RLIM_INFINITY || *count == 0) return true;
+#if defined(__APPLE__)
+  const int h = RegularFileHandle(fd);
+  if (h < 0) return true;
+#else
   HANDLE h = RegularFileHandle(fd);
   if (h == nullptr) return true;
+#endif
   const int saved = errno;
   const int flags = g_fcntl != nullptr ? g_fcntl(fd, kFGetfl, 0) : -1;
   if (flags >= 0 && (flags & kOAppend) != 0) {
@@ -243,9 +268,15 @@ bool AllowedCount(int fd, int64_t position, uint64_t* count) {
 
 // Whether making the file at least `size` bytes long passes the limit;
 // raises SIGXFSZ when not.
+#if defined(__APPLE__)
+bool GrowthAllowed(int h, int64_t size) {
+  const rlim_t limit = FileSizeLimit();
+  if (limit == RLIM_INFINITY || h < 0 || size < 0) return true;
+#else
 bool GrowthAllowed(HANDLE h, int64_t size) {
   const rlim_t limit = FileSizeLimit();
   if (limit == RLIM_INFINITY || h == nullptr || size < 0) return true;
+#endif
   const int64_t current = FileSize(h);
   if (current >= size || static_cast<uint64_t>(size) <= limit) return true;
   RaiseXfsz();

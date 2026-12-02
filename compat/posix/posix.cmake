@@ -199,7 +199,8 @@ else()
     ${CMAKE_CURRENT_LIST_DIR}/src/darwin/system_linker_darwin.cc
     ${CMAKE_CURRENT_LIST_DIR}/src/darwin/font_environment_darwin.cc
     ${CMAKE_CURRENT_LIST_DIR}/src/darwin/ptrace_state_darwin.cc
-    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/binder_darwin.cc)
+    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/binder_darwin.cc
+    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/fork_darwin.cc)
   add_library(gesher_posix STATIC ${_gesher_posix_common} ${_gesher_posix_darwin})
   target_link_libraries(gesher_posix PUBLIC pthread)
 endif()
