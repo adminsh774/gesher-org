@@ -117,3 +117,22 @@ extern "C" int gesher_strerror_s(char* buf, size_t buflen, int errnum) {
   Format(errnum, buf, buflen);
   return 0;
 }
+
+// The definitions below use the plain names; undo string.h's Apple
+// XSI redirect macro if this unit was compiled without _GNU_SOURCE.
+#undef strerror_r
+
+// GNU strerror_r, which libcore uses; the CRT has none.
+extern "C" char* strerror_r(int errnum, char* buf, size_t buflen) {
+  if (errnum >= 0 && errnum <= EHWPOISON) return const_cast<char*>(kMessages[errnum]);
+  if (buflen > 0) Format(errnum, buf, buflen);
+  return buf;
+}
+
+// XSI strerror_r, under the name glibc gives it.
+extern "C" int __xpg_strerror_r(int errnum, char* buf, size_t buflen) {
+  if (buflen == 0) return ERANGE;
+  int result = Format(errnum, buf, buflen);
+  if (result == 0 && strlen(kMessages[errnum]) >= buflen) return ERANGE;
+  return result;
+}

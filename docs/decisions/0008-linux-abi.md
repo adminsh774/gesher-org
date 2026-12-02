@@ -27,6 +27,8 @@ translated exactly once, where it enters, by `gesher_errno_from_crt`
   file functions only produce values 1-34, except `ENOTEMPTY` from `rmdir`.
 - `<string.h>` routes `strerror` and `strerror_s` to Linux's (glibc's)
   messages and provides `strerror_r` (GNU) and `__xpg_strerror_r` (XSI).
+  On Apple the plain name is the GNU form only under `_GNU_SOURCE`; other
+  callers get the XSI form via the `__xpg_strerror_r` redirect.
   The CRT's `strerror` is dllimported, so it cannot be overridden at link
   time; these are macros, like `rand`.
 
