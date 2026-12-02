@@ -719,7 +719,17 @@ int BIONIC_SYSV Getpid() {
 #endif
 }
 int BIONIC_SYSV Gettid() { return static_cast<int>(gettid()); }
-int BIONIC_SYSV Getpagesize() { return 4096; }
+int BIONIC_SYSV Getpagesize() {
+#if defined(__APPLE__)
+  // Guest page size = host page size (16384 on Apple silicon), matching
+  // real 16K-page Android devices and the auxv AT_PAGESZ gesher-exec
+  // reports. Windows hosts are 4096, so the constant below is the host
+  // value there too.
+  return ::getpagesize();
+#else
+  return 4096;
+#endif
+}
 
 // BSD random state layout used by Android: one header word followed by the
 // selected degree's state words. Access through memcpy also accepts byte buffers

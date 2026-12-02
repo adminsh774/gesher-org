@@ -1,0 +1,88 @@
+From 994ace635a5b1c1624beb6bb1ea95d50b5d8cfe0 Mon Sep 17 00:00:00 2001
+From: Eagle <eagle@gesher.local>
+Date: Wed, 2 Dec 2026 02:21:22 +0200
+Subject: [PATCH] macos: Mach-O assembly symbol handling for arm64 entrypoints
+
+---
+ runtime/arch/arm64/asm_support_arm64.S | 29 ++++++++++++++++++++------
+ 1 file changed, 23 insertions(+), 6 deletions(-)
+
+diff --git a/runtime/arch/arm64/asm_support_arm64.S b/runtime/arch/arm64/asm_support_arm64.S
+index 7b89707..fe20a3b 100644
+--- a/runtime/arch/arm64/asm_support_arm64.S
++++ b/runtime/arch/arm64/asm_support_arm64.S
+@@ -42,28 +42,36 @@
+ // Implicit suspend check register.
+ #define xSUSPEND x21
+ 
++// Mach-O prefixes C symbols with an underscore; asm-defined entry points
++// and references to C symbols must carry it too.
++#if defined(__APPLE__)
++#define ASM_SYMBOL_PREFIX _
++#else
++#define ASM_SYMBOL_PREFIX
++#endif
++
+ .macro LOAD_PC_REL_ADDRESS reg, symbol
+-    adr \reg, \symbol
++    adr \reg, ASM_SYMBOL_PREFIX\symbol
+ .endm
+ 
+ .macro CALL_SYMBOL symbol
+-    bl \symbol
++    bl ASM_SYMBOL_PREFIX\symbol
+ .endm
+ 
+ .macro BRANCH_SYMBOL symbol
+-    b \symbol
++    b ASM_SYMBOL_PREFIX\symbol
+ .endm
+ 
+ .macro BRANCH_SYMBOL_CBZ reg, symbol
+-    cbz \reg, \symbol
++    cbz \reg, ASM_SYMBOL_PREFIX\symbol
+ .endm
+ 
+ .macro BRANCH_SYMBOL_NE symbol
+-    b.ne \symbol
++    b.ne ASM_SYMBOL_PREFIX\symbol
+ .endm
+ 
+ .macro BRANCH_SYMBOL_EQ symbol
+-    b.eq \symbol
++    b.eq ASM_SYMBOL_PREFIX\symbol
+ .endm
+ 
+ .macro CFI_EXPRESSION_BREG n, b, offset
+@@ -105,11 +113,18 @@
+ .endm
+ 
+ .macro ENTRY_ALIGNED name, alignment
++#if defined(__APPLE__)
++    .private_extern ASM_SYMBOL_PREFIX\name
++    .global ASM_SYMBOL_PREFIX\name
++    .balign \alignment
++ASM_SYMBOL_PREFIX\name:
++#else
+     .type \name, #function
+     .hidden \name  // Hide this as a global symbol, so we do not incur plt calls.
+     .global \name
+     .balign \alignment
+ \name:
++#endif
+     .cfi_startproc
+ .endm
+ 
+@@ -119,7 +134,9 @@
+ 
+ .macro END name
+     .cfi_endproc
++#if !defined(__APPLE__)
+     .size \name, .-\name
++#endif
+ .endm
+ 
+ .macro UNIMPLEMENTED name
+-- 
+2.43.0
+
