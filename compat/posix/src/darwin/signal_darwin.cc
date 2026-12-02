@@ -25,6 +25,7 @@
 
 #include "../internal.h"
 #include <gesher/ptrace_state.h>
+#include <gesher/signal_delivery.h>
 #include "host_libc.h"
 
 #include <sys/ucontext.h>
@@ -149,7 +150,7 @@ void TerminateWithSignal(int sig) {
   using MaskFn = int (*)(int, const uint32_t*, uint32_t*);
   static MaskFn mask_fn = host::Resolve<MaskFn>("pthread_sigmask");
   uint32_t unblock = (1u << (host_sig - 1));
-  mask_fn(1 /* SIG_UNBLOCK */, &unblock, nullptr);
+  mask_fn(2 /* Darwin SIG_UNBLOCK; Linux's 1 is SIG_BLOCK here */, &unblock, nullptr);
   using RaiseFn = int (*)(int);
   static RaiseFn raise_fn = host::Resolve<RaiseFn>("raise");
   raise_fn(host_sig);
@@ -466,6 +467,7 @@ extern "C" void FaultHandler(int host_sig, siginfo_t* host_info, void* host_cont
 #else
   (void)host_context;
   (void)guest_context;
+  (void)info;
 #endif
 }
 

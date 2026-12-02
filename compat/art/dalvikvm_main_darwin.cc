@@ -9,8 +9,10 @@
 #include <gesher/system_properties.h>
 
 int gesher_dalvikvm_main(int argc, char** argv);
+extern "C" void gesher_start_job_death_watch(void);
 
 int main(int argc, char** argv) {
+  gesher_start_job_death_watch();
   gesher::InitializeExternalStoragePolicy();
   if (!gesher::properties::Initialize()) {
     std::fprintf(stderr, "dalvikvm: cannot initialize system properties\n");

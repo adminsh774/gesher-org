@@ -12,7 +12,9 @@
 // (docs/decisions/0006-managed-abi.md).
 
 #include <errno.h>
+#ifndef __APPLE__
 #include <io.h>
+#endif
 #include <jni.h>
 #include <limits.h>
 #include <sys/mman.h>
@@ -33,7 +35,11 @@ jobject JNICALL SharedMemory_nCreate(JNIEnv* env, jclass, jstring jname, jint si
   int fd = memfd_create(name != nullptr ? name : "SharedMemory", MFD_CLOEXEC);
   int err = fd < 0 ? errno : 0;
   if (name != nullptr) env->ReleaseStringUTFChars(jname, name);
+#if defined(__APPLE__)
+  if (fd >= 0 && ftruncate(fd, static_cast<off_t>(size)) != 0) {
+#else
   if (fd >= 0 && _chsize_s(fd, static_cast<long long>(size)) != 0) {
+#endif
     err = ENOMEM;
     close(fd);
     fd = -1;

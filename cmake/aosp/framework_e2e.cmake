@@ -24,7 +24,11 @@ set(_sqlite_dist "${_sqlite}/dist/sqlite-autoconf-3500400")
 
 add_library(sqlite STATIC
   ${_sqlite_dist}/sqlite3.c
-  ${CMAKE_SOURCE_DIR}/compat/posix/src/sqlite_path.cc
+  # The DiskPath hook for the Win32 VFS's xFullPathname (os_win.c, patched by
+  # patches/external/sqlite/0001). On Darwin the amalgamation selects the
+  # Unix VFS, whose open() routes through gesher's interposed open, so the
+  # hook is not compiled there.
+  $<$<NOT:$<PLATFORM_ID:Darwin>>:${CMAKE_SOURCE_DIR}/compat/posix/src/sqlite_path.cc>
   # libsqlite3_android
   ${_sqlite}/android/PhoneNumberUtils.cpp
   ${_sqlite}/android/OldPhoneNumberUtils.cpp

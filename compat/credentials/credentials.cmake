@@ -1,3 +1,8 @@
+# The credential JNI libraries are Windows host-PE libraries (crypt32 and
+# friends); the Darwin Keychain equivalents are Phase 5.
+if(APPLE)
+  return()
+endif()
 # OpenJDK headers describe ART's host JNI tables. The custom platform header
 # marks only managed native entry points as SysV; JNI_OnLoad stays host ABI.
 find_program(_credential_javac javac NO_CMAKE_FIND_ROOT_PATH)

@@ -289,7 +289,10 @@ int RunElf(const std::string& path, const std::vector<std::string>& args) {
 
 }  // namespace
 
+extern "C" void gesher_start_job_death_watch(void);
+
 int main(int argc, char** argv) {
+  gesher_start_job_death_watch();
   gesher::InitializeExternalStoragePolicy();
   // Publish the inherited property session before anything copies the env.
   gesher::properties::Initialize();

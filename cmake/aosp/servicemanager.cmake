@@ -5,6 +5,9 @@
 
 set(_uapi "${AOSP_DIR}/bionic/libc/kernel/uapi")
 
+# binderd itself is defined by compat/binder/binderd.cmake (both platforms,
+# behind binderd_platform.h); this file carries servicemanager and the probes.
+
 # servicemanager, as vndservicemanager is built (no VINTF, no perfetto), with
 # libcutils' multiuser.cpp (not in libcutils' Windows set) and a main of its
 # own (compat/binder/servicemanager_main.cc).

@@ -1660,7 +1660,14 @@ void Serve(ConnHandle conn) {
 
 }  // namespace
 
+#if defined(__APPLE__)
+extern "C" void gesher_start_job_death_watch(void);
+#endif
+
 int main(int argc, char** argv) {
+#if defined(__APPLE__)
+  gesher_start_job_death_watch();
+#endif
   const char* trace = getenv("GESHER_BINDER_TRACE");
   g_binderd_trace = trace != nullptr && trace[0] == '1';
   std::string device;

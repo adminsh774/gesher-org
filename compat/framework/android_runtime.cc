@@ -27,7 +27,14 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/vm_region.h>
+#include <malloc/malloc.h>
+#include <sys/sysctl.h>
+#else
 #include <windows.h>
+#endif
 
 #include <string>
 #include <vector>
@@ -44,25 +51,31 @@
 // android_util_Binder.cpp defines its register function outside the namespace,
 // as compat/hwui/graphics_runtime.cc does.
 int register_android_os_Binder(JNIEnv* env);
+#ifndef __APPLE__
 // hwui's natives (android.graphics, RenderNode, HardwareRenderer) and
 // Surface's: compat/hwui/graphics_runtime.cc, docs/graphics.md.
 int register_gesher_graphics(JNIEnv* env);
 // The Java OpenGL ES/EGL bindings (EGL10/GL10, android.opengl) over ANGLE:
 // compat/opengl/opengl_jni.cc, docs/angle.md.
 int register_gesher_opengl(JNIEnv* env);
+#endif
 int register_gesher_attach_standins(JNIEnv* env);
+#ifndef __APPLE__
 // libandroid_runtime's input natives (InputChannel, InputEventReceiver/Sender,
 // KeyEvent, MotionEvent, KeyCharacterMap, VelocityTracker) and gesher-app's
 // input classes: compat/input/input_jni.cc, docs/input.md.
 int register_gesher_input(JNIEnv* env);
+#endif
 // android.os.SharedMemory over memfds: compat/framework/shared_memory.cc.
 int register_gesher_shared_memory(JNIEnv* env);
 // APK integrity capability queries on files without IncFS/fs-verity.
 int register_gesher_incremental(JNIEnv* env);
 int register_gesher_verity(JNIEnv* env);
+#ifndef __APPLE__
 // android.app.NativeActivity's and android.view.InputQueue's natives for an
 // app's ELF libraries: compat/bionic/native_activity.cc, docs/native-libs.md.
 int register_gesher_native_activity(JNIEnv* env);
+#endif
 
 namespace android {
 
@@ -102,12 +115,16 @@ int register_gesher_ActivityThread(JNIEnv* env);
 int register_gesher_DebugStore(JNIEnv* env);
 int register_gesher_PropertyInvalidatedCache(JNIEnv* env);  // services_natives_pic.cc
 int register_gesher_Zygote(JNIEnv* env);  // services_natives.cc, services_zygote.cc
+#ifndef __APPLE__
 int register_gesher_Shell(JNIEnv* env);  // compat/shell/shell_natives.cc (shell track)
 int register_gesher_media(JNIEnv* env);  // compat/media/jni (media track, docs/media.md)
+#endif
 int register_gesher_surface_parcel(JNIEnv* env);  // compat/framework/surface_parcel.cc
+#ifndef __APPLE__
 int register_gesher_devices(JNIEnv* env);  // compat/devices/devices_jni.cc (devices track)
 int register_gesher_WindowsHost(JNIEnv* env);  // compat/devsvc/devsvc_natives.cc (devsvc track)
 int register_gesher_print(JNIEnv* env);  // compat/print/print_jni.cc (docs/print.md)
+#endif
 
 // libutils' androidSetThreadName, which libbinder's ProcessState names its
 // pooled threads with, comes from libutils' pthread Threads.cpp (system/core
@@ -483,7 +500,8 @@ static const JNINativeMethod gProcessMethods[] = {
 // AOSP's android_os_Debug.cpp answers these @CriticalNative methods from
 // bionic's mallinfo(). The host malloc is the UCRT's, over the process heap,
 // so HeapSummary (kernel32, Windows 10) gives the same three numbers: the
-// heap's committed bytes, the bytes allocated in it and the rest. Apps poll
+// heap's committed bytes, the bytes allocated in it and the rest. On Darwin
+// the default malloc zone's statistics are the same three numbers. Apps poll
 // them for memory metrics (Waze's startup coroutine calls getNativeHeapSize
 // and dies of the UnsatisfiedLinkError when it is unregistered).
 
@@ -495,6 +513,19 @@ struct NativeHeap {
   jlong available = 0;
 };
 
+#if defined(__APPLE__)
+NativeHeap NativeHeapSummary() {
+  NativeHeap heap;
+  malloc_statistics_t stats{};
+  malloc_zone_statistics(malloc_default_zone(), &stats);
+  heap.size = static_cast<jlong>(stats.size_allocated);
+  heap.allocated = static_cast<jlong>(stats.size_in_use);
+  heap.available = stats.size_allocated > stats.size_in_use
+                       ? static_cast<jlong>(stats.size_allocated - stats.size_in_use)
+                       : 0;
+  return heap;
+}
+#else
 NativeHeap NativeHeapSummary() {
   struct Summary {  // heapapi.h's HEAP_SUMMARY
     DWORD cb;
@@ -517,6 +548,7 @@ NativeHeap NativeHeapSummary() {
                   : 0;
   return heap;
 }
+#endif
 
 }  // namespace
 
@@ -562,7 +594,9 @@ static jint Debug_binderTransactionsUnavailable(JNIEnv*, jobject) { return -1; }
 //     "other". otherStats stays zero: there is no per-mapping breakdown.
 //   - Swap: Windows pages out to the pagefile, but per-page swap PSS is not
 //     available, so swappedOut is 0 and hasSwappedOutPss false, as on an
-//     Android device without swap PSS. There is no memtrack HAL: graphics
+//     Android device without swap PSS. Darwin reports real per-region
+//     swap-out counts, so swappedOut and its PSS are filled and
+//     hasSwappedOutPss is true. There is no memtrack HAL: graphics
 //     memory is 0.
 // A failure to read another process answers as AOSP does when smaps cannot be
 // read: false or 0. Apps sample these for diagnostics (OsmAnd's
@@ -574,8 +608,41 @@ namespace {
 struct WorkingSetUsage {
   jlong rss = 0, pss = 0, uss = 0, swappable_pss = 0;
   jlong private_dirty = 0, private_clean = 0, shared_dirty = 0, shared_clean = 0;
+  jlong swapped_out = 0, swapped_out_pss = 0;
+  bool has_swapped_pss = false;
 };
 
+// The handle ReadWorkingSet walks: a process HANDLE on Windows, a Mach task
+// port on Darwin. The none value is nullptr / MACH_PORT_NULL.
+#if defined(__APPLE__)
+using ProcessHandle = mach_port_t;
+#else
+using ProcessHandle = HANDLE;
+#endif
+
+jint CurrentPid() { return static_cast<jint>(getpid()); }
+
+#if defined(__APPLE__)
+// The process to read, or MACH_PORT_NULL. Close it with CloseProcess.
+ProcessHandle OpenForMemory(jint pid) {
+  if (pid <= 0) return MACH_PORT_NULL;
+  if (pid == getpid()) return mach_task_self();
+  mach_port_t task = MACH_PORT_NULL;
+  // task_for_pid needs an entitlement for other processes; without one this
+  // fails and the caller reports zeros, the smaps-unreadable answer.
+  return task_for_pid(mach_task_self(), static_cast<pid_t>(pid), &task) == KERN_SUCCESS
+             ? task
+             : MACH_PORT_NULL;
+}
+
+void CloseProcess(ProcessHandle process) {
+  if (process != MACH_PORT_NULL && process != mach_task_self()) {
+    mach_port_deallocate(mach_task_self(), process);
+  }
+}
+
+bool IsSelfProcess(ProcessHandle process) { return process == mach_task_self(); }
+#else
 struct WorkingSetEntry {  // psapi.h's PSAPI_WORKING_SET_BLOCK
   ULONG_PTR flags;
   unsigned protection() const { return static_cast<unsigned>(flags & 0x1f); }
@@ -604,6 +671,92 @@ void CloseProcess(HANDLE process) {
   if (process != nullptr && process != GetCurrentProcess()) CloseHandle(process);
 }
 
+bool IsSelfProcess(ProcessHandle process) { return process == GetCurrentProcess(); }
+#endif
+
+#if defined(__APPLE__)
+// mach_vm_region_recurse walks the task's regions with per-region page
+// counts. Exclusive pages (SM_PRIVATE/SM_PRIVATE_ALIASED, plus the
+// copy-on-write pages of SM_COW) count whole; shared pages count half,
+// the same documented estimate the Windows walk uses with its share-count
+// cap. Dirtied counts are real here, not a permission estimate, and are
+// split private/shared pro-rata. External-pager regions (file mappings)
+// are the swappable pages. Swap-out counts are real, so hasSwappedOutPss
+// is true on Darwin.
+bool ReadWorkingSet(ProcessHandle process, WorkingSetUsage* usage) {
+  if (process == MACH_PORT_NULL) return false;
+  const double page_kb = static_cast<double>(vm_page_size) / 1024.0;
+  double rss = 0, pss = 0, uss = 0, swappable = 0;
+  double private_dirty = 0, private_clean = 0, shared_dirty = 0, shared_clean = 0;
+  double swapped_out = 0, swapped_out_pss = 0;
+  mach_vm_address_t address = 0;
+  natural_t depth = 0;
+  for (int guard = 0; guard < 1000000; ++guard) {
+    mach_vm_size_t size = 0;
+    vm_region_submap_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+    const kern_return_t kr = mach_vm_region_recurse(
+        process, &address, &size, &depth,
+        reinterpret_cast<vm_region_recurse_info_t>(&info), &count);
+    if (kr != KERN_SUCCESS) break;
+    if (info.is_submap) {
+      depth++;
+      continue;  // descend; same address
+    }
+    const double resident = info.pages_resident * page_kb;
+    const double dirtied = info.pages_dirtied * page_kb;
+    const double swapped = info.pages_swapped_out * page_kb;
+    double exclusive = 0;
+    switch (info.share_mode) {
+      case SM_PRIVATE:
+      case SM_PRIVATE_ALIASED:
+        exclusive = resident;
+        break;
+      case SM_COW: {
+        const double cow = info.pages_shared_now_private * page_kb;
+        exclusive = cow > resident ? resident : cow;
+        break;
+      }
+      default:  // SM_SHARED, SM_TRUESHARED, SM_SHARED_ALIASED, SM_EMPTY
+        exclusive = 0;
+        break;
+    }
+    const double shared = resident - exclusive;
+    const double region_pss = exclusive + shared / 2;
+    rss += resident;
+    pss += region_pss;
+    uss += exclusive;
+    const double exclusive_dirty =
+        resident > 0 ? dirtied * exclusive / resident : 0;
+    private_dirty += exclusive_dirty;
+    private_clean += exclusive - exclusive_dirty;
+    shared_dirty += dirtied - exclusive_dirty;
+    shared_clean += shared - (dirtied - exclusive_dirty);
+    if (info.external_pager != 0) {
+      const double clean = resident > dirtied ? resident - dirtied : 0;
+      const double clean_exclusive =
+          resident > 0 ? clean * exclusive / resident : 0;
+      swappable += clean_exclusive + (clean - clean_exclusive) / 2;
+    }
+    swapped_out += swapped;
+    swapped_out_pss += resident > 0 ? swapped * region_pss / resident : swapped;
+    address += size;
+    if (size == 0) break;
+  }
+  usage->rss = static_cast<jlong>(rss);
+  usage->pss = static_cast<jlong>(pss);
+  usage->uss = static_cast<jlong>(uss);
+  usage->swappable_pss = static_cast<jlong>(swappable);
+  usage->private_dirty = static_cast<jlong>(private_dirty);
+  usage->private_clean = static_cast<jlong>(private_clean);
+  usage->shared_dirty = static_cast<jlong>(shared_dirty);
+  usage->shared_clean = static_cast<jlong>(shared_clean);
+  usage->swapped_out = static_cast<jlong>(swapped_out);
+  usage->swapped_out_pss = static_cast<jlong>(swapped_out_pss);
+  usage->has_swapped_pss = true;
+  return true;
+}
+#else
 bool ReadWorkingSet(HANDLE process, WorkingSetUsage* usage) {
   static const QueryWorkingSetFn query = Kernel32<QueryWorkingSetFn>("K32QueryWorkingSet");
   if (query == nullptr || process == nullptr) return false;
@@ -672,6 +825,7 @@ bool ReadWorkingSet(HANDLE process, WorkingSetUsage* usage) {
   usage->shared_clean = static_cast<jlong>(shared_clean);
   return true;
 }
+#endif
 
 // Debug.MemoryInfo's per-category fields (dalvik, native, other), in AOSP's order.
 struct CategoryFields {
@@ -697,7 +851,7 @@ bool CategoryFieldsFor(JNIEnv* env, jclass type, const char* prefix, CategoryFie
 
 struct Category {
   jlong pss = 0, swappable_pss = 0, rss = 0, private_dirty = 0, shared_dirty = 0,
-        private_clean = 0, shared_clean = 0;
+        private_clean = 0, shared_clean = 0, swapped_out = 0, swapped_out_pss = 0;
 };
 
 void SetCategory(JNIEnv* env, jobject info, const CategoryFields& f, const Category& c) {
@@ -709,8 +863,8 @@ void SetCategory(JNIEnv* env, jobject info, const CategoryFields& f, const Categ
   env->SetIntField(info, f.shared_dirty, clamp(c.shared_dirty));
   env->SetIntField(info, f.private_clean, clamp(c.private_clean));
   env->SetIntField(info, f.shared_clean, clamp(c.shared_clean));
-  env->SetIntField(info, f.swapped_out, 0);
-  env->SetIntField(info, f.swapped_out_pss, 0);
+  env->SetIntField(info, f.swapped_out, clamp(c.swapped_out));
+  env->SetIntField(info, f.swapped_out_pss, clamp(c.swapped_out_pss));
 }
 
 // The Java heap's live bytes, in kB (Runtime totalMemory - freeMemory), or 0.
@@ -757,10 +911,10 @@ static jboolean Debug_getMemoryInfoPid(JNIEnv* env, jclass, jint pid, jobject in
     jniThrowNullPointerException(env, "memoryInfo");
     return JNI_FALSE;
   }
-  HANDLE process = OpenForMemory(pid);
+  ProcessHandle process = OpenForMemory(pid);
   WorkingSetUsage usage;
   bool read = ReadWorkingSet(process, &usage);
-  bool self = process == GetCurrentProcess();
+  bool self = IsSelfProcess(process);
   CloseProcess(process);
   if (!read) return JNI_FALSE;
 
@@ -800,10 +954,12 @@ static jboolean Debug_getMemoryInfoPid(JNIEnv* env, jclass, jint pid, jobject in
   other.shared_dirty = usage.shared_dirty;
   other.private_clean = usage.private_clean;
   other.shared_clean = usage.shared_clean;
+  other.swapped_out = usage.swapped_out;
+  other.swapped_out_pss = usage.swapped_out_pss;
   SetCategory(env, info, dalvik_fields, dalvik);
   SetCategory(env, info, native_fields, native);
   SetCategory(env, info, other_fields, other);
-  env->SetBooleanField(info, has_swap_pss, JNI_FALSE);
+  env->SetBooleanField(info, has_swap_pss, usage.has_swapped_pss ? JNI_TRUE : JNI_FALSE);
 
   jintArray stats = static_cast<jintArray>(env->GetObjectField(info, other_stats));
   if (stats != nullptr) {
@@ -822,7 +978,7 @@ static jboolean Debug_getMemoryInfoPid(JNIEnv* env, jclass, jint pid, jobject in
 }
 
 static void Debug_getMemoryInfo(JNIEnv* env, jclass clazz, jobject info) {
-  Debug_getMemoryInfoPid(env, clazz, static_cast<jint>(GetCurrentProcessId()), info);
+  Debug_getMemoryInfoPid(env, clazz, CurrentPid(), info);
 }
 
 // No memtrack HAL: the graphics entries are 0, as AOSP's memtrack slots are
@@ -838,7 +994,7 @@ static void ZeroMemtrack(JNIEnv* env, jlongArray out) {
 
 static jlong Debug_getPssPid(JNIEnv* env, jclass, jint pid, jlongArray outUssSwapPssRss,
                              jlongArray outMemtrack) {
-  HANDLE process = OpenForMemory(pid);
+  ProcessHandle process = OpenForMemory(pid);
   WorkingSetUsage usage;
   bool read = ReadWorkingSet(process, &usage);
   CloseProcess(process);
@@ -846,7 +1002,7 @@ static jlong Debug_getPssPid(JNIEnv* env, jclass, jint pid, jlongArray outUssSwa
   if (outUssSwapPssRss != nullptr) {
     jsize length = env->GetArrayLength(outUssSwapPssRss);
     if (length > 3) length = 3;
-    jlong values[3] = {usage.uss, 0, usage.rss};
+    jlong values[3] = {usage.uss, usage.swapped_out_pss, usage.rss};
     if (length > 0) env->SetLongArrayRegion(outUssSwapPssRss, 0, length, values);
   }
   ZeroMemtrack(env, outMemtrack);
@@ -854,10 +1010,22 @@ static jlong Debug_getPssPid(JNIEnv* env, jclass, jint pid, jlongArray outUssSwa
 }
 
 static jlong Debug_getPss(JNIEnv* env, jclass clazz) {
-  return Debug_getPssPid(env, clazz, static_cast<jint>(GetCurrentProcessId()), nullptr, nullptr);
+  return Debug_getPssPid(env, clazz, CurrentPid(), nullptr, nullptr);
 }
 
 static jlong Debug_getRssPid(JNIEnv* env, jclass, jint pid, jlongArray outMemtrack) {
+#if defined(__APPLE__)
+  ProcessHandle process = OpenForMemory(pid);
+  if (process == MACH_PORT_NULL) return 0;
+  task_basic_info_64_data_t basic;
+  mach_msg_type_number_t count = TASK_BASIC_INFO_64_COUNT;
+  const bool read = task_info(process, TASK_BASIC_INFO_64,
+                              reinterpret_cast<task_info_t>(&basic), &count) == KERN_SUCCESS;
+  CloseProcess(process);
+  if (!read) return 0;
+  ZeroMemtrack(env, outMemtrack);
+  return static_cast<jlong>(basic.resident_size / 1024);
+#else
   struct Counters {  // psapi.h's PROCESS_MEMORY_COUNTERS
     DWORD cb;
     DWORD page_fault_count;
@@ -874,10 +1042,11 @@ static jlong Debug_getRssPid(JNIEnv* env, jclass, jint pid, jlongArray outMemtra
   if (!read) return 0;
   ZeroMemtrack(env, outMemtrack);
   return static_cast<jlong>(counters.working_set / 1024);
+#endif
 }
 
 static jlong Debug_getRss(JNIEnv* env, jclass clazz) {
-  return Debug_getRssPid(env, clazz, static_cast<jint>(GetCurrentProcessId()), nullptr);
+  return Debug_getRssPid(env, clazz, CurrentPid(), nullptr);
 }
 
 // Debug.MEMINFO_* (AOSP's enum in android_os_Debug.cpp).
@@ -895,6 +1064,8 @@ enum {
 // does not produce Linux MemFree. Paged kernel pools are not reclaimable slab,
 // and commit-limit headroom is not actual pagefile usage. Those unsupported
 // Linux breakdowns remain 0 rather than inventing values from unlike counters.
+// Darwin's host statistics map more of the Linux names honestly (free,
+// cached file pages, active/inactive, swap totals); the rest stay 0.
 static void Debug_getMemInfo(JNIEnv* env, jclass, jlongArray out) {
   if (out == nullptr) {
     jniThrowNullPointerException(env, "out == null");
@@ -904,6 +1075,41 @@ static void Debug_getMemInfo(JNIEnv* env, jclass, jlongArray out) {
     jniThrowRuntimeException(env, "outLen < MEMINFO_COUNT");
     return;
   }
+#if defined(__APPLE__)
+  uint64_t memsize = 0;
+  size_t length = sizeof(memsize);
+  vm_statistics64_data_t vmstat;
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  if (sysctlbyname("hw.memsize", &memsize, &length, nullptr, 0) != 0 ||
+      host_statistics64(mach_host_self(), HOST_VM_INFO64,
+                        reinterpret_cast<host_info64_t>(&vmstat), &count) != KERN_SUCCESS) {
+    jniThrowRuntimeException(env, "SysMemInfo read failed");
+    return;
+  }
+  struct XswUsage {  // sys/sysctl.h's xsw_usage
+    uint64_t total, avail, used;
+    uint32_t pagesize;
+    bool encrypted;
+  };
+  XswUsage swap = {};
+  length = sizeof(swap);
+  const bool have_swap = sysctlbyname("vm.swapusage", &swap, &length, nullptr, 0) == 0;
+  const jlong page_kb = static_cast<jlong>(vm_page_size) / 1024;
+  jlong values[kMemCount] = {};
+  values[kMemTotal] = static_cast<jlong>(memsize / 1024);
+  values[kMemFree] = static_cast<jlong>(vmstat.free_count) * page_kb;
+  values[kMemCached] = static_cast<jlong>(vmstat.external_page_count) * page_kb;
+  values[kMemActive] = static_cast<jlong>(vmstat.active_count) * page_kb;
+  values[kMemInactive] = static_cast<jlong>(vmstat.inactive_count) * page_kb;
+  values[kMemAvailable] = (static_cast<jlong>(vmstat.free_count) +
+                           static_cast<jlong>(vmstat.inactive_count) +
+                           static_cast<jlong>(vmstat.speculative_count)) * page_kb;
+  if (have_swap) {
+    values[kMemSwapTotal] = static_cast<jlong>(swap.total / 1024);
+    values[kMemSwapFree] = static_cast<jlong>(swap.avail / 1024);
+  }
+  env->SetLongArrayRegion(out, 0, kMemCount, values);
+#else
   struct Performance {  // psapi.h's PERFORMANCE_INFORMATION
     DWORD cb;
     SIZE_T commit_total, commit_limit, commit_peak, physical_total, physical_available,
@@ -923,6 +1129,7 @@ static void Debug_getMemInfo(JNIEnv* env, jclass, jlongArray out) {
   values[kMemTotal] = kb(p.physical_total);
   values[kMemAvailable] = kb(p.physical_available);
   env->SetLongArrayRegion(out, 0, kMemCount, values);
+#endif
 }
 
 static const JNINativeMethod gDebugMethods[] = {
@@ -1266,6 +1473,7 @@ static const struct {
     // Stand-ins for graphics and view natives on the attached app process's path
     // (attach_standins.cc); before the graphics rows, so real natives replace them.
     {"gesher_attach_standins", "android/graphics/Canvas", ::register_gesher_attach_standins},
+#ifndef __APPLE__
     // hwui (AndroidRuntime.cpp registers it through libhwui's
     // register_android_graphics_classes), then the device-only stand-ins.
     {"gesher_graphics", "android/graphics/RenderNode", ::register_gesher_graphics},
@@ -1274,6 +1482,7 @@ static const struct {
     // The input natives, after the stand-ins they replace (each class is checked).
     {"gesher_input", "android/view/KeyEvent", ::register_gesher_input},
     {"gesher_native_activity", "android/app/NativeActivity", ::register_gesher_native_activity},
+#endif
     {"gesher_device_standins", "android/view/SurfaceControl", ::register_gesher_device_standins},
     {"android_app_Activity", "android/app/Activity", register_android_app_Activity},
     {"gesher_ApplicationSharedMemory", "com/android/internal/os/ApplicationSharedMemory",
@@ -1285,14 +1494,18 @@ static const struct {
     {"gesher_PropertyInvalidatedCache", "android/app/PropertyInvalidatedCache",
      register_gesher_PropertyInvalidatedCache},
     {"gesher_Zygote", "com/gesher/server/Zygote", register_gesher_Zygote},
+#ifndef __APPLE__
     {"gesher_Shell", "com/gesher/app/shell/Shell", register_gesher_Shell},
     {"gesher_media", "android/media/AudioSystem", register_gesher_media},
+#endif
     // Surface parcels; after the stand-ins, whose Surface table it replaces in part.
     {"gesher_surface_parcel", "android/view/Surface", register_gesher_surface_parcel},
+#ifndef __APPLE__
     // Location, sensors, cameras; after gesher_device_standins (whose sensor tables it replaces).
     {"gesher_devices", "android/hardware/SystemSensorManager", register_gesher_devices},
     {"gesher_WindowsHost", "com/gesher/server/WindowsHost", register_gesher_WindowsHost},
     {"gesher_print", "com/gesher/server/WindowsPrint", register_gesher_print},
+#endif
     {"gesher_NativeCanary", "gesher/NativeCanary", register_gesher_NativeCanary},
 };
 

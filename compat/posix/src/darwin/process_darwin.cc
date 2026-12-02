@@ -91,6 +91,9 @@ void UnlockForkSet(bool child = false) {
   ReleaseForkLocks(child);
 }
 
+std::atomic<bool> g_job_watch_started{false};
+void StartJobDeathWatch();
+
 void RunAfterForkChild() {
   SignalAfterFork();
   RecordLockAfterFork();
@@ -101,6 +104,95 @@ void RunAfterForkChild() {
   SocketAfterFork();
   NetlinkAfterFork();
   PthreadAfterFork();
+  // Threads do not survive the fork: the watcher starts again in the child.
+  g_job_watch_started.store(false);
+  StartJobDeathWatch();
+}
+
+// The job-death watcher (services track, services_zygote_darwin.cc): a
+// process in a kill-on-close job watches the job FIFO. The owner writes one
+// byte and holds the FIFO open; EOF after the byte means the owner ended,
+// and this process ends with it (137, as a job kill reads). GESHER_JOB_FIFO
+// names the FIFO when set (empty disables the watch, for breakaway spawns);
+// when it is unset the process is adoptable and derives the device FIFO
+// from GESHER_BINDER, waiting for the owner to create it.
+void StartJobDeathWatch() {
+  if (g_job_watch_started.exchange(true)) return;
+  using GetenvFn = char* (*)(const char*);
+  static GetenvFn getenv_fn = host::Resolve<GetenvFn>("getenv");
+  if (getenv_fn == nullptr) return;
+  std::string path;
+  if (const char* job_fifo = getenv_fn("GESHER_JOB_FIFO")) {
+    if (job_fifo[0] == '\0') return;
+    path = job_fifo;
+  } else {
+    const char* device = getenv_fn("GESHER_BINDER");
+    if (device == nullptr || device[0] == '\0') return;
+    const char* tmp = getenv_fn("TMPDIR");
+    path = std::string(tmp != nullptr && tmp[0] != '\0' ? tmp : "/tmp") + "/gesher-job-" +
+           device + ".fifo";
+  }
+  struct Watch {
+    std::string path;
+  };
+  auto* watch = new Watch{path};
+  using ThreadFn = void* (*)(void*);
+  using CreateFn = int (*)(void*, const void*, ThreadFn, void*);
+  using DetachFn = int (*)(void*);
+  static CreateFn create_fn = host::Resolve<CreateFn>("pthread_create");
+  static DetachFn detach_fn = host::Resolve<DetachFn>("pthread_detach");
+  if (create_fn == nullptr) return;
+  ThreadFn run = [](void* arg) -> void* {
+    const std::string& fifo = static_cast<Watch*>(arg)->path;
+    using OpenFn = int (*)(const char*, int, ...);
+    using ReadFn = long (*)(int, void*, size_t);
+    using CloseFn = int (*)(int);
+    using PollFn = int (*)(void*, unsigned long, int);
+    using UsleepFn = int (*)(unsigned int);
+    using ExitFn = void (*)(int);
+    using ErrorFn = int* (*)();
+    static OpenFn open_fn = host::Resolve<OpenFn>("open");
+    static ReadFn read_fn = host::Resolve<ReadFn>("read");
+    static CloseFn close_fn = host::Resolve<CloseFn>("close");
+    static PollFn poll_fn = host::Resolve<PollFn>("poll");
+    static UsleepFn usleep_fn = host::Resolve<UsleepFn>("usleep");
+    static ExitFn exit_fn = host::Resolve<ExitFn>("_exit");
+    static ErrorFn error_fn = host::Resolve<ErrorFn>("__error");
+    if (open_fn == nullptr || read_fn == nullptr || exit_fn == nullptr) return nullptr;
+    constexpr int kNonblock = 0x0004;
+    constexpr int kPollIn = 0x0001;
+    constexpr int kEagain = 35;
+    struct PollFd {
+      int fd;
+      short events;
+      short revents;
+    };
+    for (;;) {
+      int fd = open_fn(fifo.c_str(), kNonblock);
+      if (fd < 0) {
+        if (usleep_fn != nullptr) usleep_fn(250 * 1000);
+        continue;
+      }
+      bool saw_byte = false;
+      for (;;) {
+        PollFd poll_fd{fd, static_cast<short>(kPollIn), 0};
+        if (poll_fn != nullptr) poll_fn(&poll_fd, 1, 250);
+        char byte = 0;
+        long n = read_fn(fd, &byte, 1);
+        if (n == 1) {
+          saw_byte = true;
+        } else if (n == 0) {
+          if (saw_byte) exit_fn(137);
+          // No writer yet (adoption): keep waiting for the owner.
+        } else if (error_fn == nullptr || *error_fn() != kEagain) {
+          break;  // reopen
+        }
+      }
+      if (close_fn != nullptr) close_fn(fd);
+    }
+  };
+  void* thread = nullptr;
+  if (create_fn(&thread, nullptr, run, watch) == 0 && detach_fn != nullptr) detach_fn(thread);
 }
 
 pid_t HostFork() {
@@ -410,7 +502,7 @@ int execve(const char* pathname, char* const argv[], char* const envp[]) {
   }
   using MaskFn = int (*)(int, const uint32_t*, uint32_t*);
   static MaskFn mask_fn = gesher::host::Resolve<MaskFn>("pthread_sigmask");
-  mask_fn(2 /* SIG_SETMASK */, &host_mask, nullptr);
+  mask_fn(3 /* Darwin SIG_SETMASK; Linux's 2 is SIG_UNBLOCK here */, &host_mask, nullptr);
   using Fn = int (*)(const char*, char* const[], char* const[]);
   static Fn fn = gesher::host::Resolve<Fn>("execve");
   // A child's storage identity comes from the frozen launch identity,
@@ -583,3 +675,9 @@ int clone(int (*fn)(void*), void* stack, int flags, void* arg, ...) {
 extern "C" int gesher_kill_other(pid_t pid, int sig) {
   return gesher::ProcessKill(pid, sig);
 }
+
+// Starts the job-death watcher if this process belongs to a job (see
+// StartJobDeathWatch). The host mains (dalvikvm, gesher-exec, binderd,
+// servicemanager) call it at startup; fork children restart it through
+// RunAfterForkChild.
+extern "C" void gesher_start_job_death_watch(void) { gesher::StartJobDeathWatch(); }

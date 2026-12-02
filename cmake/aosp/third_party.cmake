@@ -90,8 +90,8 @@ target_compile_definitions(cpu_features PRIVATE STACK_LINE_READER_BUFFER_SIZE=10
 target_compile_options(cpu_features PRIVATE -Wno-gnu-designator -Wno-unused-variable)
 
 # --- libpng (external/libpng; host configuration, which leaves the SSE
-# filters to Android's x86 targets) -----------------------------------------
-if(NOT APPLE)
+# filters to Android's x86 targets; portable, built on Darwin for
+# libandroidfw) ---------------------------------------------------------------
 set(_png "${AOSP_DIR}/external/libpng")
 set(_png_arch)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
@@ -107,4 +107,3 @@ add_library(png STATIC
 target_include_directories(png PUBLIC ${_png})
 target_link_libraries(png PUBLIC z)
 target_compile_options(png PRIVATE -std=gnu89 -Wall -Werror -Wno-unused-parameter)
-endif()

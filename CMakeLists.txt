@@ -106,10 +106,9 @@ include(cmake/aosp/brotli.cmake)
 # Conscrypt's libjavacrypto and compat/net: TLS, the host's trusted roots (docs/network.md).
 include(cmake/aosp/conscrypt.cmake)
 
-if(GESHER_PLATFORM STREQUAL "darwin")
-  message(STATUS "Gesher macOS port: Darwin configure stops after conscrypt; next blocker is the framework (Phase 4)")
-  return()
-endif()
+# libbinder, servicemanager, and the framework natives (Phase 4 A6 on
+# Darwin: fork/exec zygote natives, FSEvents dexopt watch, Mach memory
+# reporting; credentials/install are Windows-only until Phase 5).
 include(cmake/aosp/binder.cmake)
 include(cmake/aosp/servicemanager.cmake)
 include(cmake/aosp/framework.cmake)
@@ -117,12 +116,17 @@ include(compat/credentials/credentials.cmake)
 include(compat/install/install.cmake)
 # Framework natives real apps need: SQLite, android.database, animators (docs/e2e.md).
 include(cmake/aosp/framework_e2e.cmake)
+# gesher: System.loadLibrary of an app's ELF .so in dalvikvm (Phase 6).
+include(compat/bionic/jni.cmake)
+
+if(GESHER_PLATFORM STREQUAL "darwin")
+  message(STATUS "Gesher macOS port: Darwin configure stops after framework; next blockers are shell, devsvc, graphics, input and media (Phase 3/5)")
+  return()
+endif()
 # gesher: Start menu shortcuts and AppUserModelIDs for installed apps (shell track).
 include(cmake/aosp/shell.cmake)
 # gesher: the device-state services' Windows side: alarms, clipboard, toasts, power (devsvc track).
 include(cmake/aosp/devsvc.cmake)
-# gesher: System.loadLibrary of an app's ELF .so in dalvikvm (Phase 6).
-include(compat/bionic/jni.cmake)
 include(cmake/aosp/googletest.cmake)
 include(cmake/aosp/core_libs_tests.cmake)
 # ART's own gtests for libartbase and libdexfile (docs/posix.md).

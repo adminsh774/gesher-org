@@ -1,5 +1,9 @@
 # A small host PE JNI library, independent of the monolithic Android native runtime.
 # credentials.cmake resolves the host JDK headers and its managed-entry ABI header.
+# Windows only; the Darwin install path is Phase 5.
+if(APPLE)
+  return()
+endif()
 add_library(gesher_install_pipe SHARED "${CMAKE_CURRENT_LIST_DIR}/install_pipe.c")
 target_include_directories(gesher_install_pipe PRIVATE
   "${CMAKE_SOURCE_DIR}/compat/credentials/include" "${GESHER_CREDENTIAL_JNI}")

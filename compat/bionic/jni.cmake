@@ -26,6 +26,8 @@ target_compile_options(gesher_libandroid PRIVATE -Wall -Wextra -Werror -Wno-unus
   -Wno-deprecated-anon-enum-enum-conversion -Wno-deprecated-copy)
 target_link_libraries(dalvikvm PRIVATE gesher_libandroid)
 
+# The input, graphics and font NDK bridges are Phase 3/5 on Darwin.
+if(NOT APPLE)
 # libandroid.so's AInputTransferToken and AInputReceiver (API 35) over the
 # framework's InputTransferToken natives (input_jni, cmake/aosp/input.cmake);
 # ADR 0089. gui/InputTransferToken.h is libgui's only header in aosp.lock.
@@ -81,3 +83,4 @@ include(${CMAKE_CURRENT_LIST_DIR}/ndk_graphics.cmake)
 # gesher: NativeActivity, InputQueue, AInputQueue/AInputEvent and AChoreographer
 # for the app's .so files (compat/bionic/native_activity.cmake).
 include(${CMAKE_CURRENT_LIST_DIR}/native_activity.cmake)
+endif()

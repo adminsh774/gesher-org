@@ -29,7 +29,14 @@ using ::android::ServiceManager;
 using ::android::sp;
 using ::android::os::IServiceManager;
 
+#if defined(__APPLE__)
+extern "C" void gesher_start_job_death_watch(void);
+#endif
+
 int main(int argc, char** argv) {
+#if defined(__APPLE__)
+  gesher_start_job_death_watch();
+#endif
   android::base::InitLogging(argv, android::base::StderrLogger);
 
   if (argc > 2) {
