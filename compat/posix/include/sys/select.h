@@ -12,6 +12,14 @@
 #include <sys/types.h>
 #include <time.h>
 
+#if defined(__APPLE__)
+// Darwin's fd_set (32-bit words, FD_SETSIZE 1024) and FD_* macros serve
+// unchanged: Gesher's select implementation uses only the FD_* macros. The
+// host select/pselect declarations also stand; gesher's signal.h claimed
+// _SIGSET_T_ before the host headers, so pselect's sigset_t is Gesher's.
+#include_next <sys/select.h>
+#else
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -43,3 +51,5 @@ int pselect(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
 #ifdef __cplusplus
 }
 #endif
+
+#endif  // __APPLE__
