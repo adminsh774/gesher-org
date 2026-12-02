@@ -37,7 +37,7 @@ def main() -> int:
     implementation = section(source, "int64_t MsUntil(", "// --- scheduling")
     word = section(source, "std::atomic<uint32_t>* Word(", "int64_t NowRealtimeNs(")
     deadline = section(shim, "uint32_t MillisUntil(", "void BIONIC_SYSV GcovStub(")
-    sysconf = section(posix, "int64_t BIONIC_SYSV Sysconf(", "int BIONIC_SYSV GetNprocs(")
+    sysconf = section(posix, "int64_t GuestPageSize() {", "int BIONIC_SYSV GetNprocs(")
     registrations = re.findall(r'^  E\("sem_[A-Za-z_]+", [A-Za-z_][A-Za-z0-9_]*\);$', source, re.M)
     if len(registrations) != 12:
         raise ValueError("public semaphore registration count changed")

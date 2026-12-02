@@ -53,8 +53,13 @@ def main() -> None:
     start = internal.index("enum class PathKind {")
     kinds = internal[start:internal.index("};", start) + 2]
     helpers = read("compat/posix/src/internal.cc")
-    start = helpers.index("std::wstring Widen(")
+    if helpers.count("HostPath Widen(") != 1:
+        raise ValueError("Widen definition is not unique")
+    start = helpers.index("HostPath Widen(")
     widen = helpers[start:helpers.index("std::string Narrow(", start)]
+    alias_start = internal.index("// A path in the host's form: UTF-16 on Windows, UTF-8 on Darwin.")
+    alias = internal[alias_start:internal.index("HostPath Widen(const char* utf8);", alias_start)]
+    widen = alias + widen
     source = read("tests/native/virtual_path_classification_host.cc.in")
     source = source.replace("@PATH_KIND@", kinds).replace("@WIDEN@", widen)
     source = source.replace("@PRODUCTION@", classifier(read(PATH, args.source_ref), "production"))

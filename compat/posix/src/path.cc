@@ -7,6 +7,10 @@
 // caller gets these. open takes Linux's O_* values
 // (<fcntl.h>) and opens files with CreateFileW, sharing delete access as
 // Linux allows unlinking an open file.
+// Windows backend only: the Darwin build never compiles this file
+// (posix.cmake lists it under WIN32); path_darwin.cc is the Darwin twin.
+// Test extractions must not pull the std::wstring signatures below into
+// a Darwin fixture.
 #include <direct.h>
 #include <errno.h>
 #include <fcntl.h>
