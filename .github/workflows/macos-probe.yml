@@ -93,12 +93,19 @@ jobs:
       - name: Build gesher_posix (compile-verify the port slices)
         run: |
           set +e
-          cmake --build out-macos-probe --target gesher_posix binderd gesher_elf gesher-exec 2>&1 | tee "$RUNNER_TEMP/probe-logs/build-gesher-posix.log"
+          cmake --build out-macos-probe --target gesher_posix binderd gesher_elf gesher-exec elf_loader_probe 2>&1 | tee "$RUNNER_TEMP/probe-logs/build-gesher-posix.log"
           build_exit=${PIPESTATUS[0]}
           echo "gesher_posix build exit code: ${build_exit}"
           echo "build_exit=${build_exit}" >> "$GITHUB_ENV"
           exit 0
 
+      - name: Run ELF loader probe
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/probe-logs"
+          python3 tests/mac/make_probe_so.py "$RUNNER_TEMP/libprobe.so" 2>&1 | tee "$RUNNER_TEMP/probe-logs/elf-probe.log"
+          ./out-macos-probe/elf_loader_probe "$RUNNER_TEMP/libprobe.so" 2>&1 | tee -a "$RUNNER_TEMP/probe-logs/elf-probe.log"
+          echo "elf_loader_probe exit: ${PIPESTATUS[0]}" | tee -a "$RUNNER_TEMP/probe-logs/elf-probe.log"
       - name: Low-4GiB mapping probe (ART heap placement question)
         run: |
           set +e

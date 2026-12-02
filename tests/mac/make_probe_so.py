@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Emits a minimal arm64 ELF shared object for the macOS loader probe.
+
+No Android toolchain exists on the hosted runners, so the probe library
+is assembled here byte by byte: one RX PT_LOAD (headers + code), one RW
+PT_LOAD (.data + .tdata), PT_TLS, PT_DYNAMIC with DT_RELA covering an
+IRELATIVE ifunc, a TLSDESC pair, and a RELATIVE init-array entry.
+
+Exports:
+  gesher_probe_add(a, b)      -> a + b
+  gesher_probe_tls_bump()     -> ++counter (a __thread int starting at 7)
+  gesher_probe_ifunc()        -> 42 (via IRELATIVE)
+  gesher_probe_init_flag      -> int, set to 99 by the init array
+"""
+import struct
+import sys
+
+PAGE = 0x1000
+RX_VADDR = 0x0
+RW_VADDR = 0x2000  # two pages up: RX span is < 0x2000
+
+# --- code -----------------------------------------------------------------
+# gesher_probe_add: add w0, w0, w1; ret
+ADD = struct.pack("<II", 0x0B010000, 0xD65F03C0)
+# ifunc target: mov w0, #42; ret
+IFUNC_TARGET = struct.pack("<II", 0x52800540, 0xD65F03C0)
+# ifunc resolver: adrp x0, target; add x0, x0, :lo12:target; ret
+# (patched below once addresses are known)
+RESOLVER = b"\x00" * 12
+# init: adrp x0, flag; add x0, x0, :lo12:flag; mov w1, #99; str w1, [x0]; ret
+INIT = b"\x00" * 20
+# tls bump (TLSDESC sequence for `counter`):
+#   adrp x0, :tlsdesc:counter
+#   ldr  x1, [x0, :tlsdesc_lo12:counter]
+#   add  x0, x0, :tlsdesc_lo12:counter
+#   blr  x1
+#   mrs  x1, tpidr_el0
+#   add  x0, x0, x1
+#   ldr  w1, [x0]
+#   add  w1, w1, #1
+#   str  w1, [x0]
+#   mov  w0, w1
+#   ret
+TLS_BUMP = b"\x00" * 44
+
+
+def adrp(rd, pc, target):
+    imm = ((target & ~0xFFF) - (pc & ~0xFFF)) >> 12
+    immlo = imm & 3
+    immhi = (imm >> 2) & 0x7FFFF
+    return 0x90000000 | (immlo << 29) | (immhi << 5) | rd
+
+
+def add_imm(rd, rn, imm12):
+    return 0x91000000 | (imm12 << 10) | (rn << 5) | rd
+
+
+def ldr_imm(rt, rn, imm12_scaled8):
+    return 0xF9400000 | (imm12_scaled8 << 10) | (rn << 5) | rt
+
+
+def main():
+    out_path = sys.argv[1]
+
+    # Layout inside the RX page: ehdr(64) + phdrs(4*56=224) at 0,
+    # then code, then dynsym/strtab/hash/rela/dynamic/tlsdesc slot.
+    code_off = 0x200
+    add_addr = code_off
+    ifunc_target_addr = add_addr + len(ADD)
+    resolver_addr = ifunc_target_addr + len(IFUNC_TARGET)
+    init_addr = resolver_addr + len(RESOLVER)
+    tls_bump_addr = init_addr + len(INIT)
+    code_end = tls_bump_addr + len(TLS_BUMP)
+
+    dynsym_off = (code_end + 7) & ~7
+    # symbols: 0 null, 1 add, 2 tls_bump, 3 ifunc, 4 counter(TLS), 5 flag
+    strtab_off = dynsym_off + 6 * 24
+    strtab = b"\x00gesher_probe_add\x00gesher_probe_tls_bump\x00gesher_probe_ifunc\x00counter\x00gesher_probe_init_flag\x00"
+    name_off = {}
+    pos = 1
+    for name in (b"gesher_probe_add", b"gesher_probe_tls_bump", b"gesher_probe_ifunc",
+                 b"counter", b"gesher_probe_init_flag"):
+        name_off[name] = pos
+        pos += len(name) + 1
+
+    hash_off = (strtab_off + len(strtab) + 3) & ~3
+    # SysV hash: nbucket=1, nchain=6, bucket[0]=5, chain links 5->4->3->2->1->0
+    sysv_hash = struct.pack("<II", 1, 6) + struct.pack("<I", 5) + struct.pack(
+        "<6I", 0, 0, 1, 2, 3, 4)
+
+    rela_off = (hash_off + len(sysv_hash) + 7) & ~7
+    tlsdesc_off = rela_off + 3 * 24
+    init_array_off = tlsdesc_off + 16
+    ifunc_got_off = init_array_off + 8
+    dynamic_off = ifunc_got_off + 8
+
+    # RW page: .data flag at RW_VADDR, .tdata counter right after (TLS
+    # module image starts at RW_VADDR+8; PT_TLS p_vaddr points there).
+    flag_addr = RW_VADDR
+    counter_addr = RW_VADDR + 8
+
+    # Patch code now that addresses are known.
+    resolver = struct.pack(
+        "<III",
+        adrp(0, resolver_addr, ifunc_target_addr),
+        add_imm(0, 0, ifunc_target_addr & 0xFFF),
+        0xD65F03C0,
+    )
+    init = struct.pack(
+        "<IIIII",
+        adrp(0, init_addr, flag_addr),
+        add_imm(0, 0, flag_addr & 0xFFF),
+        0x52800C61,  # mov w1, #99
+        0xB9000001,  # str w1, [x0]
+        0xD65F03C0,
+    )
+    tls_bump = struct.pack(
+        "<11I",
+        adrp(0, tls_bump_addr, tlsdesc_off),
+        ldr_imm(1, 0, (tlsdesc_off & 0xFFF) >> 3),
+        add_imm(0, 0, tlsdesc_off & 0xFFF),
+        0xD63F0020,  # blr x1
+        0xD53BD040,  # mrs x1, tpidr_el0
+        0x8B010000,  # add x0, x0, x1
+        0xB9400001,  # ldr w1, [x0]
+        0x11000421,  # add w1, w1, #1
+        0xB9000001,  # str w1, [x0]
+        0x2A0103E0,  # mov w0, w1
+        0xD65F03C0,
+    )
+
+    # Symbols: (name, info, other, shndx, value, size)
+    def sym(name, bind, typ, shndx, value, size):
+        return struct.pack("<IBBHQQ", name_off.get(name, 0), (bind << 4) | typ, 0,
+                           shndx, value, size)
+
+    dynsym = b"".join([
+        struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0),
+        sym(b"gesher_probe_add", 1, 2, 1, add_addr, len(ADD)),
+        sym(b"gesher_probe_tls_bump", 1, 2, 1, tls_bump_addr, len(TLS_BUMP)),
+        sym(b"gesher_probe_ifunc", 1, 10, 1, ifunc_target_addr, len(IFUNC_TARGET)),
+        sym(b"counter", 1, 6, 1, 0, 4),  # TLS: st_value = offset in module
+        sym(b"gesher_probe_init_flag", 1, 1, 1, flag_addr, 4),
+    ])
+
+    # Relocations: IRELATIVE (ifunc GOT), TLSDESC (counter), RELATIVE (init array)
+    def rela(off, sym_index, typ, addend):
+        return struct.pack("<QQq", off, (sym_index << 32) | typ, addend)
+
+    relas = b"".join([
+        rela(ifunc_got_off, 0, 1032, resolver_addr),      # R_AARCH64_IRELATIVE
+        rela(tlsdesc_off, 4, 1031, 0),                    # R_AARCH64_TLSDESC counter
+        rela(init_array_off, 0, 1027, init_addr),         # R_AARCH64_RELATIVE
+    ])
+
+    dynamic_entries = [
+        (4, hash_off),            # DT_HASH
+        (5, strtab_off),          # DT_STRTAB
+        (6, dynsym_off),          # DT_SYMTAB
+        (10, len(strtab)),        # DT_STRSZ
+        (11, 24),                 # DT_SYMENT
+        (7, rela_off),            # DT_RELA
+        (8, len(relas)),          # DT_RELASZ
+        (9, 24),                  # DT_RELAENT
+        (25, init_array_off),     # DT_INIT_ARRAY
+        (27, 8),                  # DT_INIT_ARRAYSZ
+        (14, 0),                  # DT_SONAME (offset 0 -> empty; replaced below)
+        (0, 0),                   # DT_NULL
+    ]
+    # DT_SONAME points at "libprobe.so": append to strtab copy used here.
+    soname_off = len(strtab)
+    strtab_full = strtab + b"libprobe.so\x00"
+    dynamic_entries[10] = (14, soname_off)
+    dynamic = b"".join(struct.pack("<qQ", tag, val) for tag, val in dynamic_entries)
+
+    rx_filesz = dynamic_off + len(dynamic)
+    assert rx_filesz < RW_VADDR, rx_filesz
+
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 8,
+        3,      # ET_DYN
+        183,    # EM_AARCH64
+        1,      # EV_CURRENT
+        0,      # e_entry
+        64,     # e_phoff
+        0,      # e_shoff
+        0,      # e_flags
+        64,     # e_ehsize
+        56,     # e_phentsize
+        4,      # e_phnum
+        0, 0, 0,
+    )
+
+    def phdr(typ, flags, off, vaddr, filesz, memsz, align):
+        return struct.pack("<IIQQQQQQ", typ, flags, off, vaddr, vaddr, filesz, memsz, align)
+
+    phdrs = b"".join([
+        phdr(1, 5, 0, RX_VADDR, rx_filesz, rx_filesz, PAGE),          # PT_LOAD R+X
+        phdr(1, 6, RW_VADDR, RW_VADDR, 12, 12, PAGE),                 # PT_LOAD R+W
+        phdr(7, 4, RW_VADDR + 8, counter_addr, 4, 4, 8),              # PT_TLS
+        phdr(2, 6, dynamic_off, dynamic_off, len(dynamic), len(dynamic), 8),  # PT_DYNAMIC
+    ])
+
+    image = bytearray(RW_VADDR + 12)
+    image[0:len(ehdr)] = ehdr
+    image[64:64 + len(phdrs)] = phdrs
+    image[add_addr:add_addr + len(ADD)] = ADD
+    image[ifunc_target_addr:ifunc_target_addr + len(IFUNC_TARGET)] = IFUNC_TARGET
+    image[resolver_addr:resolver_addr + 12] = resolver
+    image[init_addr:init_addr + 20] = init
+    image[tls_bump_addr:tls_bump_addr + 44] = tls_bump
+    image[dynsym_off:dynsym_off + len(dynsym)] = dynsym
+    image[strtab_off:strtab_off + len(strtab_full)] = strtab_full
+    image[hash_off:hash_off + len(sysv_hash)] = sysv_hash
+    image[rela_off:rela_off + len(relas)] = relas
+    image[dynamic_off:dynamic_off + len(dynamic)] = dynamic
+    struct.pack_into("<i", image, flag_addr, 0)
+    struct.pack_into("<i", image, counter_addr, 7)
+
+    with open(out_path, "wb") as f:
+        f.write(image)
+    print(f"wrote {out_path}: {len(image)} bytes")
+
+
+if __name__ == "__main__":
+    main()
