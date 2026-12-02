@@ -252,9 +252,16 @@ int mprotect(void* addr, size_t length, int prot) {
       errno = EPERM;
       return -1;
     }
-    if (mapping != nullptr) mapping->prot = prot;
   }
   if (gesher::host::mprotect()(addr, length, gesher::HostProt(prot)) < 0) return gesher::FailWithLastError();
+  {
+    // Record the new protection only once the host call has succeeded;
+    // recording it first would leave the registry describing a protection
+    // the mapping does not have when the host call fails.
+    std::lock_guard<std::mutex> lock(gesher::g_mutex);
+    gesher::Mapping* mapping = gesher::FindMapping(reinterpret_cast<uintptr_t>(addr));
+    if (mapping != nullptr) mapping->prot = prot;
+  }
   return 0;
 }
 

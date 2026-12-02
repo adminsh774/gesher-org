@@ -22,8 +22,9 @@
 // as their Gesher callers, docs/decisions/0011). So the .so never sees ART's
 // JNIEnv: it gets a per-thread proxy whose table holds System V functions that
 // forward to the real JNIEnv's table, and a proxy JavaVM likewise. The
-// variadic Call*Method/NewObject entry points are assembly trampolines that
-// build a System V va_list (shim_internal.h) and call the va_list forms; those
+// variadic Call*Method/NewObject entry points are assembly trampolines on
+// x86-64 (native va_list forms on Darwin arm64) that build a System V
+// va_list (shim_internal.h) and call the va_list forms; those
 // read the arguments by the method's parameter types (recorded from
 // GetMethodID's signature, else found by reflection) into a jvalue array and
 // call ART's Call*MethodA.
@@ -300,7 +301,10 @@ void* EmitStubLocked(uint8_t rex, uint8_t op, void* ctx, void* entry) {
   uint8_t* p = g_stub_page + g_stub_used;
   g_stub_used += kStubSize;
 #if defined(__APPLE__)
-  if (mprotect(g_stub_page, kStubPageSize, PROT_READ | PROT_WRITE) != 0) return nullptr;
+  if (mprotect(g_stub_page, kStubPageSize, PROT_READ | PROT_WRITE) != 0) {
+    g_stub_used -= kStubSize;  // reclaim the slot; nothing was written
+    return nullptr;
+  }
 #endif
   uint64_t c = reinterpret_cast<uint64_t>(ctx), e = reinterpret_cast<uint64_t>(entry);
 #if defined(__x86_64__)
@@ -336,7 +340,12 @@ void* EmitStubLocked(uint8_t rex, uint8_t op, void* ctx, void* entry) {
   FlushInstructionCache(GetCurrentProcess(), p, kStubSize);
 #elif defined(__APPLE__)
   sys_icache_invalidate(p, kStubSize);
-  if (mprotect(g_stub_page, kStubPageSize, PROT_READ | PROT_EXEC) != 0) return nullptr;
+  if (mprotect(g_stub_page, kStubPageSize, PROT_READ | PROT_EXEC) != 0) {
+    // The thread is left in write mode; the stub must not be handed out.
+    // Reclaim the slot so a later retry rewrites it from scratch.
+    g_stub_used -= kStubSize;
+    return nullptr;
+  }
 #else
   __builtin___clear_cache(reinterpret_cast<char*>(p), reinterpret_cast<char*>(p + kStubSize));
 #endif
