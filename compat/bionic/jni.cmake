@@ -5,6 +5,13 @@
 # System.loadLibrary. Phase 6, docs/native-libs.md.
 add_library(gesher_jni_bridge OBJECT ${CMAKE_CURRENT_LIST_DIR}/jni_bridge.cc)
 target_include_directories(gesher_jni_bridge PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+if(APPLE)
+  # The stub arena's write sections go through the F32 toggle service
+  # (jit_toggle.h); its symbols resolve from gesher_posix, which
+  # dalvikvm already links through art_runtime.
+  target_include_directories(gesher_jni_bridge PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/../posix/src/darwin)
+endif()
 target_link_libraries(gesher_jni_bridge PRIVATE gesher_bionic gesher_elf nativehelper)
 target_compile_options(gesher_jni_bridge PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(dalvikvm PRIVATE gesher_jni_bridge gesher_bionic gesher_elf)

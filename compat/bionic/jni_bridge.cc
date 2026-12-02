@@ -53,6 +53,9 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #endif
+#if defined(__APPLE__) && defined(__aarch64__)
+#include "jit_toggle.h"  // F32 toggle service + stub arena registration
+#endif
 
 #include <atomic>
 #include <cerrno>
@@ -279,9 +282,13 @@ constexpr size_t kStubPageSize = 0x10000;
 // Apple silicon grants executable anonymous memory only through MAP_JIT, and
 // an allow-jit process may hold a single MAP_JIT region, so the stubs live
 // in one arena mapped once and bump-allocated (16 MiB = 524288 stubs;
-// untouched pages stay uncommitted). The region is execute-only except while
-// the emitting thread drops its own write protection with
-// pthread_jit_write_protect_np; other threads keep executing stubs safely.
+// untouched pages stay uncommitted). The region is execute-only except
+// inside a write section of the F32 toggle service (gesher::ScopedJitWrite),
+// which owns the per-thread pthread_jit_write_protect_np toggle for every
+// MAP_JIT region in the process; other threads keep executing stubs safely.
+// The arena registers with the mman layer's mapping registry at creation
+// (gesher_register_jit_region) so the service's live-region count includes
+// it even in a process with no ART JIT region.
 // Slots are never reclaimed on library unload (a stub may be executing on
 // another thread; reclaim would need quiescence tracking) - the cap is
 // cumulative, with high-water logs at 75% and 90%.
@@ -302,9 +309,10 @@ std::unordered_map<void*, void*> g_onload_stubs;  // under g_stub_mutex
 
 // `mov <reg>, imm64(ctx); mov rax, imm64(entry); jmp rax`. `rex` and `op`
 // encode `mov <reg>, imm64`: 49 BB is r11, 49 B8 is r8. On Apple silicon the
-// stubs live in the MAP_JIT arena above: the emitting thread drops its own
-// write protection for the slot fill and restores it after the icache flush,
-// so no thread can execute a half-written slot.
+// stubs live in the MAP_JIT arena above: the slot fill and the icache flush
+// run inside a gesher::ScopedJitWrite section of the F32 toggle service, so
+// no thread can execute a half-written slot and an emit nested inside ART's
+// code-cache write section cannot restore EXECUTE under it.
 void* EmitStubLocked(uint8_t rex, uint8_t op, void* ctx, void* entry) {
 #if defined(__APPLE__) && defined(__aarch64__)
   if (g_stub_page == nullptr) {
@@ -313,6 +321,18 @@ void* EmitStubLocked(uint8_t rex, uint8_t op, void* ctx, void* entry) {
     if (arena == MAP_FAILED) {
       std::fprintf(stderr, "gesher: JNI stub MAP_JIT arena mmap failed: %s\n",
                    std::strerror(errno));
+      return nullptr;
+    }
+    // Register the arena with the mman layer's registry (idempotent:
+    // the shim's mmap registers RWX anonymous mappings already). The
+    // toggle service's live-region count syncs from that registry, so
+    // this - not a bare count bump - is what keeps the arena counted
+    // in a process with no ART JIT region. An unregistered arena's
+    // stub writes would fault, so fail the emit instead.
+    if (gesher_register_jit_region(arena, kStubArenaSize) != 0) {
+      std::fprintf(stderr, "gesher: JNI stub arena registration failed: %s\n",
+                   std::strerror(errno));
+      munmap(arena, kStubArenaSize);
       return nullptr;
     }
     g_stub_page = static_cast<uint8_t*>(arena);
@@ -328,7 +348,6 @@ void* EmitStubLocked(uint8_t rex, uint8_t op, void* ctx, void* entry) {
     return nullptr;
   }
   uint8_t* p = g_stub_page + g_stub_used;
-  pthread_jit_write_protect_np(0);
   uint64_t c = reinterpret_cast<uint64_t>(ctx), e = reinterpret_cast<uint64_t>(entry);
   (void)rex;
   uint32_t insns[4];
@@ -345,11 +364,17 @@ void* EmitStubLocked(uint8_t rex, uint8_t op, void* ctx, void* entry) {
     insns[2] = 0xD61F0220u;  // br x17
     insns[3] = 0xD503201Fu;  // nop
   }
-  std::memcpy(p, insns, sizeof(insns));
-  std::memcpy(p + 16, &c, 8);
-  std::memcpy(p + 24, &e, 8);
-  sys_icache_invalidate(p, kStubSize);
-  pthread_jit_write_protect_np(1);
+  {
+    // Depth-counted through the one toggle service: only the outermost
+    // section flips this thread's MAP_JIT regions, so an emit inside
+    // ART's open code-cache section leaves it writable. The icache
+    // flush stays inside the section, before EXECUTE is restored.
+    gesher::ScopedJitWrite write;
+    std::memcpy(p, insns, sizeof(insns));
+    std::memcpy(p + 16, &c, 8);
+    std::memcpy(p + 24, &e, 8);
+    sys_icache_invalidate(p, kStubSize);
+  }
   g_stub_used += kStubSize;
   const size_t stub_count = g_stub_used / kStubSize;
   const size_t stub_capacity = kStubArenaSize / kStubSize;
