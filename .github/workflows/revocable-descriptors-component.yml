@@ -5,12 +5,25 @@ on:
   # The binderd platform seam made this component's link depend on
   # compat/binder sources; run it on Mac-branch PRs that touch either
   # side so a missing platform TU fails here instead of at merge time.
+  # The compile job builds every target in
+  # tools/revocable-component/CMakeLists.txt with no --target, so the
+  # paths below cover everything that build compiles: the whole
+  # gesher_posix library (compat/posix/**, incl. posix.cmake and
+  # gen_windows_zones.py), binderd's app_container TU and header, the
+  # four fixture/probe executables, and the toolchain file.
   pull_request:
     branches: [mac-apple-silicon]
     paths:
       - tools/revocable-component/**
       - compat/binder/**
       - compat/framework/app_container.cc
+      - compat/framework/app_container.h
+      - compat/posix/**
+      - tests/native/revocable_file_test.cc
+      - probes/binder/binder_probe.cc
+      - tests/binder/sg-actor.cc
+      - tests/binder/sg-wire-peer.cc
+      - cmake/toolchain-llvm-mingw.cmake
       - .github/workflows/revocable-descriptors-component.yml
   workflow_dispatch:
 permissions:
