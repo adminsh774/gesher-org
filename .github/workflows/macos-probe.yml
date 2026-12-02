@@ -93,7 +93,7 @@ jobs:
       - name: Build gesher_posix (compile-verify the port slices)
         run: |
           set +e
-          cmake --build out-macos-probe --target gesher_posix binderd 2>&1 | tee "$RUNNER_TEMP/probe-logs/build-gesher-posix.log"
+          cmake --build out-macos-probe --target gesher_posix binderd gesher_elf 2>&1 | tee "$RUNNER_TEMP/probe-logs/build-gesher-posix.log"
           build_exit=${PIPESTATUS[0]}
           echo "gesher_posix build exit code: ${build_exit}"
           echo "build_exit=${build_exit}" >> "$GITHUB_ENV"

@@ -2,7 +2,16 @@
 
 #include "tls.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+extern "C" int pthread_threadid_np(pthread_t, uint64_t*);
+extern "C" void arc4random_buf(void*, size_t);
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -31,12 +40,56 @@ constexpr size_t kStaticReserve = 1 << 20;
 // The TCB page above the thread pointer.
 constexpr size_t kTcbReserve = 0x10000;
 
+#ifdef _WIN32
 // TEB64.TlsSlots: 64 inline slots; higher indices are not reachable with one
 // %gs-relative load (the same constraint as ART's thread register, ADR 0006).
 constexpr uint32_t kTebTlsSlots = 0x1480;
 constexpr DWORD kInlineTlsSlots = 64;
+#endif
 
 size_t AlignUp(size_t v, size_t a) { return a <= 1 ? v : (v + a - 1) & ~(a - 1); }
+
+// The host page size: commit granularity for the arena (the guest layout
+// arithmetic stays in 4 KiB units; committing whole host pages is fine).
+size_t HostPage() {
+#ifdef _WIN32
+  return kPage;
+#else
+  static const size_t size = [] {
+    long v = sysconf(_SC_PAGESIZE);
+    return v > 0 ? static_cast<size_t>(v) : kPage;
+  }();
+  return size;
+#endif
+}
+
+// A stable per-thread identity for module ownership.
+uint64_t ThreadKey() {
+#ifdef _WIN32
+  return GetCurrentThreadId();
+#else
+  uint64_t id = 0;
+  pthread_threadid_np(pthread_self(), &id);
+  return id;
+#endif
+}
+
+void* AlignedAlloc(size_t size, size_t align) {
+#ifdef _WIN32
+  return _aligned_malloc(size, align);
+#else
+  void* p = nullptr;
+  return posix_memalign(&p, align, size) == 0 ? p : nullptr;
+#endif
+}
+
+void AlignedFree(void* p) {
+#ifdef _WIN32
+  _aligned_free(p);
+#else
+  free(p);
+#endif
+}
 
 // One thread's block.
 struct Arena {
@@ -57,7 +110,7 @@ struct Arena {
 
 struct ModuleRecord {
   TlsModule* module;
-  DWORD owner_thread;  // only this thread may use or discard an unpublished module
+  uint64_t owner_thread;  // only this thread may use or discard an unpublished module
   bool prepared = false;  // relocated image is usable by the owner before graph publication
 };
 
@@ -67,14 +120,24 @@ size_t g_next_module_id = 1;
 std::unordered_map<size_t, ModuleRecord> g_modules;  // only live assigned modules
 std::vector<Arena*> g_arenas;       // every live thread's block
 
+#ifdef _WIN32
 INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
 DWORD g_slot_index = TLS_OUT_OF_INDEXES;
 uint32_t g_slot_offset = 0;
 DWORD g_fls = FLS_OUT_OF_INDEXES;  // per-thread Arena*, freed at thread exit
+#else
+pthread_once_t g_once = PTHREAD_ONCE_INIT;
+pthread_key_t g_arena_key = 0;
+bool g_slots_ready = false;
+#endif
 
 void FreeArena(Arena* a) {
-  for (void* p : a->dynamic) _aligned_free(p);
+  for (void* p : a->dynamic) AlignedFree(p);
+#ifdef _WIN32
   VirtualFree(a->reservation, 0, MEM_RELEASE);
+#else
+  munmap(a->reservation, kStaticReserve + kTcbReserve);
+#endif
   delete a;
 }
 
@@ -102,10 +165,16 @@ void FreeRetiredArenasLocked() {
   }
 }
 
+#ifdef _WIN32
 void WINAPI ArenaDestructor(void* p) {
+#else
+void ArenaDestructor(void* p) {
+#endif
   if (p == nullptr) return;
   auto* a = static_cast<Arena*>(p);
+#ifdef _WIN32
   if (g_slot_index != TLS_OUT_OF_INDEXES) TlsSetValue(g_slot_index, nullptr);
+#endif
   if (!gesher::LockUnlessForkHolds(g_mutex)) {
     a->retired_next = g_retired_arenas.load(std::memory_order_relaxed);
     while (!g_retired_arenas.compare_exchange_weak(a->retired_next, a, std::memory_order_release,
@@ -119,6 +188,7 @@ void WINAPI ArenaDestructor(void* p) {
   FreeArena(a);
 }
 
+#ifdef _WIN32
 BOOL CALLBACK InitSlots(PINIT_ONCE, PVOID, PVOID*) {
   DWORD index = TlsAlloc();
   if (index != TLS_OUT_OF_INDEXES && index < kInlineTlsSlots) {
@@ -135,14 +205,30 @@ bool EnsureSlots() {
   InitOnceExecuteOnce(&g_once, InitSlots, nullptr, nullptr);
   return g_slot_offset != 0 && g_fls != FLS_OUT_OF_INDEXES;
 }
+#else
+void InitSlots() {
+  g_slots_ready = pthread_key_create(&g_arena_key, ArenaDestructor) == 0;
+}
+
+bool EnsureSlots() {
+  pthread_once(&g_once, InitSlots);
+  return g_slots_ready;
+}
+#endif
 
 // Commits `bytes` below a->tp. Under g_mutex.
 bool CommitBelow(Arena* a, size_t bytes) {
-  bytes = AlignUp(bytes, kPage);
+  bytes = AlignUp(bytes, HostPage());
   if (bytes <= a->committed) return true;
+#ifdef _WIN32
   void* p = VirtualAlloc(reinterpret_cast<void*>(a->tp - bytes), bytes - a->committed,
                          MEM_COMMIT, PAGE_READWRITE);
   if (p == nullptr) return false;
+#else
+  if (mprotect(reinterpret_cast<void*>(a->tp - bytes), bytes - a->committed,
+               PROT_READ | PROT_WRITE) != 0)
+    return false;
+#endif
   a->committed = bytes;
   return true;
 }
@@ -151,13 +237,19 @@ bool CommitBelow(Arena* a, size_t bytes) {
 // old accounting if Windows refuses the decommit, so later reuse remains safe.
 // Under g_mutex; also undoes commits made before a later arena's commit failed.
 void TrimCommittedTail() {
-  const size_t bytes = AlignUp(g_static_size, kPage);
+  const size_t bytes = AlignUp(g_static_size, HostPage());
   for (Arena* a : g_arenas) {
-    if (a->committed > bytes &&
-        VirtualFree(reinterpret_cast<void*>(a->tp - a->committed),
-                    a->committed - bytes, MEM_DECOMMIT)) {
+    if (a->committed <= bytes) continue;
+    void* at = reinterpret_cast<void*>(a->tp - a->committed);
+    const size_t n = a->committed - bytes;
+#ifdef _WIN32
+    if (VirtualFree(at, n, MEM_DECOMMIT)) a->committed = bytes;
+#else
+    if (mprotect(at, n, PROT_NONE) == 0) {
+      madvise(at, n, MADV_FREE);
       a->committed = bytes;
     }
+#endif
   }
 }
 
@@ -171,28 +263,52 @@ void CopyImage(uint8_t* dst, const TlsModule* m) {
 Arena* BuildArena() {
   std::lock_guard<std::mutex> lock(g_mutex);
   auto* a = new Arena();
+#ifdef _WIN32
   a->reservation = static_cast<uint8_t*>(
       VirtualAlloc(nullptr, kStaticReserve + kTcbReserve, MEM_RESERVE, PAGE_NOACCESS));
+#else
+  {
+    void* p = mmap(nullptr, kStaticReserve + kTcbReserve, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    a->reservation = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
+  }
+#endif
   if (a->reservation == nullptr) {
     delete a;
     return nullptr;
   }
   a->tp = reinterpret_cast<uintptr_t>(a->reservation) + kStaticReserve;
+#ifdef _WIN32
   if (VirtualAlloc(reinterpret_cast<void*>(a->tp), kPage, MEM_COMMIT, PAGE_READWRITE) == nullptr ||
       !CommitBelow(a, g_static_size)) {
+#else
+  if (mprotect(reinterpret_cast<void*>(a->tp), HostPage(), PROT_READ | PROT_WRITE) != 0 ||
+      !CommitBelow(a, g_static_size)) {
+#endif
     FreeArena(a);
     return nullptr;
   }
   // TCB slots at and above TP. The stack guard is the same value the
   // rewritten %fs:0x28 reads (%gs:0x30, NT_TIB.Self), so code that reaches the
-  // slot through the thread pointer agrees with the rewritten prologues.
+  // slot through the thread pointer agrees with the rewritten prologues. On
+  // Darwin there is no rewritten read: the slot itself is the canary source,
+  // a per-thread random value.
   void** tcb = reinterpret_cast<void**>(a->tp);
   tcb[kSlotSelf] = reinterpret_cast<void*>(a->tp);
+#ifdef _WIN32
   tcb[kSlotStackGuard] = NtCurrentTeb();
+#else
+  {
+    uint64_t guard = 0;
+    arc4random_buf(&guard, sizeof(guard));
+    if (guard == 0) guard = 0x9e3779b97f4a7c15ull;
+    tcb[kSlotStackGuard] = reinterpret_cast<void*>(static_cast<uintptr_t>(guard));
+  }
+#endif
   for (const auto& entry : g_modules) {
     const TlsModule* m = entry.second.module;
     if (m->is_static && (m->ready || (entry.second.prepared &&
-                                    entry.second.owner_thread == GetCurrentThreadId()))) {
+                                    entry.second.owner_thread == ThreadKey()))) {
       auto* base = reinterpret_cast<uint8_t*>(a->tp + m->tp_offset);
       CopyImage(base, m);
       if (!m->ready) a->module_base.emplace(m->module_id, base);
@@ -204,8 +320,13 @@ Arena* BuildArena() {
 }
 
 Arena* CurrentArena() {
+#ifdef _WIN32
   if (g_fls == FLS_OUT_OF_INDEXES) return nullptr;
   return static_cast<Arena*>(FlsGetValue(g_fls));
+#else
+  if (!g_slots_ready) return nullptr;
+  return static_cast<Arena*>(pthread_getspecific(g_arena_key));
+#endif
 }
 
 // The stack's bottom that stays as Windows keeps it (its guarantee, ART's
@@ -219,6 +340,10 @@ constexpr size_t kStackBottomKeep = 0x10000;
 // no handler runs. Commits the reserved pages above the bottom, once per thread
 // that runs loaded code, with a guard page below them as Windows would have.
 void CommitStack() {
+#ifndef _WIN32
+  // Darwin maps thread stacks whole; there is no commit-on-demand gap.
+  return;
+#else
   ULONG_PTR low = 0, high = 0;
   GetCurrentThreadStackLimits(&low, &high);
   NT_TIB* tib = reinterpret_cast<NT_TIB*>(NtCurrentTeb());
@@ -250,18 +375,30 @@ void CommitStack() {
                    PAGE_READWRITE | PAGE_GUARD) != nullptr) {
     tib->StackLimit = reinterpret_cast<void*>(bottom);
   }
+#endif
 }
 
 }  // namespace
 
 uint32_t TlsThreadPointerSlot() {
   EnsureSlots();
+#ifdef _WIN32
   return g_slot_offset;
+#else
+  // Only the x86-64 %fs rewrite reads a TEB offset; native arm64 reaches
+  // the thread pointer through TlsCurrentThreadPointer instead.
+  return 0;
+#endif
 }
 
 uintptr_t TlsCurrentThreadPointer() {
+#ifdef _WIN32
   if (g_slot_index == TLS_OUT_OF_INDEXES) return 0;
   return reinterpret_cast<uintptr_t>(TlsGetValue(g_slot_index));
+#else
+  Arena* a = CurrentArena();
+  return a != nullptr ? a->tp : 0;
+#endif
 }
 
 bool TlsAssignModule(TlsModule* m, bool executable) {
@@ -274,7 +411,7 @@ bool TlsAssignModule(TlsModule* m, bool executable) {
   if (m->module_id != 0) {
     auto existing = g_modules.find(m->module_id);
     if (existing == g_modules.end() || existing->second.module != m ||
-        (!m->ready && existing->second.owner_thread != GetCurrentThreadId())) return false;
+        (!m->ready && existing->second.owner_thread != ThreadKey())) return false;
     return !executable || (m->is_static && m->tp_offset == -static_cast<int64_t>(AlignUp(m->total_size, align)));
   }
   // Never wrap to a previously issued id, even after many failed loads.
@@ -331,7 +468,7 @@ bool TlsAssignModule(TlsModule* m, bool executable) {
     m->is_static = false;
     m->tp_offset = 0;
   }
-  g_modules.emplace(m->module_id, ModuleRecord{m, GetCurrentThreadId()});
+  g_modules.emplace(m->module_id, ModuleRecord{m, ThreadKey()});
   return true;
 }
 
@@ -341,7 +478,7 @@ bool TlsPrepareModule(TlsModule* m) {
   std::lock_guard<std::mutex> lock(g_mutex);
   auto entry = g_modules.find(m->module_id);
   if (entry == g_modules.end() || entry->second.module != m || m->ready ||
-      entry->second.owner_thread != GetCurrentThreadId()) return false;
+      entry->second.owner_thread != ThreadKey()) return false;
   entry->second.prepared = true;
   // A parent's IFUNC can use a linked child's initial-exec TLS directly.
   // Prepare only this thread; a later Arena on this thread also sees the
@@ -360,7 +497,7 @@ void TlsPublishModule(TlsModule* m) {
   std::lock_guard<std::mutex> lock(g_mutex);
   auto entry = g_modules.find(m->module_id);
   if (entry == g_modules.end() || entry->second.module != m || m->ready ||
-      entry->second.owner_thread != GetCurrentThreadId()) return;
+      entry->second.owner_thread != ThreadKey()) return;
   m->ready = true;
   if (!m->is_static) return;
   // Preserve private resolver writes on the owner. Other existing threads
@@ -376,14 +513,14 @@ bool TlsRollbackModule(TlsModule* m) {
   std::lock_guard<std::mutex> lock(g_mutex);
   auto entry = g_modules.find(m->module_id);
   if (entry == g_modules.end() || entry->second.module != m || m->ready ||
-      entry->second.owner_thread != GetCurrentThreadId()) return false;
+      entry->second.owner_thread != ThreadKey()) return false;
   for (Arena* a : g_arenas) {
     auto cached = a->module_base.find(m->module_id);
     if (cached != a->module_base.end()) {
       if (!m->is_static) {
         auto dynamic = std::find(a->dynamic.begin(), a->dynamic.end(), cached->second);
         if (dynamic != a->dynamic.end()) a->dynamic.erase(dynamic);
-        _aligned_free(cached->second);
+        AlignedFree(cached->second);
       }
       a->module_base.erase(cached);
     }
@@ -417,10 +554,16 @@ bool TlsSetupThread() {
   if (a == nullptr) {
     a = BuildArena();
     if (a == nullptr) return false;
+#ifdef _WIN32
     FlsSetValue(g_fls, a);
+#else
+    pthread_setspecific(g_arena_key, a);
+#endif
     CommitStack();
   }
+#ifdef _WIN32
   TlsSetValue(g_slot_index, reinterpret_cast<void*>(a->tp));
+#endif
   return true;
 }
 
@@ -438,7 +581,7 @@ void* TlsGetAddr(size_t module_id, size_t offset) {
   const TlsModule* m = entry->second.module;
   // Provisional cached addresses still require the owner check: an IFUNC can
   // resolve pending TLS, but another thread cannot observe that transaction.
-  if (!m->ready && entry->second.owner_thread != GetCurrentThreadId()) return nullptr;
+  if (!m->ready && entry->second.owner_thread != ThreadKey()) return nullptr;
   auto cached = a->module_base.find(module_id);
   if (cached != a->module_base.end()) {
     uint8_t* base = cached->second;
@@ -455,7 +598,7 @@ void* TlsGetAddr(size_t module_id, size_t offset) {
   } else {
     // Dynamic-only module: this thread's own copy, made on first use.
     size_t align = m->align < sizeof(void*) ? sizeof(void*) : m->align;
-    base = static_cast<uint8_t*>(_aligned_malloc(m->total_size ? m->total_size : 1, align));
+    base = static_cast<uint8_t*>(AlignedAlloc(m->total_size ? m->total_size : 1, align));
     if (base == nullptr) return nullptr;
     CopyImage(base, m);
     a->dynamic.push_back(base);

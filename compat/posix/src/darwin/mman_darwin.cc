@@ -367,3 +367,11 @@ namespace gesher {
 void MmanForkLock() { g_mutex.lock(); }
 void MmanForkUnlock() { g_mutex.unlock(); }
 }  // namespace gesher
+
+// ELF-loader probes (elf_loader.cc). Darwin mmap is native: file views
+// inside a reservation and MAP_FIXED replacement work without the Win32
+// placeholder machinery, so placeholders report available. MAP_FIXED
+// replaces whatever is there, not only this layer's mappings, so
+// fixed_replaces stays 0 and the loader takes its careful path.
+extern "C" int gesher_mmap_placeholders(void) { return 1; }
+extern "C" int gesher_mmap_fixed_replaces(const void*, size_t) { return 0; }

@@ -10,7 +10,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef _WIN32
 #include <io.h>
+#endif
 
 #include <algorithm>
 #include <cstdarg>
@@ -27,10 +29,22 @@
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <gesher/application_target_sdk.h>
+// On macOS arm64 the guest architecture is the host architecture: arm64
+// objects execute natively instead of through the Dynarmic translator
+// (ADR 0047), and x86-64 objects are refused (no in-process translation).
+#ifndef GESHER_ELF_NATIVE_ARM64
+#if defined(__APPLE__) && defined(__aarch64__)
+#define GESHER_ELF_NATIVE_ARM64 1
+#endif
+#endif
+#ifndef GESHER_ELF_NATIVE_ARM64
 #include <gesher/arm64_runtime.h>
+#endif
 // The fork set (gesher/fork.h); a host test that compiles this file alone
 // supplies a stub of it, or none.
 #if __has_include(<gesher/fork.h>)
@@ -95,7 +109,9 @@ using Elf64_Relr = uint64_t;
 // Loaded Android code is System V ABI on x86-64 (docs/decisions/0006-managed-abi.md), so
 // every call into it (init, ifunc resolvers) goes through a sysv_abi pointer.
 // On AArch64, AAPCS64 is the standard calling convention for both guest and host.
-#if defined(__x86_64__)
+#if defined(GESHER_ELF_NATIVE_ARM64)
+#define SYSV
+#elif defined(__x86_64__)
 #define SYSV __attribute__((sysv_abi))
 #elif defined(__aarch64__)
 #define SYSV
@@ -103,9 +119,143 @@ using Elf64_Relr = uint64_t;
 
 namespace gesher::elf {
 
+#ifdef GESHER_ELF_NATIVE_ARM64
+// No %fs rewrite runs on native arm64, so no registration is ever created;
+// the destructor exists only to complete the unique_ptr in Library.
+FsRewriteRegistration::~FsRewriteRegistration() = default;
+#endif
+
 namespace {
 
 constexpr size_t kPageSize = 0x1000;
+
+// --- host platform primitives -------------------------------------------------
+// The loader maps segments through gesher-base's mmap/mprotect on both
+// platforms; only stub pages, the unresolved-data region, the file view,
+// icache flushes and the caller-range give-back fallback touch the host
+// directly.
+
+int HostPid() {
+#ifdef _WIN32
+  return static_cast<int>(GetCurrentProcessId());
+#else
+  return static_cast<int>(getpid());
+#endif
+}
+
+size_t HostPageSize() {
+#ifdef _WIN32
+  return kPageSize;
+#else
+  static const size_t size = [] {
+    long v = sysconf(_SC_PAGESIZE);
+    return v > 0 ? static_cast<size_t>(v) : kPageSize;
+  }();
+  return size;
+#endif
+}
+
+// A page the loader writes code into and then executes (unresolved stubs).
+uint8_t* AllocStubPage(size_t size) {
+#ifdef _WIN32
+  return static_cast<uint8_t*>(
+      VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+#else
+  void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) return nullptr;
+  // MAP_JIT arena (mman_darwin): writes need the write-protect toggle off.
+  if (mprotect(p, size, PROT_READ | PROT_WRITE) != 0) {
+    munmap(p, size);
+    return nullptr;
+  }
+  return static_cast<uint8_t*>(p);
+#endif
+}
+
+void SealStubPage(uint8_t* p, size_t size) {
+#ifdef _WIN32
+  FlushInstructionCache(GetCurrentProcess(), p, size);
+#else
+  mprotect(p, size, PROT_READ | PROT_EXEC);
+  __builtin___clear_cache(reinterpret_cast<char*>(p), reinterpret_cast<char*>(p + size));
+#endif
+}
+
+void FreeStubPage(uint8_t* p, size_t size) {
+#ifdef _WIN32
+  (void)size;
+  VirtualFree(p, 0, MEM_RELEASE);
+#else
+  munmap(p, size);
+#endif
+}
+
+// An inaccessible region (unresolved-data placeholders).
+uint8_t* AllocNoAccess(size_t size) {
+#ifdef _WIN32
+  return static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS));
+#else
+  void* p = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  return p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
+#endif
+}
+
+void FreeRegion(uint8_t* p, size_t size) {
+#ifdef _WIN32
+  (void)size;
+  VirtualFree(p, 0, MEM_RELEASE);
+#else
+  munmap(p, size);
+#endif
+}
+
+// The TLSDESC static resolver for native arm64: TLSDESC descriptors whose
+// module is in the static TLS area resolve to the stored offset (the
+// guest adds its thread pointer). Called by guest code with x0 = the
+// descriptor address; AAPCS64 is shared with the host.
+#ifdef GESHER_ELF_NATIVE_ARM64
+extern "C" uint64_t gesher_tlsdesc_static(const uint64_t* descriptor) {
+  return descriptor[1];
+}
+#endif
+
+// Guest-arm64 execution primitives: through the translator on Windows,
+// direct on native arm64.
+namespace guest_arm64 {
+#ifdef GESHER_ELF_NATIVE_ARM64
+inline uint64_t CallIfuncResolver(void* addr) {
+  using Resolver = void* (*)();
+  return reinterpret_cast<uint64_t>(reinterpret_cast<Resolver>(addr)());
+}
+inline void* BindHostFunction(void* f) { return f; }
+inline void UnbindHostFunction(void*) {}
+inline void* GuestSymbol(const char*) { return nullptr; }
+inline void AddCode(void*, size_t, const char*) {}
+inline void RemoveCode(void*, size_t) {}
+inline bool EnsureLoaded() { return true; }
+inline void* TlsDescStatic() { return reinterpret_cast<void*>(&gesher_tlsdesc_static); }
+inline void Call(void* f, uint64_t* args, int count) {
+  using Fn3 = void (*)(uint64_t, uint64_t, uint64_t);
+  using Fn0 = void (*)();
+  if (count == 0) {
+    reinterpret_cast<Fn0>(f)();
+  } else {
+    reinterpret_cast<Fn3>(f)(args[0], count > 1 ? args[1] : 0, count > 2 ? args[2] : 0);
+  }
+}
+#else
+using guest_arm64::AddCode;
+using guest_arm64::BindHostFunction;
+using gesher::arm64::Call;
+using guest_arm64::CallIfuncResolver;
+using guest_arm64::EnsureLoaded;
+using guest_arm64::GuestSymbol;
+using guest_arm64::RemoveCode;
+using guest_arm64::TlsDescStatic;
+using guest_arm64::UnbindHostFunction;
+#endif
+}  // namespace guest_arm64
 
 size_t PageDown(size_t v) { return v & ~(kPageSize - 1); }
 size_t PageUp(size_t v) { return (v + kPageSize - 1) & ~(kPageSize - 1); }
@@ -459,7 +609,7 @@ void TraceMapping(const Library& lib) {
   name[length] = '\0';
   std::fprintf(stderr,
                "gesher-elf-map: pid=%lu abi=%s base=0x%llx bias=0x%llx span=0x%llx name=%s\n",
-               GetCurrentProcessId(), lib.is_aarch64 ? "arm64-v8a" : "x86_64",
+               static_cast<unsigned long>(HostPid()), lib.is_aarch64 ? "arm64-v8a" : "x86_64",
                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(lib.base)),
                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(lib.load_bias)),
                static_cast<unsigned long long>(lib.map_size), name);
@@ -476,14 +626,14 @@ void SYSV UnresolvedCalled(const char* name) {
   std::abort();
 }
 
-// A stub is `mov rdi, imm64(name); mov rax, imm64(UnresolvedCalled); jmp rax`.
+// A stub loads the name and jumps to UnresolvedCalled (x86-64: mov rdi/rax
+// imm64 + jmp rax; native arm64: ldr x0/x16 literals + br x16).
 constexpr size_t kStubSize = 32;
 constexpr size_t kStubPageSize = kPageSize;
 
 void* MakeUnresolvedStub(Library* lib, const char* name) {
   if (lib->unresolved_pages.empty() || lib->unresolved_page_used + kStubSize > kStubPageSize) {
-    auto* page = static_cast<uint8_t*>(
-        VirtualAlloc(nullptr, kStubPageSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    uint8_t* page = AllocStubPage(kStubPageSize);
     if (page == nullptr) return nullptr;
     lib->unresolved_pages.push_back(page);
     lib->unresolved_page_used = 0;
@@ -494,12 +644,20 @@ void* MakeUnresolvedStub(Library* lib, const char* name) {
   // before releasing the strtab mapping on an aborted load.
   uint64_t name_ptr = reinterpret_cast<uint64_t>(name);
   uint64_t target = reinterpret_cast<uint64_t>(&UnresolvedCalled);
+#ifdef GESHER_ELF_NATIVE_ARM64
+  // ldr x0, [pc+16]; ldr x16, [pc+20]; br x16; nop; .quad name; .quad target
+  const uint32_t code[4] = {0x58000080, 0x580000B0, 0xD61F0200, 0xD503201F};
+  std::memcpy(p, code, sizeof(code));
+  std::memcpy(p + 16, &name_ptr, 8);
+  std::memcpy(p + 24, &target, 8);
+#else
   p[0] = 0x48; p[1] = 0xBF;  // mov rdi, imm64
   std::memcpy(p + 2, &name_ptr, 8);
   p[10] = 0x48; p[11] = 0xB8;  // mov rax, imm64
   std::memcpy(p + 12, &target, 8);
   p[20] = 0xFF; p[21] = 0xE0;  // jmp rax
-  FlushInstructionCache(GetCurrentProcess(), p, kStubSize);
+#endif
+  SealStubPage(p, kStubSize);
   lib->unresolved_functions.push_back(p);
   return p;
 }
@@ -515,6 +673,7 @@ std::mutex g_data_mutex;
 std::vector<Library*> g_data_owners;
 std::once_flag g_data_handler_once;
 
+#ifdef _WIN32
 LONG CALLBACK UnresolvedDataHandler(EXCEPTION_POINTERS* info) {
   const EXCEPTION_RECORD* r = info->ExceptionRecord;
   if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->NumberParameters < 2) {
@@ -542,15 +701,19 @@ LONG CALLBACK UnresolvedDataHandler(EXCEPTION_POINTERS* info) {
   std::fflush(stderr);
   std::abort();
 }
+#endif  // _WIN32
+// On Darwin the region faults with SIGSEGV and the crash reporter names the
+// address; naming the symbol from the fault is a later slice.
 
 void* MakeUnresolvedData(Library* lib, const char* name) {
   std::lock_guard<std::mutex> lock(g_data_mutex);
   if (lib->unresolved_data == nullptr) {
-    lib->unresolved_data = static_cast<uint8_t*>(
-        VirtualAlloc(nullptr, kDataRegionSize, MEM_RESERVE, PAGE_NOACCESS));
+    lib->unresolved_data = AllocNoAccess(kDataRegionSize);
     if (lib->unresolved_data == nullptr) return nullptr;
     g_data_owners.push_back(lib);
+#ifdef _WIN32
     std::call_once(g_data_handler_once, [] { AddVectoredExceptionHandler(1, UnresolvedDataHandler); });
+#endif
   }
   const size_t used = lib->unresolved_data_names.size() * kDataSlot;
   if (used + kDataSlot > kDataRegionSize) return nullptr;
@@ -614,7 +777,7 @@ void* SymbolAddress(const Library* lib, const Elf64_Sym* sym) {
   void* addr = lib->load_bias + sym->st_value;
   if (ELF64_ST_TYPE(sym->st_info) == STT_GNU_IFUNC) {
     if (lib->is_aarch64) {
-      addr = reinterpret_cast<void*>(gesher::arm64::CallIfuncResolver(addr));
+      addr = reinterpret_cast<void*>(guest_arm64::CallIfuncResolver(addr));
     } else {
       addr = ResolveIfunc(addr);
     }
@@ -762,13 +925,20 @@ struct FileImage {
   size_t size = 0;
   uint64_t offset = 0;
   void* view = nullptr;
+  size_t view_size = 0;  // Darwin: the mmap length behind view
   std::vector<uint8_t> copy;  // when the file cannot be viewed
 
   FileImage() = default;
   FileImage(const FileImage&) = delete;
   FileImage& operator=(const FileImage&) = delete;
   ~FileImage() {
-    if (view != nullptr) UnmapViewOfFile(view);
+    if (view != nullptr) {
+#ifdef _WIN32
+      UnmapViewOfFile(view);
+#else
+      munmap(view, view_size);
+#endif
+    }
     if (fd >= 0) close(fd);
   }
 };
@@ -825,6 +995,7 @@ bool MapImage(const char* path, FileImage* image, std::string* error) {
   const uint64_t offset = image->offset;
   // A view starts on an allocation-granularity (64 KiB) boundary.
   const uint64_t view_offset = offset & ~uint64_t{0xffff};
+#ifdef _WIN32
   HANDLE file = reinterpret_cast<HANDLE>(_get_osfhandle(image->fd));
   if (file != INVALID_HANDLE_VALUE) {
     if (HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr)) {
@@ -834,6 +1005,17 @@ bool MapImage(const char* path, FileImage* image, std::string* error) {
       CloseHandle(mapping);  // the view keeps the section
     }
   }
+#else
+  {
+    const size_t len = static_cast<size_t>(offset - view_offset + image->size);
+    void* v = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, image->fd,
+                   static_cast<off_t>(view_offset));
+    if (v != MAP_FAILED) {
+      image->view = v;
+      image->view_size = len;
+    }
+  }
+#endif
   if (image->view != nullptr) {
     image->data = static_cast<const uint8_t*>(image->view) + (offset - view_offset);
     return true;
@@ -959,6 +1141,7 @@ void GiveBackCallerRanges(Library* lib) {
     std::fprintf(stderr, "gesher elf: %s: cannot map [%p, %p) of the caller's reservation back "
                  "PROT_NONE (errno %d)\n", lib->name.c_str(), p,
                  static_cast<void*>(range.first + range.second), errno);
+#ifdef _WIN32
     for (uint8_t* at = range.first; at < range.first + range.second;) {
       MEMORY_BASIC_INFORMATION info;
       if (VirtualQuery(at, &info, sizeof(info)) != sizeof(info)) break;
@@ -972,6 +1155,15 @@ void GiveBackCallerRanges(Library* lib) {
       }
       at = run_end;
     }
+#else
+    // Page-step: unmap each host page and put a PROT_NONE page back, which
+    // gives the range back in the state the caller reserved it in.
+    const size_t ps = HostPageSize();
+    for (uint8_t* at = range.first; at < range.first + range.second; at += ps) {
+      munmap(at, ps);
+      mmap(at, ps, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    }
+#endif
   }
   lib->caller_ranges.clear();
 }
@@ -1275,7 +1467,7 @@ void RegisterGuestCode(Library* lib, const uint8_t* data) {
     uint8_t* start = lib->load_bias + PageDown(phdr[i].p_vaddr);
     size_t len = PageUp(phdr[i].p_vaddr + phdr[i].p_memsz) - PageDown(phdr[i].p_vaddr);
     const std::string& name = lib->soname.empty() ? lib->name : lib->soname;
-    gesher::arm64::AddCode(start, len, name.c_str());
+    guest_arm64::AddCode(start, len, name.c_str());
   }
 }
 
@@ -1573,7 +1765,7 @@ bool ApplyRelaAarch64(Library* lib, const Elf64_Rela& r, std::string* error) {
       // A libc interface whose host (shim) version has an x86-64-specific
       // layout or numbering (struct stat, epoll_event, syscall, setjmp...):
       // the translator's guest definition (ADR 0047).
-      if (void* g = gesher::arm64::GuestSymbol(name)) {
+      if (void* g = guest_arm64::GuestSymbol(name)) {
         *out = reinterpret_cast<uint64_t>(g);
         return true;
       }
@@ -1584,7 +1776,7 @@ bool ApplyRelaAarch64(Library* lib, const Elf64_Rela& r, std::string* error) {
         // An unresolved import: a host stub that reports the call, bound to a
         // guest trampoline so the guest can call it.
         void* stub = MakeUnresolvedStub(lib, name);
-        void* bound = stub ? gesher::arm64::BindHostFunction(stub) : nullptr;
+        void* bound = stub ? guest_arm64::BindHostFunction(stub) : nullptr;
         if (bound == nullptr) {
           Fail(error, lib->name + ": cannot allocate unresolved import '" + name + "'");
           return false;
@@ -1601,7 +1793,7 @@ bool ApplyRelaAarch64(Library* lib, const Elf64_Rela& r, std::string* error) {
                    ELF64_ST_TYPE(sym->st_info) == STT_GNU_IFUNC;
     if (is_func && rs.lib == nullptr) {
       // A host function: bind a guest trampoline the guest calls (SVC bridge).
-      *out = reinterpret_cast<uint64_t>(gesher::arm64::BindHostFunction(rs.address));
+      *out = reinterpret_cast<uint64_t>(guest_arm64::BindHostFunction(rs.address));
       if (*out == 0) {
         Fail(error, lib->name + ": cannot bind host import '" + name + "'");
         return false;
@@ -1632,7 +1824,7 @@ bool ApplyRelaAarch64(Library* lib, const Elf64_Rela& r, std::string* error) {
     }
     case R_AARCH64_IRELATIVE: {
       // The resolver is guest code; it returns the resolved guest address.
-      *where = gesher::arm64::CallIfuncResolver(lib->load_bias + r.r_addend);
+      *where = guest_arm64::CallIfuncResolver(lib->load_bias + r.r_addend);
       break;
     }
     case R_AARCH64_TLS_TPREL64:
@@ -1663,7 +1855,7 @@ bool ApplyRelaAarch64(Library* lib, const Elf64_Rela& r, std::string* error) {
       }
       uint64_t offset = static_cast<uint64_t>(def->tls.tp_offset) + sym_value + r.r_addend;
       if (type == R_AARCH64_TLSDESC) {
-        where[0] = reinterpret_cast<uint64_t>(gesher::arm64::TlsDescStatic());
+        where[0] = reinterpret_cast<uint64_t>(guest_arm64::TlsDescStatic());
         where[1] = offset;
       } else {
         *where = offset;
@@ -1969,7 +2161,7 @@ void RunInit(Library* lib) {
     auto guest_init = [&](void (SYSV* f)()) {
       if (f == nullptr || f == reinterpret_cast<void (SYSV*)()>(-1)) return;
       LoaderMutex::AppCode app(g_mutex);
-      gesher::arm64::Call(reinterpret_cast<void*>(f), args, 3);
+      guest_arm64::Call(reinterpret_cast<void*>(f), args, 3);
     };
     for (size_t i = 0; i < lib->preinit_array_count; ++i) guest_init(lib->preinit_array[i]);
     for (Library* dep : lib->dependencies) RunInit(dep);
@@ -1997,16 +2189,16 @@ Library* OpenReferenceLocked(Library* lib, bool keep_resident) {
 
 void ReleaseUnresolvedImports(Library* lib) {
   for (void* stub : lib->unresolved_functions) {
-    if (lib->is_aarch64) gesher::arm64::UnbindHostFunction(stub);
+    if (lib->is_aarch64) guest_arm64::UnbindHostFunction(stub);
   }
-  for (uint8_t* page : lib->unresolved_pages) VirtualFree(page, 0, MEM_RELEASE);
+  for (uint8_t* page : lib->unresolved_pages) FreeStubPage(page, kStubPageSize);
   if (lib->unresolved_data != nullptr) {
     {
       std::lock_guard<std::mutex> lock(g_data_mutex);
       g_data_owners.erase(std::remove(g_data_owners.begin(), g_data_owners.end(), lib),
                           g_data_owners.end());
     }
-    VirtualFree(lib->unresolved_data, 0, MEM_RELEASE);
+    FreeRegion(lib->unresolved_data, kDataRegionSize);
   }
 }
 
@@ -2015,13 +2207,17 @@ void ReleaseUnresolvedImports(Library* lib) {
 // existing process lifetime (successful dlclose/unload is a separate concern).
 void DiscardLibrary(Library* lib) {
   if (lib == nullptr) return;
-  if (lib->guest_code_registered) gesher::arm64::RemoveCode(lib->base, lib->map_size);
+  if (lib->guest_code_registered) guest_arm64::RemoveCode(lib->base, lib->map_size);
   if (lib->tls.present) {
+#ifdef GESHER_ELF_NATIVE_ARM64
+    if (lib->tls.module_id != 0) TlsRollbackModule(&lib->tls);
+#else
     if (lib->is_aarch64) {
       if (lib->tls.is_static) gesher::arm64::TlsRollback(lib->tls.tp_offset, lib->tls.total_size);
     } else if (lib->tls.module_id != 0) {
       TlsRollbackModule(&lib->tls);
     }
+#endif
   }
   lib->rewrite_registration.reset();
   ReleaseUnresolvedImports(lib);
@@ -2133,8 +2329,10 @@ class LoadTransaction {
     for (const auto& node : nodes_) {
       Library* lib = node->library.get();
       if (!ProtectSegments(lib, node->data, error)) return nullptr;
+#ifndef GESHER_ELF_NATIVE_ARM64
       if (!lib->is_aarch64 && lib->fs.self_unpacking &&
           !DeferUnpackedCode(lib->name.c_str(), node->data, lib->load_bias, error)) return nullptr;
+#endif
     }
     // Reserve before publication: there is no remaining recoverable operation
     // after TLS images become available to existing/new threads.
@@ -2144,6 +2342,9 @@ class LoadTransaction {
     for (const auto& node : nodes_) {
       Library* lib = node->library.get();
       if (lib->tls.present) {
+#ifdef GESHER_ELF_NATIVE_ARM64
+        TlsPublishModule(&lib->tls);
+#else
         if (lib->is_aarch64) {
           if (lib->tls.is_static) {
             gesher::arm64::TlsPublish(lib->tls.tp_offset, lib->tls.init_image,
@@ -2153,6 +2354,7 @@ class LoadTransaction {
         } else {
           TlsPublishModule(&lib->tls);
         }
+#endif
       }
       lib->load_group_root = root;
       lib->load_scope = nullptr;
@@ -2232,7 +2434,13 @@ class LoadTransaction {
       return nullptr;
     }
     bool aarch64 = ehdr->e_machine == EM_AARCH64;
-    if (aarch64 && !gesher::arm64::EnsureLoaded()) {
+#ifdef GESHER_ELF_NATIVE_ARM64
+    if (!aarch64) {
+      Fail(error, std::string(name) + ": x86-64 objects are not supported on macOS");
+      return nullptr;
+    }
+#endif
+    if (aarch64 && !guest_arm64::EnsureLoaded()) {
       Fail(error, std::string(name) + ": arm64 translator is not available");
       return nullptr;
     }
@@ -2320,6 +2528,14 @@ class LoadTransaction {
     Library* lib = node.library.get();
     size_t executable_tls_size = 0;
     if (lib->tls.present) {
+#ifdef GESHER_ELF_NATIVE_ARM64
+      bool executable = node.options.main_executable && lib->has_interp;
+      if ((executable && lib->text_relocations) || !TlsAssignModule(&lib->tls, executable)) {
+        Fail(error, lib->name + ": incompatible TLS layout or text relocations");
+        return false;
+      }
+      if (executable) executable_tls_size = static_cast<size_t>(-lib->tls.tp_offset);
+#else
       if (lib->is_aarch64) {
         lib->tls.tp_offset = gesher::arm64::TlsRegister(lib->tls.total_size, lib->tls.align);
         lib->tls.is_static = lib->tls.tp_offset >= 0;
@@ -2335,15 +2551,21 @@ class LoadTransaction {
         }
         if (executable) executable_tls_size = static_cast<size_t>(-lib->tls.tp_offset);
       }
+#endif
     }
+#ifdef GESHER_ELF_NATIVE_ARM64
+    (void)executable_tls_size;  // only the %fs rewrite consumes it
+#endif
     if (lib->is_aarch64) {
       lib->guest_code_registered = true;
       RegisterGuestCode(lib, node.data);
+#ifndef GESHER_ELF_NATIVE_ARM64
     } else if (!RewriteFsAccesses(lib->name.c_str(), node.data,
                                   node.size, lib->load_bias,
                                   lib->base, lib->map_size, &lib->fs, error,
                                   executable_tls_size, &lib->rewrite_registration)) {
       return false;
+#endif
     }
     node.state = State::kPrepared;
     return true;
@@ -2376,10 +2598,14 @@ class LoadTransaction {
       lib->tls.init_image = reinterpret_cast<const void*>(at);
     }
     if (lib->tls.present) {
+#ifdef GESHER_ELF_NATIVE_ARM64
+      const bool prepared = TlsPrepareModule(&lib->tls);
+#else
       const bool prepared = lib->is_aarch64
           ? gesher::arm64::TlsPrepare(lib->tls.tp_offset, lib->tls.init_image,
                                      lib->tls.init_size, lib->tls.total_size)
           : TlsPrepareModule(&lib->tls);
+#endif
       if (!prepared) {
         Fail(error, lib->name + ": cannot prepare relocated TLS image");
         return false;
@@ -2720,7 +2946,7 @@ void RunFinalizers(Library* library) {
     if (function == nullptr || function == reinterpret_cast<void (SYSV*)()>(-1)) return;
     LoaderMutex::AppCode app(g_mutex);
     if (library->is_aarch64) {
-      gesher::arm64::Call(reinterpret_cast<void*>(function), nullptr, 0);
+      guest_arm64::Call(reinterpret_cast<void*>(function), nullptr, 0);
     } else {
       function();
     }
@@ -2747,7 +2973,7 @@ void RetireLocked(Library* library) {
   auto& global_group = RelocationGlobals();
   global_group.erase(std::remove(global_group.begin(), global_group.end(), library), global_group.end());
   if (library->guest_code_registered) {
-    gesher::arm64::RemoveCode(library->base, library->map_size);
+    guest_arm64::RemoveCode(library->base, library->map_size);
     library->guest_code_registered = false;
   }
   library->rewrite_registration.reset();
