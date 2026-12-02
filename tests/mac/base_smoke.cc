@@ -345,6 +345,7 @@ void TestLibbasePipe() {
 
 void TestLibbase() {
   g_current = "libbase";
+  alarm(60);
   const std::string path = Path("libbase.txt");
   // Embedded NUL after a UTF-8 e-acute.
   const std::string with_nul = std::string("line one\nline two\n\xc3\xa9", 20) + std::string("\0tail", 5);
@@ -388,6 +389,7 @@ std::string Pattern(size_t n) {
 
 void TestZip() {
   g_current = "zip";
+  alarm(60);
   const std::string zip_path = Path("smoke.zip");
   const std::string compressible = Pattern(8192);
   std::string binary;
@@ -481,6 +483,7 @@ void TestZip() {
 
 void TestProperties() {
   g_current = "prop";
+  alarm(60);
   const char* name = "debug.gesher.base_smoke";
   char value[128] = {};
   int n = __system_property_get(name, value);
