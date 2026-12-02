@@ -576,3 +576,10 @@ int clone(int (*fn)(void*), void* stack, int flags, void* arg, ...) {
 }
 
 }  // extern "C"
+
+// gesher-base: kill() of a process other than this one's children
+// (process_bionic's KillOtherProcess on Win32; here the signal layer's
+// translated host kill reaches any process).
+extern "C" int gesher_kill_other(pid_t pid, int sig) {
+  return gesher::ProcessKill(pid, sig);
+}

@@ -170,6 +170,12 @@ constexpr int kForkOrderLeaf = 500;        // leaf locks, condition variables
 // After a successful round the caller undoes it.
 int AcquireForkLocks(bool (*extra_try)(), void (*extra_release)(), unsigned timeout_ms,
                      bool (*round_begin)() = nullptr, void (*round_end)() = nullptr);
+#if defined(__APPLE__)
+// The translator's fork hooks, drained by process_darwin's fork() inside
+// its AcquireForkLocks call (the bionic GuestFork sets them around fork).
+void SetForkExtraTry(bool (*extra_try)(), void (*extra_release)(), bool (*round_begin)(),
+                     void (*round_end)());
+#endif
 // After the clone: the parent releases them, the child makes them anew.
 void ReleaseForkLocks(bool child);
 

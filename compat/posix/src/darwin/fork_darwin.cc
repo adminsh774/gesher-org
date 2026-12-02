@@ -22,6 +22,10 @@ struct Entry {
   const ForkLockOps* ops;
 };
 
+bool (*g_extra_try)() = nullptr;
+bool (*g_round_begin)() = nullptr;
+void (*g_round_end)() = nullptr;
+
 std::mutex g_registry_mutex;
 std::vector<Entry> g_entries;
 std::atomic<bool> g_fork_set_held{false};
@@ -35,6 +39,14 @@ uint64_t NowMs() {
 
 }  // namespace
 
+void SetForkExtraTry(bool (*extra_try)(), void (*extra_release)(), bool (*round_begin)(),
+                     void (*round_end)()) {
+  (void)extra_release;  // a failed round releases by round_end's contract
+  g_extra_try = extra_try;
+  g_round_begin = round_begin;
+  g_round_end = round_end;
+}
+
 void RegisterForkLock(int order, const char* name, ForkLockGet get, const ForkLockOps* ops) {
   std::lock_guard<std::mutex> lock(g_registry_mutex);
   g_entries.push_back({order, name, get, ops});
@@ -42,6 +54,9 @@ void RegisterForkLock(int order, const char* name, ForkLockGet get, const ForkLo
 
 int AcquireForkLocks(bool (*extra_try)(), void (*extra_release)(), unsigned timeout_ms,
                      bool (*round_begin)(), void (*round_end)()) {
+  if (extra_try == nullptr) extra_try = g_extra_try;
+  if (round_begin == nullptr) round_begin = g_round_begin;
+  if (round_end == nullptr) round_end = g_round_end;
   std::vector<Entry> entries;
   {
     std::lock_guard<std::mutex> lock(g_registry_mutex);

@@ -36,7 +36,11 @@
 
 #include "shim_internal.h"
 
+#if !defined(__APPLE__)
 #include <windows.h>
+#else
+extern "C" int _NSGetExecutablePath(char* buf, uint32_t* bufsize);
+#endif
 
 #include <errno.h>
 #include <cstdlib>
@@ -113,6 +117,18 @@ bool IsDirectory(const std::string& path) {
 
 // cacerts\ next to the executable, as a Gesher path ("/mnt/c/..." for a
 // drive, "//server/share/..." for UNC); "" if the image path is unknown.
+#if defined(__APPLE__)
+std::string BundledDirectory() {
+  char image[4096];
+  uint32_t size = sizeof(image);
+  if (_NSGetExecutablePath(image, &size) != 0) return std::string();
+  std::string dir(image);
+  const size_t slash = dir.rfind('/');
+  if (slash == std::string::npos) return std::string();
+  dir.resize(slash);
+  return dir + "/cacerts";
+}
+#else
 std::string BundledDirectory() {
   std::wstring image(512, L'\0');
   for (;;) {
@@ -150,6 +166,7 @@ std::string BundledDirectory() {
   while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
   return dir + "/cacerts";
 }
+#endif
 
 // Where the names map to (see the top of the file); "" if nowhere.
 std::string Directory() {

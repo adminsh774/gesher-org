@@ -244,6 +244,7 @@ int sigtimedwait(const sigset_t* set, siginfo_t* info, const struct timespec* ti
 // defines sigaction and sigprocmask itself, as on Linux).
 int gesher_sigaction_raw(int signum, const struct sigaction* act, struct sigaction* oldact);
 int gesher_sigprocmask_raw(int how, const sigset_t* set, sigset_t* oldset);
+sighandler_t signal(int signum, sighandler_t handler);
 sighandler_t bsd_signal(int signum, sighandler_t handler);
 
 // bionic's 64-bit-signal-set API; sigset_t already holds all 64 signals.
