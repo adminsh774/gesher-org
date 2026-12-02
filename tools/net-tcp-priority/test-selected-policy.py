@@ -59,6 +59,7 @@ SOURCE_TRANSITIONS=(
  ('tools/net-tcp-priority/qualified/procfs-perf-source','dbdf5cd8c33df76348a2bbc3428d8079c39f5d3f33b0b23dd032f6bfd088f932'),
  ('tools/net-tcp-priority/qualified/arm64-abi-source','e0fb001fbc6287003ceb6c007e10f02bb16abebab537e702682f98fc9e44f92c'),
  ('tools/net-tcp-priority/qualified/gettid-source','5947113f7c240ece50ac307432332f30de065f5a38d10bcb90798f3024b35f65'),
+ ('tools/net-tcp-priority/qualified/compat-posix-src-errno-cc-darwin-drift2-source','684a215d254689c2dc09090826a6e62b508230d840ac9609b529d8938d789921'),
  ('tools/net-tcp-priority/qualified/compat-posix-src-errno-cc-darwin-drift-source','f75674c735ab4c715e526fe45d9dba53f540deec1fb259d3a877c2c18297a8f1'),
  ('tools/net-tcp-priority/qualified/compat-posix-include-errno-h-darwin-drift-source','a5eb45c8de434c417f0baacbab8f83df95bf7de190b3f81df4e5d0db5a95ea3e'),
  ('tools/net-tcp-priority/qualified/compat-posix-include-stdlib-h-darwin-drift-source','1cae45b4ed7758f2a57033202f5b3edaf32f85df1b29be7638458c01209d3f8a'),
