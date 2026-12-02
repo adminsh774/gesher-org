@@ -94,7 +94,7 @@ def _retry_delay(error: urllib.error.HTTPError, attempt: int) -> float | None:
                 seconds = float(retry_after)
             except ValueError:
                 return None
-            return seconds if seconds <= 60 else None
+            return max(0.0, seconds) if seconds <= 60 else None
         return _backoff(attempt)
     if 500 <= error.code < 600:
         return _backoff(attempt)
