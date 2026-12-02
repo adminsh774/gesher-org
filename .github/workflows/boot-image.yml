@@ -23,6 +23,7 @@ jobs:
         with:
           sparse-checkout: |
             tools/boot-image
+            patches
             tools/process_memory.py
             tools/test_process_memory.py
             tests/windows/shell/BootImageFormatChecks.ps1
@@ -149,7 +150,23 @@ jobs:
             throw ('Hello did not run on the boot image (exit 0x{0:X8})' -f $code)
           }
 
+      # Manifest next to the arm64 image: size + sha256 per file, and the
+      # dex2oat build identity (ART tag, patch count, commit).
+      - name: arm64 boot image manifest
+        shell: pwsh
+        run: >-
+          python tools/boot-image/write-manifest.py --image-dir boot-image/framework/arm64
+          --instruction-set arm64 --commit $env:GITHUB_SHA
+
       - uses: actions/upload-artifact@v4
         with:
           name: boot-image
           path: boot-image/
+
+      # The arm64 image alone, for tests/mac/verify-boot-image.sh on a real
+      # Apple-silicon Mac (hosted macOS runners cannot map ART's heap).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boot-image-arm64
+          path: boot-image/framework/arm64/
+          if-no-files-found: error
