@@ -28,16 +28,28 @@ def section(source: str, begin: str, end: str) -> str:
     return source[source.index(begin):source.index(end)]
 
 
-def generated(source: str) -> str:
+def generated(source: str, header: str, win32: str) -> str:
+    # The binderd platform seam moved the framing types to the shared
+    # header and the Windows transport to binderd_win32.cc; extract the
+    # same production code from its new homes (as the reply-allocations
+    # fixture does).
+    prelude = ('bool g_binderd_trace = false;\n'
+               + section(header, 'using ConnHandle = intptr_t;', 'ConnHandle AcceptConn();')
+               + 'ConnHandle AcceptConn();\n'
+               + 'ConnHandle ToConn(HANDLE h) { return reinterpret_cast<ConnHandle>(h); }\n'
+               + '#ifndef _WIN32\nusing LONG64 = int64_t;\n#endif\n'
+               + 'namespace wire = gesher::binder_wire;\n')
     core = section(source, 'namespace {\n\nnamespace wire =', '// --- connections ')
-    # Only ServeProc's excluded AppContainer handshake uses this new main flag.
-    # Keep its actual declaration/value while retaining -Werror for this fixture.
+    io = (section(win32, 'HANDLE FromConn(ConnHandle conn)', 'uint64_t RandomKey() {')
+          + section(win32, 'uint64_t DuplicateRemoteHandle(int from_pid, int to_pid, uint64_t handle) {',
+                    'void RefreshDoorbell(uint64_t queue) {'))
+    # Only the excluded AppContainer handshake uses this flag; keep its
+    # actual declaration/value while retaining -Werror for this fixture.
     sandbox_flag = 'bool g_sandbox = false;'
-    if core.count(sandbox_flag) > 1:
+    if io.count(sandbox_flag) != 1:
         raise RuntimeError('AppContainer admission flag boundary is not unique')
-    core = core.replace(sandbox_flag, '[[maybe_unused]] ' + sandbox_flag)
-    io = section(source, 'bool ReadExact(HANDLE pipe,', 'uint64_t RandomKey() {')
-    dispatch = section(source, 'int DoIoctl(Proc* proc,', 'void Serve(HANDLE pipe) {')
+    io = io.replace(sandbox_flag, '[[maybe_unused]] ' + sandbox_flag)
+    dispatch = section(source, 'int DoIoctl(Proc* proc,', 'void Serve(ConnHandle conn) {')
     start = dispatch.index('if (op == wire::kWriteRead) {') + len('if (op == wire::kWriteRead) {')
     end = dispatch.index('} else if (op == wire::kClaimBuffer', start)
     body = dispatch[start:end]
@@ -64,7 +76,7 @@ bool DispatchBufferFinish(Thread* thread, uint32_t op, In req, WireReply& reply)
 }
 }  // the unchanged production anonymous namespace
 '''.replace('@BODY@', body).replace('@FINISH_BODY@', finish_body)
-    production = core + io + dispatch + wrapper
+    production = prelude + io + core + dispatch + wrapper
     anchor = '    bytes.insert(bytes.end(), b, b + n);'
     if production.count(anchor) != 1:
         raise RuntimeError('Production output accounting anchor changed')
@@ -94,14 +106,18 @@ def main() -> None:
         parser.error('--compile-only requires --output-dir and --aosp-dir')
     if args.negative_controls and (args.compile_only or args.build_only or args.timing or args.source_ref):
         parser.error('--negative-controls requires executing the current counted source')
-    relative = 'compat/binder/binderd.cc'
-    source = (subprocess.check_output(['git', 'show', args.source_ref + ':' + relative], cwd=ROOT).decode()
-              if args.source_ref else (ROOT / relative).read_text())
+    def read(relative: str) -> str:
+        return (subprocess.check_output(['git', 'show', args.source_ref + ':' + relative], cwd=ROOT).decode()
+                if args.source_ref else (ROOT / relative).read_text())
+
+    source = read('compat/binder/binderd.cc')
+    header = read('compat/binder/binderd_platform.h')
+    win32 = read('compat/binder/binderd_win32.cc')
     with tempfile.TemporaryDirectory(prefix='gesher-binder-output-') as temporary:
         work = args.output_dir.resolve() if args.output_dir else Path(temporary)
         work.mkdir(parents=True, exist_ok=True)
         cpp = work / 'broker-output.cc'
-        cpp.write_text(generated(source))
+        cpp.write_text(generated(source, header, win32))
         windows = os.name == 'nt' or args.compile_only
         executable = args.output.resolve() if args.output else work / ('broker-output.exe' if windows else 'broker-output')
         executable.parent.mkdir(parents=True, exist_ok=True)
@@ -127,31 +143,34 @@ def main() -> None:
                            check=True, timeout=120)
         if args.negative_controls:
             controls = (
-                ('spawn-header', 'command_start(output.bytes.size())', 'command_start(0)',
+                ('spawn-header', 'core', 'command_start(output.bytes.size())', 'command_start(0)',
                  'spawn replaces the first command without overwriting status or consumed'),
-                ('read-error-status', 'memcpy(reply.bytes.data() + sizeof(uint32_t), &ret, sizeof(int32_t));', '(void)ret;',
+                ('read-error-status', 'core', 'memcpy(reply.bytes.data() + sizeof(uint32_t), &ret, sizeof(int32_t));', '(void)ret;',
                  'actual read failure updates status after the header was reserved'),
-                ('consumed-header', 'reply.Put<uint32_t>(consumed);', 'reply.Put<uint32_t>(0);',
+                ('consumed-header', 'core', 'reply.Put<uint32_t>(consumed);', 'reply.Put<uint32_t>(0);',
                  'one actual command is consumed exactly once'),
-                ('read-budget', 'rs.limit = static_cast<size_t>(read_size);',
+                ('read-budget', 'core', 'rs.limit = static_cast<size_t>(read_size);',
                  'rs.limit = read_size > 12 ? static_cast<size_t>(read_size - 12) : 0;',
                  'wire status header consumes no Android read-buffer budget'),
-                ('zero-input', 'if (n == 0) return true;', 'if (n == 0) return false;',
+                ('zero-input', 'header', 'if (n == 0) return true;', 'if (n == 0) return false;',
                  'zero-byte empty view neither dereferences nor advances null'),
-                ('extra-output-copy', 'memcpy(reply.bytes.data() + sizeof(uint32_t), &ret, sizeof(int32_t));',
+                ('extra-output-copy', 'core', 'memcpy(reply.bytes.data() + sizeof(uint32_t), &ret, sizeof(int32_t));',
                  'Out copied; copied.Write(reply.bytes.data(), reply.bytes.size()); reply.bytes.swap(copied.bytes);\n'
                  '      memcpy(reply.bytes.data() + sizeof(uint32_t), &ret, sizeof(int32_t));',
                  'one serialized body pass; no complete nested-output recopy'),
             )
             evidence = []
-            for name, before, after, assertion in controls:
-                if source.count(before) != 1:
+            texts = {'core': source, 'header': header, 'win32': win32}
+            for name, target, before, after, assertion in controls:
+                if texts[target].count(before) != 1:
                     raise RuntimeError('Negative control anchor is not unique: ' + name)
-                mutant = source.replace(before, after, 1)
+                mutant_texts = dict(texts)
+                mutant_texts[target] = texts[target].replace(before, after, 1)
+                mutant = mutant_texts[target]
                 folder = work / 'negative' / name
                 folder.mkdir(parents=True, exist_ok=True)
                 mutant_cpp = folder / 'broker-output.cc'
-                mutant_cpp.write_text(generated(mutant))
+                mutant_cpp.write_text(generated(mutant_texts['core'], mutant_texts['header'], mutant_texts['win32']))
                 mutant_exe = folder / executable.name
                 mutant_command = command[:-3] + [str(mutant_cpp), '-o', str(mutant_exe)]
                 subprocess.run(mutant_command, check=True, timeout=120)
