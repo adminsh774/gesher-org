@@ -480,6 +480,55 @@ void* mremap(void* old_address, size_t old_size, size_t new_size, int flags, ...
   return result;
 }
 
+int gesher_register_jit_region(void* base, size_t length) {
+  if (base == nullptr || length == 0) {
+    errno = EINVAL;
+    return -1;
+  }
+  const uintptr_t start = reinterpret_cast<uintptr_t>(base);
+  const uintptr_t end = start + length;
+  if (start != gesher::AlignDown(start) || end < start) {
+    errno = EINVAL;
+    return -1;
+  }
+  {
+    std::lock_guard<std::mutex> lock(gesher::g_mutex);
+    // The shim's mmap already registers RWX anonymous mappings as JIT
+    // regions, so the stub arena normally arrives registered; the
+    // explicit call keeps its registration from depending on which
+    // mmap the arena's allocation bound to. An exact-range entry that
+    // is not yet marked JIT (the region was created through a plain
+    // mapping first) converts in place.
+    auto existing = gesher::g_mappings.find(start);
+    if (existing != gesher::g_mappings.end() && existing->second.length == length) {
+      existing->second.jit = true;
+      existing->second.prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+      gesher::SyncJitRegionCount();
+    } else {
+      // Any overlap with a different registry entry is a caller bug:
+      // fail loudly rather than split another mapping's entry.
+      for (const auto& [map_base, mapping] : gesher::g_mappings) {
+        if (map_base < end && map_base + mapping.length > start) {
+          errno = EINVAL;
+          return -1;
+        }
+      }
+      gesher::Mapping mapping;
+      mapping.length = length;
+      mapping.prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+      mapping.flags = MAP_PRIVATE | MAP_ANONYMOUS;
+      mapping.fd = -1;
+      mapping.jit = true;
+      gesher::g_mappings[start] = mapping;
+      gesher::SyncJitRegionCount();
+    }
+  }
+  // Registered first so the service is no longer inert; the region
+  // starts executable without touching an open write section.
+  gesher::JitRegionCreated();
+  return 0;
+}
+
 }  // extern "C"
 
 namespace gesher {

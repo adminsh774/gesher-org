@@ -29,6 +29,19 @@ int gesher_jit_write_exit(void);
 // Open write sections on the calling thread.
 uint32_t gesher_jit_write_depth(void);
 
+// Registers an externally created MAP_JIT region (the L10 stub arena)
+// with the mman layer's mapping registry, so the live-region count and
+// mprotect range classification include it. The count syncs from that
+// registry on every registry change, so a bare count bump here would
+// be overwritten by the next sync and the region would drop out of
+// the count (the service goes inert at zero and writes fault).
+// Idempotent for a region the shim's mmap already registered (it
+// registers RWX anonymous mappings as JIT regions). Returns 0, or -1
+// with errno EINVAL for a null, misaligned or overlapping range.
+// Implemented by the mman layer (mman_darwin.cc), which owns the
+// registry; declared here with the rest of the toggle service's C API.
+int gesher_register_jit_region(void* base, size_t length);
+
 #ifdef __cplusplus
 }  // extern "C"
 
