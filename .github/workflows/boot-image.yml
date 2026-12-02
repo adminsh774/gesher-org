@@ -4,9 +4,10 @@ name: boot-image
 # with the runtime by ci.yml's build job, compiles the boot class path on a
 # Windows runner (tools/boot-image/compile.ps1) into framework/x86_64/: the
 # primary image for core-oj, core-libart and core-icu4j, and extensions for
-# framework.jar and gesher-app.jar. ci.yml calls it after the build and
-# framework jobs; its artifact "boot-image" goes into the dist of the test
-# and package jobs.
+# framework.jar and gesher-app.jar. The same dex2oat (multi-codegen) also
+# cross-compiles framework/arm64/ for the macOS port. ci.yml calls it after
+# the build and framework jobs; its artifact "boot-image" goes into the
+# dist of the test and package jobs.
 on:
   workflow_call:
 
@@ -100,6 +101,26 @@ jobs:
           -Filter speed-profile -ExtensionFilter speed-profile -AppFilter speed
           -BootProfiles boot-image/profiles/art-boot-image-profile.txt,boot-image/profiles/framework-boot-image-profile.txt,tools/boot-image/gesher-startup-profile.txt
           -TimeoutMinutes 15
+
+      # The macOS boot image: the same dex2oat cross-compiles arm64 (it
+      # cannot run on this runner; the macOS runtime validates it).
+      - name: Compile the arm64 boot image (macOS)
+        shell: pwsh
+        run: >-
+          pwsh -NoProfile -File tools/boot-image/compile.ps1 -Dist dist -Out boot-image
+          -InstructionSet arm64
+          -Filter speed-profile -ExtensionFilter speed-profile -AppFilter speed
+          -BootProfiles boot-image/profiles/art-boot-image-profile.txt,boot-image/profiles/framework-boot-image-profile.txt,tools/boot-image/gesher-startup-profile.txt
+          -TimeoutMinutes 15
+
+      - name: arm64 boot image files present
+        shell: pwsh
+        run: |
+          foreach ($f in 'boot.art','boot.oat','boot.vdex','boot-framework.art','boot-gesher-app.art') {
+            $p = Join-Path 'boot-image/framework/arm64' $f
+            if (-not (Test-Path $p)) { throw "missing $p" }
+            Write-Host "$p $((Get-Item $p).Length) bytes"
+          }
 
       # A first look before the test jobs: Hello runs on the image.
       - name: Hello on the boot image

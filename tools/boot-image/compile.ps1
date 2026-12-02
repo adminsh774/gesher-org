@@ -3,7 +3,8 @@
 #   pwsh tools/boot-image/compile.ps1 -Dist <dir> -Out <dir>
 #
 # <dir> holds dex2oat.exe and the boot class path's jars (core-oj, core-libart,
-# core-icu4j, framework, gesher-app). Writes <Out>/framework/x86_64/:
+# core-icu4j, framework, gesher-app). Writes <Out>/framework/<isa>/ (-InstructionSet,
+# default x86_64; arm64 cross-compiles the macOS boot image):
 #   boot.art/.oat/.vdex, boot-core-libart.*, boot-core-icu4j.*  the primary image
 #   boot-framework.*                                           framework.jar's extension
 #   boot-gesher-app.*                                          gesher-app.jar's extension
@@ -34,6 +35,7 @@ param(
   [string] $ExtensionFilter = 'verify',
   [string] $AppFilter = '',
   [ValidateSet('lz4', 'lz4hc', 'uncompressed')] [string] $ImageFormat = 'lz4',
+  [ValidateSet('x86_64', 'arm64')] [string] $InstructionSet = 'x86_64',
   [string[]] $BootProfiles = @(),
   [switch] $AllClasses,
   [int] $TimeoutMinutes = 20
@@ -45,13 +47,13 @@ $BootProfiles = @($BootProfiles | ForEach-Object { $_ -split ',' } | Where-Objec
 function NoDrive([string] $p) { ($p -replace '\\', '/') -replace '^[A-Za-z]:', '' }
 
 $dist = (Resolve-Path $Dist).Path
-New-Item -ItemType Directory -Force (Join-Path $Out 'framework/x86_64') | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $Out "framework/$InstructionSet") | Out-Null
 $outDir = (Resolve-Path $Out).Path
 if ($outDir.Substring(0, 2) -ne $dist.Substring(0, 2)) { throw "$Out must be on the drive of $Dist" }
 # ART's paths go without the drive letter (':' separates class path entries).
 Set-Location $dist
 $image = NoDrive "$outDir/framework"
-$isa = "$image/x86_64"
+$isa = "$image/$InstructionSet"
 
 # What dex2oat's runtime expects of its environment.
 $root = Join-Path $outDir 'root'
@@ -71,7 +73,7 @@ $common = @(
   # for page by page (msync), slow on Windows for large sizes.
   '--runtime-arg', '-Xms64m', '--runtime-arg', '-Xmx512m', '--runtime-arg', '-XX:LargeObjectSpace=map',
   "--android-root=$(NoDrive "$root/system")",
-  '--instruction-set=x86_64', "--image-format=$($ImageFormat.ToLowerInvariant())",
+  "--instruction-set=$InstructionSet", "--image-format=$($ImageFormat.ToLowerInvariant())",
   '--no-generate-mini-debug-info', '--no-watch-dog', '--avoid-storing-invocation', '-j4')
 
 # The boot image profile: the text profiles, concatenated, in binary form for
@@ -192,7 +194,7 @@ Compile 3 1 "$image/boot.art" $ExtensionFilter
 Compile 4 1 "$image/boot.art:$image/boot-framework.art" $(if ($AppFilter) { $AppFilter } else { $ExtensionFilter })
 
 Remove-Item -Recurse -Force $root
-$files = Get-ChildItem (Join-Path $outDir 'framework/x86_64')
+$files = Get-ChildItem (Join-Path $outDir "framework/$InstructionSet")
 $files | Format-Table Name, Length | Out-Host
 foreach ($ext in 'art', 'oat', 'vdex') {
   Write-Host ("boot image: .{0} files {1:N1} MB" -f $ext, (($files | Where-Object Extension -eq ".$ext" | Measure-Object Length -Sum).Sum / 1MB))
