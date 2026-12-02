@@ -391,8 +391,22 @@ extern "C" void FaultHandler(int host_sig, siginfo_t* host_info, void* host_cont
     action = g_actions[sig];
   }
   if (action.handler == SIG_DFL || action.handler == SIG_IGN) {
+    if (action.handler == SIG_DFL) {
+      siginfo_t report_info{};
+      report_info.si_signo = sig;
+      report_info.si_code = TranslateFaultCode(sig, host_info != nullptr ? host_info->si_code : 0);
+      report_info.si_addr = host_info != nullptr ? host_info->si_addr : nullptr;
+      ReportCrash(sig, &report_info, host_context);
+    }
     TerminateWithSignal(sig);
     return;
+  }
+  if (CrashTraceEnabled()) {
+    siginfo_t report_info{};
+    report_info.si_signo = sig;
+    report_info.si_code = TranslateFaultCode(sig, host_info != nullptr ? host_info->si_code : 0);
+    report_info.si_addr = host_info != nullptr ? host_info->si_addr : nullptr;
+    ReportCrash(sig, &report_info, host_context);
   }
   siginfo_t info{};
   info.si_signo = sig;

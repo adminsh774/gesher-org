@@ -228,6 +228,8 @@ struct OpenFileDescription;
 int ThreadKill(int tid, int sig);
 void DeliverPendingSignals();
 sigset_t CurrentMask();
+void ReportCrash(int sig, const siginfo_t* info, void* context);
+bool CrashTraceEnabled();
 bool LastDeliveryRestart();
 
 struct PendingSignal {
@@ -249,6 +251,14 @@ int NetlinkGetName(int fd, struct sockaddr* addr, socklen_t* len, bool peer);
 ssize_t NetlinkSend(int fd, const struct msghdr* msg, int flags);
 int NetlinkSetSockOpt(int fd, int level, int name, const void* value, socklen_t len);
 int NetlinkGetSockOpt(int fd, int level, int name, void* value, socklen_t* len);
+
+// Sync fences (fence_darwin.cc).
+int CreateSyncFence(const char* name);
+void SignalSyncFence(int fd, int status);
+bool IsSyncFence(int fd);
+void ForgetSyncFence(int fd);
+void CopySyncFenceRegistration(int from, int to);
+int SyncFenceIoctl(int fd, unsigned long request, void* arg);
 
 // Darwin inotify (inotify_darwin.cc).
 bool IsInotify(int fd);

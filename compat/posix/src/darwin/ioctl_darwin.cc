@@ -6,6 +6,8 @@
 #include <stdarg.h>
 #include <string.h>
 #include <sys/ioctl.h>
+
+#include <linux/sync_file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <termios.h>
@@ -167,6 +169,11 @@ int ioctl(int fd, unsigned long request, ...) {
     case SIOCGIFHWADDR:
     case SIOCGIFINDEX:
       return gesher::IoctlSocket(fd, request, arg);
+    case SYNC_IOC_FILE_INFO:
+    case SYNC_IOC_MERGE:
+      if (gesher::IsSyncFence(fd)) return gesher::SyncFenceIoctl(fd, request, arg);
+      errno = ENOTTY;
+      return -1;
     case FICLONE:
     case FICLONERANGE:
     case FIDEDUPERANGE:

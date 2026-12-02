@@ -11,6 +11,12 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#if defined(__APPLE__)
+// The guest sigset_t is 64 bits; Darwin's is 32. Claim the guard before
+// <sys/types.h> pulls Darwin's typedef in, so ours stands.
+typedef unsigned long long sigset_t;
+#define _SIGSET_T_
+#endif
 #include <sys/types.h>
 #include <time.h>
 
@@ -20,7 +26,7 @@
 // Darwin's numbering and siginfo layout to Linux's). On Darwin this header
 // stands alone: Darwin's own <signal.h> would define conflicting types and
 // numbers, so it is not included.
-#if !defined(__MINGW32__) && !defined(_SIGSET_T_)
+#if !defined(__APPLE__) && !defined(__MINGW32__) && !defined(_SIGSET_T_)
 typedef unsigned long long sigset_t;
 #define _SIGSET_T_
 #endif

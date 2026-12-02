@@ -44,6 +44,7 @@ int DupTo(int old_fd, int new_fd, bool cloexec) {
   CopySocketRegistration(old_fd, new_fd);
   CopyEventRegistration(old_fd, new_fd);
   CopyInotifyRegistration(old_fd, new_fd);
+  CopySyncFenceRegistration(old_fd, new_fd);
   CopyNetlinkRegistration(old_fd, new_fd);
   return result;
 }
@@ -91,6 +92,7 @@ int close(int fd) {
   gesher::ForgetSocket(fd);
   gesher::ForgetEventObjects(fd);
   gesher::ForgetInotify(fd);
+  gesher::ForgetSyncFence(fd);
   gesher::ForgetNetlink(fd);
   gesher::EpollOnClose(fd);
   if (gesher::host::close()(fd) < 0) return gesher::FailWithLastError();

@@ -186,7 +186,11 @@ else()
     ${CMAKE_CURRENT_LIST_DIR}/src/darwin/dlfcn_darwin.cc
     ${CMAKE_CURRENT_LIST_DIR}/src/darwin/netdb_darwin.cc
     ${CMAKE_CURRENT_LIST_DIR}/src/darwin/xattr_darwin.cc
-    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/memalign_darwin.cc)
+    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/memalign_darwin.cc
+    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/thread_register_darwin.cc
+    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/crash_darwin.cc
+    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/fence_darwin.cc
+    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/resume_darwin.cc)
   add_library(gesher_posix STATIC ${_gesher_posix_common} ${_gesher_posix_darwin})
   target_link_libraries(gesher_posix PUBLIC pthread)
 endif()
