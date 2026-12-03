@@ -16,6 +16,10 @@
 #include <chrono>
 #include <thread>
 
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
+
 #include "log.h"
 #include "shared_state.h"
 #include "sink.h"
@@ -311,10 +315,15 @@ class Engine : public Mixer {
     auto s = OpenWasapiSink(name, &error);
     if (s != nullptr) return s;
 #else
-    // Darwin: CoreAudio arrives in a later slice (docs/media.md audio design).
-    // Never a crash, never silence pretending to be a device: the Null sink
-    // says why it is one.
-    error = "CoreAudio sink not yet implemented";
+    // Darwin: CoreAudio (AUHAL) on the default output device, only when one
+    // exists. Never a crash, never silence pretending to be a device: when it
+    // does not open, the Null sink says why it is one (and is logged below).
+#ifdef __APPLE__
+    auto s = OpenCoreAudioSink(&error);
+    if (s != nullptr) return s;
+#else
+    error = "no audio output on this host";
+#endif
 #endif
     if (first || error != last_error_) MEDIA_LOGW("audio output: %s", error.c_str());
     last_error_ = error;
@@ -332,6 +341,10 @@ class Engine : public Mixer {
   }
 
   void Run() {
+#ifdef __APPLE__
+    // The thread that keeps the device's ring full: the highest interactive QoS.
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
 #ifdef _WIN32
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
@@ -340,7 +353,7 @@ class Engine : public Mixer {
 #ifdef _WIN32
     bool wasapi_wanted = true;
 #else
-    bool wasapi_wanted = false;  // no device sink to retry for on Darwin yet
+    bool wasapi_wanted = true;  // the CoreAudio sink, retried while the Null sink plays
 #endif
     {
       const PathString capture = CaptureEnv();
@@ -365,6 +378,8 @@ class Engine : public Mixer {
 
     uint32_t generation = Generation() - 1;
     uint64_t last_retry = TickMs();
+    uint64_t last_underruns = 0;
+    uint64_t last_underrun_log = 0;
     bool null_sink = sink->Describe().rfind("none", 0) == 0;
     for (;;) {
       sink->WaitForRefill(timer);
@@ -375,8 +390,25 @@ class Engine : public Mixer {
       }
       bool ok = sink->Tick(this);
       uint64_t now = TickMs();
+      {
+        const uint64_t underruns = sink->underrun_count();
+        if (underruns != last_underruns && now - last_underrun_log > 1000) {
+          MEDIA_LOGW("audio output: %llu underruns so far (silence was played)",
+                     static_cast<unsigned long long>(underruns));
+          last_underruns = underruns;
+          last_underrun_log = now;
+        }
+      }
       if (!ok || (null_sink && wasapi_wanted && now - last_retry > 5000)) {
         last_retry = now;
+#ifndef _WIN32
+        // One output unit per process: a device that went away is closed
+        // before another opens (Windows holds no such unit).
+        if (!ok) {
+          sink = OpenNullSink("the output device went away");
+          null_sink = true;
+        }
+#endif
         auto next = OpenSink(false);
         bool next_null = next->Describe().rfind("none", 0) == 0;
         if (!ok || !next_null) {

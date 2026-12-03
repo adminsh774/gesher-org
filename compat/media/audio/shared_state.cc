@@ -15,7 +15,17 @@
 #include "log.h"
 
 #ifndef _WIN32
+#include <errno.h>
+#include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 // The Win32 interlocked operations, as the compiler's atomics (Darwin).
 namespace {
 using LONG = int32_t;
@@ -159,21 +169,100 @@ class SpinLock {
   HANDLE mutex_;
 };
 #else
-// Darwin, for now: the state is this process's (the slice-1 audio sinks need
-// no other process). Sharing it across a device's processes (a POSIX shared
-// memory object named from ANDROID_DATA, as the Windows mapping is) comes with
-// the CoreAudio slices.
-SharedAudioState* Open() {
+// Darwin: a POSIX shared memory object named from ANDROID_DATA, as the Windows
+// mapping is: every process of a device (the system server's AudioService
+// writes the volumes, each app's Engine reads them) opens the same state.
+//
+// The name is "/gesher-<hash>-audio" (20 characters; macOS limits shm names to
+// 31): <hash> is ANDROID_DATA's Java hashCode, lowercased, as the Windows name.
+// The first process creates the object (O_EXCL), sizes it and initializes it;
+// the others wait for its size and magic. macOS removes a shm object only at
+// shm_unlink or reboot, so the object outlives the device's processes: the
+// stream volumes persist until reboot (harmless, 4 KiB) and a stale lock is
+// recovered below.
+std::string ObjectName() {
+  const char* data = getenv("ANDROID_DATA");
+  std::string d = data != nullptr && *data != 0 ? data : "/data";
+  int32_t h = 0;
+  for (char c : d) {
+    int l = tolower(static_cast<unsigned char>(c));
+    h = static_cast<int32_t>(31u * static_cast<uint32_t>(h) + static_cast<uint32_t>(l));
+  }
+  char buf[32];
+  snprintf(buf, sizeof(buf), "/gesher-%08x-audio", static_cast<uint32_t>(h));
+  return buf;
+}
+
+SharedAudioState* LocalState(const char* why) {
+  MEDIA_LOGW("audio state: no shared memory (%s); volumes are this process's", why);
   auto* s = new SharedAudioState;
   InitDefaults(s);
   return s;
 }
 
+SharedAudioState* Open() {
+  const std::string name = ObjectName();
+  bool created = true;
+  int fd = shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+  if (fd < 0 && errno == EEXIST) {
+    created = false;
+    fd = shm_open(name.c_str(), O_RDWR, 0600);
+  }
+  if (fd < 0) return LocalState(strerror(errno));
+  if (created) {
+    // Only the creator sizes it (macOS refuses a second ftruncate).
+    if (ftruncate(fd, sizeof(SharedAudioState)) != 0) {
+      const int err = errno;
+      close(fd);
+      shm_unlink(name.c_str());
+      return LocalState(strerror(err));
+    }
+  } else {
+    // The creator may not have sized it yet.
+    struct stat st;
+    bool sized = false;
+    for (int i = 0; i < 1000 && !sized; i++) {
+      sized = fstat(fd, &st) == 0 && static_cast<size_t>(st.st_size) >= sizeof(SharedAudioState);
+      if (!sized) usleep(1000);
+    }
+    if (!sized) {
+      close(fd);
+      return LocalState("the shared object was never sized");
+    }
+  }
+  void* view = mmap(nullptr, sizeof(SharedAudioState), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  const int err = errno;
+  close(fd);  // the mapping keeps the object
+  if (view == MAP_FAILED) return LocalState(strerror(err));
+  auto* s = static_cast<SharedAudioState*>(view);
+  if (created) {
+    InitDefaults(s);
+  } else {
+    // Another process is initializing it: wait for its magic. A stale object
+    // of another version is re-initialized, as on Windows.
+    for (int i = 0; i < 1000 && s->magic != kMagic; i++) usleep(1000);
+    if (s->magic != kMagic || s->version != kVersion) InitDefaults(s);
+  }
+  return s;
+}
+
+// The updates' spin lock holds its owner's pid, so a lock left by a process
+// that died inside it (there is no abandoned-mutex signal here) is taken over
+// once its owner is gone. A live owner is waited for.
 class SpinLock {
  public:
   explicit SpinLock(SharedAudioState* s) : s_(s) {
-    for (int spins = 0; InterlockedCompareExchange(&s_->lock, 1, 0) != 0; spins++) {
+    const LONG me = static_cast<LONG>(getpid());
+    for (int spins = 0;; spins++) {
+      if (InterlockedCompareExchange(&s_->lock, me, 0) == 0) return;
       if (spins > 64) sched_yield();
+      if (spins > 0 && spins % 2000 == 0) {
+        const LONG owner = s_->lock;
+        if (owner != 0 && kill(static_cast<pid_t>(owner), 0) != 0 && errno == ESRCH &&
+            InterlockedCompareExchange(&s_->lock, me, owner) == owner) {
+          return;
+        }
+      }
     }
   }
   ~SpinLock() { InterlockedExchange(&s_->lock, 0); }

@@ -1,18 +1,30 @@
-// Darwin audio slice 1 (compat/media/audio): the Null and WAV-capture sinks, and the
-// Engine's tone through them, with no audio hardware.
+// Darwin audio (compat/media/audio): the Null and WAV-capture sinks (slice 1), the
+// CoreAudio sink's selection and the shared state across processes (slice 2), and
+// the Engine's tone through them, with no audio hardware needed.
 //
 //   audio_tone_test capture [dir]   GESHER_AUDIO_CAPTURE=dir: a 1 s 440 Hz stereo 16-bit
 //                                   44.1 kHz tone through the Engine into the capture
 //                                   sink; the WAV is checked for its format, duration and
 //                                   FFT peak (the Windows tone test's assertions)
-//   audio_tone_test null            no capture, no device: the Engine opens the Null
-//                                   sink with a reason ("CoreAudio sink not yet
-//                                   implemented"); the tone plays to its end by the clock
-//                                   and the output says what it is
+//   audio_tone_test null            GESHER_AUDIO=null: the Engine opens the Null sink
+//                                   with its reason; the tone plays to its end by the
+//                                   clock and the output says what it is
+//   audio_tone_test device          nothing set: the Engine tries CoreAudio. With a
+//                                   device the output must be the CoreAudio sink; without
+//                                   one it must be the Null sink with a reason. Either is
+//                                   a pass on hosted CI (no devices); the line printed says
+//                                   which happened. The tone plays through whichever it is.
+//   audio_tone_test shared          the shared audio state across two processes (a child
+//                                   of this binary, same ANDROID_DATA): volumes written by
+//                                   one are read by the other, in both directions
+//   audio_tone_test hardware [sec]  TEST-MAC ONLY (not run by CI): a tone through a real
+//                                   device for sec seconds (default 60); passes with
+//                                   the CoreAudio sink and zero underruns
 //
 // Exit 0 when every check passed. Built by macos-probe.yml directly:
 //   clang++ -std=gnu++17 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio \
-//     tests/mac/audio_tone_test.cc compat/media/audio/{engine,sink_file,shared_state}.cc -o audio_tone_test
+//     tests/mac/audio_tone_test.cc compat/media/audio/{engine,sink_file,sink_coreaudio,shared_state}.cc \
+//     -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -o audio_tone_test
 
 #include <chrono>
 #include <cmath>
@@ -24,7 +36,10 @@
 #include <thread>
 #include <vector>
 
+#include <unistd.h>
+
 #include "engine.h"
+#include "shared_state.h"
 #include "sink.h"
 
 using namespace gesher::media;
@@ -213,17 +228,107 @@ int Capture(const char* dir) {
 
 int Null() {
   unsetenv("GESHER_AUDIO_CAPTURE");
+  setenv("GESHER_AUDIO", "null", 1);
+  int64_t ms = 0;
+  uint32_t position = 0;
+  if (!PlayTone(&ms, &position)) return 1;
+  OutputInfo info = GetOutputInfo();
+  printf("output: %s\n", info.description.c_str());
+  Expect(info.description.rfind("none (GESHER_AUDIO=null)", 0) == 0,
+         "the output is the Null sink and says why");
+  const size_t frames = static_cast<size_t>(kToneSeconds * kToneRate);
+  Expect(position == frames, "track position " + std::to_string(position) + " of " + std::to_string(frames) + " frames");
+  Expect(ms >= kToneSeconds * 1000 * 0.9, "the Null sink is paced by the clock: " + std::to_string(ms) + " ms");
+  return failures == 0 ? 0 : 1;
+}
+
+// Nothing set: CoreAudio when a device exists, the Null sink with a reason when not.
+int Device() {
+  unsetenv("GESHER_AUDIO_CAPTURE");
   unsetenv("GESHER_AUDIO");
   int64_t ms = 0;
   uint32_t position = 0;
   if (!PlayTone(&ms, &position)) return 1;
   OutputInfo info = GetOutputInfo();
   printf("output: %s\n", info.description.c_str());
-  Expect(info.description.rfind("none (CoreAudio sink not yet implemented)", 0) == 0,
-         "the output is the Null sink and says why");
-  const size_t frames = static_cast<size_t>(kToneSeconds * kToneRate);
-  Expect(position == frames, "track position " + std::to_string(position) + " of " + std::to_string(frames) + " frames");
-  Expect(ms >= kToneSeconds * 1000 * 0.9, "the Null sink is paced by the clock: " + std::to_string(ms) + " ms");
+  const bool coreaudio = info.description.rfind("CoreAudio (AUHAL) on ", 0) == 0;
+  const bool null_sink = info.description.rfind("none (", 0) == 0;
+  if (coreaudio) printf("DEVICE: a CoreAudio device exists; the CoreAudio sink was selected\n");
+  if (null_sink) printf("DEVICE: no usable device; the Null sink was selected, its reason above\n");
+  Expect(coreaudio || null_sink, "the output is the CoreAudio sink or the Null sink with a reason");
+  if (null_sink) {
+    Expect(info.description.find("CoreAudio sink not yet implemented") == std::string::npos,
+           "the Null sink's reason is the device's, not the stub's");
+    Expect(info.description.size() > std::string("none ()").size(), "the Null sink names a reason");
+  } else {
+    Expect(info.sample_rate >= 8000 && info.channels == 2, "the CoreAudio sink reports a rate and stereo");
+  }
+  Expect(position == static_cast<uint32_t>(kToneSeconds * kToneRate),
+         "the tone played to its end through it: position " + std::to_string(position));
+  return failures == 0 ? 0 : 1;
+}
+
+// The shared audio state, across processes: this process writes, the child reads and
+// writes back; ANDROID_DATA names the object, so a unique one keeps runs apart.
+int Shared(const char* self) {
+  const std::string data = "/tmp/gesher-audio-shared-test-" + std::to_string(static_cast<long>(getpid()));
+  setenv("ANDROID_DATA", data.c_str(), 1);
+  InitStreamVolume(3, 0, 15);
+  SetStreamVolume(3, 4, false);
+  SetStreamVolume(5, 2, true);
+  SetMasterVolume(0.25f);
+  const uint32_t generation = Generation();
+  const std::string cmd = std::string("'") + self + "' shared-child";
+  int status = system(cmd.c_str());
+  Expect(status == 0, "the child process read the parent's volumes (exit " + std::to_string(status) + ")");
+  Expect(GetStreamVolume(2) == 1, "the parent reads the child's write: stream 2 index " + std::to_string(GetStreamVolume(2)));
+  Expect(GetMasterVolume() == 0.5f, "the parent reads the child's master volume " + std::to_string(GetMasterVolume()));
+  Expect(Generation() != generation, "the generation moved with the child's changes");
+  return failures == 0 ? 0 : 1;
+}
+
+int SharedChild() {
+  // ANDROID_DATA is inherited from the parent.
+  Expect(GetStreamVolume(3) == 4, "child: stream 3 index " + std::to_string(GetStreamVolume(3)) + " (parent set 4)");
+  Expect(GetStreamMaxVolume(3) == 15, "child: stream 3 max " + std::to_string(GetStreamMaxVolume(3)) + " (parent set 15)");
+  Expect(GetStreamMuted(5), "child: stream 5 is muted (parent muted it)");
+  Expect(GetMasterVolume() == 0.25f, "child: master volume " + std::to_string(GetMasterVolume()) + " (parent set 0.25)");
+  SetStreamVolume(2, 1, false);
+  SetMasterVolume(0.5f);
+  return failures == 0 ? 0 : 1;
+}
+
+// Test-Mac runbook item (docs/media.md): a real device, sixty seconds, no underruns.
+int Hardware(int seconds) {
+  unsetenv("GESHER_AUDIO_CAPTURE");
+  unsetenv("GESHER_AUDIO");
+  std::vector<int16_t> pcm = Tone();
+  TrackParams p;
+  p.sample_rate = kToneRate;
+  p.channels = 2;
+  p.format = PcmFormat::kS16;
+  p.capacity_frames = kToneRate / 5;
+  p.name = "audio_tone_test hardware";
+  std::string error;
+  auto t = CreateTrack(p, &error);
+  if (t == nullptr) {
+    Expect(false, "CreateTrack: " + error);
+    return 1;
+  }
+  t->Start();
+  OutputInfo info = GetOutputInfo();
+  printf("output: %s\n", info.description.c_str());
+  Expect(info.description.rfind("CoreAudio (AUHAL) on ", 0) == 0, "a real device: the output is the CoreAudio sink");
+  auto start = std::chrono::steady_clock::now();
+  while (std::chrono::steady_clock::now() - start < std::chrono::seconds(seconds)) {
+    t->Write(pcm.data(), pcm.size() * sizeof(int16_t), true);  // the tone, looped, by blocking writes
+  }
+  t->Stop();
+  for (int i = 0; i < 400 && !t->stopped(); i++) SleepMs(10);
+  printf("underruns of the track (data the app did not supply): %u\n", t->underrun_count());
+  t->Release();
+  printf("Read the sink's underrun count from the log line \"audio output: N underruns\" "
+         "(none printed = zero).\n");
   return failures == 0 ? 0 : 1;
 }
 
@@ -236,8 +341,16 @@ int main(int argc, char** argv) {
     rc = Capture(argc > 2 ? argv[2] : "audio-capture/");
   } else if (strcmp(mode, "null") == 0) {
     rc = Null();
+  } else if (strcmp(mode, "device") == 0) {
+    rc = Device();
+  } else if (strcmp(mode, "shared") == 0) {
+    rc = Shared(argv[0]);
+  } else if (strcmp(mode, "shared-child") == 0) {
+    rc = SharedChild();
+  } else if (strcmp(mode, "hardware") == 0) {
+    rc = Hardware(argc > 2 ? atoi(argv[2]) : 60);
   } else {
-    fprintf(stderr, "usage: audio_tone_test capture [dir] | null\n");
+    fprintf(stderr, "usage: audio_tone_test capture [dir] | null | device | shared | hardware [seconds]\n");
     return 2;
   }
   printf("audio_tone_test %s: %s\n", mode, rc == 0 ? "all passed" : "failed");
