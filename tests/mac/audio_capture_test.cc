@@ -28,7 +28,7 @@
 //
 // Exit 0 when every check passed. Built by macos-probe.yml directly (macOS):
 //   clang++ -std=gnu++20 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio
-//     tests/mac/audio_capture_test.cc compat/media/audio/{capture,capture_coreaudio,engine,sink_file,shared_state}.cc
+//     tests/mac/audio_capture_test.cc compat/media/audio/{capture,capture_coreaudio,engine,sink_file,sink_coreaudio,shared_state}.cc
 //     -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -o audio_capture_test
 // and on the Linux host with the host stubs (capture_coreaudio.cc is not built there):
 //   c++ -std=gnu++20 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio -pthread
