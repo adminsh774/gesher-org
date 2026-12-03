@@ -1152,6 +1152,7 @@ class JitWriteScope {
     const size_t host_page = HostPageSize();
     for (uintptr_t page = HostPageDown(addr); page < addr + n; page += host_page) {
       if (IsJitPage(lib, page)) {
+        wanted_ = true;
         Enter();
         break;
       }
@@ -1161,8 +1162,11 @@ class JitWriteScope {
   JitWriteScope(const JitWriteScope&) = delete;
   JitWriteScope& operator=(const JitWriteScope&) = delete;
 
+  // Re-enters after an Exit() for guest code (IFUNC resolvers). A scope
+  // whose range touches no JIT page never enters: Enter() honours the
+  // constructor's decision instead of toggling spuriously.
   void Enter() {
-    if (!entered_) {
+    if (wanted_ && !entered_) {
       gesher_jit_write_enter();
       entered_ = true;
     }
@@ -1175,6 +1179,7 @@ class JitWriteScope {
   }
 
  private:
+  bool wanted_ = false;
   bool entered_ = false;
 };
 
@@ -1189,6 +1194,14 @@ bool PlaceJitPages(Library* lib, const Elf64_Ehdr* ehdr, const Elf64_Phdr* phdr,
   const size_t host_page = HostPageSize();
   const uintptr_t base = reinterpret_cast<uintptr_t>(lib->base);
   const uintptr_t bias = reinterpret_cast<uintptr_t>(lib->load_bias);
+  // place_run unmaps whole host pages; a base that is only 4K-aligned on a
+  // 16K host would make HostPageDown reach the caller's page before the
+  // reservation. Fail before any munmap instead of destroying caller bytes.
+  if (HostPageDown(base) != base) {
+    Fail(error, "reserved address is not host-page aligned for MAP_JIT placement");
+    return false;
+  }
+  const uintptr_t map_end = HostPageUp(base + lib->map_size);
   std::set<uintptr_t> pages;
   for (int i = 0; i < ehdr->e_phnum; ++i) {
     if (phdr[i].p_type != PT_LOAD || !(phdr[i].p_flags & PF_X)) continue;
@@ -1207,7 +1220,23 @@ bool PlaceJitPages(Library* lib, const Elf64_Ehdr* ehdr, const Elf64_Phdr* phdr,
     if (run_end <= run_start) return true;
     void* at = reinterpret_cast<void*>(run_start);
     const size_t n = run_end - run_start;
-    munmap(at, n);
+    if (run_start < base || run_end > map_end) {
+      Fail(error, "MAP_JIT page run lies outside the reservation");
+      return false;
+    }
+    // Record the run before unmapping it: every path below replaces
+    // caller reservation pages (a placed MAP_JIT run, or a hole when
+    // placement fails), and DiscardLibrary must give the run back
+    // PROT_NONE (GiveBackCallerRanges) instead of leaving MAP_JIT
+    // pages or a hole in the caller's reservation. Duplicate coverage
+    // (the whole-span entry in the copy path) is idempotent there.
+    if (lib->mapped_by_caller) {
+      lib->caller_ranges.emplace_back(static_cast<uint8_t*>(at), n);
+    }
+    if (munmap(at, n) != 0) {
+      Fail(error, "unmapping a reservation page for MAP_JIT placement failed");
+      return false;
+    }
     void* p = mmap(at, n, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p != at) {
       // The hint landed elsewhere: drop the stray mapping (and its shim
@@ -2055,7 +2084,9 @@ bool ProtectSegments(Library* lib, const uint8_t* data, std::string* error) {
   const size_t host_page = HostPageSize();
   uintptr_t run_start = base;
   int run_prot = -1;
+#ifdef GESHER_ELF_NATIVE_ARM64
   bool run_jit = false;
+#endif
   auto flush = [&](uintptr_t upto) {
     if (run_prot < 0 || upto <= run_start) return true;
 #ifdef GESHER_ELF_NATIVE_ARM64
@@ -2434,7 +2465,18 @@ bool ApplyRelaAarch64(Library* lib, const Elf64_Rela& r, std::string* error) {
   auto resolve_value = [&](bool as_function, uint64_t* out) -> bool {
     const Elf64_Sym* sym = &lib->symtab[sym_index];
     const char* name = lib->strtab + sym->st_name;
+    // Resolution can run guest code: SymbolAddress calls the resolver for
+    // STT_GNU_IFUNC symbols. Guest code on MAP_JIT pages cannot execute in
+    // WRITE mode, so resolve outside the store scope and re-enter for the
+    // store. (Stub creation inside resolution does its own balanced
+    // Unseal/Seal pair and is safe at depth 0.)
+#ifdef GESHER_ELF_NATIVE_ARM64
+    jit_write.Exit();
+#endif
     ResolvedSymbol rs = ResolveForReloc(lib, sym);
+#ifdef GESHER_ELF_NATIVE_ARM64
+    jit_write.Enter();
+#endif
     if (!rs.found || rs.lib == nullptr) {
       // A libc interface whose host (shim) version has an x86-64-specific
       // layout or numbering (struct stat, epoll_event, syscall, setjmp...):
@@ -2521,7 +2563,13 @@ bool ApplyRelaAarch64(Library* lib, const Elf64_Rela& r, std::string* error) {
       // defining object's bytes (the smaller of the two symbol sizes, as
       // the static linker sized the copy) into this object's slot.
       const Elf64_Sym* sym = &lib->symtab[sym_index];
+#ifdef GESHER_ELF_NATIVE_ARM64
+      jit_write.Exit();  // resolution may run an IFUNC resolver (guest code)
+#endif
       ResolvedSymbol rs = ResolveForReloc(lib, sym);
+#ifdef GESHER_ELF_NATIVE_ARM64
+      jit_write.Enter();
+#endif
       if (!rs.found) {
         if (ELF64_ST_BIND(sym->st_info) == STB_WEAK) break;
         Fail(error, lib->name + ": unresolved COPY symbol '" + (lib->strtab + sym->st_name) + "'");
@@ -2552,7 +2600,13 @@ bool ApplyRelaAarch64(Library* lib, const Elf64_Rela& r, std::string* error) {
         if (sym->st_shndx != SHN_UNDEF) {
           sym_value = sym->st_value;
         } else {
+#ifdef GESHER_ELF_NATIVE_ARM64
+          jit_write.Exit();  // resolution may run an IFUNC resolver (guest code)
+#endif
           ResolvedSymbol rs = ResolveForReloc(lib, sym);
+#ifdef GESHER_ELF_NATIVE_ARM64
+          jit_write.Enter();
+#endif
           if (!rs.found || rs.lib == nullptr || rs.sym == nullptr) {
             Fail(error, lib->name + ": unresolved TLS symbol '" + (lib->strtab + sym->st_name) + "'");
             return false;
@@ -2583,7 +2637,13 @@ bool ApplyRelaAarch64(Library* lib, const Elf64_Rela& r, std::string* error) {
         if (sym->st_shndx != SHN_UNDEF) {
           sym_value = sym->st_value;
         } else {
+#ifdef GESHER_ELF_NATIVE_ARM64
+          jit_write.Exit();  // resolution may run an IFUNC resolver (guest code)
+#endif
           ResolvedSymbol rs = ResolveForReloc(lib, sym);
+#ifdef GESHER_ELF_NATIVE_ARM64
+          jit_write.Enter();
+#endif
           if (!rs.found || rs.lib == nullptr || rs.sym == nullptr) {
             Fail(error, lib->name + ": unresolved TLS symbol '" + (lib->strtab + sym->st_name) + "'");
             return false;

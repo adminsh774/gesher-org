@@ -23,7 +23,7 @@ elf::Library* Owner() {
   return lib;
 }
 void Allocate(elf::Library* lib, bool multiple_pages) {
-  const size_t count = multiple_pages ? elf::kStubPageSize / elf::kStubSize + 1 : 1;
+  const size_t count = multiple_pages ? elf::StubPageSize() / elf::kStubSize + 1 : 1;
   for (size_t i = 0; i < count; ++i) {
     auto* stub = static_cast<uint8_t*>(elf::MakeUnresolvedStub(lib, lib->strtab));
     Check(stub != nullptr, "production unresolved function stub allocated");
