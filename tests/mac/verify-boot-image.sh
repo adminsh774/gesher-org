@@ -12,8 +12,11 @@
 #   -b BCP      -Xbootclasspath value (colon-separated jars); or env GESHER_BCP
 #   -t SECONDS  run timeout                      (default 120)
 #   -h          help
-# Exit 0 only when dalvikvm exits 0, prints MARKER and shows no failure
-# signature. Exit 1 on a diagnosed failure, 2 on usage/setup errors.
+# Exit 0 only when the artifact matches its manifest, dalvikvm exits 0,
+# prints MARKER, shows the "gesher: boot image loaded" line (the image
+# actually loaded; GESHER_REQUIRE_BOOT_IMAGE=1 forbids the imageless
+# fallback) and shows no failure signature. Exit 1 on a diagnosed failure,
+# 2 on usage/setup errors.
 # Env: VERIFY_SKIP_HOST_CHECK=1 skips the Darwin/arm64 host check (tests only).
 set -u
 
@@ -47,7 +50,12 @@ fi
 [ -x "$VM" ] || die "dalvikvm not executable: $VM"
 [ -d "$IMGDIR" ] || die "boot image dir not found: $IMGDIR"
 [ -f "$DEX" ] || die "dex not found: $DEX"
-for f in boot.art boot.oat boot.vdex boot-framework.art boot-gesher-app.art; do
+IMAGE_FILES="boot.art boot.oat boot.vdex
+boot-core-libart.art boot-core-libart.oat boot-core-libart.vdex
+boot-core-icu4j.art boot-core-icu4j.oat boot-core-icu4j.vdex
+boot-framework.art boot-framework.oat boot-framework.vdex
+boot-gesher-app.art boot-gesher-app.oat boot-gesher-app.vdex"
+for f in $IMAGE_FILES; do
   [ -f "$IMGDIR/$f" ] || die "missing $IMGDIR/$f"
 done
 
@@ -58,21 +66,29 @@ sha256_of() {
 size_of() { wc -c <"$1" | tr -d ' '; }
 
 # 1. Manifest check: catches a truncated/corrupted download before running.
-if [ -f "$IMGDIR/MANIFEST.txt" ]; then
-  echo "== manifest =="
-  grep -E '^(art_tag|art_patch_count|gesher_commit|instruction_set) ' "$IMGDIR/MANIFEST.txt"
-  bad=0
-  while read -r sum size name; do
-    case $sum in instruction_set|art_tag|art_patch_count|gesher_commit) continue ;; esac
-    [ -f "$IMGDIR/$name" ] || { echo "FAIL: manifest lists $name but it is missing"; bad=1; continue; }
-    [ "$(size_of "$IMGDIR/$name")" = "$size" ] || { echo "FAIL: size mismatch for $name"; bad=1; }
-    [ "$(sha256_of "$IMGDIR/$name")" = "$sum" ] || { echo "FAIL: sha256 mismatch for $name (corrupt download?)"; bad=1; }
-  done <"$IMGDIR/MANIFEST.txt"
-  if [ "$bad" -ne 0 ]; then echo "RESULT: FAIL (artifact does not match its manifest)"; exit 1; fi
-  echo "manifest OK"
-else
-  echo "note: no MANIFEST.txt in $IMGDIR; skipping integrity check"
+# The manifest is the only byte-integrity evidence for the artifact, so its
+# absence fails the run rather than skipping the check, and it must cover
+# every image file.
+if [ ! -f "$IMGDIR/MANIFEST.txt" ]; then
+  echo "RESULT: FAIL (no MANIFEST.txt in $IMGDIR; artifact integrity cannot be verified)"
+  exit 1
 fi
+echo "== manifest =="
+grep -E '^(art_tag|art_patch_count|gesher_commit|instruction_set) ' "$IMGDIR/MANIFEST.txt"
+bad=0
+seen=" "
+while read -r sum size name; do
+  case $sum in instruction_set|art_tag|art_patch_count|gesher_commit) continue ;; esac
+  seen="$seen$name "
+  [ -f "$IMGDIR/$name" ] || { echo "FAIL: manifest lists $name but it is missing"; bad=1; continue; }
+  [ "$(size_of "$IMGDIR/$name")" = "$size" ] || { echo "FAIL: size mismatch for $name"; bad=1; }
+  [ "$(sha256_of "$IMGDIR/$name")" = "$sum" ] || { echo "FAIL: sha256 mismatch for $name (corrupt download?)"; bad=1; }
+done <"$IMGDIR/MANIFEST.txt"
+for f in $IMAGE_FILES; do
+  case $seen in *" $f "*) ;; *) echo "FAIL: MANIFEST.txt does not list $f"; bad=1 ;; esac
+done
+if [ "$bad" -ne 0 ]; then echo "RESULT: FAIL (artifact does not match its manifest)"; exit 1; fi
+echo "manifest OK"
 
 # 2. Run dalvikvm on the image.
 args=()
@@ -81,6 +97,10 @@ args+=("-Ximage:$IMGDIR/boot.art" -Xint -Xusejit:false -cp "$DEX" "$CLASS")
 
 OUT=$(mktemp "${TMPDIR:-/tmp}/verify-boot-image.XXXXXX") || die "mktemp failed"
 trap 'rm -f "$OUT"' EXIT
+
+# Require the image to load: without this the runtime falls back to
+# imageless running on a load failure and still prints the marker.
+export GESHER_REQUIRE_BOOT_IMAGE=1
 
 echo "== run: $VM ${args[*]} =="
 run_with_timeout() {
@@ -129,6 +149,9 @@ if [ "$CODE" -ne 0 ]; then
 fi
 if ! grep -q -F -- "$MARKER" "$OUT"; then
   echo "RESULT: FAIL (exited 0 but success marker \"$MARKER\" not printed)"; exit 1
+fi
+if ! grep -q -F -- "gesher: boot image loaded" "$OUT"; then
+  echo "RESULT: FAIL (exited 0 and printed the marker, but no \"gesher: boot image loaded\" line: the image did not load)"; exit 1
 fi
 echo "RESULT: PASS"
 exit 0
