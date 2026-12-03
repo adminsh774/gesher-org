@@ -2,6 +2,7 @@
 // Darwin. Limits map to the host's; the guest-only ones (SIGPENDING,
 // MSGQUEUE, NICE, RTPRIO, RTTIME, LOCKS) report Linux-like values.
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <string.h>
 #include <sys/mount.h>
@@ -11,6 +12,8 @@
 #include <sys/types.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+
+#include <algorithm>
 
 #include "../internal.h"
 #include <gesher/resource_limits.h>
@@ -453,6 +456,36 @@ ChildUsage ReapedChildUsage() {
   out.maxrss_kib = static_cast<uint64_t>(usage.ru_maxrss);
   out.minflt = static_cast<uint64_t>(usage.ru_minflt);
   return out;
+}
+
+// rlim_cur of `resource`, as the host holds it (getrlimit above maps the
+// guest's Linux resource numbers); RLIM_INFINITY for an unknown resource or
+// one the host cannot report, as process.cc's does. The bionic shim's
+// RLIMIT_NOFILE / RLIMIT_FSIZE wrappers (resource_limits_bionic.cc) read it on
+// every descriptor-making and growing call.
+rlim_t CurrentLimit(int resource) {
+  struct rlimit limit = {};
+  const int saved = errno;
+  const int result = ::getrlimit(resource, &limit);
+  errno = saved;
+  return result == 0 ? limit.rlim_cur : RLIM_INFINITY;
+}
+
+// The lowest descriptor >= `from` and < `limit` that no open file uses, or -1
+// when every one of them is in use. Descriptors are the host's here, so an
+// open one is a number the host's F_GETFD accepts (EBADF otherwise).
+int LowestFreeDescriptor(int from, int limit) {
+  limit = std::min(limit, kDescriptorTableSize);
+  const int saved = errno;
+  int found = -1;
+  for (int fd = std::max(from, 0); fd < limit; ++fd) {
+    if (host::fcntl()(fd, F_GETFD) < 0 && errno == EBADF) {
+      found = fd;
+      break;
+    }
+  }
+  errno = saved;
+  return found;
 }
 
 }  // namespace gesher

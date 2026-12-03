@@ -40,6 +40,7 @@ set(_gesher_bionic_darwin
   ${CMAKE_CURRENT_LIST_DIR}/darwin/process_bionic_darwin.cc
   ${CMAKE_CURRENT_LIST_DIR}/darwin/pthread_bionic_darwin.cc
   ${CMAKE_CURRENT_LIST_DIR}/darwin/signal_bionic_darwin.cc
+  ${CMAKE_CURRENT_LIST_DIR}/darwin/signal_interrupt_darwin.cc
   ${CMAKE_CURRENT_LIST_DIR}/darwin/ptrace_bionic_darwin.cc)
 
 if(GESHER_PLATFORM STREQUAL "darwin")

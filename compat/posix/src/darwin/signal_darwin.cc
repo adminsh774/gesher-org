@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "../internal.h"
+#include <gesher/futex_interrupt.h>
 #include <gesher/ptrace_state.h>
 #include <gesher/signal_delivery.h>
 #include "host_libc.h"
@@ -68,6 +69,12 @@ struct ThreadState {
   std::deque<PendingSignal> pending;
   std::condition_variable cv;
   bool registered = false;
+  // The thread's futex waits are interruptible while a bionic shim wait has
+  // attached `futex_cell` (AttachThreadFutexInterrupt): a signal directed at
+  // it then ends the wait (futex_interrupt.h). The cell lives with the state,
+  // which senders keep alive through their shared_ptr while they request.
+  gesher_futex_interrupt futex_cell = GESHER_FUTEX_INTERRUPT_INIT;
+  std::atomic<bool> futex_attached{false};
 };
 
 std::mutex g_mutex;
@@ -89,6 +96,13 @@ int32_t AssignLinuxTid() {
 
 thread_local ThreadState* g_self = nullptr;
 thread_local bool g_last_restart = false;
+// Guest handlers run on this thread, and how many of them lacked SA_RESTART
+// (SignalHandlerCounts). Delivery happens in the host's nudge handler as well
+// as at explicit delivery points, so a blocking wait that a signal ended has
+// usually had its handler run by the time it returns; the counts are how the
+// bionic shim tells.
+thread_local uint64_t g_handlers_run = 0;
+thread_local uint64_t g_handlers_without_restart = 0;
 
 ThreadState* Self() {
   if (g_self != nullptr) return g_self;
@@ -113,6 +127,11 @@ bool Blocked(const ThreadState* thread, int sig) {
 }
 
 void Nudge(const std::shared_ptr<ThreadState>& thread) {
+  // A wait on a futex word has no host signal to end it early on its own
+  // (ulock waits restart): ask the attached cell.
+  if (thread->futex_attached.load(std::memory_order_acquire)) {
+    gesher_futex_interrupt_request(&thread->futex_cell);
+  }
   using Fn = int (*)(pthread_t, int);
   static Fn fn = host::Resolve<Fn>("pthread_kill");
   fn(thread->thread, kHostNudge);
@@ -194,6 +213,8 @@ void DeliverOne(ThreadState* thread, const PendingSignal& pending) {
   if (!(action.flags & SA_NODEFER)) thread->mask |= (1ULL << (sig - 1));
   thread->mask |= action.mask;
   g_last_restart = (action.flags & SA_RESTART) != 0;
+  ++g_handlers_run;
+  if (!g_last_restart) ++g_handlers_without_restart;
   siginfo_t info = pending.info;
   if (action.flags & SA_SIGINFO) {
     ucontext_t context{};
@@ -571,6 +592,23 @@ void UnregisterThread(pthread_t thread) {
 sigset_t CurrentMask() { return Self()->mask; }
 
 bool LastDeliveryRestart() { return g_last_restart; }
+
+void SignalHandlerCounts(uint64_t* ran, uint64_t* without_restart) {
+  *ran = g_handlers_run;
+  *without_restart = g_handlers_without_restart;
+}
+
+gesher_futex_interrupt* AttachThreadFutexInterrupt() {
+  ThreadState* self = Self();
+  self->futex_attached.store(true, std::memory_order_release);
+  gesher_futex_interrupt_attach(&self->futex_cell);
+  return &self->futex_cell;
+}
+
+void DetachThreadFutexInterrupt() {
+  gesher_futex_interrupt_attach(nullptr);
+  Self()->futex_attached.store(false, std::memory_order_release);
+}
 
 int ThreadKill(int tid, int sig) {
   if (sig < 0 || sig >= 65) {

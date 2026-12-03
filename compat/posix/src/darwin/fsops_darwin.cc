@@ -371,6 +371,32 @@ int ftruncate(int fd, off_t length) {
 
 int ftruncate64(int fd, off_t length) { return ftruncate(fd, length); }
 
+// The guest ftruncate of unistd.h (the bionic shim's ftruncate/truncate call
+// it). The Windows backend adds Linux's invalidation of the cached partial
+// page for a same-size truncate; the host's unified page cache already
+// discards bytes past EOF, so this is ftruncate.
+int gesher_ftruncate(int fd, off_t length) { return ftruncate(fd, length); }
+
+// posix_fadvise returns the error number and leaves errno alone. Hints are
+// nonbinding, so after Linux's checks (an open descriptor that is not O_PATH,
+// not a pipe, a valid advice and length) there is nothing to do; the host has
+// no posix_fadvise.
+int posix_fadvise(int fd, off_t, off_t len, int advice) {
+  const int saved_errno = errno;
+  const int result = [&]() -> int {
+    if (fd < 0) return EBADF;
+    std::shared_ptr<gesher::OpenFileDescription> ofd;
+    if (gesher::LookupOfd(fd, &ofd) && (ofd->Flags() & O_PATH) != 0) return EBADF;
+    struct stat st;
+    if (fstat(fd, &st) != 0) return errno;
+    if (S_ISFIFO(st.st_mode)) return ESPIPE;
+    if (len < 0 || advice < POSIX_FADV_NORMAL || advice > POSIX_FADV_NOREUSE) return EINVAL;
+    return 0;
+  }();
+  errno = saved_errno;
+  return result;
+}
+
 char* realpath(const char* path, char* resolved_path) {
   gesher::HostPath host;
   switch (gesher::MapPath(path, &host)) {
