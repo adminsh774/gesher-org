@@ -268,7 +268,7 @@ class Engine : public Mixer {
         MarkStreamActive(t->params().stream_type, TickMs() + 50);
       }
     }
-    float master = GetMasterMute() ? 0.0f : GetMasterVolume();
+    float master = OutputGain();
     if (master != 1.0f) {
       for (size_t i = 0; i < frames * ch; i++) out[i] *= master;
     }
@@ -388,7 +388,7 @@ class Engine : public Mixer {
         generation = g;
         sink->OnVolumesChanged();
       }
-      bool ok = sink->Tick(this);
+      bool ok = sink->Tick(this) && !sink->RouteChanged();
       uint64_t now = TickMs();
       {
         const uint64_t underruns = sink->underrun_count();
@@ -405,7 +405,7 @@ class Engine : public Mixer {
         // One output unit per process: a device that went away is closed
         // before another opens (Windows holds no such unit).
         if (!ok) {
-          sink = OpenNullSink("the output device went away");
+          sink = OpenNullSink("the output device went away or the route changed");
           null_sink = true;
         }
 #endif

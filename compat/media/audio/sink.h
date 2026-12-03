@@ -42,6 +42,10 @@ class Sink {
   // One period: pull what the output needs now. Returns false when the
   // output is gone (the device was removed); the engine then opens another.
   virtual bool Tick(Mixer* mixer) = 0;
+  // The device router (devices.h) now routes to another output device than this
+  // sink's: the engine closes this sink and opens one on the new route, as it
+  // does for a device that went away.
+  virtual bool RouteChanged() { return false; }
   // The shared stream volumes changed (shared_state.h).
   virtual void OnVolumesChanged() {}
   // Cumulative output underruns: refills the device asked for that the engine

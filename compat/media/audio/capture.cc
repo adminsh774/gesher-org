@@ -21,6 +21,7 @@
 #include <thread>
 
 #include "log.h"
+#include "shared_state.h"
 
 namespace gesher::media {
 
@@ -449,6 +450,11 @@ class CaptureEngine {
         generations[i] = targets[i]->generation_;
       }
       lock.unlock();
+      // The device's shared input gain and microphone mute, once for all streams.
+      const float gain = CaptureGain();
+      if (gain != 1.0f) {
+        for (float& sample : buf) sample *= gain;
+      }
       for (size_t i = 0; i < targets.size(); ++i) {
         targets[i]->Push(buf.data(), buf.size() / ch, rate, ch, now, generations[i]);
       }

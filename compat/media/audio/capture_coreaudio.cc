@@ -47,6 +47,7 @@
 
 #include "capture.h"
 #include "capture_ring.h"
+#include "devices.h"
 #include "log.h"
 
 namespace gesher::media {
@@ -102,8 +103,13 @@ std::string DeviceNameOf(AudioObjectID device) {
   return ok && buf[0] != 0 ? std::string(buf) : std::string("Gesher audio input");
 }
 
-// The default input device, or kAudioObjectUnknown.
+// The input device to open: the router's route (the selected input, else the
+// default), or kAudioObjectUnknown. An open source stays on its device: device
+// loss is a terminal error (capture.h), a route change applies to the next open.
 AudioObjectID DefaultInput() {
+  if (DeviceRouter* router = SystemDeviceRouter()) {
+    return static_cast<AudioObjectID>(router->Route(Direction::kInput));
+  }
   AudioObjectID device = kAudioObjectUnknown;
   if (!GetProperty(kAudioObjectSystemObject, Address(kAudioHardwarePropertyDefaultInputDevice), &device)) {
     return kAudioObjectUnknown;
