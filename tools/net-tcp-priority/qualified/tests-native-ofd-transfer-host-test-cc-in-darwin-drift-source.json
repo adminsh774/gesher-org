@@ -1,0 +1,13 @@
+{
+ "after_sha256": {
+  "tests/native/ofd_transfer_host_test.cc.in": "2f176fae368a77097a3dcb03e5f3023ef1e479cad8c5bc321f5c808c9fb49e4c"
+ },
+ "baseline": "3e57af86359fd61bbf5e51de8375d5ed892e586d",
+ "before_sha256": {
+  "tests/native/ofd_transfer_host_test.cc.in": "191344661c640fc6d1eaeac09a1dcedf4d56a1b0aad26657865320ed936187b7"
+ },
+ "patch_sha256": "a7ff51ba535a8eacbdc30f989fd63c08e9f25817194e3984809c1b77d5eb92d6",
+ "paths": [
+  "tests/native/ofd_transfer_host_test.cc.in"
+ ]
+}

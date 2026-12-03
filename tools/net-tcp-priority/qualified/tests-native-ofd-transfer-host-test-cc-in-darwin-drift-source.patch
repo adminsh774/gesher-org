@@ -1,0 +1,38 @@
+diff --git a/tests/native/ofd_transfer_host_test.cc.in b/tests/native/ofd_transfer_host_test.cc.in
+index 78327ea7c..b321257ef 100644
+--- a/tests/native/ofd_transfer_host_test.cc.in
++++ b/tests/native/ofd_transfer_host_test.cc.in
+@@ -22,6 +22,7 @@
+ #include <spawn.h>
+ #include <string>
+ #include <sys/mman.h>
++#include <sys/resource.h>
+ #include <sys/stat.h>
+ #include <sys/syscall.h>
+ #include <sys/wait.h>
+@@ -106,7 +107,24 @@ struct STARTUPINFOEXW { STARTUPINFOW StartupInfo; AttributeList* lpAttributeList
+ struct PROCESS_INFORMATION { HANDLE hProcess = nullptr, hThread = nullptr; DWORD dwProcessId = 0; };
+ 
+ namespace host {
+-constexpr int kFirstNative = 10000;
++// Native fds are dup'd high so they cannot collide with stdio or the low
++// transient descriptors the spawn machinery and sanitizers allocate.
++// F_DUPFD rejects a floor at or above RLIMIT_NOFILE with EINVAL, so on
++// hosts whose limit is below the preferred floor the base moves into the
++// upper half of the allowed range instead of failing every Own().
++static int FirstNative() {
++  struct rlimit limit {};
++  if (getrlimit(RLIMIT_NOFILE, &limit) != 0) return 10000;
++  const long cap =
++      static_cast<long>(std::min<rlim_t>(limit.rlim_cur, static_cast<rlim_t>(INT_MAX)));
++  if (cap > 10000) return 10000;
++  // Small caps need headroom above the floor: the harness holds several
++  // native descriptors at once, so a floor at cap - 1 starves it (EMFILE).
++  const long floor = cap > 1024 ? cap / 2
++                                : std::min<long>(std::max<long>(64, cap - 64), cap - 1);
++  return static_cast<int>(std::max<long>(floor, 0));
++}
++static const int kFirstNative = FirstNative();
+ static std::array<int, 8192> crt = [] { std::array<int, 8192> out{}; out.fill(-1); return out; }();
+ static std::set<int> owned;
+ static std::map<const void*, size_t> views;

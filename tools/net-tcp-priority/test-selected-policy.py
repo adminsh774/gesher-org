@@ -45,7 +45,13 @@ ROOT=Path(__file__).resolve().parents[2]
 #   empty pipe PIPE_BUF of room (POLLOUT), and adds F_SETPIPE_SZ for the
 #   pipe's fixed 64 KiB capacity. It is the newest, so it is listed and
 #   reversed first.
+# - F64 derives the OFD host harness's first native descriptor from
+#   RLIMIT_NOFILE instead of the fixed 10000 floor F_DUPFD rejects with
+#   EINVAL on hosts whose soft limit is lower, keeping headroom above the
+#   floor at small caps where the harness holds several native descriptors
+#   at once. Test harness only; no production source changes.
 SOURCE_TRANSITIONS=(
+ ('tools/net-tcp-priority/qualified/tests-native-ofd-transfer-host-test-cc-in-darwin-drift-source','51efc236f285ac2a7f03ed0f31b7335c8b40eebadb9b0952ef0428e6c3b9968f'),
  ('tools/net-tcp-priority/qualified/n30-pipe-writers-source','30fce27ed2a9e92390488b546652e0bec4ea3cacba381c99bf97ce8a7ab67a5b'),
  ('tools/net-tcp-priority/qualified/robust-exit-status-source','66c37bf35e3ff6cb8286a7eaa7a11be4063bef97e4e6595ff305a64a12a0a667'),
  ('tools/net-tcp-priority/qualified/compat-posix-posix-cmake-darwin-drift-source','d93f848b48980ce146ca9dbc3959cdbb0b8f33cb678a67f1007d27dd77bdf081'),
@@ -110,7 +116,8 @@ for _stem,_sha in SOURCE_TRANSITIONS:
  for _path in transition_paths(_stem):_TRANSITION_TARGETS.setdefault(ROOT/_path,[]).append((_stem,_sha,_path))
 # Transitions cut after ADR 0098's private-maps additions (baseline at or after
 # them): reversed before those additions.
-_NEWER_THAN_PRIVATE_MAPS=('tools/net-tcp-priority/qualified/n30-pipe-writers-source',
+_NEWER_THAN_PRIVATE_MAPS=('tools/net-tcp-priority/qualified/tests-native-ofd-transfer-host-test-cc-in-darwin-drift-source',
+                         'tools/net-tcp-priority/qualified/n30-pipe-writers-source',
                          'tools/net-tcp-priority/qualified/robust-exit-status-source',
                          'tools/net-tcp-priority/qualified/compat-posix-posix-cmake-darwin-drift-source',
                          'tools/net-tcp-priority/qualified/pshared-futex-source',
