@@ -211,8 +211,9 @@ jobs:
             -Iangle-sdk-macos/include -Icompat/angle/egl_mac \
             -o dist-angle-macos/angle_egl_mac_probe \
             probes/angle/angle_egl_mac_probe.m compat/angle/egl_mac/gesher_egl_mac.m \
+            compat/angle/egl_mac/gesher_egl_mac_interop.m \
             -Langle-sdk-macos/lib -lEGL -lGLESv2 -Wl,-rpath,@executable_path \
-            -framework Foundation -framework QuartzCore -framework Metal
+            -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface
           otool -L dist-angle-macos/angle_egl_mac_probe
 
       # Phase 3 slices 3+4: interop (IOSurface/EGLImage/fences), formats, caps.
