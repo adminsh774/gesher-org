@@ -19,7 +19,10 @@
 
 namespace fs = std::filesystem;
 namespace gesher {
-std::string Narrow(const wchar_t*);
+// Production Narrow takes HostPath (std::wstring on Windows); a wchar_t*
+// overload exists only in the portable fixture (tools/test_sqlite_paths.py),
+// so declaring it here leaves the Windows link with an undefined symbol.
+std::string Narrow(const std::wstring&);
 std::wstring Widen(const char*);
 }
 extern "C" int gesher_sqlite_full_pathname(
