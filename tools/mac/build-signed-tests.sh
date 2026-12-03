@@ -11,7 +11,7 @@ OUT="${OUT:-build/signed-enforcement}"
 mkdir -p "$OUT/obj"
 CXX="${CXX:-clang++}"
 POSIX_FLAGS=(-std=gnu++20 -O1 -arch arm64 -I compat/posix/include -I compat/posix/src)
-"$CXX" -std=gnu++17 -O1 -arch arm64 -o "$OUT/se-direct" \
+"$CXX" -std=gnu++17 -O1 -arch arm64 -Wall -Wextra -Werror -o "$OUT/se-direct" \
   tests/mac/signed_enforcement_test.cc compat/posix/src/darwin/jit_toggle.cc || exit 10
 "$CXX" "${POSIX_FLAGS[@]}" -Wall -Wextra -Werror -c compat/posix/src/darwin/mman_darwin.cc -o "$OUT/obj/mman_darwin.o" || exit 13
 "$CXX" "${POSIX_FLAGS[@]}" -Wall -Wextra -Wno-unused-private-field -c tests/mac/signed_shim_stubs.cc -o "$OUT/obj/signed_shim_stubs.o" || exit 14
