@@ -1,0 +1,13 @@
+{
+ "after_sha256": {
+  "compat/bionic/shim.cc": "ed8f216409a9f91904b69c36d6ccca0e539a7d64ef1ea1828375a094d1a05f04"
+ },
+ "baseline": "809681dfa918c38f48c0a7ea5c69376be35f40c9",
+ "before_sha256": {
+  "compat/bionic/shim.cc": "b16f3efeb5d59f7f53c94c1ce32a042b01bfe06da12367e0295ff0d405bf09ba"
+ },
+ "patch_sha256": "9cfd1444cbb795c1c768f80616531309ac8a47c08633b19d59f5b8ccfdcd7237",
+ "paths": [
+  "compat/bionic/shim.cc"
+ ]
+}
