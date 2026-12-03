@@ -122,6 +122,23 @@ int64_t MonotonicNowNs() {
   return now.tv_sec * 1000000000LL + now.tv_nsec;
 }
 
+// An absolute deadline in `clock`'s domain, as a steady_clock deadline.
+// The conversion goes through the remaining interval: the epochs of
+// CLOCK_MONOTONIC / CLOCK_REALTIME and steady_clock are unrelated (on
+// macOS they differ by the machine's cumulative sleep time), so an
+// absolute nanosecond count must never be reinterpreted as a
+// steady_clock time point — on a runner that has slept, that puts the
+// deadline in the past and the wait returns ETIMEDOUT at once, before
+// any directed interrupt can find the published waiter.
+std::chrono::steady_clock::time_point SteadyDeadline(const struct timespec* timeout,
+                                                     clockid_t clock) {
+  struct timespec now;
+  clock_gettime(clock, &now);
+  int64_t remaining_ns = (timeout->tv_sec * 1000000000LL + timeout->tv_nsec) -
+                         (now.tv_sec * 1000000000LL + now.tv_nsec);
+  return std::chrono::steady_clock::now() + std::chrono::nanoseconds(remaining_ns);
+}
+
 int UlockWait(volatile int* addr, int expected, const struct timespec* timeout,
               bool absolute, bool realtime) {
   gesher_futex_interrupt* cell = g_interrupt_cell;
@@ -311,17 +328,10 @@ int QueueWait(volatile int* addr, int expected, uint32_t bitset, const struct ti
   if (timeout == nullptr) {
     waiter.cv.wait(lock, ready);
   } else {
-    auto deadline = std::chrono::steady_clock::now();
-    if (realtime) {
-      struct timespec now;
-      clock_gettime(CLOCK_REALTIME, &now);
-      int64_t remaining_ns = (timeout->tv_sec * 1000000000LL + timeout->tv_nsec) -
-                             (now.tv_sec * 1000000000LL + now.tv_nsec);
-      deadline += std::chrono::nanoseconds(remaining_ns);
-    } else {
-      deadline = std::chrono::steady_clock::time_point(
-          std::chrono::nanoseconds(timeout->tv_sec * 1000000000LL + timeout->tv_nsec));
-    }
+    // WAIT_BITSET deadlines are absolute, on CLOCK_REALTIME when the
+    // realtime flag is set and on CLOCK_MONOTONIC otherwise; convert
+    // through the remaining interval (see SteadyDeadline).
+    auto deadline = SteadyDeadline(timeout, realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC);
     if (!waiter.cv.wait_until(lock, deadline, ready)) {
       result = -1;
       errno = ETIMEDOUT;
@@ -353,7 +363,16 @@ void ClearWaitersBitIfNoPiWaiters(const std::shared_ptr<AddressQueue>& queue, vo
   *addr &= ~FUTEX_WAITERS;
 }
 
-int PiLock(volatile int* addr, const struct timespec* timeout, bool try_only) {
+// `timeout` is an absolute deadline in `timeout_clock`'s domain:
+// FUTEX_LOCK_PI's is on CLOCK_REALTIME, FUTEX_LOCK_PI2's on
+// CLOCK_MONOTONIC unless FUTEX_CLOCK_REALTIME selects that clock, and
+// a requeue-PI deadline keeps the wait phase's clock. Bionic's PI
+// timedlock passes exactly such a deadline (LOCK_PI2, monotonic), so
+// the deadline must be honoured as absolute — a relative reading
+// would stretch a timed lock to the machine's uptime and it would
+// never report ETIMEDOUT.
+int PiLock(volatile int* addr, const struct timespec* timeout, clockid_t timeout_clock,
+           bool try_only) {
   int32_t tid = CurrentTid();
   auto queue = QueueFor(addr, true);
   std::unique_lock<std::mutex> lock(queue->mutex);
@@ -395,9 +414,7 @@ int PiLock(volatile int* addr, const struct timespec* timeout, bool try_only) {
   if (timeout == nullptr) {
     waiter.cv.wait(lock, ready);
   } else {
-    auto deadline = std::chrono::steady_clock::time_point(
-        std::chrono::nanoseconds(timeout->tv_sec * 1000000000LL + timeout->tv_nsec));
-    waiter.cv.wait_until(lock, deadline, ready);
+    waiter.cv.wait_until(lock, SteadyDeadline(timeout, timeout_clock), ready);
   }
   auto& waiters = queue->waiters;
   waiters.erase(std::remove(waiters.begin(), waiters.end(), &waiter), waiters.end());
@@ -556,9 +573,14 @@ int Futex(volatile int* addr, int op, int val, const struct timespec* timeout,
       return woken;
     }
     case FUTEX_LOCK_PI:
-      return PiLock(addr, timeout, false);
+      return PiLock(addr, timeout, CLOCK_REALTIME, false);
+    case FUTEX_LOCK_PI2:
+      // Bionic's PI timedlock arrives here (monotonic deadline, or
+      // realtime under FUTEX_CLOCK_REALTIME); without this case it
+      // fell through to ENOSYS whenever the lock was contended.
+      return PiLock(addr, timeout, realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, false);
     case FUTEX_TRYLOCK_PI:
-      return PiLock(addr, nullptr, true);
+      return PiLock(addr, nullptr, CLOCK_MONOTONIC, true);
     case FUTEX_UNLOCK_PI:
       return PiUnlock(addr);
     case FUTEX_WAIT_REQUEUE_PI:
@@ -571,7 +593,8 @@ int Futex(volatile int* addr, int op, int val, const struct timespec* timeout,
       }
       int wait_result = UlockWait(addr, val, timeout, true, realtime);
       if (wait_result < 0) return wait_result;
-      return PiLock(addr2, timeout, false);
+      // The PI phase keeps the wait phase's absolute deadline and clock.
+      return PiLock(addr2, timeout, realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, false);
     }
     default:
       errno = ENOSYS;
