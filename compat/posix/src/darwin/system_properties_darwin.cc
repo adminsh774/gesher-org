@@ -64,6 +64,46 @@ struct Header {
   uint32_t used;
 };
 
+// This TU opens host files through host-resolved entry points, so the
+// flag values must be Darwin's, not the shadow header's Linux values:
+// guest O_CREAT (0100) is Darwin O_ASYNC, and guest O_TRUNC (01000) is
+// Darwin O_CREAT. Passing guest constants meant the area and lock files
+// were never created (ENOENT) and the persistent file was never
+// truncated. Spelled out as in flags_darwin.h.
+constexpr int kHostRdonly = 0x0000;
+constexpr int kHostWronly = 0x0001;
+constexpr int kHostRdwr = 0x0002;
+constexpr int kHostCreat = 0x0200;
+constexpr int kHostTrunc = 0x0400;
+
+// The area mapping is a plain host file mapping on a raw host fd; it
+// must not go through gesher's mmap, which expects guest descriptors.
+void* HostMmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
+  using MmapFn = void* (*)(void*, size_t, int, int, int, off_t);
+  static MmapFn mmap_fn = host::Resolve<MmapFn>("mmap");
+  return mmap_fn(addr, len, prot, flags, fd, offset);
+}
+
+int HostMunmap(void* addr, size_t len) {
+  using MunmapFn = int (*)(void*, size_t);
+  static MunmapFn munmap_fn = host::Resolve<MunmapFn>("munmap");
+  return munmap_fn(addr, len);
+}
+
+// Names the step that made Current() fail, once, on fd 2: a bare
+// nullptr from the property area is undiagnosable from a probe summary.
+void LogAreaFailure(const char* step) {
+  static bool logged = false;
+  if (logged) return;
+  logged = true;
+  using WriteFn = ssize_t (*)(int, const void*, size_t);
+  static WriteFn write_fn = host::Resolve<WriteFn>("write");
+  char buf[160];
+  int n = std::snprintf(buf, sizeof(buf), "gesher: property area unavailable: %s (errno %d)\n",
+                        step, errno);
+  if (n > 0) (void)write_fn(2, buf, static_cast<size_t>(n));
+}
+
 struct Area {
   int file_fd = -1;
   int lock_fd = -1;
@@ -72,7 +112,7 @@ struct Area {
   Snapshot values;
   std::string root, persistent;
   ~Area() {
-    if (view != nullptr) munmap(view, kCapacity);
+    if (view != nullptr) HostMunmap(view, kCapacity);
     if (file_fd >= 0) host::close()(file_fd);
     if (lock_fd >= 0) host::close()(lock_fd);
   }
@@ -188,7 +228,7 @@ bool ReadFile(const std::string& path, std::string* data, bool optional) {
   static OpenFn open_fn = host::Resolve<OpenFn>("open");
   using ReadFn = ssize_t (*)(int, void*, size_t);
   static ReadFn read_fn = host::Resolve<ReadFn>("read");
-  int fd = open_fn(path.c_str(), O_RDONLY);
+  int fd = open_fn(path.c_str(), kHostRdonly);
   if (fd < 0) return optional && errno == ENOENT;
   struct stat st;
   bool ok = host::fstat()(fd, &st) == 0 && st.st_size >= 0 &&
@@ -226,7 +266,7 @@ struct FlockGuard {
 int OpenLockFile(const std::string& path) {
   using OpenFn = int (*)(const char*, int, ...);
   static OpenFn open_fn = host::Resolve<OpenFn>("open");
-  return open_fn(path.c_str(), O_RDWR | O_CREAT, 0644);
+  return open_fn(path.c_str(), kHostRdwr | kHostCreat, 0644);
 }
 
 bool WritePersistent(const std::string& path, const Snapshot& values) {
@@ -239,7 +279,7 @@ bool WritePersistent(const std::string& path, const Snapshot& values) {
   static WriteFn write_fn = host::Resolve<WriteFn>("write");
   using FsyncFn = int (*)(int);
   static FsyncFn fsync_fn = host::Resolve<FsyncFn>("fsync");
-  int fd = open_fn(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  int fd = open_fn(temp.c_str(), kHostWronly | kHostCreat | kHostTrunc, 0644);
   if (fd < 0) return false;
   size_t total = 0;
   bool ok = true;
@@ -419,28 +459,28 @@ Area* Current() {  // LocalMutex is held by every caller.
   }
   std::string dir = data + "/system/gesher-properties";
   std::string path = dir + "/" + Key(session) + ".area";
-  if (!Directories(dir) || !Directories(data + "/property")) return nullptr;
+  if (!Directories(dir) || !Directories(data + "/property")) return LogAreaFailure("directories"), nullptr;
   auto area = std::make_unique<Area>();
   area->root = data;
   area->persistent = data + "/property/persistent_properties";
   area->lock_fd = OpenLockFile(path + ".lock");
-  if (area->lock_fd < 0) return nullptr;
+  if (area->lock_fd < 0) return LogAreaFailure("lock file open"), nullptr;
   FlockGuard lock(area->lock_fd);
-  if (!lock.held) return nullptr;
+  if (!lock.held) return LogAreaFailure("lock flock"), nullptr;
   using OpenFn = int (*)(const char*, int, ...);
   static OpenFn open_fn = host::Resolve<OpenFn>("open");
-  area->file_fd = open_fn(path.c_str(), O_RDWR | O_CREAT, 0644);
-  if (area->file_fd < 0) return nullptr;
+  area->file_fd = open_fn(path.c_str(), kHostRdwr | kHostCreat, 0644);
+  if (area->file_fd < 0) return LogAreaFailure("area file open"), nullptr;
   using FtruncateFn = int (*)(int, off_t);
   static FtruncateFn ftruncate_fn = host::Resolve<FtruncateFn>("ftruncate");
   struct stat st;
-  if (host::fstat()(area->file_fd, &st) < 0) return nullptr;
+  if (host::fstat()(area->file_fd, &st) < 0) return LogAreaFailure("area fstat"), nullptr;
   if (st.st_size < static_cast<off_t>(kCapacity) &&
-      ftruncate_fn(area->file_fd, kCapacity) < 0) return nullptr;
-  area->view = mmap(nullptr, kCapacity, PROT_READ | PROT_WRITE, MAP_SHARED, area->file_fd, 0);
+      ftruncate_fn(area->file_fd, kCapacity) < 0) return LogAreaFailure("area ftruncate"), nullptr;
+  area->view = HostMmap(nullptr, kCapacity, PROT_READ | PROT_WRITE, MAP_SHARED, area->file_fd, 0);
   if (area->view == MAP_FAILED) {
     area->view = nullptr;
-    return nullptr;
+    return LogAreaFailure("area mmap"), nullptr;
   }
   auto* header = static_cast<Header*>(area->view);
   if (!header->magic) {
