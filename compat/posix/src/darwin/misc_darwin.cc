@@ -17,6 +17,7 @@
 #include <atomic>
 
 #include "../internal.h"
+#include <gesher/environment.h>
 #include <gesher/font_environment.h>
 #include "../ofd_internal.h"
 #include "../system_linker.h"
@@ -756,3 +757,16 @@ extern "C" char* hasmntopt(const struct mntent* mnt, const char* opt) {
   }
   return nullptr;
 }
+
+// The POSIX environment of host code and loaded Android libraries (the bionic
+// shim's getenv/putenv, gesher/environment.h). On Darwin the host's environ
+// is already POSIX and one table serves both, so these are the host calls:
+// putenv keeps the caller's storage, as on Linux (the Windows backend needs
+// its own table because UCRT copies and frees).
+namespace gesher {
+
+char* GetEnvironment(const char* name) { return ::getenv(name); }
+
+int PutEnvironment(char* assignment) { return ::putenv(assignment); }
+
+}  // namespace gesher

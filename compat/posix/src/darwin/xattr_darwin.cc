@@ -5,6 +5,8 @@
 #include <sys/types.h>
 #include <sys/xattr.h>
 
+#include <gesher/xattr.h>
+
 #include "../internal.h"
 #include "../system_linker.h"
 #include "../ofd_internal.h"
@@ -202,3 +204,22 @@ int fremovexattr(int fd, const char* name) {
 }
 
 }  // extern "C"
+
+namespace gesher {
+
+// Android Bionic's public f*xattr, which falls back to the file's path for an
+// O_PATH descriptor. On Darwin an O_PATH description is a real O_RDONLY
+// descriptor of the file (path_darwin.cc: only the O_PATH bit makes I/O
+// refuse), so the host's fd calls already reach the file and the POSIX entry
+// points above serve both contracts.
+ssize_t BionicFgetxattr(int fd, const char* name, void* value, size_t size) {
+  return ::fgetxattr(fd, name, value, size);
+}
+int BionicFsetxattr(int fd, const char* name, const void* value, size_t size, int flags) {
+  return ::fsetxattr(fd, name, value, size, flags);
+}
+ssize_t BionicFlistxattr(int fd, char* list, size_t size) {
+  return ::flistxattr(fd, list, size);
+}
+
+}  // namespace gesher

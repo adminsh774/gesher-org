@@ -508,7 +508,12 @@ FILE* fopen(const char* path, const char* mode) {
 
 FILE* fopen64(const char* path, const char* mode) { return fopen(path, mode); }
 
-int fclose(FILE* stream) {
+// The stream-lifetime bridge (gesher/stdio.h's gesher_fclose_state): fclose,
+// reporting through `retired_out` whether the shared stream owner already
+// dropped the stream's metadata (set once the stream is forgotten, before the
+// host closes it; an error before that leaves it zero).
+int gesher_fclose_state(FILE* stream, int* retired_out) {
+  if (retired_out) *retired_out = 0;
   if (stream == nullptr) return errno = EINVAL, EOF;
   gesher::stdio::StreamGuard guard(stream);
   if (!guard) return EOF;
@@ -516,6 +521,7 @@ int fclose(FILE* stream) {
   int flushed = gesher::stdio::FlushOutput(stream);
   int flush_error = errno;
   gesher::stdio::Forget(stream);
+  if (retired_out) *retired_out = 1;
   using FcloseFn = int (*)(FILE*);
   static FcloseFn fclose_fn = gesher::host::Resolve<FcloseFn>("fclose");
   int result = fclose_fn(stream);
@@ -528,7 +534,12 @@ int fclose(FILE* stream) {
   return 0;
 }
 
-FILE* freopen(const char* path, const char* mode, FILE* stream) {
+int fclose(FILE* stream) { return gesher_fclose_state(stream, nullptr); }
+
+// As gesher_fclose_state, for freopen: `retired_out` is set once the original
+// stream is forgotten (every failure after validation still closes it).
+FILE* gesher_freopen_state(const char* path, const char* mode, FILE* stream, int* retired_out) {
+  if (retired_out) *retired_out = 0;
   if (stream == nullptr) return errno = EINVAL, nullptr;
   gesher::stdio::StreamGuard guard(stream);
   if (!guard) return nullptr;
@@ -536,6 +547,7 @@ FILE* freopen(const char* path, const char* mode, FILE* stream) {
   char crt_mode[4];
   auto fail = [&]() -> FILE* {
     gesher::stdio::Forget(stream);
+    if (retired_out) *retired_out = 1;
     using FcloseFn = int (*)(FILE*);
     static FcloseFn fclose_fn = gesher::host::Resolve<FcloseFn>("fclose");
     fclose_fn(stream);
@@ -578,6 +590,7 @@ FILE* freopen(const char* path, const char* mode, FILE* stream) {
   static FreopenFn freopen_fn = gesher::host::Resolve<FreopenFn>("freopen");
   std::string host_mode = crt_mode;
   if (mode[0] == 'w' && (flags & O_EXCL) != 0) host_mode += 'x';
+  if (retired_out) *retired_out = 1;  // the host's freopen closes the original
   FILE* result = freopen_fn(host.c_str(), host_mode.c_str(), stream);
   if (result == nullptr) {
     gesher::stdio::Forget(stream);
@@ -596,6 +609,10 @@ FILE* freopen(const char* path, const char* mode, FILE* stream) {
   }
   if ((flags & O_APPEND) != 0) lseek(new_fd, 0, SEEK_END);
   return result;
+}
+
+FILE* freopen(const char* path, const char* mode, FILE* stream) {
+  return gesher_freopen_state(path, mode, stream, nullptr);
 }
 
 FILE* freopen64(const char* path, const char* mode, FILE* stream) {

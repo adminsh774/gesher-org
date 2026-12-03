@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+#include <gesher/procfs_fd.h>
+
 #include "../internal.h"
 #include "../ofd_internal.h"
 #include "host_libc.h"
@@ -268,3 +270,41 @@ ssize_t getdents64(int fd, void* buffer, size_t size) {
 }
 
 }  // extern "C"
+
+namespace gesher {
+
+// Whether fd is open on a /proc (or /sys) file or directory that procfs::Open
+// made: its Linux path and whether it is a directory. The bionic shim's
+// fstatfs and PathOfFd ask (procfs_fd.h). The registered fd is the handle.
+bool ProcfsDescriptor(int fd, std::string* linux_path, bool* directory) {
+  unsigned type = 0;
+  if (!procfs::DescribeHandle(fd, &type, linux_path)) return false;
+  *directory = type == S_IFDIR;
+  return true;
+}
+
+// Whether path names an existing /proc (or /sys) file, directory or link, as
+// statfs sees it, following a link at its end (procfs_fd.h): 1 with its Linux
+// path, and for a link *fd or *target; -1 with errno for a link that cannot
+// be followed; 0 for a name that is not one of these.
+int ProcfsFollow(const char* path, std::string* linux_path, int* fd, std::string* target) {
+  HostPath name;
+  if (path == nullptr || MapPath(path, &name) != PathKind::kVirtual) return 0;
+  const procfs::NameStatus status = procfs::Describe(name);
+  if (status.type == 0) return 0;
+  *linux_path = procfs::LinuxName(name);
+  if (linux_path->rfind("/proc", 0) != 0 && linux_path->rfind("/sys", 0) != 0) return 0;
+  *fd = -1;
+  target->clear();
+  if (status.type == S_IFLNK) {
+    if (status.follow_error != 0) return errno = status.follow_error, -1;
+    if (status.fd >= 0) {
+      *fd = status.fd;
+    } else if (!procfs::ReadLink(name, target)) {
+      return -1;
+    }
+  }
+  return 1;
+}
+
+}  // namespace gesher
