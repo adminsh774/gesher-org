@@ -24,6 +24,7 @@
 #include "../internal.h"
 
 #include <gesher/futex_interrupt.h>
+#include <gesher/robust_futex.h>
 #include <linux/futex.h>
 
 extern "C" {
