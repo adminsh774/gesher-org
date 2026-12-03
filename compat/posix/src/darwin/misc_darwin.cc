@@ -19,6 +19,7 @@
 #include "../internal.h"
 #include <gesher/font_environment.h>
 #include "../ofd_internal.h"
+#include "../system_linker.h"
 #include "host_libc.h"
 
 namespace gesher {
@@ -263,6 +264,7 @@ long fpathconf(int fd, int name) {
 }
 
 int chown(const char* path, uid_t owner, gid_t group) {
+  if (gesher::system_linker::RefuseChange(path) != 0) return -1;
   struct stat st;
   if (stat(path, &st) < 0) return -1;
   return gesher::CheckOwner(owner, group);
@@ -275,12 +277,14 @@ int lchown(const char* path, uid_t owner, gid_t group) {
 }
 
 int fchown(int fd, uid_t owner, gid_t group) {
+  if (gesher::system_linker::RefuseChangeHandle(fd) != 0) return -1;
   struct stat st;
   if (fstat(fd, &st) < 0) return -1;
   return gesher::CheckOwner(owner, group);
 }
 
 int fchownat(int dirfd, const char* path, uid_t owner, gid_t group, int flags) {
+  if (path != nullptr && gesher::system_linker::RefuseChange(path) != 0) return -1;
   struct stat st;
   if (fstatat(dirfd, path, &st, flags) < 0) return -1;
   return gesher::CheckOwner(owner, group);
