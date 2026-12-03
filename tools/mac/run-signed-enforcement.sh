@@ -15,11 +15,16 @@ cat > "$OUT/entitlements.plist" <<'PLIST'
 <key>com.apple.security.cs.allow-jit</key><true/>
 </dict></plist>
 PLIST
-clang++ -std=gnu++17 -O1 -arch arm64 -o "$OUT/se-entitled" \
-  tests/mac/signed_enforcement_test.cc compat/posix/src/darwin/jit_toggle.cc || exit 10
-cp "$OUT/se-entitled" "$OUT/se-unentitled"
+# Builds both tests: se-direct (service level, PR #49) and se-shim (shim route).
+OUT="$OUT" tools/mac/build-signed-tests.sh || exit $?
+cp "$OUT/se-direct" "$OUT/se-entitled"
+cp "$OUT/se-direct" "$OUT/se-unentitled"
+cp "$OUT/se-shim" "$OUT/shim-entitled"
+cp "$OUT/se-shim" "$OUT/shim-unentitled"
 codesign -f -s "$ID" --options runtime --entitlements "$OUT/entitlements.plist" "$OUT/se-entitled" || exit 11
 codesign -f -s "$ID" --options runtime "$OUT/se-unentitled" || exit 12
+codesign -f -s "$ID" --options runtime --entitlements "$OUT/entitlements.plist" "$OUT/shim-entitled" || exit 11
+codesign -f -s "$ID" --options runtime "$OUT/shim-unentitled" || exit 12
 echo "--- entitled: must list com.apple.security.cs.allow-jit ---"
 codesign -d --entitlements - "$OUT/se-entitled" 2>&1 | grep -E "allow-jit|flags=" || echo "MISSING allow-jit"
 echo "--- unentitled: must list no entitlements ---"
@@ -31,5 +36,15 @@ echo "=== main: entitled binary ==="
 "$OUT/se-entitled" 2>&1 | tee "$OUT/main.log"; rc=${PIPESTATUS[0]}
 echo "main exit: $rc (0 ENFORCED, 1 F32-DEFECT, 2 NOT-ENFORCED, 3 ENV-BROKEN, 4 CONTROL-FAILED)"
 grep -E "^SE-VERDICT" "$OUT/main.log"
-if [ "$crc" -ne 0 ]; then exit 4; fi
-exit "$rc"
+echo "=== shim route control: unentitled binary ==="
+"$OUT/shim-unentitled" --expect-mmap-fail 2>&1 | tee "$OUT/shim-control.log"; scrc=${PIPESTATUS[0]}; echo "shim control exit: $scrc (0 = refused, expected)"
+echo "=== shim route main: entitled binary ==="
+"$OUT/shim-entitled" 2>&1 | tee "$OUT/shim-main.log"; src=${PIPESTATUS[0]}
+echo "shim main exit: $src (0 ENFORCED, 1 F32-DEFECT, 2 NOT-ENFORCED, 3 ENV-BROKEN, 4 CONTROL-FAILED)"
+grep -E "^SE-VERDICT" "$OUT/shim-main.log"
+if [ "$crc" -ne 0 ] || [ "$scrc" -ne 0 ]; then exit 4; fi
+# Worst verdict wins: NOT-ENFORCED (2), then ENV-BROKEN (3), then F32-DEFECT (1).
+for v in 2 3 1; do
+  if [ "$rc" -eq "$v" ] || [ "$src" -eq "$v" ]; then exit "$v"; fi
+done
+exit 0
