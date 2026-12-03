@@ -8,6 +8,7 @@
 #include <limits>
 #include <new>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 bool forbid_new = false;
