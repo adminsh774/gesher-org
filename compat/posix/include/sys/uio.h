@@ -1,8 +1,11 @@
 // gesher-base: <sys/uio.h>.
 #pragma once
 
-#if defined(__APPLE__) || defined(__linux__)
-// mingw has no <sys/uio.h> to chain to; the declarations below cover it.
+#if __has_include_next(<sys/uio.h>)
+// Chain to the host header where one exists (Darwin, Linux). mingw has
+// no <sys/uio.h> to chain to — and the AOSP TUs compile with __linux__
+// defined for the guest ABI, so a platform guard cannot tell — the
+// declarations below cover it.
 #include_next <sys/uio.h>
 #endif
 
