@@ -48,6 +48,7 @@ ROOT=Path(__file__).resolve().parents[2]
 SOURCE_TRANSITIONS=(
  ('tools/net-tcp-priority/qualified/n30-pipe-writers-source','30fce27ed2a9e92390488b546652e0bec4ea3cacba381c99bf97ce8a7ab67a5b'),
  ('tools/net-tcp-priority/qualified/robust-exit-status-source','66c37bf35e3ff6cb8286a7eaa7a11be4063bef97e4e6595ff305a64a12a0a667'),
+ ('tools/net-tcp-priority/qualified/compat-posix-posix-cmake-darwin-drift-source','d93f848b48980ce146ca9dbc3959cdbb0b8f33cb678a67f1007d27dd77bdf081'),
  ('tools/net-tcp-priority/qualified/pshared-futex-source','1ec082fed3a60a88a33e7599a69450fca39c062e202efff8e928096d7ea60aa0'),
  ('tools/net-tcp-priority/qualified/n33-epoll-readiness-source','8f05692d195aae98f6f1212f9540f1b7c57d27dff979d0c1d4252a8c99961b6e'),
  ('tools/net-tcp-priority/qualified/seqpacket-reset-source','dfb5e2d92eb08bfe07f2f8a968906c0bfce6e46f10a73566dba9156addc40192'),
@@ -109,6 +110,7 @@ for _stem,_sha in SOURCE_TRANSITIONS:
 # them): reversed before those additions.
 _NEWER_THAN_PRIVATE_MAPS=('tools/net-tcp-priority/qualified/n30-pipe-writers-source',
                          'tools/net-tcp-priority/qualified/robust-exit-status-source',
+                         'tools/net-tcp-priority/qualified/compat-posix-posix-cmake-darwin-drift-source',
                          'tools/net-tcp-priority/qualified/pshared-futex-source',
                          'tools/net-tcp-priority/qualified/n33-epoll-readiness-source',
                          'tools/net-tcp-priority/qualified/seqpacket-reset-source',
