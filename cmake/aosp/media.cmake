@@ -38,20 +38,13 @@ set_target_properties(gesher_media_drm PROPERTIES CXX_STANDARD 23)
 target_link_libraries(dalvikvm PRIVATE gesher_media_drm)
 target_link_libraries(gesher-exec PRIVATE gesher_media_drm)
 
-set(GESHER_MEDIA_AUDIO_SOURCES
-  ${_media}/audio/engine.cc
-  ${_media}/audio/shared_state.cc
-  ${_media}/audio/sink_file.cc
-  ${_media}/audio/sink_wasapi.cc
-  ${_media}/audio/wasapi_sink.cc
-  # Audio input (media3, ADR 0059).
-  ${_media}/audio/capture.cc
-  ${_media}/audio/capture_wasapi.cc)
+# Per platform (media_audio_sources.cmake): WASAPI on Windows, CoreAudio on Darwin.
+include(${CMAKE_CURRENT_LIST_DIR}/media_audio_sources.cmake)
 
 # Pure audio and its recording gate have no Java VM dependency.
 add_library(gesher_media_audio OBJECT ${GESHER_MEDIA_AUDIO_SOURCES}
   ${_media}/audio/record_permission.cc)
-target_link_libraries(gesher_media_audio PUBLIC log ole32 uuid)
+target_link_libraries(gesher_media_audio PUBLIC log ${GESHER_MEDIA_AUDIO_PLATFORM_LIBS})
 target_compile_options(gesher_media_audio PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
 
 add_library(gesher_media OBJECT
@@ -59,7 +52,7 @@ add_library(gesher_media OBJECT
   ${_media}/jni/audio_system_jni.cc
   ${_media}/jni/audio_track_jni.cc
   ${_media}/jni/audio_record_jni.cc)
-target_link_libraries(gesher_media PUBLIC gesher_media_audio nativehelper log ole32 uuid)
+target_link_libraries(gesher_media PUBLIC gesher_media_audio nativehelper log ${GESHER_MEDIA_AUDIO_PLATFORM_LIBS})
 target_compile_options(gesher_media PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
 
 target_link_libraries(dalvikvm PRIVATE gesher_media)
@@ -216,7 +209,11 @@ target_link_libraries(dalvikvm PRIVATE gesher_media_player)
 add_executable(media_probe ${_media}/probe/media_probe.cc ${GESHER_MEDIA_AUDIO_SOURCES})
 target_compile_definitions(media_probe PRIVATE GESHER_MEDIA_STANDALONE)
 target_compile_options(media_probe PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
-target_link_libraries(media_probe PRIVATE ole32 mmdevapi avrt uuid pthread)
+if(APPLE)
+  target_link_libraries(media_probe PRIVATE ${GESHER_MEDIA_AUDIO_PLATFORM_LIBS} pthread)
+else()
+  target_link_libraries(media_probe PRIVATE ole32 mmdevapi avrt uuid pthread)
+endif()
 
 # The CPU estimate block comes from the patched heap.cc compiled into ART.
 # Compile/run this regression in CI only (59-media3), preserving all valid
