@@ -19,7 +19,7 @@
 //          never lost (queue and ulock paths)
 //   S6/S7  PI interrupt and timeout clear FUTEX_WAITERS
 //   S8     PI ownership-vs-interrupt race: exactly one consistent
-//          outcome; ownership leaves the interrupt pending
+//          outcome; ownership consumes the interrupt at the boundary
 //   S9     detach-window nudge does not poison the next attach
 //   S10    published ulock address cleared on exit
 //   S11    ulock wake without a store returns 0, never re-waits (A-2)
@@ -30,9 +30,20 @@
 //   S17    plain FUTEX_WAKE never wakes a PI waiter
 //   S18/19 post-registration recheck: word first, then the cell — a
 //          signal landing between entry-consume and address-set
-//   S20    PI ownership exit leaves the flag set (deterministic)
+//   S20    PI ownership exit consumes the flag (deterministic)
 //   S21    host-signal EINTR through the ulock stub
 //   S22    timeout sanity; S23 wake-count semantics
+//
+// Host-run recipe (Linux): the probe builds this on macOS directly.
+// On Linux the patch alone does not compile as-is — futex_interrupt.h
+// takes its Windows branch without __APPLE__, CurrentTid's
+// pthread_threadid_np(nullptr) fails where pthread_t is an unsigned
+// long, and ulock_emu.cc's definitions sit under __APPLE__. The
+// working Linux recipe: compile the test and futex_darwin.cc with
+// -D__APPLE__, compile ulock_emu.cc plain, and use a nullptr->0
+// stand-in for pthread_threadid_np's first argument (behaviourally
+// nil — the tid value is only compared for equality). macOS builds
+// are unaffected by any of this.
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -278,8 +289,10 @@ void TestPiInterruptAndTimeout() {
   Check(PiUnlock(&word) == 0, "S7 owner unlocks");
 }
 
-// S8 (A-4): ownership-vs-interrupt race. Exactly one consistent
-// outcome per iteration; the owns outcome must leave `requested` set.
+// S8 (M1): ownership-vs-interrupt race. Exactly one consistent
+// outcome per iteration; the owns outcome consumes `requested` at
+// the return boundary (the shim delivers the signal there), so the
+// next wait must not be poisoned.
 void TestPiOwnershipRace() {
   int owns = 0, eintr = 0, inconsistent = 0;
   for (int i = 0; i < 100; ++i) {
@@ -290,11 +303,25 @@ void TestPiOwnershipRace() {
     w.Start([&] {
       int result = PiLock(&word, 3000);
       if (result == 0) {
-        // Ownership won. The interrupt requested during the wait must
-        // still be pending: the next wait consumes it exactly once.
+        // Ownership won. M1: an interrupt requested before this return
+        // boundary is consumed here (the shim delivers it at the
+        // boundary); one requested after the boundary is a new signal
+        // and must EINTR the next wait exactly once. Even iterations
+        // issue the request while the waiter is blocked, so the
+        // consumed outcome is deterministic there; odd iterations race
+        // the boundary, so either consistent pair is accepted — but
+        // never a flag left set after an EINTR, and never an EINTR
+        // with the flag already clear.
         WaitFor([&] { return request_issued.load(); });
-        if (w.Requested() != 1) return -100;
-        if (QueueWait(&word, word, 0x1, 500) != -1 || errno != EINTR) return -101;
+        if (i % 2 == 0) {
+          if (w.Requested() != 0) return -100;
+          if (QueueWait(&word, word, 0x1, 200) != -1 || errno != ETIMEDOUT) return -101;
+        } else if (w.Requested() == 0) {
+          if (QueueWait(&word, word, 0x1, 200) != -1 || errno != ETIMEDOUT) return -101;
+        } else {
+          if (QueueWait(&word, word, 0x1, 200) != -1 || errno != EINTR) return -101;
+          if (w.Requested() != 0) return -103;
+        }
         if (PiUnlock(&word) != 0) return -102;
         return 0;
       }
@@ -511,9 +538,10 @@ void TestRecheckWordFirstUlock() {
   Check(w.Requested() == 1, "S19 ulock recheck: flag kept after EAGAIN");
 }
 
-// S20 (A-4 deterministic): ownership granted, interrupt requested
+// S20 (M1 deterministic): ownership granted, interrupt requested
 // during the exit path (waiter blocked in UnpublishWait on the cell
-// lock) — the exit must not consume it.
+// lock) — the exit consumes it at the return boundary, and the next
+// wait is not poisoned.
 void TestPiOwnershipLeavesFlag() {
   volatile int word = 0;
   PiLock(&word, 1000);
@@ -521,10 +549,10 @@ void TestPiOwnershipLeavesFlag() {
   w.Start([&] {
     int result = PiLock(&word, 3000);
     if (result != 0) return result;
-    // Owns the lock. The interrupt requested during exit must still be
-    // pending and must EINTR the next wait exactly once.
-    if (w.Requested() != 1) return -100;
-    if (QueueWait(&word, word, 0x1, 500) != -1 || errno != EINTR) return -101;
+    // Owns the lock. The interrupt requested during exit is consumed
+    // at this boundary (M1): flag reads 0, next wait times out.
+    if (w.Requested() != 0) return -100;
+    if (QueueWait(&word, word, 0x1, 200) != -1 || errno != ETIMEDOUT) return -101;
     return PiUnlock(&word);
   });
   Check(WaitFor([&] { return w.Published(); }), "S20 PI waiter published");
@@ -537,7 +565,7 @@ void TestPiOwnershipLeavesFlag() {
   __atomic_store_n(&w.cell.requested, 1, __ATOMIC_RELEASE);
   pthread_mutex_unlock(&w.cell.lock);
   w.Join();
-  Check(w.rc == 0, "S20 ownership exit leaves flag set; next wait EINTRs once");
+  Check(w.rc == 0, "S20 ownership exit consumes flag; next wait not poisoned");
   Check(word == 0, "S20 lock released at end");
 }
 
@@ -550,6 +578,26 @@ void TestHostSignalEintr() {
   InjectEintr(w.thread_id);
   w.Join();
   Check(w.rc == -1 && w.err == EINTR, "S21 host signal interrupts ulock wait with EINTR");
+  // F1: with a directed-interrupt flag pending, the explicit EINTR
+  // branch must consume it — the next wait must not spuriously EINTR.
+  // (The ErrnoFromHost fallback yields the same EINTR but leaves the
+  // flag set; only this shape discriminates the two.)
+  Waiter w2;
+  w2.Start([&] {
+    int rc = UlockWait(&word, 0, 3000);
+    if (rc != -1 || errno != EINTR) return -200;
+    if (w2.Requested() != 0) return -201;
+    if (UlockWait(&word, 0, 200) != -1 || errno != ETIMEDOUT) return -202;
+    return 0;
+  });
+  WaitFor([&] { return UlockSleepers(&word) == 1; });
+  // Set the flag without waking (a request would wake via ulock and
+  // take the consume-first path instead): the host EINTR must be what
+  // ends the wait, with the flag still pending at that branch.
+  __atomic_store_n(&w2.cell.requested, 1, __ATOMIC_RELEASE);
+  InjectEintr(w2.thread_id);
+  w2.Join();
+  Check(w2.rc == 0, "S21 host EINTR consumes pending flag; next wait not poisoned");
 }
 
 // S22: timeout sanity.

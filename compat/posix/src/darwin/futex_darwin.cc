@@ -404,14 +404,13 @@ int PiLock(volatile int* addr, const struct timespec* timeout, bool try_only) {
   if (cell != nullptr) UnpublishWait(cell);
   if (waiter.woken) {
     // PiUnlock transferred ownership to this thread. Ownership beats the
-    // interrupt: return holding the lock, and leave `requested` set.
-    // The flag is this thread's record that a directed signal is owed
-    // an EINTR at a futex boundary; consuming it here would silently
-    // eat the interrupt if the shim has not delivered the signal yet.
-    // Left set, the next wait consumes it exactly once and returns
-    // EINTR — deferred delivery, as in the kernel. (If the shim
-    // delivers the handler at this return boundary first, that one
-    // EINTR is spurious but bounded and legal.)
+    // interrupt: return holding the lock. Consume the interrupt flag
+    // here: the shim calls DeliverAfterInterrupt() after every futex
+    // return, including this successful one, so a pending directed
+    // signal is delivered at this boundary — the flag's record of it
+    // must not outlive the delivery. Left set, it would poison the
+    // next wait with a spurious EINTR for a signal already delivered.
+    ConsumeInterrupt();
     return 0;
   }
   ClearWaitersBitIfNoPiWaiters(queue, addr);

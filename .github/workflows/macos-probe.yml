@@ -408,4 +408,6 @@ jobs:
           [ "${capture_build_exit:-1}" = 0 ] && [ "${capture_ring_exit:-1}" = 0 ] && [ "${capture_stream_exit:-1}" = 0 ] && [ "${capture_device_exit:-1}" = 0 ]
           echo "media_link_exit=${media_link_exit:-unknown}"
           [ "${media_link_exit:-1}" = 0 ]
+          echo "futex_eintr build=${futex_eintr_build_exit:-unknown} test=${futex_eintr_test_exit:-unknown}"
+          [ "${futex_eintr_build_exit:-1}" = 0 ] && [ "${futex_eintr_test_exit:-1}" = 0 ]
           [ "${routing_build_exit:-1}" = 0 ] && [ "${routing_router_exit:-1}" = 0 ] && [ "${routing_state_exit:-1}" = 0 ]
