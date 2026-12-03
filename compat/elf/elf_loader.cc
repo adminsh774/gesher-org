@@ -186,8 +186,25 @@ void SealStubPage(uint8_t* p, size_t size) {
 #ifdef _WIN32
   FlushInstructionCache(GetCurrentProcess(), p, size);
 #else
-  mprotect(p, size, PROT_READ | PROT_EXEC);
+  const size_t page = HostPageSize();
+  auto* base = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(p) & ~(page - 1));
+  mprotect(base, page, PROT_READ | PROT_EXEC);
   __builtin___clear_cache(reinterpret_cast<char*>(p), reinterpret_cast<char*>(p + size));
+#endif
+}
+
+// Sealing drops write permission from the whole page, so writing the next
+// stub into a page that already holds sealed stubs must restore it first
+// (on Darwin this is the MAP_JIT write-protect toggle for this thread).
+void UnsealStubPage(uint8_t* p, size_t size) {
+#ifndef _WIN32
+  (void)size;
+  const size_t page = HostPageSize();
+  auto* base = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(p) & ~(page - 1));
+  mprotect(base, page, PROT_READ | PROT_WRITE);
+#else
+  (void)p;
+  (void)size;
 #endif
 }
 
@@ -669,6 +686,7 @@ void* MakeUnresolvedStub(Library* lib, const char* name) {
   }
   uint8_t* p = lib->unresolved_pages.back() + lib->unresolved_page_used;
   lib->unresolved_page_used += kStubSize;
+  UnsealStubPage(p, kStubSize);
   // The owning library withdraws translator bindings and frees these stubs
   // before releasing the strtab mapping on an aborted load.
   uint64_t name_ptr = reinterpret_cast<uint64_t>(name);

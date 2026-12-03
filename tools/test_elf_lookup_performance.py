@@ -41,7 +41,8 @@ def main() -> None:
 
     source = read("compat/elf/elf_loader.cc")
     lookup = section(source, "void* Lookup(Library* library, const char* name) {", "void* LookupGlobal(")
-    hashes = source[source.index("uint32_t GnuHash(const char* name) {"):source.index("\n}  // namespace")]
+    hashes_start = source.index("uint32_t GnuHash(const char* name) {")
+    hashes = source[hashes_start:source.index("\n}  // namespace", hashes_start)]
     symbols = section(source, "bool SymbolDefined(const Elf64_Sym* sym) {", "// Resolves an IFUNC:")
     # Observe helper calls without changing their hashing/probing logic.
     hashes = hashes.replace("uint32_t GnuHash(const char* name) {", "uint32_t GnuHash(const char* name) { ++gnu_hash_calls;")

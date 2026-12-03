@@ -1,10 +1,8 @@
 // Host-only Win32 boundary for compiling the complete production tls.cc.
-// This directory is put on the include path only by test_elf_tls_rollback.py.
+// This directory is put on the include path only by test_elf_tls_rollback.py,
+// which defines _WIN32 deliberately so tls.cc selects its Windows commit
+// path over this boundary (the test refuses to run on real Windows).
 #pragma once
-
-#ifdef _WIN32
-#error "The ELF TLS rollback host boundary must not replace Windows headers"
-#endif
 
 #include <cstddef>
 #include <cstdint>

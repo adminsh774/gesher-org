@@ -9,7 +9,11 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
 extern "C" int pthread_threadid_np(pthread_t, uint64_t*);
+#elif defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #endif
 
 #include <algorithm>
@@ -66,10 +70,12 @@ size_t HostPage() {
 uint64_t ThreadKey() {
 #ifdef _WIN32
   return GetCurrentThreadId();
-#else
+#elif defined(__APPLE__)
   uint64_t id = 0;
   pthread_threadid_np(pthread_self(), &id);
   return id;
+#else
+  return static_cast<uint64_t>(syscall(SYS_gettid));
 #endif
 }
 

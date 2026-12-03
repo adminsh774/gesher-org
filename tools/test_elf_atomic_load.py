@@ -166,7 +166,11 @@ def main() -> int:
             run(cxx + [str(path) for path in inputs] + link_flags + ["-o", str(target)], "LINK " + name)
             return target
 
-        common = [compile_unit(elf / "tls.cc", "tls"),
+        # _WIN32 selects tls.cc's Windows slot/commit path, which this
+        # fixture's Win32 boundary models; the %fs rewriter needs the
+        # inline TEB slot only that path allocates (the Darwin path
+        # returns no slot by design and is covered by macOS CI).
+        common = [compile_unit(elf / "tls.cc", "tls", ("_WIN32", "GESHER_ELF_HOST_BOUNDARY")),
                   compile_unit(elf / "x86_decode.cc", "x86_decode"),
                   compile_unit(fixtures / "elf_loader_host_platform.cc", "host_platform")]
         if suite in ("all", "graph"):

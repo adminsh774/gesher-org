@@ -16,6 +16,7 @@
 using DWORD = uint32_t;
 using HANDLE = void*;
 constexpr DWORD MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, PAGE_EXECUTE_READWRITE = 0x40;
+#ifdef _WIN32
 // Stub pages live for the process, as in production; keep them reachable.
 static std::vector<void*> stub_pages;  // under the cache's own lock
 static void* VirtualAlloc(void*, size_t size, DWORD, DWORD) {
@@ -24,6 +25,9 @@ static void* VirtualAlloc(void*, size_t size, DWORD, DWORD) {
 }
 static HANDLE GetCurrentProcess() { return nullptr; }
 static void FlushInstructionCache(HANDLE, const void*, size_t) {}
+#else
+#include <sys/mman.h>
+#endif
 
 // The translator: which addresses are guest code, and the host entry it
 // currently has for a guest function. RemoveCode recycles entries, so a

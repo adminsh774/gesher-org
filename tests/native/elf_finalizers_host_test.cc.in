@@ -30,6 +30,12 @@ uint64_t Call(const void* function, const uint64_t* arguments, size_t count) {
 }
 void RemoveCode(const void*, size_t) { ++removed_code; }
 }
+// The loader reaches the translator through its guest_arm64 seam; mirror
+// the production alias so the extracted close code finds it.
+namespace guest_arm64 {
+using gesher::arm64::Call;
+using gesher::arm64::RemoveCode;
+}
 static std::vector<void*> unmapped;
 namespace gesher::elf {
 // The fields the production close, retirement and reclamation code reads, with

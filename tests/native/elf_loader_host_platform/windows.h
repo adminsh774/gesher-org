@@ -1,7 +1,11 @@
 // Explicit Linux-only Win32 boundary for the complete ELF loader contract test.
 // The production parser, graph, relocation, rewrite and TLS sources are unchanged.
+// GESHER_ELF_HOST_BOUNDARY marks the deliberate Linux-host compile that
+// defines _WIN32 to select tls.cc's Windows slot/commit path over this
+// boundary; without it, _WIN32 means a real Windows compile, where this
+// header must never replace the real Windows headers.
 #pragma once
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(GESHER_ELF_HOST_BOUNDARY)
 #error "The ELF host boundary must never replace real Windows headers"
 #endif
 #include <cstddef>
