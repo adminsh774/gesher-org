@@ -159,6 +159,7 @@ jobs:
           clang++ -std=gnu++20 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio \
             tests/mac/audio_capture_test.cc compat/media/audio/capture.cc compat/media/audio/capture_coreaudio.cc \
             compat/media/audio/engine.cc compat/media/audio/sink_file.cc compat/media/audio/shared_state.cc \
+            compat/media/audio/sink_coreaudio.cc \
             -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -o "$RUNNER_TEMP/audio_capture_test" 2>&1 | tee "$RUNNER_TEMP/probe-logs/audio-capture-build.log"
           capture_build_exit=${PIPESTATUS[0]}
           echo "audio_capture_test build exit: ${capture_build_exit}" | tee -a "$RUNNER_TEMP/probe-logs/audio-capture-build.log"
