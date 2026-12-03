@@ -182,7 +182,7 @@ static id<MTLTexture> make_texture(EGLDisplay dpy, GesherMacBuffer* buf, MTLPixe
     // channels; telling the guest a different format would break the
     // Android format contract. Render-target writes through the view
     // rely on Metal applying the swizzle on store (ANGLE's Metal
-    // backend relies on the same); verified on the test Mac.
+    // backend relies on the same); the probe prints whether Metal accepts the surface.
     MTLTextureSwizzleChannels swizzle =
         MTLTextureSwizzleChannelsMake(MTLTextureSwizzleBlue, MTLTextureSwizzleGreen,
                                       MTLTextureSwizzleRed, MTLTextureSwizzleAlpha);
