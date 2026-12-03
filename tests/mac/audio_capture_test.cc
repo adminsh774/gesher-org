@@ -28,11 +28,7 @@
 //
 // Exit 0 when every check passed. Built by macos-probe.yml directly (macOS):
 //   clang++ -std=gnu++20 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio
-<<<<<<< HEAD
-//     tests/mac/audio_capture_test.cc compat/media/audio/{capture,capture_coreaudio,engine,sink_file,sink_coreaudio,shared_state}.cc
-=======
 //     tests/mac/audio_capture_test.cc compat/media/audio/{capture,capture_coreaudio,engine,sink_file,sink_coreaudio,shared_state,devices,devices_coreaudio}.cc
->>>>>>> d4dfd4ccb (Audio slice 4: device enumeration and routing (DeviceRouter, CoreAudio backend), default/selected device following for output, shared input gain and microphone mute)
 //     -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -o audio_capture_test
 // and on the Linux host with the host stubs (capture_coreaudio.cc is not built there):
 //   c++ -std=gnu++20 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio -pthread

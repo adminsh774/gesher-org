@@ -95,6 +95,7 @@ class DeviceRouter {
   std::function<uint64_t()> now_ms_;
   uint64_t settle_ms_;
   mutable std::mutex mu_;
+  std::mutex refresh_mu_;  // serializes Refresh (snapshot through apply); taken before mu_
   Side side_[2];
   std::atomic<bool> dirty_[2] = {true, true};
 };
