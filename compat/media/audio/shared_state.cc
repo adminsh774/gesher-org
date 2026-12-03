@@ -111,7 +111,7 @@ void InitDefaults(SharedAudioState* s) {
 }
 
 #ifdef _WIN32
-SharedAudioState* Open() {
+SharedAudioState* OpenSharedAudioState() {
   std::wstring name = MappingName();
   HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
                                 sizeof(SharedAudioState), name.c_str());
@@ -272,7 +272,7 @@ SharedAudioState* OpenOnce(const std::string& name, bool* retry) {
   return s;
 }
 
-SharedAudioState* Open() {
+SharedAudioState* OpenSharedAudioState() {
   const std::string name = ObjectName();
   for (int attempt = 0; attempt < 4; attempt++) {
     bool retry = false;
@@ -382,7 +382,7 @@ void Bump(SharedAudioState* s) { InterlockedIncrement(&s->generation); }
 }  // namespace
 
 SharedAudioState* State() {
-  static SharedAudioState* state = Open();
+  static SharedAudioState* state = OpenSharedAudioState();
   return state;
 }
 
