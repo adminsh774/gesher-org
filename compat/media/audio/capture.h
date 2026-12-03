@@ -176,9 +176,19 @@ void FloatToPcm(const float* src, size_t count, PcmFormat format, void* dst);
 
 // --- Sources (capture_wasapi.cc, capture.cc) -----------------------------------------
 
+// What a source counted on its own (CoreAudio, audio slice 3); a source that
+// keeps no accounts (WASAPI keeps its own) reports zeros.
+struct SourceCounters {
+  uint64_t frames = 0;           // frames the device delivered
+  uint64_t overruns = 0;         // device blocks that did not fit the ring (consumer too slow)
+  uint64_t overrun_frames = 0;   // frames dropped by those
+  uint64_t render_errors = 0;    // device blocks that could not be read (answered with silence)
+};
+
 class CaptureSource {
  public:
   virtual ~CaptureSource() = default;
+  virtual SourceCounters counters() const { return {}; }
   virtual uint32_t rate() const = 0;
   virtual uint32_t channels() const = 0;
   virtual std::string Describe() const = 0;
@@ -207,7 +217,14 @@ class CaptureSource {
 std::unique_ptr<CaptureSource> OpenWasapiCapture(bool loopback, std::string* error);
 // Whether the default capture endpoint exists (without opening it).
 bool HasWasapiCaptureEndpoint(std::string* name);
-// COM for the calling thread (the multithreaded apartment).
+// COM for the calling thread (the multithreaded apartment); a no-op on Darwin.
 void CaptureComInit();
+#ifdef __APPLE__
+// CoreAudio (AUHAL input) on the default input device (capture_coreaudio.cc);
+// null with `error` when there is none or it fails.
+std::unique_ptr<CaptureSource> OpenCoreAudioCapture(std::string* error);
+// Whether the default input device exists (without opening it).
+bool HasCoreAudioCaptureEndpoint(std::string* name);
+#endif
 
 }  // namespace gesher::media

@@ -79,3 +79,35 @@ from this branch.
    if available, with the Mac's rate set to something other than 48 kHz (Audio
    MIDI Setup) once: the log's rate must be the device's, not 48000.
 5. Record the result (device, rate, buffer frames, underruns) in the PR.
+
+## Input (audio slice 3)
+
+`capture_coreaudio.cc` is the Darwin `CaptureSource` the capture engine (`capture.cc`) opens: one AUHAL unit
+(`kAudioUnitSubType_HALOutput`) with input enabled on bus 1 and output disabled on bus 0, on the default input
+device, float32 interleaved at the device's nominal rate (1 or 2 channels). Same API family and same format as the
+A2 output sink, so the A2 deprecation check covers it (the CI build is `-Wall -Werror`); the IOProc path stays the
+documented fallback and is not needed. One resampling stage: `CaptureStream::Push` converts to each recorder's
+rate, channels and format.
+
+- Ring: `capture_ring.h` (`InputRing`), the output sink's discipline mirrored. The device's real-time callback
+  renders into a preallocated buffer and writes the ring without locking or allocating; the capture thread drains
+  it with `Pull()`. Counters only grow (uint64 frame counters, power-of-two ring).
+- Overrun: a full ring keeps the oldest frames and drops the rest of the block; one overrun counted per dropping
+  write, dropped frames counted separately (`CaptureSource::counters()`, `CaptureStream::stats()`).
+- Underrun: an input ring is polled, so an empty `Pull()` is not a fault. `InputRing::Read()` (the consumer that asks
+  for a fixed count) counts one underrun and the missing frames when short. A block the device could not render is
+  answered with silence of its length (`render_errors`) so positions stay honest.
+- Shared state: the input path adds no shared-memory state and does not open its own object. The A2 object
+  (`/gesher-<hash>-audio`, `shared_state.cc`) holds volumes, mutes and session ids, none of which gate capture on
+  Android either; the recording grant stays `record_permission.h`. Nothing in `SharedAudioState` changed, so its
+  version did not.
+- macOS microphone permission: until it is granted, AUHAL fails to start or delivers silence; `Start()` returns
+  false and the log says so. The hardware test names that case.
+- Device loss: the DeviceIsAlive listener ends `Pull()` (false once drained). Not here: following the default
+  input device, loopback.
+
+Tests (`tests/mac/audio_capture_test.cc`): `ring` and `stream` run anywhere (the Linux host builds them with a host
+source standing in for CoreAudio and checks the real CaptureEngine/CaptureStream path: a 440 Hz tone, 48 kHz stereo
+float in, 24 kHz mono S16 out); `device` runs on macOS (a missing device or permission is reported and passes);
+`hardware [s]` is for the test Mac only: real frames at the device rate, zero overruns and render errors, and a
+signal that is not all zeros.

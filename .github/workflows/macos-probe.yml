@@ -152,6 +152,27 @@ jobs:
           echo "audio_tone_test shared exit: ${audio_shared_exit}" | tee -a "$RUNNER_TEMP/probe-logs/audio-tone.log"
           echo "audio_shared_exit=${audio_shared_exit}" >> "$GITHUB_ENV"
           exit 0
+      - name: Build and run audio capture test (A3 CoreAudio input)
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/probe-logs"
+          clang++ -std=gnu++20 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio \
+            tests/mac/audio_capture_test.cc compat/media/audio/capture.cc compat/media/audio/capture_coreaudio.cc \
+            compat/media/audio/engine.cc compat/media/audio/sink_file.cc compat/media/audio/shared_state.cc \
+            -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -o "$RUNNER_TEMP/audio_capture_test" 2>&1 | tee "$RUNNER_TEMP/probe-logs/audio-capture-build.log"
+          capture_build_exit=${PIPESTATUS[0]}
+          echo "audio_capture_test build exit: ${capture_build_exit}" | tee -a "$RUNNER_TEMP/probe-logs/audio-capture-build.log"
+          echo "capture_build_exit=${capture_build_exit}" >> "$GITHUB_ENV"
+          # ring: pure logic, must pass anywhere. stream: through the real capture engine; with no
+          # input device (hosted CI) it is skipped and says so. device: CoreAudio source; no device
+          # or no microphone permission is reported and passes; anything else must pass.
+          for mode in ring stream device; do
+            "$RUNNER_TEMP/audio_capture_test" $mode 2>&1 | tee -a "$RUNNER_TEMP/probe-logs/audio-capture.log"
+            rc=${PIPESTATUS[0]}
+            echo "audio_capture_test $mode exit: ${rc}" | tee -a "$RUNNER_TEMP/probe-logs/audio-capture.log"
+            echo "capture_${mode}_exit=${rc}" >> "$GITHUB_ENV"
+          done
+          exit 0
       - name: Build and run gesher-base smoke test
         run: |
           set +e
@@ -248,6 +269,12 @@ jobs:
             cat "$RUNNER_TEMP/probe-logs/audio-tone.log" 2>/dev/null || echo "test did not run"
             echo '```'
             echo ""
+            echo "### audio capture test (A3 CoreAudio input)"
+            echo "- build exit: ${capture_build_exit:-unknown}; ring exit: ${capture_ring_exit:-unknown}; stream exit: ${capture_stream_exit:-unknown}; device exit: ${capture_device_exit:-unknown}"
+            echo '```'
+            cat "$RUNNER_TEMP/probe-logs/audio-capture.log" 2>/dev/null || echo "test did not run"
+            echo '```'
+            echo ""
             echo "### gesher-base smoke test"
             echo '```'
             cat "$RUNNER_TEMP/probe-logs/base-smoke.log" 2>/dev/null || echo "smoke test did not run"
@@ -280,3 +307,10 @@ jobs:
           name: macos-probe-logs-${{ matrix.runner }}
           path: ${{ runner.temp }}/probe-logs
           if-no-files-found: error
+
+      # Honest exit codes: the probe steps above record and continue so every log is
+      # collected; this one fails the job when the A3 input path did not build or pass.
+      - name: Gate on the audio capture test
+        run: |
+          echo "build=${capture_build_exit:-unknown} ring=${capture_ring_exit:-unknown} stream=${capture_stream_exit:-unknown} device=${capture_device_exit:-unknown}"
+          [ "${capture_build_exit:-1}" = 0 ] && [ "${capture_ring_exit:-1}" = 0 ] && [ "${capture_stream_exit:-1}" = 0 ] && [ "${capture_device_exit:-1}" = 0 ]

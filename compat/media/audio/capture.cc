@@ -4,7 +4,11 @@
 #include "capture.h"
 
 #include <time.h>
+#ifdef GESHER_MEDIA_STANDALONE
+#include "platform.h"  // the standalone Darwin/host build has no gesher-base
+#else
 #include <gesher/clocks.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -206,7 +210,7 @@ std::unique_ptr<CaptureSource> OpenSource(std::string* error) {
 #ifdef GESHER_CAPTURE_TEST_SOURCES
     MEDIA_LOGI("Gesher isolated capture fixture sources enabled");
     if (strcmp(env, "null") == 0) return std::make_unique<SilentSource>("explicit test source");
-    if (strcmp(env, "loopback") == 0) return OpenWasapiCapture(true, error);
+    if (strcmp(env, "loopback") == 0) return OpenWasapiCapture(true, error);  // Windows only: Darwin has no loopback
     auto file = std::make_unique<FileSource>();
     if (file->Load(env, error)) return file;
     return nullptr;
@@ -215,7 +219,11 @@ std::unique_ptr<CaptureSource> OpenSource(std::string* error) {
     return nullptr;
 #endif
   }
+#ifdef __APPLE__
+  return OpenCoreAudioCapture(error);
+#else
   return OpenWasapiCapture(false, error);
+#endif
 }
 
 }  // namespace
@@ -277,10 +285,17 @@ class CaptureEngine {
       return result;
     }
     std::string name;
+#ifdef __APPLE__
+    if (HasCoreAudioCaptureEndpoint(&name)) {
+      result.device = true;
+      result.device_name = name;
+      result.description = "CoreAudio (AUHAL) capture on " + name;
+#else
     if (HasWasapiCaptureEndpoint(&name)) {
       result.device = true;
       result.device_name = name;
       result.description = "WASAPI shared mode capture on " + name;
+#endif
     } else {
       result.description = "no audio capture endpoint";
     }
