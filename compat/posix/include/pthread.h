@@ -114,3 +114,12 @@ GESHER_PTHREAD_LINUX_ERRNO(pthread_rwlock_timedwrlock,
 #ifdef __cplusplus
 }
 #endif
+
+#if defined(__APPLE__) && defined(__cplusplus)
+// Darwin's own pthread_setname_np takes only the name and names the calling thread;
+// ART's SetThreadName calls it that way. With pthread_setname_np redirected to
+// gesher_pthread_setname_np above, that one-argument call needs its own overload.
+extern "C++" inline int gesher_pthread_setname_np(const char* name) {
+  return gesher_pthread_setname_np(pthread_self(), name);
+}
+#endif

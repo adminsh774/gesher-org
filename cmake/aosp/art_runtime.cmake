@@ -25,6 +25,11 @@ foreach(pair "art/build/flags/art-flags.aconfig|com_android_art_flags.h"
   list(APPEND _aconfig_headers "${_gen}/aconfig/${header}")
 endforeach()
 add_custom_target(art_aconfig_headers DEPENDS ${_aconfig_headers})
+# libartbase/base/flags.cc includes com_android_art_rw_flags.h. artbase cannot link
+# art_runtime_headers (cycle via dexfile) and art.cmake is included before this file,
+# so the generated include path and the ordering dependency are added here.
+target_include_directories(artbase PUBLIC ${_gen}/aconfig)
+add_dependencies(artbase art_aconfig_headers)
 
 # --- headers shared by the runtime and its generators -----------------------
 add_library(art_runtime_headers INTERFACE)

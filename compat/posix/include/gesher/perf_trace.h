@@ -57,7 +57,11 @@ class Site {
       const long ms = static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                             wall.time_since_epoch()).count() % 1000);
       struct tm local {};
+#if defined(_WIN32)
       localtime_s(&local, &t);
+#else
+      localtime_r(&t, &local);
+#endif
       fprintf(stderr, "gesher perf: %02d:%02d:%02d.%03ld %s: one run took %.1f ms\n", local.tm_hour,
               local.tm_min, local.tm_sec, ms, name_, static_cast<double>(ns) / 1e6);
       fflush(stderr);

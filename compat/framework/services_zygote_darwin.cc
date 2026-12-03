@@ -56,7 +56,6 @@ constexpr int kHostEIO = 5;
 constexpr int kHostEAGAIN = 35;
 constexpr int kHostEEXIST = 17;
 constexpr int kHostECONNREFUSED = 61;
-constexpr int kHostENXIO = 6;
 constexpr int kHostENOENT = 2;
 constexpr int kHostO_WRONLY = 0x0001;
 constexpr int kHostO_RDWR = 0x0002;
