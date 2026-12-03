@@ -284,17 +284,26 @@ int QueueWait(volatile int* addr, int expected, uint32_t bitset, const struct ti
     return -1;
   }
   queue->waiters.push_back(&waiter);
-  if (cell != nullptr) {
-    PublishQueueWait(cell, &waiter, addr);
-    // Registration race: a request that found no published waiter has set
-    // `requested` before releasing the cell lock, so this recheck sees it.
-    if (ConsumeInterrupt()) {
-      UnpublishWait(cell);
-      auto& waiters = queue->waiters;
-      waiters.erase(std::remove(waiters.begin(), waiters.end(), &waiter), waiters.end());
-      errno = EINTR;
-      return -1;
-    }
+  if (cell != nullptr) PublishQueueWait(cell, &waiter, addr);
+  // Registration recheck, word first (as at entry): a store that landed
+  // after the entry value check but before this waiter was listed must
+  // not sleep until timeout, and EAGAIN outranks a pending interrupt
+  // here exactly as at entry. A request that found no published waiter
+  // set `requested` before releasing the cell lock, so the consume
+  // recheck below sees it.
+  if (*addr != expected) {
+    if (cell != nullptr) UnpublishWait(cell);
+    auto& waiters = queue->waiters;
+    waiters.erase(std::remove(waiters.begin(), waiters.end(), &waiter), waiters.end());
+    errno = EAGAIN;
+    return -1;
+  }
+  if (cell != nullptr && ConsumeInterrupt()) {
+    UnpublishWait(cell);
+    auto& waiters = queue->waiters;
+    waiters.erase(std::remove(waiters.begin(), waiters.end(), &waiter), waiters.end());
+    errno = EINTR;
+    return -1;
   }
   auto ready = [&] { return waiter.woken || waiter.interrupted; };
   int result = 0;
@@ -394,11 +403,14 @@ int PiLock(volatile int* addr, const struct timespec* timeout, bool try_only) {
   if (cell != nullptr) UnpublishWait(cell);
   if (waiter.woken) {
     // PiUnlock transferred ownership to this thread. Ownership beats the
-    // interrupt: return holding the lock. The pending flag is consumed
-    // on the way out — the signal itself stays queued in the shim and
-    // is delivered after this futex returns, so leaving `requested` set
-    // would only poison the next wait with a spurious EINTR.
-    ConsumeInterrupt();
+    // interrupt: return holding the lock, and leave `requested` set.
+    // The flag is this thread's record that a directed signal is owed
+    // an EINTR at a futex boundary; consuming it here would silently
+    // eat the interrupt if the shim has not delivered the signal yet.
+    // Left set, the next wait consumes it exactly once and returns
+    // EINTR — deferred delivery, as in the kernel. (If the shim
+    // delivers the handler at this return boundary first, that one
+    // EINTR is spurious but bounded and legal.)
     return 0;
   }
   ClearWaitersBitIfNoPiWaiters(queue, addr);
