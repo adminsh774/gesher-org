@@ -434,7 +434,7 @@ host::DlsymFn BootstrapHostDlsym() {
 // Concurrent first callers, static initialisers, and host signal
 // handlers interrupting a bootstrap all take the same path -- nothing
 // waits on another thread, so nothing can deadlock. A failed host-dlsym
-// bootstrap aborts in HostDlsym (F-B3-1) rather than caching or
+// bootstrap traps in HostDlsym (F-B3-1) rather than caching or
 // returning null. (libdyld/libSystem are
 // registered before any initializer runs, so failure is a
 // cannot-happen guard; base_smoke's dl.* lines are the proof, and a
@@ -499,9 +499,16 @@ DlsymFn HostDlsym() {
   if (fn != nullptr) return fn;
   DlsymFn found = BootstrapHostDlsym();
   if (found == nullptr) {  // F-B3-1: cannot-happen guard; fail loudly, never call through null.
-    static const char msg[] = "gesher: host dlsym bootstrap failed (libdyld/libSystem _dlsym not found)\n";
-    (void)::write(2, msg, sizeof(msg) - 1);
-    ::abort();
+    // No diagnostic write: gesher defines write() in this library, and
+    // its path reaches host::write() -> Resolve -> HostDlsym, so a
+    // ::write(2, ...) here would re-enter this failed bootstrap and
+    // recurse to stack exhaustion instead of failing cleanly (F75-4).
+    // F75-3: trap, never ::abort() -- abort binds to gesher's own abort,
+    // whose TerminateWithSignal path Resolve()s "raise" and would re-enter
+    // this failed bootstrap through a static initialiser (the __cxa_guard
+    // recursion F66 eliminates), after guest SIGABRT handlers ran. brk
+    // needs no libc, no Resolve, and no handlers; still loud.
+    __builtin_trap();
   }
   DlsymFn expected = nullptr;
   g_host_dlsym.compare_exchange_strong(expected, found, std::memory_order_acq_rel,
