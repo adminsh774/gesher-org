@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <vector>
 
@@ -189,9 +190,20 @@ void TestOpen() {
   // O_DIRECTORY on a regular file fails with ENOTDIR; on a directory it works.
   errno = 0;
   fd = open(path.c_str(), O_RDONLY | O_DIRECTORY);
+  if (!(fd < 0 && errno == ENOTDIR)) {
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "open.directory_file: fd=%d errno=%d", fd, errno);
+    Info(buf);
+  }
   Check(fd < 0 && errno == ENOTDIR, "open.directory_file: O_DIRECTORY on a file gives ENOTDIR");
   if (fd >= 0) close(fd);
+  errno = 0;
   fd = open(g_dir.c_str(), O_RDONLY | O_DIRECTORY);
+  if (fd < 0) {
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "open.directory_dir: fd=%d errno=%d", fd, errno);
+    Info(buf);
+  }
   Check(fd >= 0, "open.directory_dir: O_DIRECTORY on a directory opens");
   if (fd >= 0) close(fd);
 
@@ -535,6 +547,24 @@ void TestProperties() {
 }  // namespace
 
 int main() {
+  // Name the teardown abort: probe 122 exits 134 with a bare
+  // "libc++abi: terminating" after the FAIL count. Print the active
+  // exception (if any) before dying with the same exit code.
+  std::set_terminate([] {
+    if (auto e = std::current_exception()) {
+      try {
+        std::rethrow_exception(e);
+      } catch (const std::exception& ex) {
+        std::fprintf(stderr, "base_smoke terminate: %s\n", ex.what());
+      } catch (...) {
+        std::fprintf(stderr, "base_smoke terminate: unknown exception\n");
+      }
+    } else {
+      std::fprintf(stderr, "base_smoke terminate: no active exception\n");
+    }
+    std::fflush(stderr);
+    _exit(134);
+  });
   signal(SIGALRM, OnWatchdog);
   alarm(60);
   std::printf("gesher base smoke test\n");
