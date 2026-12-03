@@ -125,6 +125,32 @@ extern "C" int pthread_threadid_np(pthread_t /*thread*/, uint64_t* thread_id) {
 }
 #endif
 
+#if defined(__APPLE__)
+// The probe compiles this test with production include flags
+// (compat/posix/include first), so the shim <pthread.h> renames
+// pthread_create to gesher_pthread_create and its inline mutex
+// wrappers translate results through gesher_errno_from_crt. Both
+// production definitions live in gesher_posix TUs outside this
+// 3-file link (pthread_darwin.cc, errno_darwin.cc), which left
+// probe 118's futex build with exactly those two undefined
+// symbols. Forward to the host entry points: this test models
+// signals at the ulock boundary (InjectEintr), so
+// gesher_pthread_create's signal-mask publication is not part of
+// what is under test, and mutex results here are success-path
+// (identity errno translation, as in signed_shim_stubs.cc). The
+// Darwin production definitions remain proven by the full
+// gesher_posix build, not by this host test.
+#include <pthread.h>
+
+extern "C" int gesher_errno_from_crt(int crt_errno) { return crt_errno; }
+
+#undef pthread_create
+extern "C" int gesher_pthread_create(pthread_t* thread, const pthread_attr_t* attr,
+                                     void* (*start)(void*), void* argument) {
+  return ::pthread_create(thread, attr, start, argument);
+}
+#endif
+
 namespace gesher {
 // The stub above returns Linux-numbered errors (this TU compiles
 // against the shim <errno.h>), so the Darwin-to-Linux translation
