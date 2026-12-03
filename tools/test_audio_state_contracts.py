@@ -27,6 +27,10 @@ def section(text: str, start: str, end: str) -> str:
     return text[begin:text.index(end, begin)]
 
 
+PRAGMA_PUSH = '\n#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored "-Wunused-const-variable"\n'
+PRAGMA_POP = '\n#pragma GCC diagnostic pop\n'
+
+
 def generate(component: str, source_ref: str | None) -> str:
     def read(path: str) -> str:
         if source_ref:
@@ -59,11 +63,14 @@ def generate(component: str, source_ref: str | None) -> str:
     for marker, body in replacements.items():
         if template.count(marker) != 1:
             raise ValueError("template marker changed: " + marker)
-        template = template.replace(marker, body)
+        # Scope the dead-const waiver to the production sections only, so the fixture's
+        # own dead-const canary stays live.
+        template = template.replace(
+            marker, PRAGMA_PUSH + body + PRAGMA_POP)
     digest = hashlib.sha256(source.encode()).hexdigest()
     print(component + " source SHA256 " + digest, flush=True)
     return ("// Production source SHA256: " + digest + "\n" +
-            "#pragma GCC diagnostic ignored \"-Wunused-const-variable\"\n" + template)
+            template)
 
 
 def main() -> int:
