@@ -121,6 +121,18 @@ jobs:
           cacerts_test_exit=${PIPESTATUS[0]}
           echo "system_cacerts_test exit: ${cacerts_test_exit}" | tee -a "$RUNNER_TEMP/probe-logs/system-cacerts.log"
           echo "cacerts_test_exit=${cacerts_test_exit}" >> "$GITHUB_ENV"
+      - name: Build and run futex EINTR host test (F70)
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/probe-logs"
+          clang++ -std=c++17 -Wall -Wextra -Werror -Icompat/posix/include -Itests/mac tests/mac/futex_eintr_test.cc tests/mac/ulock_emu.cc compat/posix/src/darwin/futex_darwin.cc -o "$RUNNER_TEMP/futex_eintr_test" 2>&1 | tee "$RUNNER_TEMP/probe-logs/futex-eintr-build.log"
+          futex_eintr_build_exit=${PIPESTATUS[0]}
+          echo "futex_eintr_test build exit: ${futex_eintr_build_exit}" | tee -a "$RUNNER_TEMP/probe-logs/futex-eintr-build.log"
+          echo "futex_eintr_build_exit=${futex_eintr_build_exit}" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/futex_eintr_test" 2>&1 | tee "$RUNNER_TEMP/probe-logs/futex-eintr.log"
+          futex_eintr_test_exit=${PIPESTATUS[0]}
+          echo "futex_eintr_test exit: ${futex_eintr_test_exit}" | tee -a "$RUNNER_TEMP/probe-logs/futex-eintr.log"
+          echo "futex_eintr_test_exit=${futex_eintr_test_exit}" >> "$GITHUB_ENV"
       - name: Build and run audio tone test (A1 sinks, A2 CoreAudio selection and shared state)
         run: |
           set +e
@@ -315,6 +327,12 @@ jobs:
             echo "- build exit: ${cacerts_build_exit:-unknown}; test exit: ${cacerts_test_exit:-unknown}"
             echo '```'
             tail -n 20 "$RUNNER_TEMP/probe-logs/system-cacerts.log" 2>/dev/null || echo "test did not run"
+            echo '```'
+            echo ""
+            echo "### futex EINTR host test (F70)"
+            echo "- build exit: ${futex_eintr_build_exit:-unknown}; test exit: ${futex_eintr_test_exit:-unknown}"
+            echo '```'
+            cat "$RUNNER_TEMP/probe-logs/futex-eintr.log" 2>/dev/null || echo "test did not run"
             echo '```'
             echo ""
             echo "### audio tone test (A1 Null and WAV-capture sinks; A2 CoreAudio selection, shared state)"
