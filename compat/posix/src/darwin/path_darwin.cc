@@ -180,7 +180,7 @@ int OpenMapped(const char* path, int linux_flags, mode_t mode) {
       AccessKind kind = (linux_flags & O_PATH)
                             ? AccessKind::kStat
                             : (linux_flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND |
-                                              O_TMPFILE))
+                                              __O_TMPFILE))
                                   ? AccessKind::kWrite
                                   : AccessKind::kRead;
       // /system is read-only on Android (system_linker.h): the name, and
@@ -192,7 +192,9 @@ int OpenMapped(const char* path, int linux_flags, mode_t mode) {
       }
       if (!CheckExternalStorageAccess(host, kind)) return -1;
       int fd;
-      if (linux_flags & O_TMPFILE) {
+      // O_TMPFILE is composite (__O_TMPFILE | O_DIRECTORY): test the
+      // whole value, or every plain O_DIRECTORY open lands here.
+      if ((linux_flags & O_TMPFILE) == O_TMPFILE) {
         fd = OpenTmpfile(host, linux_flags, mode);
       } else if (linux_flags & O_PATH) {
         fd = OpenPathOnly(host, linux_flags);
@@ -320,7 +322,7 @@ extern "C" {
 
 int open(const char* path, int flags, ...) {
   mode_t mode = 0;
-  if (flags & (O_CREAT | O_TMPFILE)) {
+  if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
     va_list ap;
     va_start(ap, flags);
     mode = static_cast<mode_t>(va_arg(ap, int));
@@ -331,7 +333,7 @@ int open(const char* path, int flags, ...) {
 
 int openat(int dirfd, const char* path, int flags, ...) {
   mode_t mode = 0;
-  if (flags & (O_CREAT | O_TMPFILE)) {
+  if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
     va_list ap;
     va_start(ap, flags);
     mode = static_cast<mode_t>(va_arg(ap, int));
