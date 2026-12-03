@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -73,6 +74,8 @@ int FaultsInChild(F fn, int* sig_out) {
   if (sig_out) *sig_out = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
   return WIFSIGNALED(st) && (WTERMSIG(st) == SIGBUS || WTERMSIG(st) == SIGSEGV);
 }
+char g_child_how[48] = "";  // how the last SucceedsInChild child ended (diagnostic)
+
 template <typename F>
 int SucceedsInChild(F fn) {
   fflush(stdout);
@@ -80,6 +83,9 @@ int SucceedsInChild(F fn) {
   if (pid == 0) { fn(); _exit(0); }
   int st = 0;
   waitpid(pid, &st, 0);
+  if (WIFEXITED(st)) snprintf(g_child_how, sizeof g_child_how, "child exit %d", WEXITSTATUS(st));
+  else if (WIFSIGNALED(st)) snprintf(g_child_how, sizeof g_child_how, "child signal %d", WTERMSIG(st));
+  else snprintf(g_child_how, sizeof g_child_how, "child status 0x%x", st);
   return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
@@ -155,7 +161,7 @@ int main(int argc, char** argv) {
       sys_icache_invalidate(r, 8);
       if (CallRet(r) != 11) _exit(5);
     });
-    Report("H3 shim mprotect RWX writes, RX executes", ok, false, "depth 0->1->0");
+    Report("H3 shim mprotect RWX writes, RX executes", ok, false, (std::string("depth 0->1->0; ") + g_child_how).c_str());
   }
   // H4: after the shim's RX the store faults again (EXECUTE really restored).
   {
@@ -194,7 +200,7 @@ int main(int argc, char** argv) {
       sys_icache_invalidate(r, 12);
       if (CallRet(r) != 13) _exit(6);
     });
-    Report("H6 nested shim sections: inner RX keeps WRITE", ok, false, "depth 2->1->0");
+    Report("H6 nested shim sections: inner RX keeps WRITE", ok, false, (std::string("depth 2->1->0; ") + g_child_how).c_str());
   }
   // H7: the shim's mprotect validation refuses what it must, toggling nothing.
   {
@@ -210,7 +216,7 @@ int main(int argc, char** argv) {
       if (gesher::JitViolationCount() != before + 1) _exit(5);
       if (gesher_jit_write_depth() != 0) _exit(6);
     });
-    Report("H7 shim validation: PROT_NONE, partial range, unbalanced RX refused", ok, false, "EINVAL, violation counted");
+    Report("H7 shim validation: PROT_NONE, partial range, unbalanced RX refused", ok, false, (std::string("EINVAL, violation counted; ") + g_child_how).c_str());
   }
   // H8: a refused call leaves the thread in EXECUTE (a store still faults).
   {
@@ -257,7 +263,7 @@ int main(int argc, char** argv) {
       if (munmap(r, kSize) != 0) _exit(1);
       if (gesher::JitRegionCount() != 0) _exit(2);   // r2 was created in H9's child only
     });
-    Report("H11 shim munmap unregisters the region", ok, false, "region count 0");
+    Report("H11 shim munmap unregisters the region", ok, false, (std::string("region count 0; ") + g_child_how).c_str());
   }
 
   const char* verdict;
