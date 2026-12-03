@@ -57,6 +57,10 @@
 // Whether gesher-base's mmap is placeholder-based (compat/posix/src/mman.cc):
 // MAP_FIXED file views inside a reservation, executable file views.
 extern "C" int gesher_mmap_placeholders(void);
+#ifdef GESHER_ELF_NATIVE_ARM64
+extern "C" int gesher_jit_write_enter(void);
+extern "C" int gesher_jit_write_exit(void);
+#endif
 // Whether mmap(addr, length, ..., MAP_PRIVATE | MAP_FIXED, ...) replaces only
 // gesher-base's own mappings there (compat/posix/src/mman.cc).
 extern "C" int gesher_mmap_fixed_replaces(const void* addr, size_t length);
@@ -188,7 +192,14 @@ void SealStubPage(uint8_t* p, size_t size) {
 #else
   const size_t page = HostPageSize();
   auto* base = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(p) & ~(page - 1));
-  mprotect(base, page, PROT_READ | PROT_EXEC);
+  if (mprotect(base, page, PROT_READ | PROT_EXEC) != 0) {
+#ifdef GESHER_ELF_NATIVE_ARM64
+    // The seal's mprotect is what exits the write section the stub
+    // write entered; on failure, exit it here so the toggle depth
+    // does not leak and leave the thread in write mode.
+    gesher_jit_write_exit();
+#endif
+  }
   __builtin___clear_cache(reinterpret_cast<char*>(p), reinterpret_cast<char*>(p + size));
 #endif
 }
@@ -449,6 +460,13 @@ struct Library {
   // headers (ProtectSegments).
   std::vector<std::pair<uintptr_t, uintptr_t>> writable;
   std::set<uintptr_t> made_writable;
+#ifdef GESHER_ELF_NATIVE_ARM64
+  // Host pages placed as MAP_JIT (they hold executable bytes; Darwin
+  // W^X forbids RWX mprotect and EXEC on written plain pages). Writes
+  // to them run under the JIT write toggle; their final protection is
+  // RX by toggle state, recorded through the shim's mprotect.
+  std::set<uintptr_t> jit_pages;
+#endif
   const Elf64_Phdr* file_phdr = nullptr;  // the program headers in the file image
   uint16_t file_phnum = 0;
   bool overlapping_load_pages = false;
@@ -675,11 +693,20 @@ void SYSV UnresolvedCalled(const char* name) {
 // A stub loads the name and jumps to UnresolvedCalled (x86-64: mov rdi/rax
 // imm64 + jmp rax; native arm64: ldr x0/x16 literals + br x16).
 constexpr size_t kStubSize = 32;
-constexpr size_t kStubPageSize = kPageSize;
+// On native arm64 the stub page must be a whole host page: gesher
+// mprotect rounds to the host page size, and a sub-host-page JIT
+// region classifies partial and refuses the seal (EINVAL).
+size_t StubPageSize() {
+#ifdef GESHER_ELF_NATIVE_ARM64
+  return HostPageSize();
+#else
+  return kPageSize;
+#endif
+}
 
 void* MakeUnresolvedStub(Library* lib, const char* name) {
-  if (lib->unresolved_pages.empty() || lib->unresolved_page_used + kStubSize > kStubPageSize) {
-    uint8_t* page = AllocStubPage(kStubPageSize);
+  if (lib->unresolved_pages.empty() || lib->unresolved_page_used + kStubSize > StubPageSize()) {
+    uint8_t* page = AllocStubPage(StubPageSize());
     if (page == nullptr) return nullptr;
     lib->unresolved_pages.push_back(page);
     lib->unresolved_page_used = 0;
@@ -1106,6 +1133,109 @@ int LoadProt(const Library* lib, uint32_t p_flags) {
   return prot;
 }
 
+#ifdef GESHER_ELF_NATIVE_ARM64
+// The MAP_JIT write toggle (compat/posix/src/darwin/jit_toggle.cc):
+// depth-counted per thread; WRITE mode makes MAP_JIT pages writable
+// and non-executable, EXEC mode the reverse. Entry points are
+// declared near the top of this file.
+
+bool IsJitPage(const Library* lib, uintptr_t page) {
+  return lib->jit_pages.count(HostPageDown(page)) != 0;
+}
+
+// Holds the JIT write toggle in WRITE mode while the loader writes to
+// a MAP_JIT page. A no-op for ranges with no JIT page. Guest code must
+// not run inside the scope (IFUNC resolvers exit it first).
+class JitWriteScope {
+ public:
+  JitWriteScope(const Library* lib, uintptr_t addr, size_t n) {
+    const size_t host_page = HostPageSize();
+    for (uintptr_t page = HostPageDown(addr); page < addr + n; page += host_page) {
+      if (IsJitPage(lib, page)) {
+        Enter();
+        break;
+      }
+    }
+  }
+  ~JitWriteScope() { Exit(); }
+  JitWriteScope(const JitWriteScope&) = delete;
+  JitWriteScope& operator=(const JitWriteScope&) = delete;
+
+  void Enter() {
+    if (!entered_) {
+      gesher_jit_write_enter();
+      entered_ = true;
+    }
+  }
+  void Exit() {
+    if (entered_) {
+      gesher_jit_write_exit();
+      entered_ = false;
+    }
+  }
+
+ private:
+  bool entered_ = false;
+};
+
+// Places the library's executable host pages (pages intersecting a
+// PF_X segment, plus the tpidr stub island) as MAP_JIT. Darwin
+// refuses MAP_JIT with MAP_FIXED, so each contiguous run is unmapped
+// from the reservation and re-mapped by hint with an exact-landing
+// check, the discipline mman_darwin's JIT recreation uses. The pages
+// start zero-filled; segment contents are copied in under the toggle.
+bool PlaceJitPages(Library* lib, const Elf64_Ehdr* ehdr, const Elf64_Phdr* phdr,
+                   std::string* error) {
+  const size_t host_page = HostPageSize();
+  const uintptr_t base = reinterpret_cast<uintptr_t>(lib->base);
+  const uintptr_t bias = reinterpret_cast<uintptr_t>(lib->load_bias);
+  std::set<uintptr_t> pages;
+  for (int i = 0; i < ehdr->e_phnum; ++i) {
+    if (phdr[i].p_type != PT_LOAD || !(phdr[i].p_flags & PF_X)) continue;
+    const uintptr_t start = HostPageDown(bias + PageDown(phdr[i].p_vaddr));
+    const uintptr_t end = HostPageUp(bias + PageUp(phdr[i].p_vaddr + phdr[i].p_memsz));
+    for (uintptr_t page = start; page < end; page += host_page) pages.insert(page);
+  }
+  if (lib->island_size > 0) {
+    const uintptr_t start = HostPageDown(base + lib->island_offset);
+    const uintptr_t end = HostPageUp(base + lib->island_offset + lib->island_size);
+    for (uintptr_t page = start; page < end; page += host_page) pages.insert(page);
+  }
+  uintptr_t run_start = 0;
+  uintptr_t run_end = 0;
+  auto place_run = [&]() {
+    if (run_end <= run_start) return true;
+    void* at = reinterpret_cast<void*>(run_start);
+    const size_t n = run_end - run_start;
+    munmap(at, n);
+    void* p = mmap(at, n, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != at) {
+      // The hint landed elsewhere: drop the stray mapping (and its shim
+      // registry entry) instead of leaking it into the process.
+      if (p != MAP_FAILED) munmap(p, n);
+      Fail(error, "placing a MAP_JIT code page failed");
+      return false;
+    }
+    return true;
+  };
+  for (uintptr_t page : pages) {
+    if (run_end == 0) {
+      run_start = page;
+      run_end = page + host_page;
+    } else if (page == run_end) {
+      run_end = page + host_page;
+    } else {
+      if (!place_run()) return false;
+      run_start = page;
+      run_end = page + host_page;
+    }
+  }
+  if (!place_run()) return false;
+  lib->jit_pages = std::move(pages);
+  return true;
+}
+#endif  // GESHER_ELF_NATIVE_ARM64
+
 // Makes [addr, addr + n) of the mapping writable: pages of a read-only
 // segment that a relocation (DT_TEXTREL) or .bss zeroing writes. Copy-on-
 // write, so only such pages stop being the file's shared ones;
@@ -1117,6 +1247,15 @@ bool MakeWritable(Library* lib, uintptr_t addr, size_t n) {
   for (uintptr_t page = HostPageDown(addr); page < addr + n; page += host_page) {
     if (page + host_page <= base || page >= base + lib->map_size) continue;  // not ours: as before
     if (lib->made_writable.count(page) != 0) continue;
+#ifdef GESHER_ELF_NATIVE_ARM64
+    // A MAP_JIT page needs no mprotect: the write runs under the JIT
+    // toggle (JitWriteScope at the write site), and the page stays RX
+    // in EXEC mode. mprotect here would also unbalance the toggle.
+    if (IsJitPage(lib, page)) {
+      lib->made_writable.insert(page);
+      continue;
+    }
+#endif
     int prot = PROT_READ | PROT_WRITE;
     for (uint16_t i = 0; i < lib->file_phnum; ++i) {
       const Elf64_Phdr& ph = lib->file_phdr[i];
@@ -1381,9 +1520,13 @@ bool RewriteThreadPointerAccess(Library* lib, std::string* error) {
   if (!RejectShadowCallStack(lib, error)) return false;
   if (lib->island_size == 0) return true;
   uint8_t* island = lib->base + lib->island_offset;
-  // Writable island (the copy path already mapped it RW; the file-view
-  // path left placeholders). MAP_FIXED over our own reservation.
-  if (mmap(island, lib->island_size, PROT_READ | PROT_WRITE,
+  // The island pages are MAP_JIT pages (PlaceJitPages); writes run
+  // under the toggle and the final RX is recorded by ProtectSegments.
+  // Only a load that placed no JIT pages (no PF_X segment claimed the
+  // island) falls back to the plain RW mapping.
+  const bool island_jit = IsJitPage(lib, reinterpret_cast<uintptr_t>(island));
+  if (!island_jit &&
+      mmap(island, lib->island_size, PROT_READ | PROT_WRITE,
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
     Fail(error, lib->name + ": cannot map the thread-pointer stub island");
     return false;
@@ -1407,6 +1550,7 @@ bool RewriteThreadPointerAccess(Library* lib, std::string* error) {
         return false;
       }
       if (rt == 31 && is_mrs) {  // mrs xzr, tpidr_el0: no observable effect
+        JitWriteScope write(lib, reinterpret_cast<uintptr_t>(site), 4);
         std::memcpy(site, &kNop, 4);
       } else {  // includes msr tpidr_el0, xzr (clears the thread pointer)
         if (stub_at + kTpStubSlot > lib->island_size) {
@@ -1421,15 +1565,19 @@ bool RewriteThreadPointerAccess(Library* lib, std::string* error) {
           return false;
         }
         stub_at += kTpStubSlot;
-        EmitTpStub(stub, site, rt, is_mrs);
+        {
+          JitWriteScope write(lib, reinterpret_cast<uintptr_t>(stub), kTpStubSlot);
+          EmitTpStub(stub, site, rt, is_mrs);
+        }
         uint32_t b = TpEncB(site, stub);
+        JitWriteScope write(lib, reinterpret_cast<uintptr_t>(site), 4);
         std::memcpy(site, &b, 4);
       }
       ++lib->tp_rewrites;
     }
     FlushInstructionCache(seg, static_cast<size_t>(ph.p_filesz));
   }
-  if (mprotect(island, lib->island_size, PROT_READ | PROT_EXEC) != 0) {
+  if (!island_jit && mprotect(island, lib->island_size, PROT_READ | PROT_EXEC) != 0) {
     Fail(error, lib->name + ": cannot make the thread-pointer stub island executable");
     return false;
   }
@@ -1718,10 +1866,17 @@ bool MapSegments(Library* lib, const uint8_t* data, size_t size, int fd, uint64_
     }
     lib->base = static_cast<uint8_t*>(reservation);
     lib->load_bias = lib->base - min_vaddr;
+#ifdef GESHER_ELF_NATIVE_ARM64
+    if (!PlaceJitPages(lib, ehdr, phdr, error)) return false;
+#endif
     for (int i = 0; i < ehdr->e_phnum; ++i) {
       if (phdr[i].p_type != PT_LOAD) continue;
       uint8_t* seg = lib->load_bias + phdr[i].p_vaddr;
       if (phdr[i].p_filesz > 0) {
+#ifdef GESHER_ELF_NATIVE_ARM64
+        JitWriteScope write(lib, reinterpret_cast<uintptr_t>(seg),
+                            static_cast<size_t>(phdr[i].p_filesz));
+#endif
         std::memcpy(seg, data + phdr[i].p_offset, phdr[i].p_filesz);
       }
       // .bss (p_memsz > p_filesz) stays zero from the anonymous mapping.
@@ -1757,6 +1912,9 @@ bool MapSegments(Library* lib, const uint8_t* data, size_t size, int fd, uint64_
     lib->base = static_cast<uint8_t*>(reservation);
   }
   lib->load_bias = lib->base - min_vaddr;
+#ifdef GESHER_ELF_NATIVE_ARM64
+  if (!PlaceJitPages(lib, ehdr, phdr, error)) return false;
+#endif
 
   size_t viewed = 0, copied = 0;
   for (int i = 0; i < ehdr->e_phnum; ++i) {
@@ -1775,7 +1933,34 @@ bool MapSegments(Library* lib, const uint8_t* data, size_t size, int fd, uint64_
       const size_t len = static_cast<size_t>(file_page_end - seg_page);
       bool mapped = false;
       if (lib->mapped_by_caller) lib->caller_ranges.emplace_back(seg_page, len);
-      if (ph.p_vaddr % kPageSize == ph.p_offset % kPageSize) {
+#ifdef GESHER_ELF_NATIVE_ARM64
+      // A segment touching MAP_JIT pages is copied, never file-mapped:
+      // a MAP_FIXED file view would replace the JIT page, and written
+      // code pages cannot regain EXEC without MAP_JIT.
+      bool touches_jit = false;
+      for (uintptr_t page = HostPageDown(reinterpret_cast<uintptr_t>(seg_page));
+           page < reinterpret_cast<uintptr_t>(file_page_end); page += HostPageSize()) {
+        if (IsJitPage(lib, page)) touches_jit = true;
+      }
+      if (touches_jit) {
+        for (uintptr_t page = HostPageDown(reinterpret_cast<uintptr_t>(seg_page));
+             page < reinterpret_cast<uintptr_t>(file_page_end); page += HostPageSize()) {
+          if (IsJitPage(lib, page)) continue;  // already placed, zero-filled
+          if (mmap(reinterpret_cast<void*>(page), HostPageSize(), PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) !=
+              reinterpret_cast<void*>(page)) {
+            Fail(error, "mapping a segment failed");
+            return false;
+          }
+        }
+        JitWriteScope write(lib, reinterpret_cast<uintptr_t>(lib->load_bias + ph.p_vaddr),
+                            static_cast<size_t>(ph.p_filesz));
+        std::memcpy(lib->load_bias + ph.p_vaddr, data + ph.p_offset, ph.p_filesz);
+        copied += len;
+        mapped = true;  // handled; ProtectSegments sets final protections
+      }
+#endif
+      if (!mapped && ph.p_vaddr % kPageSize == ph.p_offset % kPageSize) {
         mapped = mmap(seg_page, len, prot, MAP_PRIVATE | MAP_FIXED, fd,
                       static_cast<off_t>(fd_offset + PageDown(ph.p_offset))) == seg_page;
       }
@@ -1804,6 +1989,10 @@ bool MapSegments(Library* lib, const uint8_t* data, size_t size, int fd, uint64_
           Fail(error, "cannot zero the start of a segment's .bss");
           return false;
         }
+#ifdef GESHER_ELF_NATIVE_ARM64
+        JitWriteScope write(lib, reinterpret_cast<uintptr_t>(file_end),
+                            static_cast<size_t>(zero_end - file_end));
+#endif
         std::memset(file_end, 0, static_cast<size_t>(zero_end - file_end));
       }
     }
@@ -1812,12 +2001,37 @@ bool MapSegments(Library* lib, const uint8_t* data, size_t size, int fd, uint64_
     if (seg_end > anon_start && lib->mapped_by_caller) {
       lib->caller_ranges.emplace_back(anon_start, static_cast<size_t>(seg_end - anon_start));
     }
+#ifdef GESHER_ELF_NATIVE_ARM64
+    if (seg_end > anon_start) {
+      // MAP_JIT pages in the range are already placed and zero-filled;
+      // map only the plain pages between them.
+      uintptr_t at = reinterpret_cast<uintptr_t>(anon_start);
+      const uintptr_t end_at = reinterpret_cast<uintptr_t>(seg_end);
+      while (at < end_at) {
+        if (IsJitPage(lib, at)) {
+          at = HostPageUp(at + 1);
+          continue;
+        }
+        uintptr_t run_end = at;
+        while (run_end < end_at && !IsJitPage(lib, run_end)) run_end += HostPageSize();
+        run_end = std::min(run_end, end_at);
+        if (mmap(reinterpret_cast<void*>(at), static_cast<size_t>(run_end - at), prot,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) !=
+            reinterpret_cast<void*>(at)) {
+          Fail(error, "mapping a segment's .bss failed");
+          return false;
+        }
+        at = run_end;
+      }
+    }
+#else
     if (seg_end > anon_start &&
         mmap(anon_start, static_cast<size_t>(seg_end - anon_start), prot,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != anon_start) {
       Fail(error, "mapping a segment's .bss failed");
       return false;
     }
+#endif
   }
   if (copied != 0) {
     std::fprintf(stderr, "gesher elf: %s: 0x%zx bytes of segments mapped, 0x%zx copied\n",
@@ -1841,8 +2055,25 @@ bool ProtectSegments(Library* lib, const uint8_t* data, std::string* error) {
   const size_t host_page = HostPageSize();
   uintptr_t run_start = base;
   int run_prot = -1;
+  bool run_jit = false;
   auto flush = [&](uintptr_t upto) {
     if (run_prot < 0 || upto <= run_start) return true;
+#ifdef GESHER_ELF_NATIVE_ARM64
+    if (run_jit) {
+      // A MAP_JIT run is RX in EXEC mode already; record RX through
+      // the shim's mprotect, which needs an open write section to
+      // exit. Open one, then let mprotect close it and record RX.
+      gesher_jit_write_enter();
+      if (mprotect(reinterpret_cast<void*>(run_start), upto - run_start,
+                   PROT_READ | PROT_EXEC) != 0) {
+        // Balance the depth: a failed seal must not leave the thread
+        // parked in write mode.
+        gesher_jit_write_exit();
+        return false;
+      }
+      return true;
+    }
+#endif
     return mprotect(reinterpret_cast<void*>(run_start), upto - run_start, run_prot) == 0;
   };
   for (uintptr_t page = base; page < end; page += host_page) {
@@ -1860,14 +2091,31 @@ bool ProtectSegments(Library* lib, const uint8_t* data, std::string* error) {
         page < base + lib->island_offset + lib->island_size) {
       prot = PROT_READ | PROT_EXEC;
     }
-#endif
+    const bool jit = IsJitPage(lib, page);
+    if (jit) {
+      // Executable bytes live on MAP_JIT pages, which are never RWX:
+      // the final protection is RX. Data bytes sharing the host page
+      // (a 4K-aligned ELF's segment boundary) were written during
+      // Link under the toggle; a guest runtime write to them faults,
+      // the known cost of a mixed page (16K-aligned objects, ART's
+      // included, have none).
+      prot = PROT_READ | PROT_EXEC;
+    } else if ((prot & PROT_EXEC) != 0 && (prot & PROT_WRITE) != 0) {
+      prot &= ~PROT_WRITE;  // W^X: never request RWX
+    }
+    if (prot != run_prot || jit != run_jit) {
+#else
     if (prot != run_prot) {
+#endif
       if (!flush(page)) {
         Fail(error, "mprotect of a segment failed");
         return false;
       }
       run_start = page;
       run_prot = prot;
+#ifdef GESHER_ELF_NATIVE_ARM64
+      run_jit = jit;
+#endif
     }
   }
   if (!flush(end)) {
@@ -2176,6 +2424,12 @@ bool ApplyRelaAarch64(Library* lib, const Elf64_Rela& r, std::string* error) {
     Fail(error, lib->name + ": cannot make a relocated page writable");
     return false;
   }
+#ifdef GESHER_ELF_NATIVE_ARM64
+  // Relocation stores to MAP_JIT pages run under the write toggle;
+  // guest code (IFUNC resolvers) runs outside it.
+  JitWriteScope jit_write(lib, reinterpret_cast<uintptr_t>(where),
+                          type == R_AARCH64_TLSDESC ? 2 * sizeof(*where) : sizeof(*where));
+#endif
 
   auto resolve_value = [&](bool as_function, uint64_t* out) -> bool {
     const Elf64_Sym* sym = &lib->symtab[sym_index];
@@ -2251,7 +2505,15 @@ bool ApplyRelaAarch64(Library* lib, const Elf64_Rela& r, std::string* error) {
     }
     case R_AARCH64_IRELATIVE: {
       // The resolver is guest code; it returns the resolved guest address.
+      // It runs in EXEC mode, outside the write toggle.
+#ifdef GESHER_ELF_NATIVE_ARM64
+      jit_write.Exit();
+      uint64_t resolved = guest_arm64::CallIfuncResolver(lib->load_bias + r.r_addend);
+      jit_write.Enter();
+      *where = resolved;
+#else
       *where = guest_arm64::CallIfuncResolver(lib->load_bias + r.r_addend);
+#endif
       break;
     }
     case R_AARCH64_COPY: {
@@ -2272,6 +2534,9 @@ bool ApplyRelaAarch64(Library* lib, const Elf64_Rela& r, std::string* error) {
         Fail(error, lib->name + ": cannot make a COPY destination writable");
         return false;
       }
+#ifdef GESHER_ELF_NATIVE_ARM64
+      JitWriteScope copy_write(lib, reinterpret_cast<uintptr_t>(where), n);
+#endif
       std::memcpy(where, rs.address, n);
       break;
     }
@@ -2360,6 +2625,12 @@ bool ApplyRelr(Library* lib, std::string* error) {
     if ((entry & 1) == 0) {
       where = reinterpret_cast<uint64_t*>(lib->load_bias + entry);
       if (!writable(where)) return false;
+#ifdef GESHER_ELF_NATIVE_ARM64
+      // A RELR target can sit on a MAP_JIT page (data bytes sharing a
+      // host page with code): the store runs under the write toggle,
+      // like the RELA stores in ApplyRelaAarch64.
+      JitWriteScope relr_write(lib, reinterpret_cast<uintptr_t>(where), sizeof(*where));
+#endif
       *where += reinterpret_cast<uint64_t>(lib->load_bias);
       ++where;
     } else {
@@ -2368,6 +2639,9 @@ bool ApplyRelr(Library* lib, std::string* error) {
       for (uint64_t* w = where; bits != 0; bits >>= 1, ++w) {
         if (bits & 1) {
           if (!writable(w)) return false;
+#ifdef GESHER_ELF_NATIVE_ARM64
+          JitWriteScope relr_write(lib, reinterpret_cast<uintptr_t>(w), sizeof(*w));
+#endif
           *w += reinterpret_cast<uint64_t>(lib->load_bias);
         }
       }
@@ -2669,7 +2943,7 @@ void ReleaseUnresolvedImports(Library* lib) {
   for (void* stub : lib->unresolved_functions) {
     if (lib->is_aarch64) guest_arm64::UnbindHostFunction(stub);
   }
-  for (uint8_t* page : lib->unresolved_pages) FreeStubPage(page, kStubPageSize);
+  for (uint8_t* page : lib->unresolved_pages) FreeStubPage(page, StubPageSize());
   if (lib->unresolved_data != nullptr) {
     {
       std::lock_guard<std::mutex> lock(g_data_mutex);
