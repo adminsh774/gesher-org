@@ -41,7 +41,7 @@ def main() -> int:
 
     source = read("compat/media/audio/capture.cc")
     parts = {
-        "@API@": section(read("compat/media/audio/capture.h"), "class CaptureSource {", "// WASAPI shared mode"),
+        "@API@": section(read("compat/media/audio/capture.h"), "struct SourceCounters {", "// WASAPI shared mode"),
         "@PACING@": section(source, "class PacedSource :", "class SilentSource :"),
         "@FILE@": section(source, "// A WAV file (", "// The source this machine has").replace("memcpy(", "FileSourceCopy("),
     }
