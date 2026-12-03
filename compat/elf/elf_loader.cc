@@ -177,11 +177,11 @@ uint8_t* AllocStubPage(size_t size) {
   void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC,
                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p == MAP_FAILED) return nullptr;
-  // MAP_JIT arena (mman_darwin): writes need the write-protect toggle off.
-  if (mprotect(p, size, PROT_READ | PROT_WRITE) != 0) {
-    munmap(p, size);
-    return nullptr;
-  }
+  // MAP_JIT arena (mman_darwin): the fresh page starts sealed (EXEC).
+  // MakeUnresolvedStub unseals before writing and seals after, so the
+  // write section is entered exactly once per stub; entering here as
+  // well leaked one toggle depth per fresh page and parked the thread
+  // in WRITE mode, where executing any MAP_JIT code faults.
   return static_cast<uint8_t*>(p);
 #endif
 }
