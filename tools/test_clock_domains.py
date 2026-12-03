@@ -88,6 +88,10 @@ def main() -> int:
         else:
             render = section(codec, "  void PostFrameRendered(", "  // With mu_ held: the decoder")
             codec_input = section(codec, "  void OnSurfaceFrame(", "  // With mu_ held: the format of what comes out.")
+        capture_h = read("compat/media/audio/capture.h")
+        # SourceCounters (audio slice 3) precedes CaptureSource and is its
+        # counters() return type; older --source-ref revisions have neither.
+        api_begin = "struct SourceCounters {" if "struct SourceCounters {" in capture_h else "class CaptureSource {"
         player = read("compat/media/player/player.cc")
         anchors = re.findall(r"^  (?:std::chrono::steady_clock::time_point|int64_t) clock_anchor_[^;]*;", player, re.M)
         if len(anchors) != 1:
@@ -99,7 +103,7 @@ def main() -> int:
             "@PLAYER_CLOCK@": section(player, "  int64_t WallClockLocked()", "  // The timestamp exposes"),
             "@PLAYER_ANCHOR@": anchors[0],
             "@PLAYER_START@": re.search(r"clock_anchor_ = [^;]+;", player).group(),
-            "@AUDIO_API@": section(read("compat/media/audio/capture.h"), "struct SourceCounters {", "// WASAPI shared mode"),
+            "@AUDIO_API@": section(capture_h, api_begin, "// WASAPI shared mode"),
             "@AUDIO_CLOCK@": section(capture, "int64_t MonotonicNs() {", "// --- Sources paced"),
             "@AUDIO_PACING@": section(capture, "class PacedSource :", "class SilentSource :"),
             "@AUDIO_SINK@": section(read("compat/media/audio/sink_file.cc"), "class Clock {", "class ClockedSink :"),
