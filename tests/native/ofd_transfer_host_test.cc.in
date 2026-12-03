@@ -114,9 +114,9 @@ namespace host {
 // upper half of the allowed range instead of failing every Own().
 static int FirstNative() {
   struct rlimit limit {};
-  const long cap = getrlimit(RLIMIT_NOFILE, &limit) == 0
-      ? static_cast<long>(std::min<rlim_t>(limit.rlim_cur, static_cast<rlim_t>(INT_MAX)))
-      : 10000;
+  if (getrlimit(RLIMIT_NOFILE, &limit) != 0) return 10000;
+  const long cap =
+      static_cast<long>(std::min<rlim_t>(limit.rlim_cur, static_cast<rlim_t>(INT_MAX)));
   if (cap > 10000) return 10000;
   const long floor = cap > 1024 ? cap / 2 : 256;
   return static_cast<int>(std::max<long>(floor, 64));
