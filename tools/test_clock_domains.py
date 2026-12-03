@@ -99,7 +99,7 @@ def main() -> int:
             "@PLAYER_CLOCK@": section(player, "  int64_t WallClockLocked()", "  // The timestamp exposes"),
             "@PLAYER_ANCHOR@": anchors[0],
             "@PLAYER_START@": re.search(r"clock_anchor_ = [^;]+;", player).group(),
-            "@AUDIO_API@": section(read("compat/media/audio/capture.h"), "class CaptureSource {", "// WASAPI shared mode"),
+            "@AUDIO_API@": section(read("compat/media/audio/capture.h"), "struct SourceCounters {", "// WASAPI shared mode"),
             "@AUDIO_CLOCK@": section(capture, "int64_t MonotonicNs() {", "// --- Sources paced"),
             "@AUDIO_PACING@": section(capture, "class PacedSource :", "class SilentSource :"),
             "@AUDIO_SINK@": section(read("compat/media/audio/sink_file.cc"), "class Clock {", "class ClockedSink :"),
