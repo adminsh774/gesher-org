@@ -166,12 +166,19 @@ set(_dex2oat_srcs
   linker/oat_writer.cc linker/relative_patcher.cc sdk_checker.cc transaction.cc
   utils/swap_space.cc
   )
+# Arm64RelativePatcher derives from ArmBaseRelativePatcher
+# (linker/arm/relative_patcher_arm_base.cc), so the arm base rides with
+# the arm64 patcher wherever arm64 codegen is enabled — Soong files it
+# under codegen.arm, which arm64 targets always enable alongside arm64.
 if(APPLE)
-  list(APPEND _dex2oat_srcs linker/arm64/relative_patcher_arm64.cc)
+  list(APPEND _dex2oat_srcs
+    linker/arm/relative_patcher_arm_base.cc
+    linker/arm64/relative_patcher_arm64.cc)
 else()
   list(APPEND _dex2oat_srcs
     linker/x86/relative_patcher_x86.cc linker/x86/relative_patcher_x86_base.cc
     linker/x86_64/relative_patcher_x86_64.cc
+    linker/arm/relative_patcher_arm_base.cc
     linker/arm64/relative_patcher_arm64.cc)
 endif()
 list(TRANSFORM _dex2oat_srcs PREPEND "${_d2o}/")
