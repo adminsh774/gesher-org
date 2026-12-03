@@ -31,28 +31,26 @@ constexpr int kHostTiocgpgrp = 0x40047477;
 constexpr int kHostTiocspgrp = 0x80047476;
 constexpr int kHostTiocsti = 0x80017472;
 constexpr int kHostTiocflush = 0x80047410;
-constexpr int kHostTiocgetd = 0x4004741a;
-constexpr int kHostTiocsetd = 0x8004741b;
+// Line discipline is not implemented (TIOCGETD/TIOCSETD fall through to
+// ENOTTY); the host numbers stay as the ABI reference.
+[[maybe_unused]] constexpr int kHostTiocgetd = 0x4004741a;
+[[maybe_unused]] constexpr int kHostTiocsetd = 0x8004741b;
 constexpr int kHostTiocsctty = 0x20007461;
 constexpr int kHostTiocnotty = 0x20007471;
-constexpr int kHostTiocgwinsz2 = 0x40087468;
 constexpr int kHostFioasync = 0x8004667d;
-constexpr int kHostSiocatmark = 0x40047307;
-constexpr int kHostSiocgifconf = 0xc0086914;
-constexpr int kHostSiocgifaddr = 0xc0206921;
-constexpr int kHostSiocgifnetmask = 0xc0206925;
-constexpr int kHostSiocgifbrdaddr = 0xc0206923;
-constexpr int kHostSiocgifdstaddr = 0xc0206922;
-constexpr int kHostSiocgifflags = 0xc0206911;
-constexpr int kHostSiocgifmtu = 0xc0206933;
-constexpr int kHostSiocgifhwaddr = 0xc0206927;
-constexpr int kHostSiocgifindex = 0xc0206933;
-
-bool IsSocketFd(int fd) {
-  struct stat st;
-  if (host::fstat()(fd, &st) < 0) return false;
-  return S_ISSOCK(st.st_mode);
-}
+// SIOCATMARK and the SIOCGIF* family route to the socket layer
+// (socket_darwin.cc), which answers SIOCATMARK with a host ioctl literal
+// and SIOCGIF* from getifaddrs; the host numbers stay as the ABI reference.
+[[maybe_unused]] constexpr int kHostSiocatmark = 0x40047307;
+[[maybe_unused]] constexpr int kHostSiocgifconf = 0xc0086914;
+[[maybe_unused]] constexpr int kHostSiocgifaddr = 0xc0206921;
+[[maybe_unused]] constexpr int kHostSiocgifnetmask = 0xc0206925;
+[[maybe_unused]] constexpr int kHostSiocgifbrdaddr = 0xc0206923;
+[[maybe_unused]] constexpr int kHostSiocgifdstaddr = 0xc0206922;
+[[maybe_unused]] constexpr int kHostSiocgifflags = 0xc0206911;
+[[maybe_unused]] constexpr int kHostSiocgifmtu = 0xc0206933;
+[[maybe_unused]] constexpr int kHostSiocgifhwaddr = 0xc0206927;
+[[maybe_unused]] constexpr int kHostSiocgifindex = 0xc0206933;
 
 int HostIoctl(int fd, int request, void* arg) {
   using Fn = int (*)(int, unsigned long, ...);

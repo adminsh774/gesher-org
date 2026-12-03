@@ -82,6 +82,14 @@ target_compile_options(libcore_javacore PRIVATE ${_libcore_flags})
 # Os.ftruncate (and FileChannel.truncate below) must obey memfd seals like the
 # guest's ftruncate; mingw's ftruncate64 is the UCRT's, which ignores them.
 target_compile_definitions(libcore_javacore PRIVATE ftruncate64=gesher_ftruncate)
+if(APPLE)
+  # libcore is written against bionic, whose strerror_r is always the GNU
+  # char* form (Linux_strerror assigns its result to const char*). The
+  # Darwin shim models glibc's selection instead: _GNU_SOURCE picks the GNU
+  # form, without it the plain name is the XSI int form libbase expects.
+  # libcore_openjdk carries the same define for the same reason.
+  target_compile_definitions(libcore_javacore PRIVATE _GNU_SOURCE)
+endif()
 set_source_files_properties("${_lc}/luni/src/main/native/Register.cpp" PROPERTIES
   COMPILE_DEFINITIONS "JNI_OnLoad=JNI_OnLoad_javacore;JNI_OnUnload=JNI_OnUnload_javacore")
 

@@ -277,7 +277,9 @@ std::mutex g_stub_mutex;
 uint8_t* g_stub_page = nullptr;
 size_t g_stub_used = 0;
 constexpr size_t kStubSize = 32;
-constexpr size_t kStubPageSize = 0x10000;
+#if !(defined(__APPLE__) && defined(__aarch64__))
+constexpr size_t kStubPageSize = 0x10000;  // the stub-page path; Apple silicon uses the arena below
+#endif
 #if defined(__APPLE__) && defined(__aarch64__)
 // Apple silicon grants executable anonymous memory only through MAP_JIT, and
 // an allow-jit process may hold a single MAP_JIT region, so the stubs live

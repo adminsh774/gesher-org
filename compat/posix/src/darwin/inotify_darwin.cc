@@ -31,7 +31,7 @@ namespace {
 
 constexpr int kHostEvfiltVnode = -4;
 constexpr unsigned short kHostEvAdd = 0x0001;
-constexpr unsigned short kHostEvDelete = 0x0002;
+[[maybe_unused]] constexpr unsigned short kHostEvDelete = 0x0002;  // rm_watch closes the fd; EV_DELETE is never issued
 constexpr unsigned short kHostEvEnable = 0x0004;
 constexpr unsigned short kHostEvClear = 0x0020;
 constexpr unsigned int kNoteDelete = 0x0001;
