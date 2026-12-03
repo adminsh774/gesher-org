@@ -1223,19 +1223,28 @@ extern "C" void BIONIC_SYSV gesher_bionic_jmp_restoremask(uint64_t* env) {
   if (fn != nullptr) fn(2 /* SIG_SETMASK */, &env[24], nullptr);
 #endif
 }
+// Mach-O prefixes every C symbol with an underscore; the file-scope assembly
+// below names the C functions (gesher_bionic_setjmp, ... and the C helpers it
+// calls), so it must spell the prefix itself or the references the C++ side
+// and RegisterExtraSys emit (_gesher_bionic_setjmp) never meet the definitions.
+#if defined(__APPLE__)
+#define GESHER_ASM_SYMBOL(name) "_" name
+#else
+#define GESHER_ASM_SYMBOL(name) name
+#endif
 #if defined(__x86_64__)
 asm(".text\n"
-    ".globl gesher_bionic_setjmp\n"
+    ".globl " GESHER_ASM_SYMBOL("gesher_bionic_setjmp") "\n"
     ".p2align 4\n"
-    "gesher_bionic_setjmp:\n"
+    "" GESHER_ASM_SYMBOL("gesher_bionic_setjmp") ":\n"
     "  movl $1, %esi\n"
-    "  jmp gesher_bionic_sigsetjmp\n"
-    ".globl gesher_bionic__setjmp\n"
+    "  jmp " GESHER_ASM_SYMBOL("gesher_bionic_sigsetjmp") "\n"
+    ".globl " GESHER_ASM_SYMBOL("gesher_bionic__setjmp") "\n"
     ".p2align 4\n"
-    "gesher_bionic__setjmp:\n"
+    "" GESHER_ASM_SYMBOL("gesher_bionic__setjmp") ":\n"
     "  xorl %esi, %esi\n"
-    ".globl gesher_bionic_sigsetjmp\n"
-    "gesher_bionic_sigsetjmp:\n"
+    ".globl " GESHER_ASM_SYMBOL("gesher_bionic_sigsetjmp") "\n"
+    "" GESHER_ASM_SYMBOL("gesher_bionic_sigsetjmp") ":\n"
     "  movq %rbx, 0(%rdi)\n"
     "  movq %rbp, 8(%rdi)\n"
     "  movq %r12, 16(%rdi)\n"
@@ -1251,20 +1260,22 @@ asm(".text\n"
     "  testq %rsi, %rsi\n"
     "  jz 1f\n"
     "  subq $8, %rsp\n"
-    "  call gesher_bionic_jmp_savemask\n"
+    "  call " GESHER_ASM_SYMBOL("gesher_bionic_jmp_savemask") "\n"
     "  addq $8, %rsp\n"
     "1:\n"
     "  xorl %eax, %eax\n"
     "  ret\n"
-    ".globl gesher_bionic_longjmp\n"
+    ".globl " GESHER_ASM_SYMBOL("gesher_bionic__longjmp") "\n"
+    ".globl " GESHER_ASM_SYMBOL("gesher_bionic_longjmp") "\n"
     ".p2align 4\n"
-    "gesher_bionic_longjmp:\n"
+    "" GESHER_ASM_SYMBOL("gesher_bionic__longjmp") ":\n"
+    "" GESHER_ASM_SYMBOL("gesher_bionic_longjmp") ":\n"
     "  cmpq $0, 64(%rdi)\n"
     "  je 1f\n"
     "  pushq %rdi\n"
     "  pushq %rsi\n"
     "  subq $8, %rsp\n"
-    "  call gesher_bionic_jmp_restoremask\n"
+    "  call " GESHER_ASM_SYMBOL("gesher_bionic_jmp_restoremask") "\n"
     "  addq $8, %rsp\n"
     "  popq %rsi\n"
     "  popq %rdi\n"
@@ -1283,15 +1294,6 @@ asm(".text\n"
     "2:\n"
     "  jmp *56(%rdi)\n");
 #elif defined(__aarch64__)
-// Mach-O prefixes every C symbol with an underscore; the file-scope assembly
-// below names the C functions (gesher_bionic_setjmp, ... and the C helpers it
-// calls), so it must spell the prefix itself or the references the C++ side
-// and RegisterExtraSys emit (_gesher_bionic_setjmp) never meet the definitions.
-#if defined(__APPLE__)
-#define GESHER_ASM_SYMBOL(name) "_" name
-#else
-#define GESHER_ASM_SYMBOL(name) name
-#endif
 asm(".text\n"
     ".globl " GESHER_ASM_SYMBOL("gesher_bionic_setjmp") "\n"
     ".p2align 2\n"
@@ -1327,8 +1329,10 @@ asm(".text\n"
     "1:\n"
     "  mov w0, #0\n"
     "  ret\n"
+    ".globl " GESHER_ASM_SYMBOL("gesher_bionic__longjmp") "\n"
     ".globl " GESHER_ASM_SYMBOL("gesher_bionic_longjmp") "\n"
     ".p2align 2\n"
+    "" GESHER_ASM_SYMBOL("gesher_bionic__longjmp") ":\n"
     "" GESHER_ASM_SYMBOL("gesher_bionic_longjmp") ":\n"
     "  ldr w2, [x0, #168]\n"
     "  cbz w2, 1f\n"

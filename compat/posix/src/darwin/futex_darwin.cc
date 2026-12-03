@@ -531,6 +531,8 @@ extern "C" void gesher_futex_interrupt_request(gesher_futex_interrupt* cell) {
   }
 }
 
+namespace gesher {
+
 void RobustListThreadExit() { gesher::ProcessRobustList(); }
 
 namespace {
@@ -569,3 +571,5 @@ void RobustListBeforeKill(uint32_t) {
   // Another process's lists are walked by its own exit paths; a host
   // SIGKILL cannot be intercepted, as the header documents for TerminateProcess.
 }
+
+}  // namespace gesher
