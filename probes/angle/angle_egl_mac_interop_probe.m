@@ -126,6 +126,26 @@ int main(void) {
       gesher_egl_mac_buffer_free(b);
     }
 
+    // ---- Fallback controls: RGBA8 uploads fine; BGRA8 and R10G10B10A2 are refused (no swizzle).
+    {
+      static const struct { const char* key; uint32_t fmt; int expect; } kCtl[] = {
+          {"fallback_rgba8", GESHER_AHB_R8G8B8A8_UNORM, 0},
+          {"fallback_refusal_bgra8", GESHER_AHB_BGRA8_PRIVATE, GESHER_MAC_ENOTSUP},
+          {"fallback_refusal_r10", GESHER_AHB_R10G10B10A2_UNORM, GESHER_MAC_ENOTSUP}};
+      for (unsigned i = 0; i < 3; i++) {
+        GesherMacBuffer* cb = NULL;
+        if (gesher_egl_mac_buffer_alloc(dpy, 16, 8, kCtl[i].fmt, &cb) != 0) { kvf(kCtl[i].key, "unavailable (alloc)"); continue; }
+        GLuint ct = 0;
+        glGenTextures(1, &ct);
+        glBindTexture(GL_TEXTURE_2D, ct);
+        int urc = gesher_egl_mac_buffer_upload_to_texture(cb, GL_TEXTURE_2D);
+        kvf(kCtl[i].key, "upload rc=%d (expect %d)", urc, kCtl[i].expect);
+        if (urc != kCtl[i].expect) contract(kCtl[i].key, "fallback upload result differs from the contract");
+        glDeleteTextures(1, &ct);
+        gesher_egl_mac_buffer_free(cb);
+      }
+    }
+
     // ---- RGBA8: render into the buffer via EGLImage, read it back through the IOSurface.
     GesherMacBuffer* buf = NULL;
     GesherMacImage* image = NULL;
@@ -168,10 +188,14 @@ int main(void) {
         }
         if (slot) { gesher_egl_mac_fence_slot_collect(slot); gesher_egl_mac_fence_slot_destroy(slot); }
         p = gesher_egl_mac_buffer_lock(buf, &stride);
-        const uint8_t* q = (const uint8_t*)p + 1 * stride + 4;
+        if (!p) { contract("gl_to_cpu_pixel", "IOSurface lock failed"); p = NULL; }
+        // Copy the pixel before unlock: the mapping is invalid afterwards.
+        uint8_t qbuf[4] = {0, 0, 0, 0};
+        if (p) memcpy(qbuf, (const uint8_t*)p + 1 * stride + 4, 4);
+        const uint8_t* q = qbuf;
         kvf("gl_to_cpu_pixel", "%u,%u,%u,%u (expect 0,255,0,255)", q[0], q[1], q[2], q[3]);
         int zc_ok = (q[0] == 0 && q[1] == 255 && q[2] == 0);
-        gesher_egl_mac_buffer_unlock(buf);
+        if (p) gesher_egl_mac_buffer_unlock(buf);
         if (!zc_ok) contract("gl_to_cpu_pixel", "render into EGLImage not visible through the IOSurface");
 
         // Readback parity: the fallback path must see the same bytes.
