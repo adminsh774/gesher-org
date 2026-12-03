@@ -82,6 +82,18 @@ int SucceedsInChild(F fn) {
   waitpid(pid, &st, 0);
   return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
+// Same, but reports the child's exit code (or -signal) so a logic
+// failure names the step that fired instead of a bare FAIL.
+template <typename F>
+int SucceedsInChildStatus(F fn, int* status_out) {
+  fflush(stdout);
+  pid_t pid = fork();
+  if (pid == 0) { fn(); _exit(0); }
+  int st = 0;
+  waitpid(pid, &st, 0);
+  if (status_out) *status_out = WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? -WTERMSIG(st) : -999);
+  return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
 
 void WriteRet(void* r, int v) {
   ((uint32_t*)r)[0] = MovW0(v);
@@ -146,7 +158,8 @@ int main(int argc, char** argv) {
   }
   // H3: mprotect RWX through the shim opens a write section; RX closes it; code runs.
   {
-    int ok = SucceedsInChild([&] {
+    int child_status = 0;
+    int ok = SucceedsInChildStatus([&] {
       if (mprotect(r, kSize, kRWX) != 0) _exit(1);
       if (gesher_jit_write_depth() != 1) _exit(2);
       WriteRet(r, 11);
@@ -154,8 +167,9 @@ int main(int argc, char** argv) {
       if (gesher_jit_write_depth() != 0) _exit(4);
       sys_icache_invalidate(r, 8);
       if (CallRet(r) != 11) _exit(5);
-    });
-    Report("H3 shim mprotect RWX writes, RX executes", ok, false, "depth 0->1->0");
+    }, &child_status);
+    char d[64]; snprintf(d, sizeof d, "depth 0->1->0, child status %d", child_status);
+    Report("H3 shim mprotect RWX writes, RX executes", ok, false, d);
   }
   // H4: after the shim's RX the store faults again (EXECUTE really restored).
   {
@@ -182,7 +196,8 @@ int main(int argc, char** argv) {
   }
   // H6: nested shim sections: an inner RX keeps the thread writable.
   {
-    int ok = SucceedsInChild([&] {
+    int child_status = 0;
+    int ok = SucceedsInChildStatus([&] {
       if (mprotect(r, kSize, kRWX) != 0) _exit(1);   // outer
       if (mprotect(r, kSize, kRW) != 0) _exit(1);    // inner (W without X also enters)
       WriteRet(r, 13);
@@ -193,12 +208,14 @@ int main(int argc, char** argv) {
       if (gesher_jit_write_depth() != 0) _exit(5);
       sys_icache_invalidate(r, 12);
       if (CallRet(r) != 13) _exit(6);
-    });
-    Report("H6 nested shim sections: inner RX keeps WRITE", ok, false, "depth 2->1->0");
+    }, &child_status);
+    char d[64]; snprintf(d, sizeof d, "depth 2->1->0, child status %d", child_status);
+    Report("H6 nested shim sections: inner RX keeps WRITE", ok, false, d);
   }
   // H7: the shim's mprotect validation refuses what it must, toggling nothing.
   {
-    int ok = SucceedsInChild([&] {
+    int child_status = 0;
+    int ok = SucceedsInChildStatus([&] {
       errno = 0;
       if (mprotect(r, kSize, kNone) != -1 || errno != EINVAL) _exit(1);        // PROT_NONE
       errno = 0;
@@ -209,8 +226,9 @@ int main(int argc, char** argv) {
       if (mprotect(r, kSize, kRX) != -1 || errno != EINVAL) _exit(4);          // unbalanced leave
       if (gesher::JitViolationCount() != before + 1) _exit(5);
       if (gesher_jit_write_depth() != 0) _exit(6);
-    });
-    Report("H7 shim validation: PROT_NONE, partial range, unbalanced RX refused", ok, false, "EINVAL, violation counted");
+    }, &child_status);
+    char d[80]; snprintf(d, sizeof d, "EINVAL, violation counted, child status %d", child_status);
+    Report("H7 shim validation: PROT_NONE, partial range, unbalanced RX refused", ok, false, d);
   }
   // H8: a refused call leaves the thread in EXECUTE (a store still faults).
   {
@@ -253,11 +271,13 @@ int main(int argc, char** argv) {
   }
   // H11: munmap through the shim drops the registration; the service goes inert.
   {
-    int ok = SucceedsInChild([&] {
+    int child_status = 0;
+    int ok = SucceedsInChildStatus([&] {
       if (munmap(r, kSize) != 0) _exit(1);
       if (gesher::JitRegionCount() != 0) _exit(2);   // r2 was created in H9's child only
-    });
-    Report("H11 shim munmap unregisters the region", ok, false, "region count 0");
+    }, &child_status);
+    char d[64]; snprintf(d, sizeof d, "region count 0, child status %d", child_status);
+    Report("H11 shim munmap unregisters the region", ok, false, d);
   }
 
   const char* verdict;
