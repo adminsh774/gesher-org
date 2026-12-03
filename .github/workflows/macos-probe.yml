@@ -388,4 +388,6 @@ jobs:
           echo "build=${capture_build_exit:-unknown} ring=${capture_ring_exit:-unknown} stream=${capture_stream_exit:-unknown} device=${capture_device_exit:-unknown}"
           echo "routing build=${routing_build_exit:-unknown} router=${routing_router_exit:-unknown} state=${routing_state_exit:-unknown} (hardware=${routing_hardware_exit:-unknown}, recorded only: its no-device result is not gated)"
           [ "${capture_build_exit:-1}" = 0 ] && [ "${capture_ring_exit:-1}" = 0 ] && [ "${capture_stream_exit:-1}" = 0 ] && [ "${capture_device_exit:-1}" = 0 ]
+          echo "media_link_exit=${media_link_exit:-unknown}"
+          [ "${media_link_exit:-1}" = 0 ]
           [ "${routing_build_exit:-1}" = 0 ] && [ "${routing_router_exit:-1}" = 0 ] && [ "${routing_state_exit:-1}" = 0 ]
