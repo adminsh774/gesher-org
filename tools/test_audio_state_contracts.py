@@ -62,7 +62,8 @@ def generate(component: str, source_ref: str | None) -> str:
         template = template.replace(marker, body)
     digest = hashlib.sha256(source.encode()).hexdigest()
     print(component + " source SHA256 " + digest, flush=True)
-    return "// Production source SHA256: " + digest + "\n" + template
+    return ("// Production source SHA256: " + digest + "\n" +
+            "#pragma GCC diagnostic ignored \"-Wunused-const-variable\"\n" + template)
 
 
 def main() -> int:

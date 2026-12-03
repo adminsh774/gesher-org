@@ -44,8 +44,12 @@ def main():
     sections = {
         "@PE_EXPORTS_HEADER@": str(ROOT / "compat/elf/exec/pe_exports.h"),
         "@ENVIRONMENT_ENCODING_HEADER@": str(ROOT / "compat/posix/include/gesher/environment_utf16.h"),
-        "@OFD_DECLARATIONS@": without_includes(public) + without_includes(private),
-        "@OFD_IMPLEMENTATION@": without_includes(implementation),
+        # Production guards the Win32 shared-section members (Shared, shared, mapping,
+        # pipe_mutex, Share, Adopt) with `#if defined(_WIN32)` since the Darwin port.
+        # This host contract models the Win32 boundary on Linux, so the production
+        # declarations and implementation are compiled with _WIN32 selected.
+        "@OFD_DECLARATIONS@": "#define _WIN32 1\n" + without_includes(public) + without_includes(private),
+        "@OFD_IMPLEMENTATION@": without_includes(implementation) + "\n#undef _WIN32\n",
         "@SPAWN_IMPLEMENTATION@": builder,
         "@ENVIRONMENT_BLOCK@": spawn[spawn.index("std::wstring EnvironmentBlock("):spawn.index("\nint ExitStatus(")],
     }
