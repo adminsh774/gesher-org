@@ -5,7 +5,13 @@ toggle (F32, compat/posix/src/darwin/jit_toggle.cc) is enforced on a signed,
 entitled binary. Hosted runners cannot: their binaries are unentitled and the
 write simply succeeds. This tests what F32 built; it adds no toggle behaviour.
 
-Files: tests/mac/signed_enforcement_test.cc, tools/mac/run-signed-enforcement.sh.
+Files: tests/mac/signed_enforcement_test.cc (service level), tests/mac/signed_shim_test.cc + signed_shim_stubs.cc (shim route), tools/mac/build-signed-tests.sh, tools/mac/run-signed-enforcement.sh.
+
+## Which test proves what
+- `se-direct` (signed_enforcement_test.cc): the F32 toggle SERVICE on a region made by a direct mmap(MAP_JIT) and armed with JitSetRegionCount(1). Service-level control: proves enforcement exists on this machine and F32's depth logic is right. Logs: control.log, main.log. Check names `SE-CHECK`.
+- `se-shim` (signed_shim_test.cc): the INTEGRATION level. Region created by the shim's mmap (compat/posix/src/darwin/mman_darwin.cc, linked for real over jit_toggle.cc), driven only by the shim's mprotect, with NO JitSetRegionCount call: proves registry registration, the shim's mprotect validation (PROT_NONE, partial range, unbalanced RX refused with EINVAL and nothing toggled), nesting, a region created inside a write section, per-thread behaviour and munmap unregistration, all against real enforcement. Logs: shim-control.log, shim-main.log. Check names `SH-CHECK` (H1..H11).
+- Read both verdicts. se-shim ENFORCED + se-direct ENFORCED = the shipping route is enforced. se-direct ENFORCED but se-shim F32-DEFECT = a shim-route bug (the SH-CHECK line names it). Both use the same verdict signatures below.
+
 
 ## Machine requirements
 - Apple silicon Mac (not a VM / hosted runner: paravirtual guests can differ), macOS 14 or newer. Record `sw_vers`.
@@ -45,7 +51,7 @@ Checks (grep `SE-CHECK`):
 Expected on enforcing hardware: every line PASS.
 
 ## Hook gaps (named, none added)
-1. Test regions come from a direct mmap(MAP_JIT), not the mman shim. Consequence: the shim paths (mmap RWX -> MAP_JIT; mprotect routing via JitClassifyProt/JitClassifyRange, registry sync SyncJitRegionCount) are NOT exercised against enforcement. Covering them needs the shim's Darwin entry points callable from a host test (they are Linux-guest-facing); F32 exposes no such entry. The host-independent logic is covered by tests/mac/jit_toggle_test.cc.
-2. The test arms F32 by calling JitSetRegionCount(1) itself, since only the shim's registry does that in production.
+1. CLOSED by se-shim: the shim route is exercised against enforcement (mmap RWX -> MAP_JIT registration, mprotect routing, registry sync). se-direct still makes its region directly: it is the service-level control. Host-independent logic stays covered by tests/mac/jit_toggle_test.cc.
+2. CLOSED for se-shim (registration comes from the shim's mmap; no self-arming). se-direct still self-arms, deliberately.
 3. F32 exposes no counter of write sections that were entered but never exited at process exit, so a leaked section is only visible via gesher_jit_write_depth().
 4. Not covered: ART's ScopedCodeCacheWrite call sites (patch 0812) and the L10 stub arena; they need the full runtime on the signed candidate.

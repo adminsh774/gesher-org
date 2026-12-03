@@ -196,6 +196,21 @@ jobs:
             echo "routing_${mode}_exit=${rc}" >> "$GITHUB_ENV"
           done
           exit 0
+      - name: Build the signed-build enforcement tests (direct and shim route)
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/probe-logs"
+          OUT="$RUNNER_TEMP/signed" tools/mac/build-signed-tests.sh 2>&1 | tee "$RUNNER_TEMP/probe-logs/signed-build.log"
+          signed_build_exit=${PIPESTATUS[0]}
+          echo "signed_build_exit=${signed_build_exit}" >> "$GITHUB_ENV"
+          # Hosted runners are unentitled: running them proves nothing about enforcement
+          # (the verdicts come from a signed Mac, docs/signed-build-enforcement-runbook.md).
+          # The control mode only shows both binaries start and reach the shim's mmap.
+          if [ "${signed_build_exit}" = "0" ]; then
+            "$RUNNER_TEMP/signed/se-shim" --expect-mmap-fail 2>&1 | tee -a "$RUNNER_TEMP/probe-logs/signed-build.log"
+            echo "signed_shim_control_exit=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+          fi
+          exit 0
       - name: Build and run gesher-base smoke test
         run: |
           set +e
@@ -302,6 +317,12 @@ jobs:
             echo "- build exit: ${routing_build_exit:-unknown}; router exit: ${routing_router_exit:-unknown}; state exit: ${routing_state_exit:-unknown}; hardware exit: ${routing_hardware_exit:-unknown}"
             echo '```'
             cat "$RUNNER_TEMP/probe-logs/audio-routing.log" 2>/dev/null || echo "test did not run"
+            echo '```'
+            echo ""
+            echo "### signed-build enforcement tests (build only; verdicts need a signed Mac)"
+            echo "- build exit (both tests): ${signed_build_exit:-unknown}; unsigned shim control exit: ${signed_shim_control_exit:-unknown} (informational)"
+            echo '```'
+            cat "$RUNNER_TEMP/probe-logs/signed-build.log" 2>/dev/null || echo "build did not run"
             echo '```'
             echo ""
             echo "### gesher-base smoke test"
