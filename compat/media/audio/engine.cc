@@ -41,10 +41,6 @@ size_t BytesPerSample(PcmFormat f) {
 
 namespace {
 
-// STREAM_VOICE_CALL 0, SYSTEM 1, RING 2, MUSIC 3, ALARM 4, NOTIFICATION 5,
-// BLUETOOTH_SCO 6, SYSTEM_ENFORCED 7, DTMF 8, TTS 9, ACCESSIBILITY 10, ASSISTANT 11:
-// AudioService's STREAM_VOLUME_ALIAS_DEFAULT.
-constexpr int kAlias[kNumStreamTypes] = {0, 2, 2, 3, 4, 5, 0, 2, 2, 3, 3, 3};
 constexpr int kGroupStream[kNumGroups] = {3, 2, 4, 5, 0};
 constexpr const char* kGroupName[kNumGroups] = {"Media", "Ringtone", "Alarm", "Notifications",
                                                 "Calls"};
@@ -56,10 +52,6 @@ int64_t MonotonicNs() {
 }
 
 }  // namespace
-
-int StreamAlias(int stream) {
-  return stream >= 0 && stream < kNumStreamTypes ? kAlias[stream] : 3;
-}
 
 int GroupOfStream(int stream) {
   int a = StreamAlias(stream);

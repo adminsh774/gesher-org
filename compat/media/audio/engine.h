@@ -46,7 +46,15 @@ size_t BytesPerSample(PcmFormat f);
 // a stream plays at the volume of its alias (AudioService's
 // STREAM_VOLUME_ALIAS_DEFAULT on a phone).
 constexpr int kNumStreamTypes = 12;  // STREAM_VOICE_CALL (0) .. STREAM_ASSISTANT (11)
-int StreamAlias(int stream);
+// STREAM_VOICE_CALL 0, SYSTEM 1, RING 2, MUSIC 3, ALARM 4, NOTIFICATION 5,
+// BLUETOOTH_SCO 6, SYSTEM_ENFORCED 7, DTMF 8, TTS 9, ACCESSIBILITY 10, ASSISTANT 11:
+// AudioService's STREAM_VOLUME_ALIAS_DEFAULT. Inline: the volume state
+// (shared_state.cc) and the engine's groups both read it, and standalone
+// fixtures pair shared_state.cc without carrying the whole engine.
+inline int StreamAlias(int stream) {
+  static constexpr int kAlias[kNumStreamTypes] = {0, 2, 2, 3, 4, 5, 0, 2, 2, 3, 3, 3};
+  return stream >= 0 && stream < kNumStreamTypes ? kAlias[stream] : 3;
+}
 // The volume groups, by alias: the streams that alias to themselves.
 constexpr int kNumGroups = 5;
 int GroupOfStream(int stream);       // 0..kNumGroups-1
