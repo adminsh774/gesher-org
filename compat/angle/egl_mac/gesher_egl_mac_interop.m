@@ -11,6 +11,7 @@
 #include <GLES2/gl2ext.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -238,6 +239,13 @@ unsigned gesher_egl_mac_fallback_count(void) { return atomic_load(&g_fallback_co
 
 int gesher_egl_mac_buffer_upload_to_texture(GesherMacBuffer* buf, unsigned texture_target) {
   if (!have_context()) return GESHER_MAC_EACCES;
+  // The fallback has no swizzle and no packed-10-bit path: BGRA8 and R10G10B10A2 bytes
+  // uploaded as GL_RGBA/UNSIGNED_BYTE would silently swap red/blue or garble channels.
+  // Refuse them instead (zero-copy is the only path for those formats).
+  if (buf->format->ahb_format == GESHER_AHB_BGRA8_PRIVATE ||
+      buf->format->ahb_format == GESHER_AHB_R10G10B10A2_UNORM) {
+    return GESHER_MAC_ENOTSUP;
+  }
   note_fallback("glTexImage2D upload");
   size_t stride = 0;
   const uint8_t* p = gesher_egl_mac_buffer_lock(buf, &stride);
@@ -247,7 +255,6 @@ int gesher_egl_mac_buffer_upload_to_texture(GesherMacBuffer* buf, unsigned textu
   switch (buf->format->ahb_format) {
     case GESHER_AHB_R8_UNORM: fmt = GL_RED; internal = GL_R8; break;
     case GESHER_AHB_R16G16B16A16_FLOAT: type = GL_HALF_FLOAT; internal = GL_RGBA16F; break;
-    case GESHER_AHB_BGRA8_PRIVATE: break;  // BGRA bytes are uploaded as RGBA: callers swizzle (probe checks red/blue)
     default: break;
   }
   glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(stride / buf->format->bytes_per_pixel));
@@ -259,6 +266,10 @@ int gesher_egl_mac_buffer_upload_to_texture(GesherMacBuffer* buf, unsigned textu
 
 int gesher_egl_mac_buffer_readback(GesherMacBuffer* buf) {
   if (!have_context()) return GESHER_MAC_EACCES;
+  if (buf->format->ahb_format == GESHER_AHB_BGRA8_PRIVATE ||
+      buf->format->ahb_format == GESHER_AHB_R10G10B10A2_UNORM) {
+    return GESHER_MAC_ENOTSUP;  // no swizzle / packed-10-bit readback in the fallback
+  }
   note_fallback("glReadPixels readback");
   size_t stride = 0;
   uint8_t* p = gesher_egl_mac_buffer_lock(buf, &stride);
@@ -281,7 +292,32 @@ typedef struct SlotSync {
   struct SlotSync* next;
 } SlotSync;
 
+// One armed pipe. The listener block and the slot both hold a reference; whoever gets
+// the write end first (atomic exchange) writes-then-closes it (fired) or just closes it
+// (slot destroyed before the signal: the reader sees EOF).
+typedef struct ArmState {
+  _Atomic int wfd;
+  atomic_int refs;
+  struct ArmState* next;  // slot's list
+} ArmState;
+
+static pthread_mutex_t g_arms_lock = PTHREAD_MUTEX_INITIALIZER;  // guards every slot's arms list
+
+static void arm_state_unref(ArmState* a) {
+  if (atomic_fetch_sub(&a->refs, 1) == 1) free(a);
+}
+static void arm_state_finish(ArmState* a, int write_byte) {
+  int fd = atomic_exchange(&a->wfd, -1);
+  if (fd < 0) return;  // close-once
+  if (write_byte) {
+    char byte = 1;
+    (void)write(fd, &byte, 1);
+  }
+  close(fd);
+}
+
 struct GesherMacFenceSlot {
+  ArmState* arms;        // armed pipes not yet fired (context-thread only)
   EGLDisplay dpy;
   void* event;           // CFBridgingRetain'ed id<MTLSharedEvent>
   void* listener;        // CFBridgingRetain'ed MTLSharedEventListener
@@ -305,7 +341,24 @@ GesherMacFenceSlot* gesher_egl_mac_fence_slot_create(EGLDisplay dpy) {
 
 void gesher_egl_mac_fence_slot_destroy(GesherMacFenceSlot* s) {
   if (!s) return;
-  gesher_egl_mac_fence_slot_collect(s);
+  // Destroy every sync, signalled or not (an unsignalled one would leak with its node).
+  while (s->syncs) {
+    SlotSync* n = s->syncs;
+    s->syncs = n->next;
+    eglDestroySync(s->dpy, n->sync);
+    free(n);
+  }
+  // Pipes whose signal never arrived: close the write end so waiters get EOF, not a hang.
+  pthread_mutex_lock(&g_arms_lock);
+  ArmState* pending = s->arms;
+  s->arms = NULL;
+  pthread_mutex_unlock(&g_arms_lock);
+  while (pending) {
+    ArmState* a = pending;
+    pending = a->next;
+    arm_state_finish(a, 0);
+    arm_state_unref(a);
+  }
   CFBridgingRelease(s->listener);
   CFBridgingRelease(s->event);
   free(s);
@@ -329,13 +382,18 @@ static int arm_listener(GesherMacFenceSlot* s, uint64_t value, void (*on_signal)
   if (pipe(fds) < 0) return GESHER_MAC_ENODEV;
   fcntl(fds[0], F_SETFD, FD_CLOEXEC);
   fcntl(fds[1], F_SETFD, FD_CLOEXEC);
-  int wfd = fds[1];
+  ArmState* a = calloc(1, sizeof *a);
+  atomic_init(&a->wfd, fds[1]);
+  atomic_init(&a->refs, 2);  // the block's and the slot list's
+  pthread_mutex_lock(&g_arms_lock);
+  a->next = s->arms;
+  s->arms = a;
+  pthread_mutex_unlock(&g_arms_lock);
   [ev notifyListener:l atValue:value block:^(id<MTLSharedEvent> e, uint64_t v) {
     (void)e;
     (void)v;
-    char byte = 1;
-    (void)write(wfd, &byte, 1);
-    close(wfd);
+    arm_state_finish(a, 1);
+    arm_state_unref(a);
   }];
   return fds[0];
 }
@@ -380,7 +438,19 @@ int gesher_egl_mac_fence_arm_gl(GesherMacFenceSlot* s, void (*on_signal)(void*),
 
 void gesher_egl_mac_fence_slot_collect(GesherMacFenceSlot* s) {
   uint64_t done = ((__bridge id<MTLSharedEvent>)s->event).signaledValue;
-    SlotSync** pp = &s->syncs;
+  // Drop list entries whose pipe already fired (wfd taken); the block keeps its own ref.
+  pthread_mutex_lock(&g_arms_lock);
+  for (ArmState** ap = &s->arms; *ap;) {
+    ArmState* a = *ap;
+    if (atomic_load(&a->wfd) < 0) {
+      *ap = a->next;
+      arm_state_unref(a);
+    } else {
+      ap = &a->next;
+    }
+  }
+  pthread_mutex_unlock(&g_arms_lock);
+  SlotSync** pp = &s->syncs;
   while (*pp) {
     SlotSync* n = *pp;
     if (n->value <= done) {
@@ -397,7 +467,10 @@ int gesher_egl_mac_fence_wait_fd(int fd, int timeout_ms) {
   struct pollfd p = {fd, POLLIN, 0};
   int r = poll(&p, 1, timeout_ms);
   if (r < 0) return GESHER_MAC_EINVAL;
-  return r > 0 ? 1 : 0;
+  if (r == 0) return 0;
+  // Hangup with no data: the slot was destroyed before the signal (EOF), not a signal.
+  if ((p.revents & POLLHUP) && !(p.revents & POLLIN)) return GESHER_MAC_ENODEV;
+  return 1;
 }
 int gesher_egl_mac_fence_dup_fd(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 0); }
 int gesher_egl_mac_fence_import_wait(int fd, int timeout_ms) {
@@ -431,7 +504,8 @@ char* gesher_egl_mac_rewrite_external_shader(const char* src, int* rewrote_count
     return NULL;
   }
   size_t len = strlen(src);
-  char* out = malloc(len + 64);
+  char* out = malloc(len * 3 + 64);  // worst case: every char a '#' that gains a "//" prefix
+  if (out == NULL) return NULL;
   size_t o = 0;
   int count = 0;
   const char* p = src;
@@ -456,7 +530,7 @@ char* gesher_egl_mac_rewrite_external_shader(const char* src, int* rewrote_count
           // the rest of the line (ends at '\n') is copied as a comment; if the
           // sampler rewrite later hits this line it is inside a comment: harmless.
           count++;
-          continue;  // copy '#' itself on the next iteration
+          // fall through: the '#' itself is copied below, so p always advances
         }
       }
     }
