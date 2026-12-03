@@ -99,6 +99,9 @@ size_t BytesPerSample(PcmFormat format) {
 }
 }
 #include "@ROOT@/compat/media/audio/capture.cc"
+// capture.cc applies the shared input gain (CaptureGain, slice 4); the
+// definition lives in shared_state.cc, so the standalone TU carries it too.
+#include "@ROOT@/compat/media/audio/shared_state.cc"
 @ADAPTER_IMPLEMENTATIONS@
 namespace {
 using namespace gesher::media;
