@@ -67,9 +67,10 @@ template <typename F>
 int FaultsInChild(F fn, int* sig_out) {
   fflush(stdout);
   pid_t pid = fork();
+  if (pid < 0) { if (sig_out) *sig_out = 0; return 0; }  // no child: never a pass
   if (pid == 0) { fn(); _exit(77); }  // 77 = survived
   int st = 0;
-  waitpid(pid, &st, 0);
+  while (waitpid(pid, &st, 0) < 0) { if (errno != EINTR) { if (sig_out) *sig_out = 0; return 0; } }
   if (sig_out) *sig_out = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
   return WIFSIGNALED(st) && (WTERMSIG(st) == SIGBUS || WTERMSIG(st) == SIGSEGV);
 }
@@ -77,9 +78,10 @@ template <typename F>
 int SucceedsInChild(F fn) {
   fflush(stdout);
   pid_t pid = fork();
+  if (pid < 0) return 0;  // fork failure must not read as WIFEXITED(0) success
   if (pid == 0) { fn(); _exit(0); }
   int st = 0;
-  waitpid(pid, &st, 0);
+  while (waitpid(pid, &st, 0) < 0) { if (errno != EINTR) return 0; }
   return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 // Same, but reports the child's exit code (or -signal) so a logic
@@ -88,9 +90,10 @@ template <typename F>
 int SucceedsInChildStatus(F fn, int* status_out) {
   fflush(stdout);
   pid_t pid = fork();
+  if (pid < 0) { if (status_out) *status_out = -998; return 0; }  // fork failed
   if (pid == 0) { fn(); _exit(0); }
   int st = 0;
-  waitpid(pid, &st, 0);
+  while (waitpid(pid, &st, 0) < 0) { if (errno != EINTR) { if (status_out) *status_out = -997; return 0; } }  // wait failed
   if (status_out) *status_out = WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? -WTERMSIG(st) : -999);
   return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
@@ -199,7 +202,7 @@ int main(int argc, char** argv) {
     int child_status = 0;
     int ok = SucceedsInChildStatus([&] {
       if (mprotect(r, kSize, kRWX) != 0) _exit(1);   // outer
-      if (mprotect(r, kSize, kRW) != 0) _exit(1);    // inner (W without X also enters)
+      if (mprotect(r, kSize, kRW) != 0) _exit(7);    // inner (W without X also enters)
       WriteRet(r, 13);
       if (mprotect(r, kSize, kRX) != 0) _exit(2);    // inner exit
       if (gesher_jit_write_depth() != 1) _exit(3);
@@ -241,7 +244,8 @@ int main(int argc, char** argv) {
   }
   // H9: a second region created inside an open shim write section keeps WRITE.
   {
-    int ok = SucceedsInChild([&] {
+    int child_status = 0;
+    int ok = SucceedsInChildStatus([&] {
       if (mprotect(r, kSize, kRWX) != 0) _exit(1);
       void* r2 = ShimRegion();
       if (r2 == MAP_FAILED) _exit(2);
@@ -250,24 +254,27 @@ int main(int argc, char** argv) {
       sys_icache_invalidate(r, 8);
       if (CallRet(r) != 17) _exit(4);
       if (gesher::JitRegionCount() != 2) _exit(5);
-    });
-    Report("H9 second shim mmap inside a write section keeps WRITE", ok, false, "region count 2");
+    }, &child_status);
+    char d[64]; snprintf(d, sizeof d, "region count 2, child status %d", child_status);
+    Report("H9 second shim mmap inside a write section keeps WRITE", ok, false, d);
   }
   // H10: per-thread, through the shim.
   {
-    int ok = SucceedsInChild([&] {
+    int child_status = 0;
+    int ok = SucceedsInChildStatus([&] {
       g_shared_region = r;
       if (mprotect(r, kSize, kRWX) != 0) _exit(1);
       WriteRet(r, 3);
-      if (mprotect(r, kSize, kRX) != 0) _exit(1);
+      if (mprotect(r, kSize, kRX) != 0) _exit(4);
       sys_icache_invalidate(r, 8);
       pthread_t th;
-      if (pthread_create(&th, nullptr, Worker, nullptr) != 0) _exit(1);
+      if (pthread_create(&th, nullptr, Worker, nullptr) != 0) _exit(5);
       for (int i = 0; i < 2000; i++) if (CallRet(r) != 3) _exit(2);
       pthread_join(th, nullptr);
       if (!g_worker_ok) _exit(3);
-    });
-    Report("H10 per-thread via shim: worker writes while main executes", ok, false, "2000 calls");
+    }, &child_status);
+    char d[64]; snprintf(d, sizeof d, "2000 calls, child status %d", child_status);
+    Report("H10 per-thread via shim: worker writes while main executes", ok, false, d);
   }
   // H11: munmap through the shim drops the registration; the service goes inert.
   {
