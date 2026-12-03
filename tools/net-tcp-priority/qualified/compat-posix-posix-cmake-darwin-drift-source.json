@@ -1,0 +1,10 @@
+{
+  "baseline": "bd89637041e5db242fe025d5e07271c44a06669d",
+  "before_sha256": {
+    "compat/posix/posix.cmake": "4aa0d8b5e876d8e8e5b6a5bd5ea69210345f427008bb300bad7205bf8d6a9379"
+  },
+  "after_sha256": {
+    "compat/posix/posix.cmake": "fcf67987fdbcf615b82933e8314418d88d5e7186b804f76d7cb927fcb2ebb3cf"
+  },
+  "patch_sha256": "353496a206cb7d5f1d43afd7833bd076919cf2e6c58c9b13bfcde28ae1b3cedd"
+}

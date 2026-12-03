@@ -1,0 +1,6 @@
+diff --git a/compat/posix/posix.cmake b/compat/posix/posix.cmake
+index ef414718f4f5bd7fc7def7e02bea1daf419fe108..6a5897a63ca2e60de03d611a15afa4dbe400bfcb 100644
+--- a/compat/posix/posix.cmake
++++ b/compat/posix/posix.cmake
+@@ -169,0 +170 @@ else()
++    ${CMAKE_CURRENT_LIST_DIR}/src/darwin/jit_toggle.cc
