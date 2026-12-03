@@ -212,6 +212,12 @@ struct PosixTimer {
   int overrun = 0;
   std::thread thread;
   std::atomic<bool> stop{false};
+  ~PosixTimer() {
+    // A timer the guest never deletes is destroyed with g_timers at
+    // exit; a joinable std::thread member would call std::terminate.
+    stop.store(true);
+    if (thread.joinable()) thread.join();
+  }
 };
 
 std::mutex g_timers_mutex;
@@ -230,6 +236,9 @@ void TimerThread(std::shared_ptr<PosixTimer> timer) {
       continue;
     }
     if (delay_ns > 0) {
+      // Cap the pause so timer_delete's join (and the destructor's)
+      // completes promptly instead of waiting out a long deadline.
+      if (delay_ns > 10000000LL) delay_ns = 10000000LL;
       struct timespec pause{static_cast<time_t>(delay_ns / 1000000000LL),
                              static_cast<long>(delay_ns % 1000000000LL)};
       struct timespec rem;
@@ -419,6 +428,9 @@ void ItimerThread(IntervalTimer* timer) {
     clock_gettime(CLOCK_REALTIME, &now);
     int64_t delay_ns = timer->deadline_ns - (now.tv_sec * 1000000000LL + now.tv_nsec);
     if (delay_ns > 0) {
+      // Cap the pause so the atexit join below completes promptly
+      // instead of waiting out a long alarm.
+      if (delay_ns > 10000000LL) delay_ns = 10000000LL;
       struct timespec pause{static_cast<time_t>(delay_ns / 1000000000LL),
                              static_cast<long>(delay_ns % 1000000000LL)};
       struct timespec rem;
@@ -462,6 +474,14 @@ int setitimer(int which, const struct itimerval* value, struct itimerval* old_va
   }
   std::call_once(g_itimer_once, [] {
     g_itimer_real.thread = std::thread(ItimerThread, &g_itimer_real);
+    // A joinable std::thread member in a static calls std::terminate
+    // from its destructor at exit (probe 122's teardown abort: the
+    // smoke test's alarm(60) spawned this thread). Stop and join it
+    // while the statics are still alive.
+    std::atexit([] {
+      g_itimer_real.stop.store(true);
+      if (g_itimer_real.thread.joinable()) g_itimer_real.thread.join();
+    });
   });
   struct timespec now;
   clock_gettime(CLOCK_REALTIME, &now);
