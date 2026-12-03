@@ -19,7 +19,8 @@
 // finds the ring short plays silence for the missing frames and counts an
 // underrun (underrun_count()).
 //
-// Not here (later slices): following the default device, buffer tuning,
+// Following the route (default device or the selected one) is slice 4:
+// Sink::RouteChanged asks the DeviceRouter (devices.h). Not here (later slices): buffer tuning,
 // per-group volumes (the stream gains are applied in software, as the capture
 // sink does), capture. AAudio's exclusive mode is shared on macOS: there is no
 // exclusive path.
@@ -41,6 +42,7 @@
 #include <string>
 #include <vector>
 
+#include "devices.h"
 #include "engine.h"
 #include "log.h"
 #include "shared_state.h"
@@ -162,17 +164,23 @@ class CoreAudioSink : public Sink {
       return false;
     }
     holds_slot_ = true;
+    // The router's route: the selected output device, else the system default
+    // (slice 4); the default alone when the router cannot be made.
     AudioObjectID device = kAudioObjectUnknown;
-    if (!GetProperty(kAudioObjectSystemObject, Address(kAudioHardwarePropertyDefaultOutputDevice), &device) ||
-        device == kAudioObjectUnknown) {
-      *error = "no default output device";
+    if (DeviceRouter* router = SystemDeviceRouter()) {
+      device = static_cast<AudioObjectID>(router->Route(Direction::kOutput));
+    } else {
+      GetProperty(kAudioObjectSystemObject, Address(kAudioHardwarePropertyDefaultOutputDevice), &device);
+    }
+    if (device == kAudioObjectUnknown) {
+      *error = "no output device";
       return false;
     }
     device_ = device;
     Float64 nominal = 0;
     if (!GetProperty(device, Address(kAudioDevicePropertyNominalSampleRate), &nominal) || nominal < 8000 ||
         nominal > 384000) {
-      *error = "the default output device reports no usable sample rate";
+      *error = "the output device reports no usable sample rate";
       return false;
     }
     rate_ = static_cast<uint32_t>(std::lround(nominal));
@@ -252,6 +260,12 @@ class CoreAudioSink : public Sink {
   std::string Describe() const override {
     return "CoreAudio (AUHAL) on " + name_ + ": " + std::to_string(rate_) + " Hz, 2 channels, float32, " +
            std::to_string(buffer_frames_) + "-frame callbacks";
+  }
+
+  bool RouteChanged() override {
+    DeviceRouter* router = SystemDeviceRouter();
+    uint64_t target = 0;
+    return router != nullptr && router->ShouldReopen(Direction::kOutput, device_, &target);
   }
 
   bool Tick(Mixer* mixer) override {

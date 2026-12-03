@@ -40,6 +40,20 @@ float GetMasterVolume();
 void SetMasterMute(bool mute);
 bool GetMasterMute();
 
+// The input side (slice 4): one gain and mute for every recorder of the device,
+// the way the master volume and mute are one for every track. The mute is
+// AudioManager.setMicrophoneMute. SetMasterVolume's and SetCaptureVolume's NaN
+// is silence, never a poisoned sample.
+void SetCaptureVolume(float v);
+float GetCaptureVolume();
+void SetCaptureMute(bool mute);
+bool GetCaptureMute();
+
+// What the engine multiplies each direction by: master volume (0 when master
+// muted) for output, capture volume (0 when the microphone is muted) for input.
+float OutputGain();
+float CaptureGain();
+
 // Changes whenever any of the above does.
 uint32_t Generation();
 

@@ -64,7 +64,7 @@ selection proof; it is not a claim that sound was heard.
 Needs a Mac with a working default output device (speakers or headphones), built
 from this branch.
 
-1. Build: `clang++ -std=gnu++17 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio tests/mac/audio_tone_test.cc compat/media/audio/engine.cc compat/media/audio/sink_file.cc compat/media/audio/sink_coreaudio.cc compat/media/audio/shared_state.cc -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -o audio_tone_test`
+1. Build: `clang++ -std=gnu++17 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio tests/mac/audio_tone_test.cc compat/media/audio/engine.cc compat/media/audio/sink_file.cc compat/media/audio/sink_coreaudio.cc compat/media/audio/shared_state.cc compat/media/audio/devices.cc compat/media/audio/devices_coreaudio.cc -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -o audio_tone_test`
 2. Quiet the machine (no other heavy work), set the output volume to a
    comfortable level, run `./audio_tone_test hardware 60 2>&1 | tee audio-hw.log`.
 3. Pass criteria, all of them:
@@ -111,3 +111,30 @@ source standing in for CoreAudio and checks the real CaptureEngine/CaptureStream
 float in, 24 kHz mono S16 out); `device` runs on macOS (a missing device or permission is reported and passes);
 `hardware [s]` is for the test Mac only: real frames at the device rate, zero overruns and render errors, and a
 signal that is not all zeros.
+
+## Slice 4: devices, routing, shared gain
+
+`devices.h` / `devices.cc` (portable) and `devices_coreaudio.cc` (Darwin backend) give the engine a view of the
+audio devices and one rule for which device a stream belongs on.
+
+- **Backend**: lists devices with channels per direction (id, name, Android `AUDIO_DEVICE_*` type, nominal rate,
+  channels) and names the system defaults. Property listeners on the system object (device list, default output,
+  default input) only mark the router stale; no CoreAudio call runs in the listener.
+- **Router** (`DeviceRouter`): `Route(dir)` is the selected device while it exists, else the default, else 0.
+  A changed target applies after it has been stable for 100 ms, so an unplug-plus-default-change or a flap makes one
+  reopen at most; a current device that disappears applies at once. A selection is kept when its device is
+  unplugged and takes effect again when it returns. `Select(dir, id)` refuses a device that is not present;
+  `Select(dir, 0)` follows the default again.
+- **Output**: `Sink::RouteChanged()` asks the router each engine period (a cached answer; the backend is asked only
+  after a change callback or while a change settles). The CoreAudio sink opens the router's route, and a changed
+  route closes it and opens one on the new device like a device that went away (one AUHAL unit per process).
+- **Input**: the CoreAudio source opens the router's input route. An open source stays on its device: device loss is
+  a terminal error without substituting another input (capture.h), so a route change applies at the next open.
+- **Shared gain**: the shared state (version 3) carries `capture_volume` and `capture_mute`
+  (`AudioManager.setMicrophoneMute`) beside the master volume and mute. `OutputGain()` is applied by the engine to
+  every mix and `CaptureGain()` by the capture engine to every recorder, once per block before the streams convert.
+  NaN is silence.
+
+Tests: `tests/mac/audio_routing_test.cc` (`router`, `state`, `capture` host-only, `hardware` Darwin); the CI probe
+runs `router`, `state` and `hardware` and reports their exit codes in the summary. Not claimed: hardware hot-plug on a
+real Mac (the test-Mac runbook step is to unplug headphones while the tone test plays), default-input following.

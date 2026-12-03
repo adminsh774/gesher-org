@@ -62,12 +62,14 @@ struct SharedAudioState {
   volatile LONG64 active_until_ms[kNumStreamTypes];
   float master_volume;
   int32_t master_mute;
+  float capture_volume;  // slice 4: the input gain applied to every recorder
+  int32_t capture_mute;  // slice 4: AudioManager.setMicrophoneMute
 };
 
 namespace {
 
 constexpr uint32_t kMagic = 0x47415544;  // 'GAUD'
-constexpr uint32_t kVersion = 2;  // 2: lock_owner added (Darwin)
+constexpr uint32_t kVersion = 3;  // 2: lock_owner added (Darwin); 3: capture_volume, capture_mute
 
 // AudioService's default maximum indexes (MAX_STREAM_VOLUME) and minimums
 // (MIN_STREAM_VOLUME), by stream type.
@@ -103,6 +105,7 @@ void InitDefaults(SharedAudioState* s) {
     s->index[i] = kMaxIndex[i];
   }
   s->master_volume = 1.0f;
+  s->capture_volume = 1.0f;
   MemoryBarrier();
   s->magic = kMagic;
 }
@@ -457,6 +460,27 @@ void SetMasterMute(bool mute) {
   Bump(State());
 }
 bool GetMasterMute() { return State()->master_mute != 0; }
+
+void SetCaptureVolume(float v) {
+  // NaN would poison every recorder's samples: treat it as full scale's opposite, silence.
+  State()->capture_volume = std::isnan(v) ? 0.0f : std::clamp(v, 0.0f, 1.0f);
+  Bump(State());
+}
+float GetCaptureVolume() { return State()->capture_volume; }
+void SetCaptureMute(bool mute) {
+  State()->capture_mute = mute ? 1 : 0;
+  Bump(State());
+}
+bool GetCaptureMute() { return State()->capture_mute != 0; }
+
+float OutputGain() {
+  SharedAudioState* s = State();
+  return s->master_mute != 0 ? 0.0f : s->master_volume;
+}
+float CaptureGain() {
+  SharedAudioState* s = State();
+  return s->capture_mute != 0 ? 0.0f : s->capture_volume;
+}
 
 uint32_t Generation() { return static_cast<uint32_t>(State()->generation); }
 

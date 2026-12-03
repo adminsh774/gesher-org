@@ -128,6 +128,7 @@ jobs:
           clang++ -std=gnu++17 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio \
             tests/mac/audio_tone_test.cc compat/media/audio/engine.cc compat/media/audio/sink_file.cc \
             compat/media/audio/sink_coreaudio.cc compat/media/audio/shared_state.cc \
+            compat/media/audio/devices.cc compat/media/audio/devices_coreaudio.cc \
             -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -o "$RUNNER_TEMP/audio_tone_test" 2>&1 | tee "$RUNNER_TEMP/probe-logs/audio-tone-build.log"
           audio_build_exit=${PIPESTATUS[0]}
           echo "audio_tone_test build exit: ${audio_build_exit}" | tee -a "$RUNNER_TEMP/probe-logs/audio-tone-build.log"
@@ -159,7 +160,7 @@ jobs:
           clang++ -std=gnu++20 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio \
             tests/mac/audio_capture_test.cc compat/media/audio/capture.cc compat/media/audio/capture_coreaudio.cc \
             compat/media/audio/engine.cc compat/media/audio/sink_file.cc compat/media/audio/shared_state.cc \
-            compat/media/audio/sink_coreaudio.cc \
+            compat/media/audio/sink_coreaudio.cc compat/media/audio/devices.cc compat/media/audio/devices_coreaudio.cc \
             -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -o "$RUNNER_TEMP/audio_capture_test" 2>&1 | tee "$RUNNER_TEMP/probe-logs/audio-capture-build.log"
           capture_build_exit=${PIPESTATUS[0]}
           echo "audio_capture_test build exit: ${capture_build_exit}" | tee -a "$RUNNER_TEMP/probe-logs/audio-capture-build.log"
@@ -172,6 +173,27 @@ jobs:
             rc=${PIPESTATUS[0]}
             echo "audio_capture_test $mode exit: ${rc}" | tee -a "$RUNNER_TEMP/probe-logs/audio-capture.log"
             echo "capture_${mode}_exit=${rc}" >> "$GITHUB_ENV"
+          done
+          exit 0
+      - name: Build and run audio routing test (A4 devices, route changes, shared gain)
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/probe-logs"
+          clang++ -std=gnu++20 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio \
+            tests/mac/audio_routing_test.cc compat/media/audio/devices.cc compat/media/audio/devices_coreaudio.cc \
+            compat/media/audio/shared_state.cc compat/media/audio/capture.cc compat/media/audio/capture_coreaudio.cc \
+            compat/media/audio/engine.cc compat/media/audio/sink_file.cc compat/media/audio/sink_coreaudio.cc \
+            -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -o "$RUNNER_TEMP/audio_routing_test" 2>&1 | tee "$RUNNER_TEMP/probe-logs/audio-routing-build.log"
+          routing_build_exit=${PIPESTATUS[0]}
+          echo "audio_routing_test build exit: ${routing_build_exit}" | tee -a "$RUNNER_TEMP/probe-logs/audio-routing-build.log"
+          echo "routing_build_exit=${routing_build_exit}" >> "$GITHUB_ENV"
+          # router, state: pure logic, must pass anywhere. hardware: enumerates the runner's real
+          # CoreAudio devices (a hosted runner may have none; the invariants must hold either way).
+          for mode in router state hardware; do
+            "$RUNNER_TEMP/audio_routing_test" $mode 2>&1 | tee -a "$RUNNER_TEMP/probe-logs/audio-routing.log"
+            rc=${PIPESTATUS[0]}
+            echo "audio_routing_test $mode exit: ${rc}" | tee -a "$RUNNER_TEMP/probe-logs/audio-routing.log"
+            echo "routing_${mode}_exit=${rc}" >> "$GITHUB_ENV"
           done
           exit 0
       - name: Build and run gesher-base smoke test
@@ -274,6 +296,12 @@ jobs:
             echo "- build exit: ${capture_build_exit:-unknown}; ring exit: ${capture_ring_exit:-unknown}; stream exit: ${capture_stream_exit:-unknown}; device exit: ${capture_device_exit:-unknown}"
             echo '```'
             cat "$RUNNER_TEMP/probe-logs/audio-capture.log" 2>/dev/null || echo "test did not run"
+            echo '```'
+            echo ""
+            echo "### audio routing test (A4 device routing, shared input/output gain)"
+            echo "- build exit: ${routing_build_exit:-unknown}; router exit: ${routing_router_exit:-unknown}; state exit: ${routing_state_exit:-unknown}; hardware exit: ${routing_hardware_exit:-unknown}"
+            echo '```'
+            cat "$RUNNER_TEMP/probe-logs/audio-routing.log" 2>/dev/null || echo "test did not run"
             echo '```'
             echo ""
             echo "### gesher-base smoke test"
