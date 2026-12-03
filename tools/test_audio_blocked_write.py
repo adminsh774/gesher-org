@@ -39,26 +39,37 @@ def source(ref: str | None) -> str:
     if production.count(boundary) != 1:
         raise ValueError('actual Track generator boundary changed')
     production = production[:production.index(boundary)]
-    # The production sections carry device-id and status constants this fixture never reads.
-    definition = '#pragma GCC diagnostic ignored "-Wunused-const-variable"\n#define HAS_PENDING_WRITE ' + str(int('struct Track::PendingWrite {' in production)) + '\n'
+    definition = '#define HAS_PENDING_WRITE ' + str(int('struct Track::PendingWrite {' in production)) + '\n'
     fixture = (ROOT / 'tests/media/audio_blocked_write_host.cc.in').read_text()
     engine = read('compat/media/audio/engine.cc')
     wait_refill = ''
     if 'void Sink::WaitForRefill(' in engine:
-        # Keep the actual new default method for its vtable. The host fixture is
-        # not Windows, so take the non-Windows definition (the one after #else);
-        # explicit Render calls never enter the wait.
-        wait_refill = section(engine, 'void Sink::WaitForRefill(void*) {', '\n#endif\n\nclass Engine :')
+        if 'void Sink::WaitForRefill(void*) {' in engine:
+            # Current production: the host fixture is not Windows, so take the
+            # non-Windows definition (after #else); Render never enters the wait.
+            wait_refill = section(engine, 'void Sink::WaitForRefill(void*) {', '\n#endif\n\nclass Engine :')
+        else:
+            # Baseline shape: one Windows definition. Keep it for its vtable; the
+            # OS wait is an abort stub so any accidental use fails closed.
+            wait_refill = ('[[noreturn]] unsigned long WaitForSingleObject(void*, unsigned long) '
+                           '{ std::abort(); }\n' +
+                           section(engine, 'void Sink::WaitForRefill(', '\n\nclass Engine :'))
+    sink_file = read('compat/media/audio/sink_file.cc')
+    # Narrow is _WIN32-guarded in current production, unguarded at the baseline.
+    narrow_end = '\n#ifdef _WIN32\nstd::string Narrow(' if '#ifdef _WIN32\nstd::string Narrow(' in sink_file \
+        else 'std::string Narrow('
     replacements = {
-        '@PRODUCTION@': production,
+        # The production sections carry device-id and status constants this fixture never
+        # reads; scope the silencing to them so the fixture's own dead-const canary still fires.
+        '@PRODUCTION@': ('#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored "-Wunused-const-variable"\n' +
+                         production + '\n#pragma GCC diagnostic pop\n'),
         # sink.h includes platform.h; the generated production section already carries the
         # clock and tick boundary, so only its non-Windows PathString is supplied here.
         '@SINK_HEADER@': read('compat/media/audio/sink.h').replace('#pragma once', '').replace(
             '#include "platform.h"', 'namespace gesher::media { using PathString = std::string; }'),
         '@WAIT_REFILL@': wait_refill,
-        '@CAPTURE_SOURCE@': section(read('compat/media/audio/sink_file.cc'),
-                                   'constexpr uint32_t kRate',
-                                   '\n#ifdef _WIN32\nstd::string Narrow('),
+        '@CAPTURE_SOURCE@': ('#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored "-Wunused-const-variable"\n' +
+                             section(sink_file, 'constexpr uint32_t kRate', narrow_end) + '\n#pragma GCC diagnostic pop\n'),
         '@ANALYZE@': section(read('compat/media/probe/media_probe.cc'), 'int Analyze(', 'int Wasapi('),
     }
     for marker, text in replacements.items():
