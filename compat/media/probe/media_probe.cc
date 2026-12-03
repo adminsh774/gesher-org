@@ -387,8 +387,8 @@ int Analyze(const char* path) {
   return 0;
 }
 
-#ifdef _WIN32
 int Wasapi() {
+#ifdef _WIN32
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   std::string error;
   auto sink = OpenWasapiSink(u"Gesher media probe", &error);
@@ -445,11 +445,16 @@ int Wasapi() {
   // one group or refills substantially slower than the render endpoint.
   const uint32_t minimum_frames = sink->rate() * 3 / 20;
   return media >= minimum_frames && calls >= minimum_frames ? 0 : 1;
+#else
+  printf("wasapi: unavailable on this platform\n");
+  return 0;
+#endif
 }
 
 // Which Media Foundation decoders this machine has (loaded at run time:
 // Windows Server has Media Foundation only as a feature).
 int MediaFoundation() {
+#ifdef _WIN32
   HMODULE mf = LoadLibraryW(L"mfplat.dll");
   if (mf == nullptr) {
     printf("mf: no mfplat.dll (error %lu)\n", GetLastError());
@@ -508,17 +513,11 @@ int MediaFoundation() {
     if (acts != nullptr) CoTaskMemFree(acts);
   }
   return 0;
-}
 #else
-int Wasapi() {
-  printf("wasapi: unavailable on this platform\n");
-  return 0;
-}
-int MediaFoundation() {
   printf("mf: unavailable on this platform\n");
   return 0;
-}
 #endif
+}
 
 // The capture engine (media3, ADR 0059): what the input is, and 2 s of it.
 int CaptureBuffers() {
