@@ -1,5 +1,8 @@
 // Complete production loader cleanup, inspected without a production test API.
 // These are explicit ownership units, not ELF parser or Windows VEH fixtures.
+// The host boundary header declares elf_host_platform's reservation counters
+// this fixture asserts on; elf_loader.cc includes it only on Windows.
+#include <windows.h>
 #include "elf_loader.cc"
 
 namespace elf = gesher::elf;

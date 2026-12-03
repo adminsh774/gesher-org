@@ -32,6 +32,10 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="gesher-elf-tls-rollback-") as temporary:
         executable = Path(temporary) / "tls-rollback"
         command = shlex.split(args.cxx) + [
+            # _WIN32 selects production tls.cc's Windows commit path, which
+            # this fixture models with its Win32 boundary (the Darwin path
+            # commits through mmap/mprotect and is covered by macOS CI).
+            "-D_WIN32",
             "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-pthread",
             "-I", str(ROOT / "tests/native/elf_tls_rollback_platform"),
             "-I", str(ROOT / "compat/elf"),
