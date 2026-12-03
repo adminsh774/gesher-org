@@ -1,0 +1,10 @@
+{
+  "baseline": "37504e530c40a5df8c4f80a2a71909a779c044ec",
+  "before_sha256": {
+    "tools/test_ofd_transfer_contracts.py": "d8bba7afe3b5e269587c1118711ed4fd5033426ad6b5ad8b584aa524aa2dda9b"
+  },
+  "after_sha256": {
+    "tools/test_ofd_transfer_contracts.py": "68106e719893909a97d3dab8177c4197ec0e66489390fe6ab20a0311268f95f9"
+  },
+  "patch_sha256": "20ed9dc4bb624f771f0464431f027046ee98101343c5e44c954e5896d740ea84"
+}
