@@ -47,7 +47,7 @@ def main() -> int:
             raise ValueError("missing or ambiguous public registration: " + name)
         registrations.extend(matches)
     replacements = {
-        "@HOST_TYPES@": section(header, "typedef unsigned long long fsblkcnt_t;", "#define ST_RDONLY"),
+        "@HOST_TYPES@": section(header, "#ifndef _FSBLKCNT_T", "#define ST_RDONLY"),
         "@FILL_IMPLEMENTATION@": section(host, "void FillStatvfs(", '\n}  // namespace\n\nextern "C"'),
         "@HOST_IMPLEMENTATION@": section(host, "// --- statvfs ---", "// --- mount ---"),
         "@GUEST_IMPLEMENTATION@": section(guest, "// bionic's struct statvfs:", "// pathconf/fpathconf"),
