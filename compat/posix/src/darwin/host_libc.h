@@ -22,7 +22,10 @@ using DlsymFn = void* (*)(void*, const char*);
 // initialiser -- the __cxa_guard recursive-init abort that killed
 // base_smoke with exit 134. The bootstrap is lock-free (atomics only),
 // so Resolve is safe from static initialisers and host signal handlers.
-// Returns nullptr if the bootstrap fails.
+// Never returns nullptr: a failed bootstrap traps with no diagnostic
+// write (F-B3-1, F75-4 -- gesher's own write() would re-enter the
+// failed bootstrap), so callers need no null path. The nullptr checks in Resolve
+// below are dead but harmless.
 DlsymFn HostDlsym();
 
 template <typename Fn>
