@@ -22,6 +22,7 @@
 #include <spawn.h>
 #include <string>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -106,7 +107,21 @@ struct STARTUPINFOEXW { STARTUPINFOW StartupInfo; AttributeList* lpAttributeList
 struct PROCESS_INFORMATION { HANDLE hProcess = nullptr, hThread = nullptr; DWORD dwProcessId = 0; };
 
 namespace host {
-constexpr int kFirstNative = 10000;
+// Native fds are dup'd high so they cannot collide with stdio or the low
+// transient descriptors the spawn machinery and sanitizers allocate.
+// F_DUPFD rejects a floor at or above RLIMIT_NOFILE with EINVAL, so on
+// hosts whose limit is below the preferred floor the base moves into the
+// upper half of the allowed range instead of failing every Own().
+static int FirstNative() {
+  struct rlimit limit {};
+  const long cap = getrlimit(RLIMIT_NOFILE, &limit) == 0
+      ? static_cast<long>(std::min<rlim_t>(limit.rlim_cur, static_cast<rlim_t>(INT_MAX)))
+      : 10000;
+  if (cap > 10000) return 10000;
+  const long floor = cap > 1024 ? cap / 2 : 256;
+  return static_cast<int>(std::max<long>(floor, 64));
+}
+static const int kFirstNative = FirstNative();
 static std::array<int, 8192> crt = [] { std::array<int, 8192> out{}; out.fill(-1); return out; }();
 static std::set<int> owned;
 static std::map<const void*, size_t> views;
