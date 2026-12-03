@@ -141,6 +141,14 @@ int main(void) {
         int urc = gesher_egl_mac_buffer_upload_to_texture(cb, GL_TEXTURE_2D);
         kvf(kCtl[i].key, "upload rc=%d (expect %d)", urc, kCtl[i].expect);
         if (urc != kCtl[i].expect) contract(kCtl[i].key, "fallback upload result differs from the contract");
+        if (kCtl[i].expect == GESHER_MAC_ENOTSUP) {
+          // Readback must refuse the same formats (no swizzle / packed-10-bit readback).
+          int rrc = gesher_egl_mac_buffer_readback(cb);
+          char rk[64];
+          snprintf(rk, sizeof rk, "%s_readback", kCtl[i].key);
+          kvf(rk, "readback rc=%d (expect %d ENOTSUP)", rrc, GESHER_MAC_ENOTSUP);
+          if (rrc != GESHER_MAC_ENOTSUP) contract(rk, "fallback readback did not refuse the format");
+        }
         glDeleteTextures(1, &ct);
         gesher_egl_mac_buffer_free(cb);
       }
@@ -153,8 +161,9 @@ int main(void) {
         (image = gesher_egl_mac_image_create(dpy, 0x3140, buf, NULL, &e2)) != NULL) {
       size_t stride = 0;
       void* p = gesher_egl_mac_buffer_lock(buf, &stride);
-      put_rgba(p, stride, 16, 8, 255, 0, 0, 255);  // CPU producer: red
-      gesher_egl_mac_buffer_unlock(buf);
+      if (!p) { contract("cpu_producer_lock", "IOSurface lock failed before the CPU write"); }
+      else put_rgba(p, stride, 16, 8, 255, 0, 0, 255);  // CPU producer: red
+      if (p) gesher_egl_mac_buffer_unlock(buf);
       GLuint tex = 0, fbo = 0;
       glGenTextures(1, &tex);
       glBindTexture(GL_TEXTURE_2D, tex);
@@ -169,6 +178,22 @@ int main(void) {
         glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
         kvf("cpu_to_gl_pixel", "%u,%u,%u,%u (expect 255,0,0,255)", px[0], px[1], px[2], px[3]);
         if (px[0] != 255 || px[1] != 0 || px[2] != 0) contract("cpu_to_gl_pixel", "GL did not see the CPU-written IOSurface");
+
+        // Channel-order proof: pure blue through the same chain. A BGRA/RGBA swap would
+        // show as px[0]=255,px[2]=0 (red-for-blue); the red pixel alone cannot tell
+        // a swap from a correct path only on channel 0 vs 2 if both were symmetric.
+        {
+          void* bp = gesher_egl_mac_buffer_lock(buf, &stride);
+          if (!bp) contract("blue_roundtrip", "IOSurface lock failed before the blue write");
+          else {
+            put_rgba(bp, stride, 16, 8, 0, 0, 255, 255);
+            gesher_egl_mac_buffer_unlock(buf);
+            uint8_t bpx[4] = {0};
+            glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, bpx);
+            kvf("blue_roundtrip", "%u,%u,%u,%u (expect 0,0,255,255)", bpx[0], bpx[1], bpx[2], bpx[3]);
+            if (bpx[0] != 0 || bpx[1] != 0 || bpx[2] != 255 || bpx[3] != 255) contract("blue_roundtrip", "blue did not round-trip: channel order broken");
+          }
+        }
 
         // GL producer: green into the buffer, fence it, wait, read through the IOSurface.
         GesherMacFenceSlot* slot = gesher_egl_mac_fence_slot_create(dpy);

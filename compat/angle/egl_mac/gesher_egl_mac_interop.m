@@ -129,6 +129,7 @@ int gesher_egl_mac_buffer_alloc(EGLDisplay dpy, uint32_t width, uint32_t height,
   IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
   if (!surface) return GESHER_MAC_ENODEV;
   GesherMacBuffer* b = calloc(1, sizeof *b);
+  if (!b) { CFRelease(surface); return GESHER_MAC_ENOMEM; }
   b->surface = surface;
   b->format = f;
   b->width = width;
@@ -193,6 +194,10 @@ GesherMacImage* gesher_egl_mac_image_create(EGLDisplay dpy, EGLenum target, void
     return NULL;
   }
   GesherMacImage* im = calloc(1, sizeof *im);
+  if (!im) {
+    eglDestroyImageKHR(dpy, image);
+    return NULL;
+  }
   im->image = image;
   im->texture = (void*)CFBridgingRetain(tex);
   im->buffer = buf;
@@ -331,6 +336,7 @@ GesherMacFenceSlot* gesher_egl_mac_fence_slot_create(EGLDisplay dpy) {
   id<MTLSharedEvent> ev = [device newSharedEvent];
   if (!ev) return NULL;
   GesherMacFenceSlot* s = calloc(1, sizeof *s);
+  if (!s) return NULL;
   s->dpy = dpy;
   s->event = (void*)CFBridgingRetain(ev);
   dispatch_queue_t q = dispatch_queue_create("gesher.egl_mac.fence", DISPATCH_QUEUE_SERIAL);
@@ -371,6 +377,9 @@ static int arm_listener(GesherMacFenceSlot* s, uint64_t value, void (*on_signal)
   id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)s->event;
   MTLSharedEventListener* l = (__bridge MTLSharedEventListener*)s->listener;
   if (on_signal) {
+    // Callback arms are NOT tracked: the block fires on the slot's dispatch queue and may
+    // run after gesher_egl_mac_fence_slot_destroy(). The caller must keep `user` alive
+    // until the callback ran or the process is done with the slot (see the header contract).
     [ev notifyListener:l atValue:value block:^(id<MTLSharedEvent> e, uint64_t v) {
       (void)e;
       (void)v;
@@ -383,6 +392,11 @@ static int arm_listener(GesherMacFenceSlot* s, uint64_t value, void (*on_signal)
   fcntl(fds[0], F_SETFD, FD_CLOEXEC);
   fcntl(fds[1], F_SETFD, FD_CLOEXEC);
   ArmState* a = calloc(1, sizeof *a);
+  if (!a) {
+    close(fds[0]);
+    close(fds[1]);
+    return GESHER_MAC_ENOMEM;
+  }
   atomic_init(&a->wfd, fds[1]);
   atomic_init(&a->refs, 2);  // the block's and the slot list's
   pthread_mutex_lock(&g_arms_lock);
@@ -429,6 +443,11 @@ int gesher_egl_mac_fence_arm_gl(GesherMacFenceSlot* s, void (*on_signal)(void*),
   }
   glFlush();
   SlotSync* n = calloc(1, sizeof *n);
+  if (!n) {
+    // The sync is armed and flushed already; destroying it is safe, the listener still fires.
+    eglDestroySync(s->dpy, sync);
+    return fd;
+  }
   n->sync = sync;
   n->value = value;
   n->next = s->syncs;
@@ -464,10 +483,13 @@ void gesher_egl_mac_fence_slot_collect(GesherMacFenceSlot* s) {
 }
 
 int gesher_egl_mac_fence_wait_fd(int fd, int timeout_ms) {
+  if (fd < 0) return GESHER_MAC_EINVAL;
   struct pollfd p = {fd, POLLIN, 0};
   int r = poll(&p, 1, timeout_ms);
   if (r < 0) return GESHER_MAC_EINVAL;
   if (r == 0) return 0;
+  // Closed / invalid descriptor: poll reports POLLNVAL, which is not a signal.
+  if (p.revents & POLLNVAL) return GESHER_MAC_EINVAL;
   // Hangup with no data: the slot was destroyed before the signal (EOF), not a signal.
   if ((p.revents & POLLHUP) && !(p.revents & POLLIN)) return GESHER_MAC_ENODEV;
   return 1;
