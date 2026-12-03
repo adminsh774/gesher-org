@@ -40,8 +40,12 @@ def main() -> int:
         return (ROOT / path).read_text(encoding="utf-8")
 
     source = read("compat/media/audio/capture.cc")
+    capture_h = read("compat/media/audio/capture.h")
+    # SourceCounters (audio slice 3) precedes CaptureSource and is its
+    # counters() return type; older --source-ref revisions have neither.
+    api_begin = "struct SourceCounters {" if "struct SourceCounters {" in capture_h else "class CaptureSource {"
     parts = {
-        "@API@": section(read("compat/media/audio/capture.h"), "struct SourceCounters {", "// WASAPI shared mode"),
+        "@API@": section(capture_h, api_begin, "// WASAPI shared mode"),
         "@PACING@": section(source, "class PacedSource :", "class SilentSource :"),
         "@FILE@": section(source, "// A WAV file (", "// The source this machine has").replace("memcpy(", "FileSourceCopy("),
     }
