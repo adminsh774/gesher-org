@@ -218,6 +218,15 @@ jobs:
             echo "signed_shim_main_exit=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
           fi
           exit 0
+      - name: Darwin media link check (A5 media.cmake source and framework list)
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/probe-logs"
+          { cmake -S tests/mac/media-link -B "$RUNNER_TEMP/media-link" && cmake --build "$RUNNER_TEMP/media-link"; } 2>&1 | tee "$RUNNER_TEMP/probe-logs/media-link.log"
+          media_link_exit=${PIPESTATUS[0]}
+          echo "media_link_exit=${media_link_exit}" >> "$GITHUB_ENV"
+          echo "media link check exit: ${media_link_exit}" | tee -a "$RUNNER_TEMP/probe-logs/media-link.log"
+          exit 0
       - name: Build and run gesher-base smoke test
         run: |
           set +e
@@ -326,6 +335,12 @@ jobs:
             cat "$RUNNER_TEMP/probe-logs/audio-routing.log" 2>/dev/null || echo "test did not run"
             echo '```'
             echo ""
+            echo ""
+            echo "### Darwin media link check (cmake/aosp/media_audio_sources.cmake)"
+            echo "- configure+build exit: ${media_link_exit:-unknown}"
+            echo '```'
+            tail -n 30 "$RUNNER_TEMP/probe-logs/media-link.log" 2>/dev/null || echo "check did not run"
+            echo '```'
             echo "### signed-build enforcement tests (build only; verdicts need a signed Mac)"
             echo "- build exit (both tests): ${signed_build_exit:-unknown}; unsigned shim control exit: ${signed_shim_control_exit:-unknown} (informational)"
             echo "- se-shim main exit: ${signed_shim_main_exit:-unknown}; $(grep -h 'SE-VERDICT' "$RUNNER_TEMP/probe-logs/signed-shim-main.log" 2>/dev/null | tail -1 || true)"
