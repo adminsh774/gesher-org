@@ -1,0 +1,13 @@
+diff --git a/tools/test_ofd_transfer_contracts.py b/tools/test_ofd_transfer_contracts.py
+index 17667bdeb..f5ce75011 100644
+--- a/tools/test_ofd_transfer_contracts.py
++++ b/tools/test_ofd_transfer_contracts.py
+@@ -47,2 +47,6 @@ def main():
+-        "@OFD_DECLARATIONS@": without_includes(public) + without_includes(private),
+-        "@OFD_IMPLEMENTATION@": without_includes(implementation),
++        # Production guards the Win32 shared-section members (Shared, shared, mapping,
++        # pipe_mutex, Share, Adopt) with `#if defined(_WIN32)` since the Darwin port.
++        # This host contract models the Win32 boundary on Linux, so the production
++        # declarations and implementation are compiled with _WIN32 selected.
++        "@OFD_DECLARATIONS@": "#define _WIN32 1\n" + without_includes(public) + without_includes(private),
++        "@OFD_IMPLEMENTATION@": without_includes(implementation) + "\n#undef _WIN32\n",

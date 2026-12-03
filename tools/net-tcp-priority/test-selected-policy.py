@@ -63,6 +63,8 @@ SOURCE_TRANSITIONS=(
  ('tools/net-tcp-priority/qualified/compat-posix-src-errno-cc-darwin-drift2-source','684a215d254689c2dc09090826a6e62b508230d840ac9609b529d8938d789921'),
  ('tools/net-tcp-priority/qualified/compat-posix-src-errno-cc-darwin-drift-source','f75674c735ab4c715e526fe45d9dba53f540deec1fb259d3a877c2c18297a8f1'),
  ('tools/net-tcp-priority/qualified/compat-posix-include-errno-h-darwin-drift-source','a5eb45c8de434c417f0baacbab8f83df95bf7de190b3f81df4e5d0db5a95ea3e'),
+ ('tools/net-tcp-priority/qualified/test-ofd-transfer-contracts-win32-select-source','9b6cb826a3ce4edffcc5f388bc43e895edfd055eef566839c31118f67ef62f60'),
+ ('tools/net-tcp-priority/qualified/compat-posix-include-stdlib-h-darwin-drift2-source','c4de98e979c51bceb87228f2ea200a6d0189d85e2966ebe58b2bb53d9cd3950b'),
  ('tools/net-tcp-priority/qualified/compat-posix-include-stdlib-h-darwin-drift-source','1cae45b4ed7758f2a57033202f5b3edaf32f85df1b29be7638458c01209d3f8a'),
  ('tools/net-tcp-priority/qualified/probes-binder-binder-probe-cc-darwin-drift-source','47040d6084753773dfbe366a454542b99f40fc744b06c4790d39cadea7a0ea0d'),
  ('tools/net-tcp-priority/qualified/revocable-darwin-drift-source','3893e452f0073682dd796972d47be6861a6d186c8542c6c6887ff01cf8349878'),

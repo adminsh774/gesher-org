@@ -1,0 +1,6 @@
+diff --git a/compat/posix/include/stdlib.h b/compat/posix/include/stdlib.h
+index 795eef2a4..0db0b15ed 100644
+--- a/compat/posix/include/stdlib.h
++++ b/compat/posix/include/stdlib.h
+@@ -8,0 +9 @@
++#include <xlocale.h>  // locale_t, which <locale.h> alone leaves out under a strict feature level
