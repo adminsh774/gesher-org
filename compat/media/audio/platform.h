@@ -1,7 +1,7 @@
 // Gesher media: what the audio engine needs from the host beyond the C++
 // library: a tick count, a monotonic clock and the capture path's string type.
 // Windows keeps its Win32 calls; Darwin (and any POSIX host) uses the C++
-// clocks. The Darwin CoreAudio sink arrives in later audio slices.
+// clocks. The Darwin CoreAudio sink is sink_coreaudio.cc.
 #pragma once
 
 #include <cstdint>

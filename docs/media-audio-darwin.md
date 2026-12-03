@@ -1,0 +1,81 @@
+# Darwin audio: the CoreAudio sink (slice 2) and the test-Mac runbook
+
+Slice 1 (PR #47) put the Engine on Darwin behind the `Sink` seam with the Null
+and WAV-capture sinks. Slice 2 adds the sink behind the seam for real sound.
+The Engine, the track mixing and the resampler are unchanged.
+
+## What the sink is (`compat/media/audio/sink_coreaudio.cc`)
+
+- One AUHAL output unit (`kAudioUnitSubType_HALOutput`) per process, on the
+  default output device, float32 stereo, at the device's nominal sample rate.
+- Exactly one resampling stage: `Sink::rate()` is the device's nominal rate, so
+  the Engine resamples tracks to it, and the unit's client format is that same
+  rate, so CoreAudio does not resample again.
+- The device's IO buffer is requested at 256 frames (clamped to the device's
+  range; the achieved size is in the output line). The buffer size is a device
+  property: other clients of the device see it.
+- The Engine thread mixes into a lock-free ring (16384 frames, kept filled to
+  2048 frames, about 43 ms at 48 kHz); the device callback only copies out of
+  it. A callback that finds the ring short plays silence for the missing frames
+  and counts one underrun (`Sink::underrun_count()`, logged by the Engine as
+  `audio output: N underruns so far`, and at close). Before the first mix
+  nothing is counted.
+- AUHAL is not deprecated in the SDK (AudioComponent + `HALOutput` are current;
+  `kAudioObjectPropertyElementMain` is used where the SDK has it, `...Master`
+  otherwise). CI builds the file with `-Wall -Wextra -Werror`, so a deprecated
+  declaration fails the build. If AUHAL is ever deprecated, the documented
+  fallback is the raw `AudioDeviceCreateIOProcID` path behind the same ring.
+- AAudio exclusive mode maps to shared on macOS; there is no exclusive path and
+  none is claimed.
+- Selected only when a real device exists: `Engine::OpenSink` tries it after the
+  capture and `GESHER_AUDIO=null` overrides; when it fails (no default output
+  device, no usable rate, AUHAL refuses the format) the Null sink is used with
+  the reason, logged as a warning, and retried every 5 seconds. A device that
+  goes away (`kAudioDevicePropertyDeviceIsAlive`) makes `Tick` return false and
+  the Engine opens another sink.
+- Stream group volumes are applied in software (as the capture sink does); the
+  per-group sessions, device following, buffer tuning and capture are later
+  slices.
+
+## Shared state across processes
+
+`shared_state.cc` on Darwin is now a POSIX shared memory object named from
+`ANDROID_DATA`: `/gesher-<hash>-audio` (`<hash>` is the Java `hashCode` of the
+lower-cased `ANDROID_DATA`, as the Windows mapping name; 20 characters, under
+macOS's 31). The first process creates it (O_EXCL), sizes it and initializes it;
+the others wait for its size and magic. The spin lock holds its owner's pid, so a
+lock left by a process that died inside it is taken over once the owner is gone.
+macOS removes a shm object only at `shm_unlink` or reboot, so volumes persist
+until reboot. If the object cannot be made the state is process-local and a
+warning says so. Proof: `audio_tone_test shared` (CI) writes volumes in one
+process and reads them in a child, and back.
+
+## CI proof (hosted runners have no audio devices)
+
+`macos-probe.yml`, "Build and run audio tone test": builds the Engine, both
+file sinks, the CoreAudio sink and the shared state with the three frameworks,
+then runs `capture` (the slice-1 tone proof through the WAV path), `null`,
+`device` (CoreAudio if the runner has a device, else the Null sink with a
+reason; the `DEVICE:` line says which) and `shared`. This is a compile and
+selection proof; it is not a claim that sound was heard.
+
+## Test-Mac runbook: the hardware acceptance (not CI)
+
+Needs a Mac with a working default output device (speakers or headphones), built
+from this branch.
+
+1. Build: `clang++ -std=gnu++17 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio tests/mac/audio_tone_test.cc compat/media/audio/engine.cc compat/media/audio/sink_file.cc compat/media/audio/sink_coreaudio.cc compat/media/audio/shared_state.cc -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -o audio_tone_test`
+2. Quiet the machine (no other heavy work), set the output volume to a
+   comfortable level, run `./audio_tone_test hardware 60 2>&1 | tee audio-hw.log`.
+3. Pass criteria, all of them:
+   - the output line starts `CoreAudio (AUHAL) on <device>:` and names the
+     device's rate and `256-frame callbacks` (if the device's range forces
+     another size, record it);
+   - a steady 440 Hz tone is audible for the full 60 seconds, no clicks or gaps;
+   - `audio-hw.log` contains no `underruns so far` line (the Engine logs one
+     whenever the count rises) and no `audio output closed: N underruns` line;
+   - the process exits 0 (`audio_tone_test hardware: all passed`).
+4. Repeat on the built-in speakers and on one other device (Bluetooth or USB)
+   if available, with the Mac's rate set to something other than 48 kHz (Audio
+   MIDI Setup) once: the log's rate must be the device's, not 48000.
+5. Record the result (device, rate, buffer frames, underruns) in the PR.
