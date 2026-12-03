@@ -1,7 +1,8 @@
 // Host libc entry points for the Darwin backend. gesher-base defines the
 // POSIX names itself (open, read, ...), so the backend reaches libSystem's
-// through dlsym(RTLD_NEXT) — the classic interposition route — instead of
-// recursing into its own definitions.
+// through the host dlsym bootstrapped by HostDlsym() below -- never through
+// the unqualified dlsym symbol, which is gesher's own definition in this
+// library (see HostDlsym).
 #pragma once
 
 #include <dlfcn.h>
@@ -11,9 +12,30 @@
 namespace gesher {
 namespace host {
 
+using DlsymFn = void* (*)(void*, const char*);
+
+// libSystem's dlsym, bootstrapped in dlfcn_darwin.cc by scanning dyld's
+// image list and parsing libdyld's export trie for _dlsym. Resolve must
+// never call the unqualified dlsym symbol: this library defines dlsym
+// itself, so that call bound to gesher's own definition, whose bootstrap
+// called Resolve("dlsym") and re-entered its own function-local static
+// initialiser -- the __cxa_guard recursive-init abort that killed
+// base_smoke with exit 134. The bootstrap is lock-free (atomics only),
+// so Resolve is safe from static initialisers and host signal handlers.
+// Returns nullptr if the bootstrap fails.
+DlsymFn HostDlsym();
+
 template <typename Fn>
 Fn Resolve(const char* name) {
-  return reinterpret_cast<Fn>(dlsym(RTLD_NEXT, name));
+  DlsymFn host_dlsym = HostDlsym();
+  if (host_dlsym == nullptr) return nullptr;
+  // Darwin RTLD_NEXT is -1, spelled out so the guest <dlfcn.h> values
+  // cannot drift this host call. RTLD_NEXT finds libSystem only under
+  // the static link: gesher_posix is STATIC and linked into the
+  // executable, so "next" after the executable is libSystem. Built as
+  // a dylib loaded after libSystem, RTLD_NEXT would skip it and this
+  // lookup would need a different handle.
+  return reinterpret_cast<Fn>(host_dlsym(reinterpret_cast<void*>(-1), name));
 }
 
 using ReadFn = ssize_t (*)(int, void*, size_t);
