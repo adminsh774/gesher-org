@@ -451,7 +451,8 @@ void SetStreamGainFromSession(int stream, float level, bool muted) {
 }
 
 void SetMasterVolume(float v) {
-  State()->master_volume = std::clamp(v, 0.0f, 1.0f);
+  // NaN is silence, never a poisoned sample (clamp passes NaN through).
+  State()->master_volume = std::isnan(v) ? 0.0f : std::clamp(v, 0.0f, 1.0f);
   Bump(State());
 }
 float GetMasterVolume() { return State()->master_volume; }

@@ -9,13 +9,13 @@
 //   audio_routing_test           router + state (+ capture on the host)
 //
 // Exit 0 when every check passed. Built by macos-probe.yml directly (macOS):
-//   clang++ -std=gnu++20 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio \
-//     tests/mac/audio_routing_test.cc compat/media/audio/{devices,devices_coreaudio,shared_state,capture,\
-//     capture_coreaudio,engine,sink_file,sink_coreaudio}.cc -framework AudioToolbox -framework CoreAudio \
+//   clang++ -std=gnu++20 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio
+//     tests/mac/audio_routing_test.cc compat/media/audio/{devices,devices_coreaudio,shared_state,capture,
+//     capture_coreaudio,engine,sink_file,sink_coreaudio}.cc -framework AudioToolbox -framework CoreAudio
 //     -framework CoreFoundation -o audio_routing_test
 // and on the Linux host with the host stubs:
-//   c++ -std=gnu++20 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio -pthread \
-//     tests/mac/audio_routing_test.cc compat/media/audio/{devices,shared_state,capture,engine,sink_file}.cc \
+//   c++ -std=gnu++20 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio -pthread
+//     tests/mac/audio_routing_test.cc compat/media/audio/{devices,shared_state,capture,engine,sink_file}.cc
 //     -o audio_routing_test
 
 #include <atomic>
@@ -87,6 +87,58 @@ class FakeBackend : public DeviceBackend {
   uint64_t default_[2] = {0, 0};
   std::function<void()> changed_;
 };
+
+
+// A backend whose List() on the thread that set `slow` returns its snapshot
+// late: the shape of a refresher that took its snapshot, was descheduled, and
+// applies it after a newer refresher has already run.
+thread_local bool g_slow_thread = false;
+thread_local bool g_slow_have_default = false;
+thread_local uint64_t g_slow_default = 0;
+class SlowBackend : public FakeBackend {
+ public:
+  // The slow thread reads the default once, holds it while it dawdles, and keeps
+  // answering with that value: its whole snapshot is of the moment it started.
+  uint64_t DefaultDevice(Direction dir) override {
+    if (!g_slow_thread) return FakeBackend::DefaultDevice(dir);
+    if (!g_slow_have_default) {
+      g_slow_default = FakeBackend::DefaultDevice(dir);
+      g_slow_have_default = true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
+    return g_slow_default;
+  }
+};
+
+int RouterConcurrent() {
+  const Direction out = Direction::kOutput;
+  uint64_t now = 1000;
+  auto clock = [&] { return now; };
+  SlowBackend fake;
+  fake.Plug(out, 10, "Built-in Speakers");
+  fake.Plug(out, 20, "USB DAC");
+  fake.SetDefault(out, 10);
+  {
+    // settle 0: every change applies on the Refresh that sees it, so a stale
+    // snapshot applied last would land the route on the vanished device.
+    DeviceRouter router(&fake, clock, 0);
+    Expect(router.Route(out) == 10, "concurrent: starts on the default");
+    fake.SetDefault(out, 20);  // marks stale; the slow refresher will snapshot {10,20} default 20
+    std::thread slow([&] {
+      g_slow_thread = true;
+      router.Route(out);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));  // the slow refresher holds its snapshot now
+    fake.Unplug(out, 20);                                         // the DAC vanishes
+    fake.SetDefault(out, 10);
+    std::thread fresh([&] { router.Route(out); });
+    slow.join();
+    fresh.join();
+    Expect(router.Route(out) == 10, "concurrent: two refreshers straddling an unplug leave the route on the surviving device");
+    Expect(router.ShouldReopen(out, 20, nullptr) && router.Route(out) != 20, "concurrent: a stream still on the vanished device is told to move");
+  }
+  return failures;
+}
 
 int Router() {
   const Direction out = Direction::kOutput, in = Direction::kInput;
@@ -234,6 +286,10 @@ int SharedGains() {
   SetCaptureVolume(NAN);
   Expect(CaptureGain() == 0.0f, "state: NaN capture volume is silence, not a poisoned sample");
   SetCaptureVolume(1.0f);
+  SetMasterVolume(NAN);
+  Expect(OutputGain() == 0.0f && GetMasterVolume() == 0.0f, "state: NaN master volume is silence, not a poisoned sample");
+  SetMasterVolume(1.0f);
+  Expect(OutputGain() == 1.0f, "state: master volume recovers after a NaN");
   SetMasterVolume(0.5f);
   SetMasterMute(true);
   Expect(OutputGain() == 0.0f && GetMasterVolume() == 0.5f, "state: master mute silences output and keeps the volume");
@@ -374,6 +430,8 @@ int main(int argc, char** argv) {
   int rc = 0;
   if (strcmp(mode, "router") == 0) {
     rc = Router();
+    RouterConcurrent();
+    rc = failures;
   } else if (strcmp(mode, "state") == 0) {
     rc = SharedGains();
 #ifndef __APPLE__
@@ -386,6 +444,7 @@ int main(int argc, char** argv) {
 #endif
   } else if (strcmp(mode, "all") == 0) {
     Router();
+    RouterConcurrent();
     SharedGains();
 #ifndef __APPLE__
     Capture();

@@ -71,6 +71,15 @@ uint64_t DeviceRouter::Candidate(Direction dir, const std::vector<DeviceInfo>& d
 
 void DeviceRouter::Refresh(Direction dir) {
   const int side = static_cast<int>(dir);
+  // One refresher at a time, from the staleness check to the apply: the
+  // snapshot is taken and applied inside this lock, so two refreshers that
+  // straddle an unplug cannot apply the staler snapshot last. (dirty_ is
+  // cleared before the snapshot, so a change that arrives while it is being
+  // taken re-marks the side stale and is picked up by the next Refresh.) The
+  // backend may take its own lock but never calls back into the router while
+  // it holds it, so holding refresh_mu_ across the backend calls cannot
+  // deadlock.
+  std::lock_guard<std::mutex> refresh_lock(refresh_mu_);
   {
     std::lock_guard<std::mutex> lock(mu_);
     const Side& s = side_[side];
