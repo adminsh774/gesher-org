@@ -3,8 +3,10 @@
 
     aconfig_header.py <flags.aconfig> <values> > <package>.h
 
-Only the read-only accessor API is generated: one constexpr function per flag
-in the package namespace, plus the COM_..._FLAG macros. Values come from a
+Generated: one constexpr function per flag in the package namespace, a flat
+package-prefixed inline accessor per flag (`<package_with_underscores>_<name>()`,
+the shape AOSP code such as art's flags.cc calls for read-write flags), plus the
+COM_..._FLAG macros. Values come from a
 `[<package>.]<name>=true|false` file; unlisted flags are false, as in an
 unconfigured build.
 """
@@ -72,7 +74,10 @@ def main():
     out += ['', '#ifdef __cplusplus', f'namespace {namespace} {{', '']
     for name in names:
         out.append(f'constexpr inline bool {name}() {{ return {guard.upper()}_{name.upper()}; }}')
-    out += ['', f'}}  // namespace {namespace}', '#endif', '']
+    out += ['', f'}}  // namespace {namespace}', '']
+    for name in names:
+        out.append(f'inline bool {guard}_{name}() {{ return {guard.upper()}_{name.upper()}; }}')
+    out += ['', '#endif', '']
     sys.stdout.write('\n'.join(out))
 
 

@@ -32,7 +32,12 @@ add_library(log STATIC
   ${CMAKE_SOURCE_DIR}/compat/posix/src/android_log.cc)
 target_include_directories(log PUBLIC ${_l}/include)
 target_include_directories(log PRIVATE ${_l} ${_b}/include ${_core}/libcutils/include)
-target_link_options(log INTERFACE -Wl,-u,gesher_android_log_anchor)
+# Mach-O's -u takes the symbol as the linker sees it, with the C leading underscore.
+if(APPLE)
+  target_link_options(log INTERFACE -Wl,-u,_gesher_android_log_anchor)
+else()
+  target_link_options(log INTERFACE -Wl,-u,gesher_android_log_anchor)
+endif()
 target_compile_definitions(log PRIVATE
   LIBLOG_LOG_TAG=1006 SNET_EVENT_LOG_TAG=1397638484 ANDROID_DEBUGGABLE=0)
 target_compile_options(log PRIVATE -Wall -Wextra)
