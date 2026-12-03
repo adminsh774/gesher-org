@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -223,6 +224,30 @@ struct PosixTimer {
 std::mutex g_timers_mutex;
 std::map<timer_t, std::shared_ptr<PosixTimer>> g_timers;
 
+// TimerThread holds a shared_ptr to its own PosixTimer, so destroying
+// g_timers at exit only drops each refcount to 1: ~PosixTimer never runs
+// and the threads keep firing EnqueueProcess through static destruction.
+// Stop and join every live timer from an atexit handler instead (the
+// destructor stays as the backstop for timer_delete). The handler is
+// registered after g_timers is constructed, so it runs while the map is
+// still alive; in a forked child the inherited handler sees the cleared
+// map and no-ops until the child creates timers of its own.
+void StopAllTimersAtExit() {
+  std::map<timer_t, std::shared_ptr<PosixTimer>> timers;
+  {
+    std::lock_guard<std::mutex> lock(g_timers_mutex);
+    timers.swap(g_timers);
+  }
+  for (auto& [id, timer] : timers) {
+    timer->stop.store(true);
+  }
+  for (auto& [id, timer] : timers) {
+    if (timer->thread.joinable()) timer->thread.join();
+  }
+}
+
+std::once_flag g_timers_atexit_once;
+
 void TimerThread(std::shared_ptr<PosixTimer> timer) {
   while (!timer->stop.load()) {
     int64_t now_ns;
@@ -294,6 +319,8 @@ int timer_create(clockid_t clockid, struct sigevent* sevp, timer_t* timerid) {
     errno = EINVAL;
     return -1;
   }
+  std::call_once(gesher::g_timers_atexit_once,
+                 [] { std::atexit(gesher::StopAllTimersAtExit); });
   auto timer = std::make_shared<gesher::PosixTimer>();
   timer->clockid = clockid;
   if (sevp != nullptr) {
