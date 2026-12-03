@@ -254,15 +254,15 @@ inline void Call(void* f, uint64_t* args, int count) {
   }
 }
 #else
-using guest_arm64::AddCode;
-using guest_arm64::BindHostFunction;
+using gesher::arm64::AddCode;
+using gesher::arm64::BindHostFunction;
 using gesher::arm64::Call;
-using guest_arm64::CallIfuncResolver;
-using guest_arm64::EnsureLoaded;
-using guest_arm64::GuestSymbol;
-using guest_arm64::RemoveCode;
-using guest_arm64::TlsDescStatic;
-using guest_arm64::UnbindHostFunction;
+using gesher::arm64::CallIfuncResolver;
+using gesher::arm64::EnsureLoaded;
+using gesher::arm64::GuestSymbol;
+using gesher::arm64::RemoveCode;
+using gesher::arm64::TlsDescStatic;
+using gesher::arm64::UnbindHostFunction;
 #endif
 }  // namespace guest_arm64
 
