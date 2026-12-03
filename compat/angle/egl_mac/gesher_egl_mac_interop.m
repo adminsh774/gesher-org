@@ -47,11 +47,11 @@ static const GesherMacFormat kFormats[] = {
      "verify on the target GPU (probe prints the result)"},
     {GESHER_AHB_R8_UNORM, "R8_UNORM", 1, FOURCC('L', '0', '0', '8'), MTLPixelFormatR8Unorm, 1, "single channel"},
     {GESHER_AHB_R10G10B10A2_UNORM, "R10G10B10A2_UNORM", 1, FOURCC('l', '1', '0', 'r'), MTLPixelFormatBGR10A2Unorm, 4,
-     "IOSurface l10r is B10G10R10A2 in memory: channel order differs from Android's R10G10B10A2, so the guest sees red/blue swapped unless it is told; probe prints whether Metal accepts it"},
+     "IOSurface l10r is B10G10R10A2 in memory; make_texture returns an R<->B swizzled view so the guest sees R10G10B10A2 (swizzle-on-bind decision); probe prints whether Metal accepts the surface"},
     {GESHER_AHB_R8G8B8_UNORM, "R8G8B8_UNORM", 0, 0, 0, 3,
-     "no 3-byte Metal/IOSurface format: zero-copy refused (ENOTSUP); fallback only (CPU buffer, glTexImage2D)"},
+     "no 3-byte Metal/IOSurface format: zero-copy refused (ENOTSUP); CPU buffer path (glTexImage2D)"},
     {GESHER_AHB_R5G6B5_UNORM, "R5G6B5_UNORM", 0, 0, 0, 2,
-     "IOSurface has no 565 format Metal can view: zero-copy refused (ENOTSUP); fallback only"},
+     "IOSurface has no 565 format Metal can view: zero-copy refused (ENOTSUP); CPU buffer path"},
     {0, NULL, 0, 0, 0, 0, NULL}};
 
 const GesherMacFormat* gesher_egl_mac_formats(void) { return kFormats; }
@@ -173,7 +173,28 @@ static id<MTLTexture> make_texture(EGLDisplay dpy, GesherMacBuffer* buf, MTLPixe
                                                                            mipmapped:NO];
   d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
   d.storageMode = MTLStorageModeShared;
-  return [device newTextureWithDescriptor:d iosurface:buf->surface plane:0];  // nil on any mismatch
+  id<MTLTexture> tex = [device newTextureWithDescriptor:d iosurface:buf->surface plane:0];
+  if (!tex) return nil;  // nil on any mismatch
+  if (buf->format->ahb_format == GESHER_AHB_R10G10B10A2_UNORM) {
+    // Swizzle on bind (production decision): the l10r surface stores
+    // B10G10R10A2, so an unswizzled view would hand the guest red/blue
+    // swapped. A swizzled view keeps zero-copy and guest-correct
+    // channels; telling the guest a different format would break the
+    // Android format contract. Render-target writes through the view
+    // rely on Metal applying the swizzle on store (ANGLE's Metal
+    // backend relies on the same); verified on the test Mac.
+    MTLTextureSwizzleChannels swizzle =
+        MTLTextureSwizzleChannelsMake(MTLTextureSwizzleBlue, MTLTextureSwizzleGreen,
+                                      MTLTextureSwizzleRed, MTLTextureSwizzleAlpha);
+    id<MTLTexture> view = [tex newTextureViewWithPixelFormat:fmt
+                                                  textureType:MTLTextureType2D
+                                                       levels:NSMakeRange(0, 1)
+                                                       slices:NSMakeRange(0, 1)
+                                                      swizzle:swizzle];
+    if (!view) return nil;
+    return view;
+  }
+  return tex;
 }
 
 GesherMacImage* gesher_egl_mac_image_create(EGLDisplay dpy, EGLenum target, void* client_buffer,
