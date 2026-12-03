@@ -665,7 +665,7 @@ int BIONIC_SYSV ClockNanosleep(int clock, int flags, const LinuxTimespec* req, L
 }
 int BIONIC_SYSV ClockGetcpuclockid(int pid, int* clock) {
 #ifdef __APPLE__
-  if (pid != 0 && pid != static_cast<int>(getpid())) return kESRCH;
+  if (pid != 0 && pid != static_cast<int>(::getpid())) return kESRCH;
 #else
   if (pid != 0 && pid != static_cast<int>(GetCurrentProcessId())) return kESRCH;
 #endif
@@ -857,7 +857,7 @@ int BIONIC_SYSV Lockf(int fd, int cmd, int64_t length) {
     case 3:  // F_TEST uses a read-lock query, matching bionic's lockf64.
       lock.l_type = F_RDLCK;
       if (fcntl(fd, F_GETLK, &lock) < 0) return -1;
-      if (lock.l_type == F_UNLCK || lock.l_pid == getpid()) return 0;
+      if (lock.l_type == F_UNLCK || lock.l_pid == ::getpid()) return 0;
       return errno = EACCES, -1;
     default:
       return errno = kEINVAL, -1;
@@ -878,7 +878,7 @@ int BIONIC_SYSV Fallocate(int fd, int mode, int64_t off, int64_t len) {
 void BIONIC_SYSV Sync() {}
 int BIONIC_SYSV Getpid() {
 #ifdef __APPLE__
-  return static_cast<int>(getpid());
+  return static_cast<int>(::getpid());
 #else
   return static_cast<int>(GetCurrentProcessId());
 #endif

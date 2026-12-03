@@ -713,7 +713,7 @@ int BIONIC_SYSV Putenv(char* assignment) { return gesher::PutEnvironment(assignm
 
 int BIONIC_SYSV Getpid() {
 #ifdef __APPLE__
-  return static_cast<int>(getpid());
+  return static_cast<int>(::getpid());
 #else
   return static_cast<int>(GetCurrentProcessId());
 #endif

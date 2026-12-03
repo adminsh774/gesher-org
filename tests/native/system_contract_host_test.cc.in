@@ -50,7 +50,12 @@ static void check(const char* label, int ok) {
 
 #define getgroups shim_getgroups
 #define dlsym system_symbol
+// The fixture compares against the host process id; on Darwin the
+// bionic and host getpid declarations are both visible here, so name
+// the host one explicitly (the fixture itself is shared with C).
+#define getpid() ::getpid()
 #include "system_contract_test.inc"
+#undef getpid
 
 int main(int argc, char** argv) {
   if (!shim_getgroups) {
