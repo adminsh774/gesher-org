@@ -93,6 +93,13 @@ timespec AbsMs(long ms) {
   return timespec{static_cast<time_t>(ns / 1000000000LL), static_cast<long>(ns % 1000000000LL)};
 }
 
+timespec AbsMsReal(long ms) {
+  timespec now;
+  clock_gettime(CLOCK_REALTIME, &now);
+  int64_t ns = now.tv_sec * 1000000000LL + now.tv_nsec + ms * 1000000LL;
+  return timespec{static_cast<time_t>(ns / 1000000000LL), static_cast<long>(ns % 1000000000LL)};
+}
+
 int QueueWait(volatile int* word, int expected, uint32_t bitset, long timeout_ms) {
   timespec timeout = AbsMs(timeout_ms);
   return gesher::Futex(word, FUTEX_WAIT_BITSET, expected, &timeout, nullptr,
@@ -114,8 +121,17 @@ int WakeBitset(volatile int* word, int count, uint32_t bitset) {
 }
 
 int PiLock(volatile int* word, long timeout_ms) {
-  timespec timeout = AbsMs(timeout_ms);
+  // FUTEX_LOCK_PI deadlines are absolute on CLOCK_REALTIME (LOCK_PI2's
+  // are monotonic); a monotonic deadline here would test a contract
+  // no caller uses.
+  timespec timeout = AbsMsReal(timeout_ms);
   return gesher::Futex(word, FUTEX_LOCK_PI, 0, &timeout, nullptr, 0);
+}
+
+int PiLock2(volatile int* word, long timeout_ms) {
+  // Bionic's PI timedlock path: FUTEX_LOCK_PI2, monotonic deadline.
+  timespec timeout = AbsMs(timeout_ms);
+  return gesher::Futex(word, FUTEX_LOCK_PI2, 0, &timeout, nullptr, 0);
 }
 
 int PiUnlock(volatile int* word) {
@@ -287,6 +303,16 @@ void TestPiInterruptAndTimeout() {
   Check(w2.rc == -1 && w2.err == ETIMEDOUT, "S7 PI waiter times out");
   Check(word == owner, "S7 FUTEX_WAITERS cleared after PI timeout");
   Check(PiUnlock(&word) == 0, "S7 owner unlocks");
+
+  // LOCK_PI2 (bionic's PI timedlock): a contended timed lock must
+  // report ETIMEDOUT at its monotonic deadline, not ENOSYS.
+  Check(PiLock(&word, 1000) == 0, "S7 owner re-acquires for LOCK_PI2");
+  Waiter w3;
+  w3.Start([&] { return PiLock2(&word, 200); });
+  w3.Join();
+  Check(w3.rc == -1 && w3.err == ETIMEDOUT, "S7 LOCK_PI2 waiter times out");
+  Check(word == owner, "S7 FUTEX_WAITERS cleared after LOCK_PI2 timeout");
+  Check(PiUnlock(&word) == 0, "S7 owner unlocks after LOCK_PI2");
 }
 
 // S8 (M1): ownership-vs-interrupt race. Exactly one consistent
