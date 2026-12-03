@@ -70,6 +70,7 @@
 #define O_SYNC      04010000
 #define O_RSYNC     O_SYNC
 #define O_PATH      010000000
+#define __O_TMPFILE 020000000
 #define O_TMPFILE   020200000
 // Files are always opened in binary mode; Windows code that asks for it
 // explicitly still compiles.
