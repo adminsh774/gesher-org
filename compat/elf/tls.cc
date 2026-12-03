@@ -406,9 +406,11 @@ Arena* CurrentArena() {
 #endif
 }
 
+#ifdef _WIN32
 // The stack's bottom that stays as Windows keeps it (its guarantee, ART's
 // protected region, fault_signals.cc's GrowStack rules), above the lowest page.
 constexpr size_t kStackBottomKeep = 0x10000;
+#endif
 
 // Linux maps a thread's whole stack; Windows commits it a page at a time behind
 // a guard page. Code built for Linux moves %rsp past many pages at once (a large

@@ -700,7 +700,9 @@ constexpr size_t kDataSlot = 256;
 constexpr size_t kDataRegionSize = size_t{1} << 20;  // 4096 slots
 std::mutex g_data_mutex;
 std::vector<Library*> g_data_owners;
+#ifdef _WIN32
 std::once_flag g_data_handler_once;
+#endif
 
 #ifdef _WIN32
 LONG CALLBACK UnresolvedDataHandler(EXCEPTION_POINTERS* info) {

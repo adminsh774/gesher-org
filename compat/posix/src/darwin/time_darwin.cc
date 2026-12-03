@@ -37,7 +37,7 @@ namespace {
 constexpr int kHostClockRealtime = 0;
 constexpr int kHostClockMonotonicRaw = 4;
 constexpr int kHostClockMonotonic = 6;
-constexpr int kHostClockUptimeRaw = 8;
+[[maybe_unused]] constexpr int kHostClockUptimeRaw = 8;  // CLOCK_UPTIME_RAW; no guest clock maps to it
 constexpr int kHostClockProcessCputime = 12;
 constexpr int kHostClockThreadCputime = 16;
 

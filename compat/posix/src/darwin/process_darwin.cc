@@ -288,8 +288,7 @@ void TranslateRusage(const void* host_raw, struct rusage* usage) {
   usage->ru_nivcsw = host->ru_nivcsw;
 }
 
-// Prctl state.
-std::atomic<int> g_dumpable{1};
+// Prctl state. (Dumpable lives in the ptrace state: ptrace_state_darwin.cc.)
 std::atomic<unsigned long> g_timerslack{50000};
 std::atomic<int> g_child_subreaper{0};
 std::atomic<int> g_pdeathsig{0};

@@ -85,7 +85,10 @@ extern "C" kern_return_t mach_vm_region(mach_port_t target_task, mach_vm_address
                                         uint32_t* info_count, mach_port_t* object_name);
 extern "C" kern_return_t mach_port_deallocate(mach_port_t task, mach_port_t name);
 constexpr int KERN_SUCCESS = 0;
-constexpr vm_prot_t VM_PROT_READ = 1, VM_PROT_WRITE = 2, VM_PROT_EXECUTE = 4, VM_PROT_COPY = 16;
+[[maybe_unused]] constexpr vm_prot_t VM_PROT_READ = 1;  // Mach protection bits; only WRITE|COPY are issued
+constexpr vm_prot_t VM_PROT_WRITE = 2;
+[[maybe_unused]] constexpr vm_prot_t VM_PROT_EXECUTE = 4;
+constexpr vm_prot_t VM_PROT_COPY = 16;
 constexpr int VM_REGION_BASIC_INFO_64 = 9;
 struct vm_region_basic_info_64 {
   vm_prot_t protection;

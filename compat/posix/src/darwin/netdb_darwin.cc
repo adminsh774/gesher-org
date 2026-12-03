@@ -39,8 +39,8 @@ constexpr int kHostNiNumericServ = 0x08;
 constexpr int kHostNiNoFqdn = 0x04;
 constexpr int kHostNiNameReqd = 0x10;
 constexpr int kHostNiDgram = 0x20;
-constexpr int kHostNiMaxHost = 1025;
-constexpr int kHostNiMaxServ = 32;
+[[maybe_unused]] constexpr int kHostNiMaxHost = 1025;  // host buffer size; guest buffers use guest NI_MAXHOST
+[[maybe_unused]] constexpr int kHostNiMaxServ = 32;    // host buffer size; guest buffers use guest NI_MAXSERV
 
 struct HostAddrinfo {
   int ai_flags;
