@@ -43,11 +43,14 @@ def main():
     declarations = "\n".join(no_includes((ROOT / name).read_text()) for name in (
         "compat/posix/include/gesher/file_description.h", "compat/posix/src/ofd_internal.h",
         "compat/posix/include/gesher/revocable_file.h", "compat/posix/src/revocable_internal.h"))
+    # Production guards the Win32 shared-section members with `#if defined(_WIN32)` since the
+    # Darwin port; this host contract models the Win32 boundary on Linux (same as the OFD script).
+    declarations = "#define _WIN32 1\n" + declarations + "\n#undef _WIN32\n"
     implementations = []
     for name in ("compat/posix/src/ofd.cc", "compat/posix/src/revocable_file.cc"):
         source = (ROOT / name).read_text()
         print(name + " SHA256 " + hashlib.sha256(source.encode()).hexdigest(), flush=True)
-        implementations.append(no_includes(source))
+        implementations.append("#define _WIN32 1\n" + no_includes(source) + "\n#undef _WIN32\n")
     fd = (subprocess.check_output(["git", "show", args.io_source_ref + ":compat/posix/src/fd.cc"],
                                   cwd=ROOT, text=True) if args.io_source_ref
           else (ROOT / "compat/posix/src/fd.cc").read_text())
