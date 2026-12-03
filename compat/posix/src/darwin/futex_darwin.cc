@@ -583,14 +583,33 @@ int Futex(volatile int* addr, int op, int val, const struct timespec* timeout,
       return PiLock(addr, nullptr, CLOCK_MONOTONIC, true);
     case FUTEX_UNLOCK_PI:
       return PiUnlock(addr);
-    case FUTEX_WAIT_REQUEUE_PI:
     case FUTEX_CMP_REQUEUE_PI: {
-      // Wait on addr, then take the PI lock at addr2 (requeue approximated
-      // by waking; the waiter then contends for addr2's PI lock).
-      if (command == FUTEX_CMP_REQUEUE_PI && *addr != val3) {
+      // The timeout slot is val2 (the requeue count), not a timespec —
+      // dereferencing it as one crashes on the small integer a caller
+      // passes (bionic's PI condvar broadcast passes val2 this way).
+      // Requeue is approximated by waking, as for FUTEX_CMP_REQUEUE:
+      // each woken FUTEX_WAIT_REQUEUE_PI waiter proceeds to PiLock(addr2)
+      // itself, so the broadcaster neither waits nor takes the lock.
+      if (*addr != val3) {
         errno = EAGAIN;
         return -1;
       }
+      int requeue_count = timeout != nullptr
+                              ? static_cast<int>(reinterpret_cast<intptr_t>(timeout))
+                              : 0;
+      if (val < 0 || requeue_count < 0) {
+        errno = EINVAL;
+        return -1;
+      }
+      int woken = UlockWake(addr, val);
+      woken += QueueWake(addr, val == INT_MAX ? INT_MAX : val - woken, 0xFFFFFFFFu);
+      int extra = UlockWake(addr, requeue_count == INT_MAX ? INT_MAX : requeue_count);
+      extra += QueueWake(addr, requeue_count == INT_MAX ? INT_MAX : requeue_count - extra,
+                         0xFFFFFFFFu);
+      return woken + extra;
+    }
+    case FUTEX_WAIT_REQUEUE_PI: {
+      // Wait on addr, then take the PI lock at addr2.
       int wait_result = UlockWait(addr, val, timeout, true, realtime);
       if (wait_result < 0) return wait_result;
       // The PI phase keeps the wait phase's absolute deadline and clock.

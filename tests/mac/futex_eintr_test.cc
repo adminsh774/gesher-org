@@ -33,6 +33,7 @@
 //   S20    PI ownership exit consumes the flag (deterministic)
 //   S21    host-signal EINTR through the ulock stub
 //   S22    timeout sanity; S23 wake-count semantics
+//   S24    CMP_REQUEUE_PI: timeout slot is val2, never a timespec
 //
 // Host-run recipe (Linux): the probe builds this on macOS directly.
 // On Linux the patch alone does not compile as-is — futex_interrupt.h
@@ -656,6 +657,52 @@ void TestWakeCount() {
   Check(zeros == 1 && timeouts == 1, "S23 wake count 1 wakes exactly one");
 }
 
+// S24: FUTEX_CMP_REQUEUE_PI — the timeout slot is val2 (the requeue
+// count), not a timespec. Bionic's PI condvar broadcast passes val2 as a
+// small integer cast to the timeout pointer; reading it as a deadline
+// dereferences that integer, and the shared wait-then-lock path would
+// also make the broadcaster wait and take the PI lock itself. The
+// waiter must instead be woken and take the PI lock on its own.
+void TestCmpRequeuePi() {
+  volatile int cond = 0;
+  volatile int pi_word = 0;
+  Check(PiLock(&pi_word, 1000) == 0, "S24 owner takes PI lock");
+  Waiter w;
+  w.Start([&] {
+    timespec timeout = AbsMs(5000);
+    int result = gesher::Futex(&cond, FUTEX_WAIT_REQUEUE_PI, 0, &timeout, &pi_word, 0);
+    if (result == 0) {
+      gesher::Futex(&pi_word, FUTEX_UNLOCK_PI, 0, nullptr, nullptr, 0);
+    }
+    return result;
+  });
+  WaitFor([&] { return w.started.load(); });
+  SleepMs(100);
+  // val=1 wake, val2=1 requeue (in the timeout slot), val3=0 (cond is 0).
+  int rc = gesher::Futex(&cond, FUTEX_CMP_REQUEUE_PI, 1,
+                         reinterpret_cast<const timespec*>(static_cast<intptr_t>(1)),
+                         &pi_word, 0);
+  Check(rc >= 1, "S24 CMP_REQUEUE_PI wakes the waiter");
+  SleepMs(50);
+  Check(!w.done.load(), "S24 waiter contends for the PI lock itself");
+  Check(PiUnlock(&pi_word) == 0, "S24 owner unlocks");
+  w.Join();
+  Check(w.rc == 0, "S24 waiter acquires PI lock after requeue");
+  Check(pi_word == 0, "S24 PI lock released by waiter");
+  // Compare mismatch: EAGAIN.
+  errno = 0;
+  int bad = gesher::Futex(&cond, FUTEX_CMP_REQUEUE_PI, 1,
+                          reinterpret_cast<const timespec*>(static_cast<intptr_t>(1)),
+                          &pi_word, 7);
+  Check(bad == -1 && errno == EAGAIN, "S24 CMP_REQUEUE_PI compare mismatch is EAGAIN");
+  // Negative val2: EINVAL, and the slot is never dereferenced.
+  errno = 0;
+  int neg = gesher::Futex(&cond, FUTEX_CMP_REQUEUE_PI, 1,
+                          reinterpret_cast<const timespec*>(static_cast<intptr_t>(-1)),
+                          &pi_word, 0);
+  Check(neg == -1 && errno == EINVAL, "S24 CMP_REQUEUE_PI negative val2 is EINVAL");
+}
+
 }  // namespace
 
 int main() {
@@ -685,6 +732,7 @@ int main() {
   TestHostSignalEintr();
   TestTimeout();
   TestWakeCount();
+  TestCmpRequeuePi();
 
   std::printf("futex_eintr_test: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
