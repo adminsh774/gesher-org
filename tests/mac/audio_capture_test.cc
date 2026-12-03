@@ -27,12 +27,12 @@
 //                                   errors, and a signal that is not all zeros
 //
 // Exit 0 when every check passed. Built by macos-probe.yml directly (macOS):
-//   clang++ -std=gnu++20 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio \
-//     tests/mac/audio_capture_test.cc compat/media/audio/{capture,capture_coreaudio,engine,sink_file,shared_state}.cc \
+//   clang++ -std=gnu++20 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio
+//     tests/mac/audio_capture_test.cc compat/media/audio/{capture,capture_coreaudio,engine,sink_file,shared_state}.cc
 //     -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -o audio_capture_test
 // and on the Linux host with the host stubs (capture_coreaudio.cc is not built there):
-//   c++ -std=gnu++20 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio -pthread \
-//     tests/mac/audio_capture_test.cc compat/media/audio/capture.cc compat/media/audio/engine.cc \
+//   c++ -std=gnu++20 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio -pthread
+//     tests/mac/audio_capture_test.cc compat/media/audio/capture.cc compat/media/audio/engine.cc
 //     compat/media/audio/sink_file.cc compat/media/audio/shared_state.cc -o audio_capture_test
 
 #include <atomic>
