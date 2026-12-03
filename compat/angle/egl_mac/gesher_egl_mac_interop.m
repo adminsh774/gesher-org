@@ -260,7 +260,11 @@ int gesher_egl_mac_buffer_upload_to_texture(GesherMacBuffer* buf, unsigned textu
   switch (buf->format->ahb_format) {
     case GESHER_AHB_R8_UNORM: fmt = GL_RED; internal = GL_R8; break;
     case GESHER_AHB_R16G16B16A16_FLOAT: type = GL_HALF_FLOAT; internal = GL_RGBA16F; break;
-    default: break;
+    case GESHER_AHB_R8G8B8A8_UNORM:
+    case GESHER_AHB_R8G8B8X8_UNORM: break;
+    default:
+      gesher_egl_mac_buffer_unlock(buf);
+      return GESHER_MAC_ENOTSUP;
   }
   glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(stride / buf->format->bytes_per_pixel));
   glTexImage2D(texture_target, 0, internal, (GLsizei)buf->width, (GLsizei)buf->height, 0, fmt, type, p);
@@ -280,8 +284,15 @@ int gesher_egl_mac_buffer_readback(GesherMacBuffer* buf) {
   uint8_t* p = gesher_egl_mac_buffer_lock(buf, &stride);
   if (!p) return GESHER_MAC_ENODEV;
   GLenum fmt = GL_RGBA, type = GL_UNSIGNED_BYTE;
-  if (buf->format->ahb_format == GESHER_AHB_R16G16B16A16_FLOAT) type = GL_HALF_FLOAT;
-  if (buf->format->ahb_format == GESHER_AHB_R8_UNORM) fmt = GL_RED;
+  switch (buf->format->ahb_format) {
+    case GESHER_AHB_R16G16B16A16_FLOAT: type = GL_HALF_FLOAT; break;
+    case GESHER_AHB_R8_UNORM: fmt = GL_RED; break;
+    case GESHER_AHB_R8G8B8A8_UNORM:
+    case GESHER_AHB_R8G8B8X8_UNORM: break;
+    default:
+      gesher_egl_mac_buffer_unlock(buf);
+      return GESHER_MAC_ENOTSUP;
+  }
   glPixelStorei(GL_PACK_ROW_LENGTH, (GLint)(stride / buf->format->bytes_per_pixel));
   glReadPixels(0, 0, (GLsizei)buf->width, (GLsizei)buf->height, fmt, type, p);
   glPixelStorei(GL_PACK_ROW_LENGTH, 0);
@@ -322,7 +333,7 @@ static void arm_state_finish(ArmState* a, int write_byte) {
 }
 
 struct GesherMacFenceSlot {
-  ArmState* arms;        // armed pipes not yet fired (context-thread only)
+  ArmState* arms;        // armed pipes not yet fired (guarded by g_arms_lock)
   EGLDisplay dpy;
   void* event;           // CFBridgingRetain'ed id<MTLSharedEvent>
   void* listener;        // CFBridgingRetain'ed MTLSharedEventListener
@@ -488,6 +499,8 @@ int gesher_egl_mac_fence_wait_fd(int fd, int timeout_ms) {
   int r = poll(&p, 1, timeout_ms);
   if (r < 0) return GESHER_MAC_EINVAL;
   if (r == 0) return 0;
+  // Error condition on the descriptor is not a signal either.
+  if (p.revents & POLLERR) return GESHER_MAC_EINVAL;
   // Closed / invalid descriptor: poll reports POLLNVAL, which is not a signal.
   if (p.revents & POLLNVAL) return GESHER_MAC_EINVAL;
   // Hangup with no data: the slot was destroyed before the signal (EOF), not a signal.
