@@ -126,6 +126,67 @@ int main(void) {
       gesher_egl_mac_buffer_free(b);
     }
 
+    // ---- R10G10B10A2 zero-copy: discriminating pixel R10=1023 G10=512 B10=0 A2=3.
+    // Android word 0xC00803FF (R[0-9] G[10-19] B[20-29] A[30-31]); l10r/BGR10A2 word
+    // 0xFFF80000 (B[0-9] G[10-19] R[20-29] A[30-31]). A readback word of 0xC00803FF means
+    // no swap happened: contract failure.
+    {
+      GesherMacBuffer* rb = NULL;
+      GesherMacImage* ri = NULL;
+      if (gesher_egl_mac_buffer_alloc(dpy, 16, 8, GESHER_AHB_R10G10B10A2_UNORM, &rb) == 0 &&
+          (ri = gesher_egl_mac_image_create(dpy, 0x3140, rb, NULL, &e2)) != NULL) {
+        size_t rstride = 0;
+        GLuint rtex = 0, rfbo = 0;
+        glGenTextures(1, &rtex);
+        glBindTexture(GL_TEXTURE_2D, rtex);
+        int rbrc = gesher_egl_mac_image_bind_texture(ri, GL_TEXTURE_2D);
+        glGenFramebuffers(1, &rfbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, rfbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rtex, 0);
+        GLenum rfs = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (rbrc == 0 && rfs == GL_FRAMEBUFFER_COMPLETE) {
+          // CPU -> GL
+          uint32_t* w = (uint32_t*)gesher_egl_mac_buffer_lock(rb, &rstride);
+          if (!w) contract("r10.cpu_to_gl", "IOSurface lock failed");
+          else {
+            for (uint32_t y = 0; y < 8; y++) {
+              uint32_t* row = (uint32_t*)((uint8_t*)w + y * rstride);
+              for (uint32_t x = 0; x < 16; x++) row[x] = 0xC00803FFu;
+            }
+            gesher_egl_mac_buffer_unlock(rb);
+            uint8_t rp[4] = {0};
+            glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rp);
+            kvf("r10.cpu_to_gl", "%u,%u,%u,%u (expect px0<=1, 127<=px1<=129, px2>=254, px3==255)", rp[0], rp[1], rp[2], rp[3]);
+            if (!(rp[0] <= 1 && rp[1] >= 127 && rp[1] <= 129 && rp[2] >= 254 && rp[3] == 255))
+              contract("r10.cpu_to_gl", "Android R10G10B10A2 word not seen with R/B swapped by GL");
+          }
+          // GL -> CPU
+          glClearColor(1.f, 0.5f, 0.f, 1.f);
+          glClear(GL_COLOR_BUFFER_BIT);
+          glFinish();
+          w = (uint32_t*)gesher_egl_mac_buffer_lock(rb, &rstride);
+          if (!w) contract("r10.gl_to_cpu", "IOSurface lock failed");
+          else {
+            uint32_t word = *(volatile uint32_t*)((uint8_t*)w + 1 * rstride + 4);
+            gesher_egl_mac_buffer_unlock(rb);
+            uint32_t a2 = word >> 30, r = (word >> 20) & 0x3FF, g = (word >> 10) & 0x3FF, b = word & 0x3FF;
+            kvf("r10.gl_to_cpu", "word=0x%08X A=%u R=%u G=%u B=%u (expect 0xFFF80000: A=3 R in [1022,1023] G in [511,512] B in [0,1])", word, a2, r, g, b);
+            if (word == 0xC00803FFu) contract("r10.gl_to_cpu", "no swap: readback word equals the Android layout");
+            else if (!(a2 == 3 && r >= 1022 && g >= 511 && g <= 512 && b <= 1)) contract("r10.gl_to_cpu", "readback word differs from the l10r contract");
+          }
+        } else {
+          kvf("r10.zero_copy", "unavailable (bind rc=%d, framebuffer status 0x%x)", rbrc, rfs);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &rfbo);
+        glDeleteTextures(1, &rtex);
+        gesher_egl_mac_image_destroy(dpy, ri);
+      } else {
+        kvf("r10.zero_copy", "unavailable (alloc/image; egl error 0x%x)", e2);
+      }
+      if (rb) gesher_egl_mac_buffer_free(rb);
+    }
+
     // ---- Fallback controls: RGBA8 uploads fine; BGRA8 and R10G10B10A2 are refused (no swizzle).
     {
       static const struct { const char* key; uint32_t fmt; int expect; } kCtl[] = {
