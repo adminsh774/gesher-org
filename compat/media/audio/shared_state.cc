@@ -439,7 +439,9 @@ void SetStreamGainFromSession(int stream, float level, bool muted) {
     SpinLock lock(s);
     for (int i = 0; i < kNumStreamTypes; i++) {
       if (StreamAlias(i) != a) continue;
-      int idx = std::clamp(static_cast<int>(std::lround(level * s->max_index[i])),
+      // lround(NaN) is undefined: NaN is silence, +/-inf clamps with the rest.
+      const float safe_level = std::isnan(level) ? 0.0f : std::clamp(level, 0.0f, 1.0f);
+      int idx = std::clamp(static_cast<int>(std::lround(safe_level * s->max_index[i])),
                            s->min_index[i], s->max_index[i]);
       int m = muted ? 1 : 0;
       if (s->index[i] != idx || s->muted[i] != m) changed = true;

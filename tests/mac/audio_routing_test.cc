@@ -264,7 +264,7 @@ int Router() {
 }
 
 int SharedGains() {
-  Expect(GetMasterVolume() == 1.0f || true, "state: opened");
+  Expect(GetMasterVolume() >= 0.0f && GetMasterVolume() <= 1.0f, "state: opened, master volume within [0, 1]");
   SetMasterVolume(1.0f);
   SetMasterMute(false);
   SetCaptureVolume(1.0f);
@@ -296,6 +296,17 @@ int SharedGains() {
   SetMasterMute(false);
   Expect(OutputGain() == 0.5f && CaptureGain() == 1.0f, "state: output gain follows master; capture independent");
   SetMasterVolume(1.0f);
+  // Session level feeds lround: NaN is silence, +inf clamps to full scale, -inf to zero.
+  InitStreamVolume(3, 0, 15);
+  SetStreamGainFromSession(3, NAN, false);
+  Expect(GetStreamVolume(3) == 0, "state: NaN session level is silence (index 0), not lround UB");
+  SetStreamGainFromSession(3, INFINITY, false);
+  Expect(GetStreamVolume(3) == GetStreamMaxVolume(3), "state: +inf session level clamps to full scale");
+  SetStreamGainFromSession(3, -INFINITY, false);
+  Expect(GetStreamVolume(3) == 0, "state: -inf session level clamps to silence");
+  SetStreamGainFromSession(3, 0.5f, false);
+  Expect(GetStreamVolume(3) > 0 && GetStreamVolume(3) < GetStreamMaxVolume(3), "state: a mid session level lands mid-range");
+  SetStreamGainFromSession(3, 1.0f, false);
   return failures;
 }
 

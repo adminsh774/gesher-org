@@ -88,6 +88,7 @@ class DeviceRouter {
     bool resolved = false;
     uint64_t generation = 0;
   };
+  // Caller holds mu_ (Refresh is the sole caller); do not lock here, mu_ is non-recursive.
   uint64_t Candidate(Direction dir, const std::vector<DeviceInfo>& devices, uint64_t def) const;
   void Refresh(Direction dir);
 
