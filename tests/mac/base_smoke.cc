@@ -31,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/eventfd.h>
@@ -101,6 +102,35 @@ bool ReadBack(const std::string& path, std::string* out) {
   *out = ReadAll(fd);
   close(fd);
   return true;
+}
+
+// ------------------------------------------------------- dlopen/dlsym
+
+void TestDlopenDlsym() {
+  g_current = "dl";
+  // Regression for the host-resolution bootstrap cycle: the first gesher
+  // dlsym/dlopen call used to re-enter its own static initialiser through
+  // host::Resolve and abort in __cxa_guard_acquire (exit 134) before any
+  // PASS/FAIL line printed. Running first makes that failure mode name
+  // this sub-test instead of open.*.
+  (void)dlerror();
+  void* host_read = dlsym(RTLD_NEXT, "read");
+  Check(host_read != nullptr, "dl.dlsym_next: RTLD_NEXT finds a host read");
+  Check(host_read != reinterpret_cast<void*>(&read),
+        "dl.dlsym_next_skips_gesher: RTLD_NEXT does not return gesher's own read");
+  Check(dlsym(RTLD_NEXT, "read") == host_read, "dl.dlsym_twice: second lookup agrees");
+  void* handle = dlopen(nullptr, RTLD_NOW);
+  Check(handle != nullptr, "dl.dlopen_null: main-program handle");
+  if (handle != nullptr) {
+    Check(dlsym(handle, "read") != nullptr, "dl.dlsym_handle: read through the main handle");
+  }
+  Check(dlsym(RTLD_NEXT, "gesher_no_such_symbol_xyz") == nullptr,
+        "dl.dlsym_missing: unknown symbol is null");
+  Check(dlerror() != nullptr, "dl.dlerror: a failed lookup leaves an error string");
+  Check(dlerror() == nullptr, "dl.dlerror_clears: dlerror clears after one read");
+  Dl_info info{};
+  Check(host_read != nullptr && dladdr(host_read, &info) != 0 && info.dli_fbase != nullptr,
+        "dl.dladdr: host read resolves to a module");
 }
 
 // ---------------------------------------------------------------- open()
@@ -514,6 +544,7 @@ int main() {
   }
   std::printf("INFO: scratch directory %s\n", g_dir.c_str());
 
+  TestDlopenDlsym();
   TestOpen();
   TestFcntl();
   TestPipes();

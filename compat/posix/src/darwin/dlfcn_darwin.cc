@@ -4,8 +4,13 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <stdint.h>
 
 #include <atomic>
 #include <mutex>
@@ -133,7 +138,378 @@ int HostFlags(int flags) {
   return host;
 }
 
+// ---------------------------------------------------------------------------
+// Host dlsym bootstrap.
+//
+// gesher defines dlsym/dlopen/... in this file, so host::Resolve cannot
+// reach libSystem by calling dlsym: the unqualified call binds to the
+// definition below, whose host pointer used to be a function-local static
+// initialised by Resolve("dlsym") -- Resolve called gesher dlsym, which
+// re-entered its own in-progress static initialisation and aborted in
+// __cxa_guard_acquire (base_smoke exit 134, probe 115). Every host::
+// Resolve in the backend funnelled through that cycle.
+//
+// The bootstrap below finds libSystem's _dlsym without calling any gesher
+// symbol: it scans dyld's loaded-image list (mach-o/dyld.h) for
+// libdyld.dylib (where _dlsym is defined; libSystem.B.dylib re-exports
+// it) and walks that image's Mach-O export trie. Publication is
+// lock-free (atomics only -- no call_once, no locks, no allocation, no
+// Resolve): the scan is pure, so any caller that finds the slot empty
+// runs it and publishes with a CAS. There is deliberately no spin-wait
+// for another thread's bootstrap: a host signal handler can call
+// Resolve on the very thread that is mid-bootstrap, and waiting for
+// that thread would deadlock; re-running the pure scan nested is safe
+// and returns the same pointer. No __cxa_guard sits anywhere on the
+// bootstrap path. The host dlopen/dlclose/dladdr/dlerror pointers are
+// derived from the bootstrapped dlsym the same way, one atomic slot
+// each.
+//
+// RTLD_NEXT from the bootstrapped dlsym rests on the static link:
+// gesher_posix is STATIC and linked into the executable, so the caller
+// image is the executable and RTLD_NEXT finds libSystem. If this code
+// were ever built as a dylib loaded after libSystem, RTLD_NEXT would
+// skip libSystem and the lookups below would need a different handle.
+
+constexpr uint64_t kExportFlagReexport = 0x02;
+constexpr uint64_t kExportFlagStubAndResolver = 0x10;
+constexpr uint64_t kExportFlagThreadLocal = 0x80;
+
+bool ReadUleb128(const uint8_t** cursor, const uint8_t* end, uint64_t* value) {
+  uint64_t result = 0;
+  unsigned shift = 0;
+  while (*cursor < end) {
+    uint8_t byte = **cursor;
+    ++(*cursor);
+    uint64_t low = static_cast<uint64_t>(byte & 0x7f);
+    if (shift >= 64 || (shift == 63 && low > 1)) return false;
+    result |= low << shift;
+    if ((byte & 0x80) == 0) {
+      *value = result;
+      return true;
+    }
+    shift += 7;
+  }
+  return false;
+}
+
+struct TrieSymbol {
+  bool found = false;
+  bool reexport = false;
+  uint64_t address = 0;       // symbol vmaddr (stub vmaddr for stub+resolver)
+  uint64_t ordinal = 0;       // reexport only
+  std::string_view imported;  // reexport only; empty means same name
+};
+
+bool ParseTrieTerminal(const uint8_t* p, const uint8_t* terminal_end, TrieSymbol* out) {
+  uint64_t flags = 0;
+  if (!ReadUleb128(&p, terminal_end, &flags)) return false;
+  if ((flags & kExportFlagThreadLocal) != 0) return false;
+  if ((flags & kExportFlagReexport) != 0) {
+    if (!ReadUleb128(&p, terminal_end, &out->ordinal)) return false;
+    const uint8_t* nul = p;
+    while (nul < terminal_end && *nul != 0) ++nul;
+    if (nul >= terminal_end) return false;
+    out->imported =
+        std::string_view(reinterpret_cast<const char*>(p), static_cast<size_t>(nul - p));
+    out->reexport = true;
+    out->found = true;
+    return true;
+  }
+  if ((flags & kExportFlagStubAndResolver) != 0) {
+    uint64_t stub = 0;
+    uint64_t resolver = 0;
+    if (!ReadUleb128(&p, terminal_end, &stub) || !ReadUleb128(&p, terminal_end, &resolver)) {
+      return false;
+    }
+    (void)resolver;
+    // The stub is a callable jump stub in __TEXT; dyld binds it on use.
+    out->address = stub;
+    out->found = true;
+    return true;
+  }
+  if (!ReadUleb128(&p, terminal_end, &out->address)) return false;
+  out->found = true;
+  return true;
+}
+
+bool LookupExportTrie(const uint8_t* trie, size_t trie_size, std::string_view symbol,
+                      TrieSymbol* out) {
+  const uint8_t* end = trie + trie_size;
+  size_t node_offset = 0;
+  std::string_view remaining = symbol;
+  for (int steps = 0; steps < 512; ++steps) {
+    if (node_offset >= trie_size) return false;
+    const uint8_t* p = trie + node_offset;
+    uint64_t terminal_size = 0;
+    if (!ReadUleb128(&p, end, &terminal_size)) return false;
+    if (terminal_size > static_cast<uint64_t>(end - p)) return false;
+    const uint8_t* terminal_end = p + static_cast<size_t>(terminal_size);
+    if (remaining.empty()) {
+      if (terminal_size == 0) return false;
+      return ParseTrieTerminal(p, terminal_end, out);
+    }
+    p = terminal_end;
+    if (p >= end) return false;
+    uint8_t child_count = *p++;
+    bool descended = false;
+    for (uint8_t i = 0; i < child_count; ++i) {
+      const uint8_t* label_start = p;
+      while (p < end && *p != 0) ++p;
+      if (p >= end) return false;
+      std::string_view label(reinterpret_cast<const char*>(label_start),
+                             static_cast<size_t>(p - label_start));
+      ++p;  // label NUL
+      uint64_t child_offset = 0;
+      if (!ReadUleb128(&p, end, &child_offset)) return false;
+      if (label.size() <= remaining.size() && remaining.substr(0, label.size()) == label) {
+        if (child_offset >= trie_size) return false;
+        node_offset = static_cast<size_t>(child_offset);
+        remaining.remove_prefix(label.size());
+        descended = true;
+        break;
+      }
+    }
+    if (!descended) return false;
+  }
+  return false;
+}
+
+struct ImageExports {
+  const uint8_t* trie = nullptr;
+  size_t trie_size = 0;
+  const mach_header_64* header = nullptr;
+};
+
+// Segment names are fixed 16-byte NUL-padded fields. Compared by hand:
+// the bootstrap path calls no libc function that could bind to a gesher
+// definition.
+bool SegmentNameIs(const char segname[16], const char* name) {
+  for (size_t i = 0; i < 16; ++i) {
+    if (segname[i] != name[i]) return false;
+    if (name[i] == '\0') return true;
+  }
+  return name[16] == '\0';
+}
+
+// Locates an image's export trie in memory. Export-trie offsets in the
+// load commands are file offsets; the __LINKEDIT segment's vmaddr/fileoff
+// delta plus the image slide converts them to runtime addresses. This
+// holds for dyld-shared-cache images (libdyld/libSystem) as well as
+// standalone dylibs: the cache builder keeps vmaddr/fileoff consistent
+// with the cache mapping, and slide is the cache slide.
+bool GetImageExports(uint32_t index, ImageExports* out) {
+  const mach_header_64* header =
+      reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(index));
+  if (header == nullptr || header->magic != MH_MAGIC_64) return false;
+  uint32_t export_off = 0;
+  uint32_t export_size = 0;
+  uint64_t linkedit_vmaddr = 0;
+  uint64_t linkedit_fileoff = 0;
+  bool have_linkedit = false;
+  const uint8_t* lc = reinterpret_cast<const uint8_t*>(header) + sizeof(mach_header_64);
+  const uint8_t* lc_end = lc + header->sizeofcmds;
+  for (uint32_t i = 0; i < header->ncmds; ++i) {
+    if (lc + sizeof(load_command) > lc_end) return false;
+    const load_command* cmd = reinterpret_cast<const load_command*>(lc);
+    if (cmd->cmdsize < sizeof(load_command) || lc + cmd->cmdsize > lc_end) return false;
+    if (cmd->cmd == LC_DYLD_EXPORTS_TRIE && cmd->cmdsize >= sizeof(linkedit_data_command)) {
+      const linkedit_data_command* data = reinterpret_cast<const linkedit_data_command*>(lc);
+      export_off = data->dataoff;
+      export_size = data->datasize;
+    } else if ((cmd->cmd == LC_DYLD_INFO || cmd->cmd == LC_DYLD_INFO_ONLY) &&
+               export_size == 0 && cmd->cmdsize >= sizeof(dyld_info_command)) {
+      const dyld_info_command* info = reinterpret_cast<const dyld_info_command*>(lc);
+      export_off = info->export_off;
+      export_size = info->export_size;
+    } else if (cmd->cmd == LC_SEGMENT_64 && cmd->cmdsize >= sizeof(segment_command_64)) {
+      const segment_command_64* seg = reinterpret_cast<const segment_command_64*>(lc);
+      if (SegmentNameIs(seg->segname, "__LINKEDIT")) {
+        linkedit_vmaddr = seg->vmaddr;
+        linkedit_fileoff = seg->fileoff;
+        have_linkedit = true;
+      }
+    }
+    lc += cmd->cmdsize;
+  }
+  if (!have_linkedit || export_size == 0 || linkedit_vmaddr < linkedit_fileoff) return false;
+  uintptr_t trie_addr = static_cast<uintptr_t>(_dyld_get_image_vmaddr_slide(index)) +
+                        static_cast<uintptr_t>(linkedit_vmaddr - linkedit_fileoff) + export_off;
+  out->trie = reinterpret_cast<const uint8_t*>(trie_addr);
+  out->trie_size = export_size;
+  out->header = header;
+  return true;
+}
+
+// Reexport ordinals count the dylib load commands (1-based, in order).
+bool DylibNameForOrdinal(const mach_header_64* header, uint64_t ordinal,
+                         std::string_view* basename) {
+  if (ordinal == 0) return false;
+  uint64_t current = 0;
+  const uint8_t* lc = reinterpret_cast<const uint8_t*>(header) + sizeof(mach_header_64);
+  const uint8_t* lc_end = lc + header->sizeofcmds;
+  for (uint32_t i = 0; i < header->ncmds; ++i) {
+    if (lc + sizeof(load_command) > lc_end) return false;
+    const load_command* cmd = reinterpret_cast<const load_command*>(lc);
+    if (cmd->cmdsize < sizeof(load_command) || lc + cmd->cmdsize > lc_end) return false;
+    if (cmd->cmd == LC_LOAD_DYLIB || cmd->cmd == LC_LOAD_WEAK_DYLIB ||
+        cmd->cmd == LC_REEXPORT_DYLIB || cmd->cmd == LC_LOAD_UPWARD_DYLIB ||
+        cmd->cmd == LC_LAZY_LOAD_DYLIB) {
+      ++current;
+      if (current == ordinal) {
+        if (cmd->cmdsize < sizeof(dylib_command)) return false;
+        const dylib_command* dylib = reinterpret_cast<const dylib_command*>(lc);
+        uint32_t name_offset = dylib->dylib.name.offset;
+        if (name_offset >= cmd->cmdsize) return false;
+        const char* name = reinterpret_cast<const char*>(lc + name_offset);
+        const char* cmd_end = reinterpret_cast<const char*>(lc + cmd->cmdsize);
+        const char* nul = name;
+        while (nul < cmd_end && *nul != 0) ++nul;
+        if (nul >= cmd_end) return false;
+        *basename = BaseName(std::string_view(name, static_cast<size_t>(nul - name)));
+        return true;
+      }
+    }
+    lc += cmd->cmdsize;
+  }
+  return false;
+}
+
+bool FindImageByBasename(std::string_view basename, uint32_t* index) {
+  // Snapshot the image count once: a concurrent dlopen can grow the
+  // list mid-scan, and indices below the snapshot stay valid (dyld
+  // appends; libdyld/libSystem never unload), while a half-added image
+  // beyond it is never read.
+  uint32_t count = _dyld_image_count();
+  for (uint32_t i = 0; i < count; ++i) {
+    const char* name = _dyld_get_image_name(i);
+    if (name != nullptr && BaseName(std::string_view(name)) == basename) {
+      *index = i;
+      return true;
+    }
+  }
+  return false;
+}
+
+void* FindSymbolInImage(uint32_t index, std::string_view symbol, int depth) {
+  if (depth > 4) return nullptr;
+  ImageExports exports;
+  if (!GetImageExports(index, &exports)) return nullptr;
+  TrieSymbol found;
+  if (!LookupExportTrie(exports.trie, exports.trie_size, symbol, &found)) return nullptr;
+  if (!found.reexport) {
+    // Trie terminal addresses (stub offsets included) are offsets from
+    // the mach header, not vmaddrs: dyld computes the runtime address
+    // as header + offset. The header pointer _dyld_get_image_header
+    // returns is already the runtime address (slide and base vmaddr
+    // included), so this is correct for standalone dylibs (__TEXT
+    // vmaddr 0) and shared-cache images alike; slide + offset alone
+    // would miss the cache base vmaddr.
+    return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(exports.header) +
+                                   static_cast<uintptr_t>(found.address));
+  }
+  std::string_view library;
+  if (!DylibNameForOrdinal(exports.header, found.ordinal, &library)) return nullptr;
+  uint32_t target = 0;
+  if (!FindImageByBasename(library, &target)) return nullptr;
+  std::string_view imported = found.imported.empty() ? symbol : found.imported;
+  return FindSymbolInImage(target, imported, depth + 1);
+}
+
+host::DlsymFn BootstrapHostDlsym() {
+  // libdyld defines _dlsym; libSystem.B re-exports it (followed above).
+  const char* candidates[] = {"libdyld.dylib", "libSystem.B.dylib"};
+  for (const char* candidate : candidates) {
+    uint32_t index = 0;
+    if (!FindImageByBasename(candidate, &index)) continue;
+    void* address = FindSymbolInImage(index, "_dlsym", 0);
+    if (address != nullptr) return reinterpret_cast<host::DlsymFn>(address);
+  }
+  return nullptr;
+}
+
+// Lock-free publication: one atomic slot per host pointer. A caller
+// that finds a slot empty computes the pointer (the pure scan above,
+// or one bootstrapped-dlsym lookup) and publishes with a CAS; the
+// first store wins and every caller returns the published value.
+// Concurrent first callers, static initialisers, and host signal
+// handlers interrupting a bootstrap all take the same path -- nothing
+// waits on another thread, so nothing can deadlock. A failed host-dlsym
+// bootstrap aborts in HostDlsym (F-B3-1) rather than caching or
+// returning null. (libdyld/libSystem are
+// registered before any initializer runs, so failure is a
+// cannot-happen guard; base_smoke's dl.* lines are the proof, and a
+// parse inconsistency returns null, never a guessed address.)
+std::atomic<host::DlsymFn> g_host_dlsym{nullptr};
+
+struct HostDlInfo {
+  const char* dli_fname;
+  void* dli_fbase;
+  const char* dli_sname;
+  void* dli_saddr;
+};
+
+using HostDlopenFn = void* (*)(const char*, int);
+using HostDlcloseFn = int (*)(void*);
+using HostDladdrFn = int (*)(const void*, HostDlInfo*);
+using HostDlerrorFn = char* (*)();
+
+std::atomic<HostDlopenFn> g_host_dlopen{nullptr};
+std::atomic<HostDlcloseFn> g_host_dlclose{nullptr};
+std::atomic<HostDladdrFn> g_host_dladdr{nullptr};
+std::atomic<HostDlerrorFn> g_host_dlerror{nullptr};
+
+static_assert(std::atomic<host::DlsymFn>::is_always_lock_free);
+static_assert(std::atomic<HostDlopenFn>::is_always_lock_free);
+static_assert(std::atomic<HostDlcloseFn>::is_always_lock_free);
+static_assert(std::atomic<HostDladdrFn>::is_always_lock_free);
+static_assert(std::atomic<HostDlerrorFn>::is_always_lock_free);
+
+template <typename Fn>
+Fn HostDlFn(std::atomic<Fn>& slot, const char* name) {
+  Fn fn = slot.load(std::memory_order_acquire);
+  if (fn != nullptr) return fn;
+  host::DlsymFn host_dlsym = host::HostDlsym();
+  if (host_dlsym == nullptr) return nullptr;
+  // Darwin RTLD_NEXT is -1, spelled out as in host::Resolve.
+  Fn found = reinterpret_cast<Fn>(host_dlsym(reinterpret_cast<void*>(-1), name));
+  if (found == nullptr) return nullptr;
+  Fn expected = nullptr;
+  slot.compare_exchange_strong(expected, found, std::memory_order_acq_rel,
+                               std::memory_order_acquire);
+  return slot.load(std::memory_order_acquire);
+}
+
+HostDlopenFn HostDlopen() { return HostDlFn(g_host_dlopen, "dlopen"); }
+HostDlcloseFn HostDlclose() { return HostDlFn(g_host_dlclose, "dlclose"); }
+HostDladdrFn HostDladdr() { return HostDlFn(g_host_dladdr, "dladdr"); }
+HostDlerrorFn HostDlerror() { return HostDlFn(g_host_dlerror, "dlerror"); }
+
+const char* HostDlError(const char* fallback) {
+  HostDlerrorFn fn = HostDlerror();
+  const char* error = fn != nullptr ? fn() : nullptr;
+  return error != nullptr ? error : fallback;
+}
+
 }  // namespace
+
+namespace host {
+
+DlsymFn HostDlsym() {
+  DlsymFn fn = g_host_dlsym.load(std::memory_order_acquire);
+  if (fn != nullptr) return fn;
+  DlsymFn found = BootstrapHostDlsym();
+  if (found == nullptr) {  // F-B3-1: cannot-happen guard; fail loudly, never call through null.
+    static const char msg[] = "gesher: host dlsym bootstrap failed (libdyld/libSystem _dlsym not found)\n";
+    (void)::write(2, msg, sizeof(msg) - 1);
+    ::abort();
+  }
+  DlsymFn expected = nullptr;
+  g_host_dlsym.compare_exchange_strong(expected, found, std::memory_order_acq_rel,
+                                       std::memory_order_acquire);
+  return g_host_dlsym.load(std::memory_order_acquire);
+}
+
+}  // namespace host
 }  // namespace gesher
 
 extern "C" {
@@ -147,8 +523,12 @@ void gesher_register_builtin_library(const char* name, const gesher_builtin_symb
 }
 
 void* dlopen(const char* filename, int flags) {
-  using Fn = void* (*)(const char*, int);
-  static Fn fn = gesher::host::Resolve<Fn>("dlopen");
+  gesher::HostDlopenFn fn = gesher::HostDlopen();
+  if (fn == nullptr) {
+    errno = ENOSYS;
+    gesher::SetError("dlopen", filename);
+    return nullptr;
+  }
   if (filename == nullptr) return fn(nullptr, gesher::HostFlags(flags));
   if (gesher::BuiltinLibrary* library = gesher::FindBuiltin(filename)) return library;
   if (gesher::IsElfFile(filename)) return gesher::OpenElf(filename, flags);
@@ -165,10 +545,7 @@ void* dlopen(const char* filename, int flags) {
   }
   void* handle = fn(open_name, gesher::HostFlags(flags));
   if (handle == nullptr) {
-    using ErrorFn = char* (*)();
-    static ErrorFn error_fn = gesher::host::Resolve<ErrorFn>("dlerror");
-    const char* host_error = error_fn();
-    gesher::g_last_error = host_error != nullptr ? host_error : "dlopen failed";
+    gesher::g_last_error = gesher::HostDlError("dlopen failed");
     gesher::g_has_error = true;
   }
   return handle;
@@ -194,8 +571,12 @@ void* dlsym(void* handle, const char* symbol) {
       return address;
     }
   }
-  using Fn = void* (*)(void*, const char*);
-  static Fn fn = gesher::host::Resolve<Fn>("dlsym");
+  gesher::host::DlsymFn fn = gesher::host::HostDlsym();
+  if (fn == nullptr) {
+    gesher::g_last_error = "dlsym: host dynamic linker unavailable";
+    gesher::g_has_error = true;
+    return nullptr;
+  }
   void* host_handle = handle;
   if (handle == RTLD_DEFAULT) {
     host_handle = reinterpret_cast<void*>(-2);  // Darwin RTLD_DEFAULT
@@ -204,10 +585,7 @@ void* dlsym(void* handle, const char* symbol) {
   }
   void* address = fn(host_handle, symbol);
   if (address == nullptr) {
-    using ErrorFn = char* (*)();
-    static ErrorFn error_fn = gesher::host::Resolve<ErrorFn>("dlerror");
-    const char* host_error = error_fn();
-    gesher::g_last_error = host_error != nullptr ? host_error : "dlsym failed";
+    gesher::g_last_error = gesher::HostDlError("dlsym failed");
     gesher::g_has_error = true;
   }
   return address;
@@ -236,14 +614,15 @@ int dlclose(void* handle) {
     }
     return 0;
   }
-  using Fn = int (*)(void*);
-  static Fn fn = gesher::host::Resolve<Fn>("dlclose");
+  gesher::HostDlcloseFn fn = gesher::HostDlclose();
+  if (fn == nullptr) {
+    gesher::g_last_error = "dlclose: host dynamic linker unavailable";
+    gesher::g_has_error = true;
+    return -1;
+  }
   int result = fn(handle);
   if (result != 0) {
-    using ErrorFn = char* (*)();
-    static ErrorFn error_fn = gesher::host::Resolve<ErrorFn>("dlerror");
-    const char* host_error = error_fn();
-    gesher::g_last_error = host_error != nullptr ? host_error : "dlclose failed";
+    gesher::g_last_error = gesher::HostDlError("dlclose failed");
     gesher::g_has_error = true;
   }
   return result;
@@ -256,15 +635,9 @@ char* dlerror(void) {
 }
 
 int dladdr(const void* addr, Dl_info* info) {
-  struct HostDlInfo {
-    const char* dli_fname;
-    void* dli_fbase;
-    const char* dli_sname;
-    void* dli_saddr;
-  };
-  using Fn = int (*)(const void*, HostDlInfo*);
-  static Fn fn = gesher::host::Resolve<Fn>("dladdr");
-  HostDlInfo host{};
+  gesher::HostDladdrFn fn = gesher::HostDladdr();
+  if (fn == nullptr) return 0;
+  gesher::HostDlInfo host{};
   int result = fn(addr, &host);
   if (result == 0) return 0;
   info->dli_fname = host.dli_fname;
