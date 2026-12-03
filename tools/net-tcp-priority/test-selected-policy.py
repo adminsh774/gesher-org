@@ -55,7 +55,7 @@ ROOT=Path(__file__).resolve().parents[2]
 #   floor at small caps where the harness holds several native descriptors
 #   at once. Test harness only; no production source changes.
 SOURCE_TRANSITIONS=(
- ('tools/net-tcp-priority/qualified/compat-bionic-shim-cc-getpid-darwin-drift-source','106b255aef27f92311df372dcc7a4f623dcea8abc0485779a3307aab8a62a56f'),
+ ('tools/net-tcp-priority/qualified/compat-bionic-shim-cc-getpid-darwin-drift-source','157c21b1fb094a618bc7c8de6bd88138a4538ac5aa5ff2f7c4851b46bdd55002'),
  ('tools/net-tcp-priority/qualified/tests-native-ofd-transfer-host-test-cc-in-darwin-drift-source','51efc236f285ac2a7f03ed0f31b7335c8b40eebadb9b0952ef0428e6c3b9968f'),
  ('tools/net-tcp-priority/qualified/n30-pipe-writers-source','30fce27ed2a9e92390488b546652e0bec4ea3cacba381c99bf97ce8a7ab67a5b'),
  ('tools/net-tcp-priority/qualified/robust-exit-status-source','66c37bf35e3ff6cb8286a7eaa7a11be4063bef97e4e6595ff305a64a12a0a667'),
