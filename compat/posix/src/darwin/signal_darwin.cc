@@ -600,14 +600,18 @@ void SignalHandlerCounts(uint64_t* ran, uint64_t* without_restart) {
 
 gesher_futex_interrupt* AttachThreadFutexInterrupt() {
   ThreadState* self = Self();
-  self->futex_attached.store(true, std::memory_order_release);
+  // Hook the cell (clearing any stale request) before Nudge can see the
+  // thread as attached; detach reverses the order. A Nudge that still
+  // lands in the detach window is serialized by the cell lock inside
+  // gesher_futex_interrupt_request/attach and cleared by the next attach.
   gesher_futex_interrupt_attach(&self->futex_cell);
+  self->futex_attached.store(true, std::memory_order_release);
   return &self->futex_cell;
 }
 
 void DetachThreadFutexInterrupt() {
-  gesher_futex_interrupt_attach(nullptr);
   Self()->futex_attached.store(false, std::memory_order_release);
+  gesher_futex_interrupt_attach(nullptr);
 }
 
 int ThreadKill(int tid, int sig) {

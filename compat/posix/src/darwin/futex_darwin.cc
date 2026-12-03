@@ -43,6 +43,9 @@ struct QueueWaiter {
   std::condition_variable cv;
   uint32_t bitset = 0xFFFFFFFF;
   bool woken = false;
+  // Set (under the queue mutex) by gesher_futex_interrupt_request through
+  // the cell registry: this wait ends with EINTR.
+  bool interrupted = false;
   bool pi = false;
   int32_t tid = 0;
 };
@@ -83,52 +86,120 @@ bool ConsumeInterrupt() {
                                      __ATOMIC_RELAXED);
 }
 
+// The interrupt registry (gesher/futex_interrupt.h): a waiting thread
+// publishes its current wait in its cell under the cell lock, and
+// gesher_futex_interrupt_request wakes exactly that wait. A queue wait
+// publishes its QueueWaiter and word; an ulock wait publishes only the word
+// (the kernel wakes it). Publication and request are serialized by the cell
+// lock, and the waiter rechecks ConsumeInterrupt after publishing, so a
+// request racing registration is either delivered to the published wait or
+// seen by the recheck — never lost.
+void PublishQueueWait(gesher_futex_interrupt* cell, QueueWaiter* waiter, volatile int* addr) {
+  pthread_mutex_lock(&cell->lock);
+  cell->waiter = waiter;
+  cell->address = addr;
+  pthread_mutex_unlock(&cell->lock);
+}
+
+void PublishUlockWait(gesher_futex_interrupt* cell, volatile int* addr) {
+  pthread_mutex_lock(&cell->lock);
+  cell->waiter = nullptr;
+  cell->address = addr;
+  pthread_mutex_unlock(&cell->lock);
+}
+
+void UnpublishWait(gesher_futex_interrupt* cell) {
+  pthread_mutex_lock(&cell->lock);
+  cell->waiter = nullptr;
+  cell->address = nullptr;
+  pthread_mutex_unlock(&cell->lock);
+}
+
+int64_t MonotonicNowNs() {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return now.tv_sec * 1000000000LL + now.tv_nsec;
+}
+
 int UlockWait(volatile int* addr, int expected, const struct timespec* timeout,
               bool absolute, bool realtime) {
+  gesher_futex_interrupt* cell = g_interrupt_cell;
+  // Value check first: a changed word returns EAGAIN even with an
+  // interrupt pending, as in the kernel.
+  if (*addr != expected) {
+    errno = EAGAIN;
+    return -1;
+  }
   if (ConsumeInterrupt()) {
     errno = EINTR;
     return -1;
   }
-  if (g_interrupt_cell != nullptr) g_interrupt_cell->address = addr;
-  int64_t remaining_us;
-  if (timeout == nullptr) {
-    remaining_us = -1;
-  } else if (absolute) {
-    struct timespec now;
-    clock_gettime(realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, &now);
-    int64_t deadline_ns = timeout->tv_sec * 1000000000LL + timeout->tv_nsec;
-    int64_t now_ns = now.tv_sec * 1000000000LL + now.tv_nsec;
-    remaining_us = (deadline_ns - now_ns) / 1000;
-    if (remaining_us < 0) remaining_us = 0;
-  } else {
-    remaining_us = (timeout->tv_sec * 1000000000LL + timeout->tv_nsec) / 1000;
+  // One monotonic deadline for the whole wait; an absolute deadline in
+  // another clock is converted once, through the clocks' current delta.
+  int64_t deadline_ns = -1;
+  if (timeout != nullptr) {
+    int64_t timeout_ns = timeout->tv_sec * 1000000000LL + timeout->tv_nsec;
+    if (absolute) {
+      struct timespec source_now;
+      clock_gettime(realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC, &source_now);
+      int64_t source_ns = source_now.tv_sec * 1000000000LL + source_now.tv_nsec;
+      deadline_ns = timeout_ns + (MonotonicNowNs() - source_ns);
+    } else {
+      deadline_ns = MonotonicNowNs() + timeout_ns;
+    }
   }
+  if (cell != nullptr) PublishUlockWait(cell, addr);
+  // The published word is cleared on every return, so a later request can
+  // never wake this (finished) wait's address.
+  struct UnpublishGuard {
+    gesher_futex_interrupt* cell;
+    ~UnpublishGuard() {
+      if (cell != nullptr) UnpublishWait(cell);
+    }
+  } guard{cell};
   while (true) {
     if (*addr != expected) {
       errno = EAGAIN;
       return -1;
     }
+    // Post-publication recheck: a request that raced the address-set is
+    // seen here, before blocking, instead of sleeping with a pending
+    // interrupt.
+    if (ConsumeInterrupt()) {
+      errno = EINTR;
+      return -1;
+    }
     uint32_t wait_us;
-    if (remaining_us < 0) {
+    if (deadline_ns < 0) {
       wait_us = 3600000000u;  // ~1h chunks; re-looped for infinite waits
-    } else if (remaining_us > 3600000000LL) {
-      wait_us = 3600000000u;
     } else {
-      wait_us = static_cast<uint32_t>(remaining_us);
+      int64_t remaining_ns = deadline_ns - MonotonicNowNs();
+      if (remaining_ns <= 0) {
+        errno = ETIMEDOUT;
+        return -1;
+      }
+      int64_t remaining_us = remaining_ns / 1000;
+      if (remaining_us == 0) remaining_us = 1;
+      wait_us = remaining_us > 3600000000LL ? 3600000000u
+                                            : static_cast<uint32_t>(remaining_us);
     }
     int result = __ulock_wait(kUlCompareAndWait | kUlNoErrno, const_cast<int*>(addr),
                               static_cast<uint64_t>(static_cast<uint32_t>(expected)), wait_us);
-    if (result == 0) return 0;
-    int error = -result;
-    if (error == ETIMEDOUT) {
-      if (remaining_us < 0) continue;
-      if (remaining_us > 3600000000LL) {
-        remaining_us -= 3600000000LL;
-        continue;
+    if (result == 0) {
+      // __ulock_wait reports no wake cause. An interrupt wake leaves the
+      // word unchanged, and so does a legal FUTEX_WAKE without a store —
+      // re-waiting on an unchanged word would lose that wakeup forever.
+      // Consume first: a consumed interrupt is EINTR; anything else is a
+      // genuine wake (a spurious 0 is always legal for futex waiters,
+      // which re-check the word).
+      if (ConsumeInterrupt()) {
+        errno = EINTR;
+        return -1;
       }
-      errno = ETIMEDOUT;
-      return -1;
+      return 0;
     }
+    int error = -result;
+    if (error == ETIMEDOUT) continue;  // the deadline check above decides
     if (error == EINTR) {
       ConsumeInterrupt();
       errno = EINTR;
@@ -177,20 +248,58 @@ int QueueWake(volatile int* addr, int count, uint32_t bitset) {
   return woken;
 }
 
+// Wakes the one queue waiter a cell registry entry names. The pointer is
+// only compared, never dereferenced, until it is found in the queue under
+// the queue mutex — a waiter that already exited has erased itself there,
+// so a request racing the exit finds nothing and touches nothing. PI
+// waiters are included: this is the only path that may wake them for a
+// signal (QueueWake keeps skipping them).
+int QueueWakeInterrupt(const volatile void* addr, void* waiter_ptr) {
+  auto queue = QueueFor(addr, false);
+  if (queue == nullptr) return 0;
+  std::lock_guard<std::mutex> lock(queue->mutex);
+  for (QueueWaiter* waiter : queue->waiters) {
+    if (static_cast<void*>(waiter) != waiter_ptr) continue;
+    waiter->interrupted = true;
+    waiter->cv.notify_one();
+    return 1;
+  }
+  return 0;
+}
+
 int QueueWait(volatile int* addr, int expected, uint32_t bitset, const struct timespec* timeout,
               bool realtime) {
   auto queue = QueueFor(addr, true);
   QueueWaiter waiter;
   waiter.bitset = bitset;
+  gesher_futex_interrupt* cell = g_interrupt_cell;
   std::unique_lock<std::mutex> lock(queue->mutex);
+  // Value check first: EAGAIN outranks a pending interrupt, as in the kernel.
   if (*addr != expected) {
     errno = EAGAIN;
     return -1;
   }
+  if (ConsumeInterrupt()) {
+    errno = EINTR;
+    return -1;
+  }
   queue->waiters.push_back(&waiter);
+  if (cell != nullptr) {
+    PublishQueueWait(cell, &waiter, addr);
+    // Registration race: a request that found no published waiter has set
+    // `requested` before releasing the cell lock, so this recheck sees it.
+    if (ConsumeInterrupt()) {
+      UnpublishWait(cell);
+      auto& waiters = queue->waiters;
+      waiters.erase(std::remove(waiters.begin(), waiters.end(), &waiter), waiters.end());
+      errno = EINTR;
+      return -1;
+    }
+  }
+  auto ready = [&] { return waiter.woken || waiter.interrupted; };
   int result = 0;
   if (timeout == nullptr) {
-    waiter.cv.wait(lock, [&] { return waiter.woken; });
+    waiter.cv.wait(lock, ready);
   } else {
     auto deadline = std::chrono::steady_clock::now();
     if (realtime) {
@@ -203,14 +312,35 @@ int QueueWait(volatile int* addr, int expected, uint32_t bitset, const struct ti
       deadline = std::chrono::steady_clock::time_point(
           std::chrono::nanoseconds(timeout->tv_sec * 1000000000LL + timeout->tv_nsec));
     }
-    if (!waiter.cv.wait_until(lock, deadline, [&] { return waiter.woken; })) {
+    if (!waiter.cv.wait_until(lock, deadline, ready)) {
       result = -1;
       errno = ETIMEDOUT;
     }
   }
   auto& waiters = queue->waiters;
   waiters.erase(std::remove(waiters.begin(), waiters.end(), &waiter), waiters.end());
+  if (cell != nullptr) UnpublishWait(cell);
+  // An interrupt delivered to this wait, or one that raced its wake or
+  // timeout, ends it with EINTR. ConsumeInterrupt runs unconditionally:
+  // it clears `requested` so the next wait is not poisoned by a signal
+  // already handled.
+  bool consumed = ConsumeInterrupt();
+  if (waiter.interrupted || consumed) {
+    errno = EINTR;
+    return -1;
+  }
   return result;
+}
+
+// A PI waiter leaving without the lock clears FUTEX_WAITERS when no PI
+// waiter remains; the owner still holds the lock, so the word goes from
+// owner|FUTEX_WAITERS back to owner. Caller holds the queue mutex and has
+// already erased its waiter.
+void ClearWaitersBitIfNoPiWaiters(const std::shared_ptr<AddressQueue>& queue, volatile int* addr) {
+  for (QueueWaiter* waiter : queue->waiters) {
+    if (waiter->pi) return;
+  }
+  *addr &= ~FUTEX_WAITERS;
 }
 
 int PiLock(volatile int* addr, const struct timespec* timeout, bool try_only) {
@@ -235,21 +365,51 @@ int PiLock(volatile int* addr, const struct timespec* timeout, bool try_only) {
   QueueWaiter waiter;
   waiter.pi = true;
   waiter.tid = tid;
+  gesher_futex_interrupt* cell = g_interrupt_cell;
   queue->waiters.push_back(&waiter);
-  int result = 0;
+  // The wait is decided only now: the EDEADLK, acquire and EBUSY exits
+  // above do not consume an interrupt. Publish, then recheck, as in
+  // QueueWait.
+  if (cell != nullptr) {
+    PublishQueueWait(cell, &waiter, addr);
+    if (ConsumeInterrupt()) {
+      UnpublishWait(cell);
+      auto& waiters = queue->waiters;
+      waiters.erase(std::remove(waiters.begin(), waiters.end(), &waiter), waiters.end());
+      ClearWaitersBitIfNoPiWaiters(queue, addr);
+      errno = EINTR;
+      return -1;
+    }
+  }
+  auto ready = [&] { return waiter.woken || waiter.interrupted; };
   if (timeout == nullptr) {
-    waiter.cv.wait(lock, [&] { return waiter.woken; });
+    waiter.cv.wait(lock, ready);
   } else {
     auto deadline = std::chrono::steady_clock::time_point(
         std::chrono::nanoseconds(timeout->tv_sec * 1000000000LL + timeout->tv_nsec));
-    if (!waiter.cv.wait_until(lock, deadline, [&] { return waiter.woken; })) {
-      result = -1;
-      errno = ETIMEDOUT;
-    }
+    waiter.cv.wait_until(lock, deadline, ready);
   }
   auto& waiters = queue->waiters;
   waiters.erase(std::remove(waiters.begin(), waiters.end(), &waiter), waiters.end());
-  return result;
+  if (cell != nullptr) UnpublishWait(cell);
+  if (waiter.woken) {
+    // PiUnlock transferred ownership to this thread. Ownership beats the
+    // interrupt: return holding the lock. The pending flag is consumed
+    // on the way out — the signal itself stays queued in the shim and
+    // is delivered after this futex returns, so leaving `requested` set
+    // would only poison the next wait with a spurious EINTR.
+    ConsumeInterrupt();
+    return 0;
+  }
+  ClearWaitersBitIfNoPiWaiters(queue, addr);
+  bool consumed = ConsumeInterrupt();
+  if (waiter.interrupted || consumed) {
+    errno = EINTR;
+    return -1;
+  }
+  // Not woken, not interrupted: the deadline passed.
+  errno = ETIMEDOUT;
+  return -1;
 }
 
 int PiUnlock(volatile int* addr) {
@@ -514,20 +674,50 @@ void FutexAfterFork() {
 // --- gesher/futex_interrupt.h + gesher/robust_futex.h (Darwin) ----------------
 
 extern "C" void gesher_futex_interrupt_attach(gesher_futex_interrupt* cell) {
+  // Serialized with gesher_futex_interrupt_request under the cell lock:
+  // a request that lands in the detach window sets `requested` on the
+  // unhooked cell, and the next attach clears it here instead of letting
+  // it poison the next wait as a spurious EINTR.
+  gesher_futex_interrupt* old = gesher::g_interrupt_cell;
+  if (old != nullptr && old != cell) {
+    pthread_mutex_lock(&old->lock);
+    old->waiter = nullptr;
+    old->address = nullptr;
+    pthread_mutex_unlock(&old->lock);
+  }
+  if (cell != nullptr) {
+    pthread_mutex_lock(&cell->lock);
+    __atomic_store_n(&cell->requested, 0, __ATOMIC_RELEASE);
+    cell->waiter = nullptr;
+    cell->address = nullptr;
+    pthread_mutex_unlock(&cell->lock);
+  }
   gesher::g_interrupt_cell = cell;
-  if (cell != nullptr) cell->address = nullptr;
 }
 
 extern "C" void gesher_futex_interrupt_request(gesher_futex_interrupt* cell) {
   if (cell == nullptr) return;
+  void* waiter;
+  const volatile void* address;
+  pthread_mutex_lock(&cell->lock);
   __atomic_store_n(&cell->requested, 1, __ATOMIC_RELEASE);
-  const volatile void* address = cell->address;
-  if (address != nullptr) {
-    __ulock_wake(gesher::kUlCompareAndWait | gesher::kUlNoErrno,
+  waiter = cell->waiter;
+  address = cell->address;
+  pthread_mutex_unlock(&cell->lock);
+  // The wake happens after the cell lock is released: the waiting thread
+  // publishes under the queue mutex then the cell lock, so holding the
+  // cell lock across the queue mutex would invert the order. The wait
+  // kind is recorded in the cell itself: a published waiter means a
+  // queue wait (woken directly, replacing any QueueWake); an address
+  // with no waiter means an ulock wait.
+  if (waiter != nullptr && address != nullptr) {
+    gesher::QueueWakeInterrupt(address, waiter);
+  } else if (address != nullptr) {
+    // Wake every ulock sleeper on the word: __ulock_wake otherwise picks
+    // an arbitrary one, and the directed target could be missed. The
+    // co-waiters see a spurious wake, which futex semantics allow.
+    __ulock_wake(gesher::kUlCompareAndWait | gesher::kUlWakeAll | gesher::kUlNoErrno,
                  const_cast<void*>(address), 0);
-    gesher::QueueWake(
-        const_cast<volatile int*>(static_cast<const volatile int*>(address)), 1,
-        0xFFFFFFFF);
   }
 }
 
