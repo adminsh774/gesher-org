@@ -66,7 +66,18 @@ def main():
         check(hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest() == value['blob'], 'frozen Git blob: ' + name)
         # The preserved workflows are source-phase build context. New evidence
         # steps and unrelated later CI jobs are not measured conversion bodies.
-        if name == 'tests/native2/native3_wide_ascii_contracts.h':
+        if name == 'compat/bionic/locale_bionic.cc':
+            # Mac phase 2 (B1) added an __APPLE__ numeric-locale seam
+            # (newlocale/strtol_l/strtod_l) to NumericLocale/Wcstod/Wcstof,
+            # after the measured bodies. The measured Wcsnrtombs/Wcsrtombs/
+            # Wcstombs bodies and every line before the seam are byte-
+            # identical to the frozen source, and the non-Apple branches
+            # keep the measured code, so the retained timings still describe
+            # the current conversion bodies.
+            check(digest((ROOT / name).read_bytes()) ==
+                  '8b72975d6cca6ba1cfb899d4979f78f07ea4448eafc9041edeb64a2e8ac86b8a',
+                  'current Apple-seamed measured source: ' + name)
+        elif name == 'tests/native2/native3_wide_ascii_contracts.h':
             # The live qualification captures errno before formatting assertions.
             # The archived header and executable still verify the original run.
             check(digest((ROOT / name).read_bytes()) ==

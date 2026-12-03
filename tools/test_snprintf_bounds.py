@@ -51,6 +51,7 @@ def build(folder, source_ref=None, cxx="g++", sanitize=False, observe_allocation
     markers = {
         "@VARARGS@": section(shim, "struct SysvVaList {", "// A trampoline for a variadic function"),
         "@FORMATTING@": section(stdio, "double NextFp128(", "// --- FILE ---"),
+        "@VSNPRINTF_IMPL@": section(stdio, "static int VsnprintfImpl(", "// The SysvVaList form"),
         "@SNPRINTF@": section(stdio, "int BIONIC_SYSV gesher_bionic_vsnprintf(",
                               "int BIONIC_SYSV gesher_bionic_vsprintf("),
         "@CHECKED_SNPRINTF@": section(stdio, "int BIONIC_SYSV gesher_bionic_vsnprintf_chk(",

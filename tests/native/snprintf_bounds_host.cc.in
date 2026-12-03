@@ -31,6 +31,7 @@ constexpr int kENOMEM = 12;
 @FORMATTING@
 }  // namespace
 extern "C" {
+@VSNPRINTF_IMPL@
 @SNPRINTF@
 @CHECKED_SNPRINTF@
 }
