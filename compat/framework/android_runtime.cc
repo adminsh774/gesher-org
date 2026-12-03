@@ -29,6 +29,7 @@
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <mach/vm_region.h>
 #include <malloc/malloc.h>
 #include <sys/sysctl.h>

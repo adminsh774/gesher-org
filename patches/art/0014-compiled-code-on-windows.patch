@@ -6,7 +6,7 @@ index 07b132e..de9962b 100644
    return syscall(__NR_membarrier, static_cast<int>(command), 0);
  }
  
-+#elif defined(GESHER)
++#elif defined(GESHER) && defined(_WIN32)
 +
 +}  // namespace art
 +

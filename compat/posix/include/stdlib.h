@@ -6,6 +6,7 @@
 #include <stddef.h>
 #if defined(__APPLE__)
 #include <locale.h>
+#include <xlocale.h>  // locale_t, which <locale.h> alone leaves out under a strict feature level
 #endif
 
 #ifdef __cplusplus
