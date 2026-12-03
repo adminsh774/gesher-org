@@ -2,14 +2,23 @@
 // revocable machinery) so the real mman TU links into the signed-shim test
 // (tests/mac/signed_shim_test.cc). The anonymous MAP_JIT paths never reach them.
 // Compiled with the production include flags (compat/posix/include first).
+#include <dlfcn.h>
 #include <errno.h>
 #include <stddef.h>
 
 #include <memory>
 
 #include "../../compat/posix/src/revocable_internal.h"
+#include "../../compat/posix/src/darwin/host_libc.h"
 
 namespace gesher {
+namespace host {
+// mman_darwin.cc resolves its host entry points through HostDlsym()
+// (host_libc.h), whose production definition lives in dlfcn_darwin.cc.
+// This test binary defines no gesher dlsym of its own, so the platform
+// dlsym is the host one; return it directly (the jit-arena stub's shape).
+DlsymFn HostDlsym() { return &::dlsym; }
+}  // namespace host
 int ErrnoFromHost(unsigned long host_error) { return static_cast<int>(host_error); }
 int GetFileStatusFlags(int) { return 0; }
 bool IsBinderFd(int) { return false; }
