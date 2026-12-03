@@ -22,6 +22,11 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#include <sys/types.h>
+#endif
+#include <chrono>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -31,11 +36,6 @@ namespace {
 using LONG = int32_t;
 using LONG64 = int64_t;
 inline LONG InterlockedIncrement(volatile LONG* p) { return __atomic_add_fetch(p, 1, __ATOMIC_SEQ_CST); }
-inline LONG InterlockedExchange(volatile LONG* p, LONG v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
-inline LONG InterlockedCompareExchange(volatile LONG* p, LONG exchange, LONG expected) {
-  __atomic_compare_exchange_n(p, &expected, exchange, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-  return expected;
-}
 inline LONG64 InterlockedCompareExchange64(volatile LONG64* p, LONG64 exchange, LONG64 expected) {
   __atomic_compare_exchange_n(p, &expected, exchange, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
   return expected;
@@ -51,7 +51,10 @@ struct SharedAudioState {
   uint32_t version;
   volatile LONG generation;
   volatile LONG next_session;
-  volatile LONG lock;  // the updates' spin lock, taken inside the named mutex
+  volatile LONG lock;  // the updates' spin lock, taken inside the named mutex (Windows)
+  // Darwin's spin lock: its owner's start time (microseconds, 44 bits) over its pid
+  // (20 bits), so a pid reused by another process is told from the owner. 0 = free.
+  volatile LONG64 lock_owner;
   int32_t index[kNumStreamTypes];
   int32_t min_index[kNumStreamTypes];
   int32_t max_index[kNumStreamTypes];
@@ -64,7 +67,7 @@ struct SharedAudioState {
 namespace {
 
 constexpr uint32_t kMagic = 0x47415544;  // 'GAUD'
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;  // 2: lock_owner added (Darwin)
 
 // AudioService's default maximum indexes (MAX_STREAM_VOLUME) and minimums
 // (MIN_STREAM_VOLUME), by stream type.
@@ -200,13 +203,20 @@ SharedAudioState* LocalState(const char* why) {
   return s;
 }
 
-SharedAudioState* Open() {
-  const std::string name = ObjectName();
+// One attempt at the shared object. Returns the mapping, nullptr with *retry
+// set when the object was stale (never sized by a dead creator, or of an older
+// layout) and has been unlinked, or a process-local state on a hard failure.
+SharedAudioState* OpenOnce(const std::string& name, bool* retry) {
+  *retry = false;
   bool created = true;
   int fd = shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
   if (fd < 0 && errno == EEXIST) {
     created = false;
     fd = shm_open(name.c_str(), O_RDWR, 0600);
+    if (fd < 0 && errno == ENOENT) {  // unlinked since: try again
+      *retry = true;
+      return nullptr;
+    }
   }
   if (fd < 0) return LocalState(strerror(errno));
   if (created) {
@@ -226,8 +236,21 @@ SharedAudioState* Open() {
       if (!sized) usleep(1000);
     }
     if (!sized) {
+      // A creator that died between shm_open(O_EXCL) and ftruncate (or an
+      // object of an older, smaller layout) wedges every joiner: remove it so
+      // the next attempt creates it afresh. Only an object still not the right
+      // size is removed (re-checked just before), so a creator that has since
+      // sized it is not undone.
+      const bool still = fstat(fd, &st) == 0 && static_cast<size_t>(st.st_size) < sizeof(SharedAudioState);
       close(fd);
-      return LocalState("the shared object was never sized");
+      if (!still) {
+        *retry = true;
+        return nullptr;
+      }
+      MEDIA_LOGW("audio state: removing an unsized shared object (its creator died?)");
+      shm_unlink(name.c_str());
+      *retry = true;
+      return nullptr;
     }
   }
   void* view = mmap(nullptr, sizeof(SharedAudioState), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -246,29 +269,106 @@ SharedAudioState* Open() {
   return s;
 }
 
-// The updates' spin lock holds its owner's pid, so a lock left by a process
-// that died inside it (there is no abandoned-mutex signal here) is taken over
-// once its owner is gone. A live owner is waited for.
+SharedAudioState* Open() {
+  const std::string name = ObjectName();
+  for (int attempt = 0; attempt < 4; attempt++) {
+    bool retry = false;
+    SharedAudioState* s = OpenOnce(name, &retry);
+    if (s != nullptr) return s;
+    if (!retry) break;
+    usleep(static_cast<useconds_t>(1000 * (1 + attempt * 5)));
+  }
+  return LocalState("the shared object could not be created or repaired");
+}
+
+// The identity of a process: start time (microseconds, 44 bits) over pid (20
+// bits; macOS pids stay below 100000). Alive is false for a process that is gone
+// or a zombie. sysctl(KERN_PROC_PID) works whatever the process's owner, where
+// kill(pid, 0) answers EPERM for another user's process.
+struct Proc {
+  bool alive;
+  LONG64 id;
+};
+
+Proc ProcOf(pid_t pid) {
+#ifdef __APPLE__
+  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
+  struct kinfo_proc kp;
+  size_t len = sizeof(kp);
+  memset(&kp, 0, sizeof(kp));
+  if (sysctl(mib, 4, &kp, &len, nullptr, 0) != 0 || len < sizeof(kp) || kp.kp_proc.p_pid != pid) {
+    return {false, 0};
+  }
+  const uint64_t start = static_cast<uint64_t>(kp.kp_proc.p_starttime.tv_sec) * 1000000u +
+                         static_cast<uint64_t>(kp.kp_proc.p_starttime.tv_usec);
+  return {kp.kp_proc.p_stat != SZOMB,
+          static_cast<LONG64>(((start & 0xFFFFFFFFFFFull) << 20) | (static_cast<uint64_t>(pid) & 0xFFFFF))};
+#else
+  // Other POSIX hosts (the Linux test runs): no start time; pid liveness only.
+  const bool alive = kill(pid, 0) == 0 || errno == EPERM;
+  return {alive, static_cast<LONG64>(pid) & 0xFFFFF};
+#endif
+}
+
+// The updates' spin lock holds its owner's identity (start time and pid), so a
+// lock left by a process that died inside it (there is no abandoned-mutex
+// signal here) is taken over once its owner is provably gone: no such process,
+// a zombie, or a pid now belonging to a process that started later. A live
+// owner is waited for, but only for a bounded time: when takeover cannot be
+// proven safe by then the lock is skipped (loudly, once), as a process-local
+// fallback, rather than wedging the caller; the updates are single stores.
 class SpinLock {
  public:
   explicit SpinLock(SharedAudioState* s) : s_(s) {
-    const LONG me = static_cast<LONG>(getpid());
+    static const LONG64 me = ProcOf(getpid()).id;
+    me_ = me;
+    const auto begin = std::chrono::steady_clock::now();
     for (int spins = 0;; spins++) {
-      if (InterlockedCompareExchange(&s_->lock, me, 0) == 0) return;
+      if (InterlockedCompareExchange64(&s_->lock_owner, me_, 0) == 0) {
+        held_ = true;
+        return;
+      }
       if (spins > 64) sched_yield();
       if (spins > 0 && spins % 2000 == 0) {
-        const LONG owner = s_->lock;
-        if (owner != 0 && kill(static_cast<pid_t>(owner), 0) != 0 && errno == ESRCH &&
-            InterlockedCompareExchange(&s_->lock, me, owner) == owner) {
+        const LONG64 owner = s_->lock_owner;
+        if (owner != 0 && OwnerGone(owner) &&
+            InterlockedCompareExchange64(&s_->lock_owner, me_, owner) == owner) {
+          held_ = true;
           return;
+        }
+        if (std::chrono::steady_clock::now() - begin > std::chrono::seconds(2)) {
+          static bool warned = false;
+          if (!warned) {
+            warned = true;
+            MEDIA_LOGW("audio state: lock held by pid %d for over 2s and not provably dead; "
+                       "updating without it", static_cast<int>(owner & 0xFFFFF));
+          }
+          return;  // held_ stays false
         }
       }
     }
   }
-  ~SpinLock() { InterlockedExchange(&s_->lock, 0); }
+  ~SpinLock() {
+    // Release only a lock this process still owns (a takeover by another
+    // process after a skipped wait must not be undone).
+    if (held_) InterlockedCompareExchange64(&s_->lock_owner, 0, me_);
+  }
 
  private:
+  static bool OwnerGone(LONG64 owner) {
+    const pid_t pid = static_cast<pid_t>(owner & 0xFFFFF);
+    const Proc p = ProcOf(pid);
+    if (!p.alive) return true;
+#ifdef __APPLE__
+    return p.id != owner;  // the pid is reused by a process that started later
+#else
+    return false;
+#endif
+  }
+
   SharedAudioState* s_;
+  LONG64 me_ = 0;
+  bool held_ = false;
 };
 #endif
 
