@@ -21,8 +21,10 @@
 // The engine's own tests: what the framework adds on top (AudioTrack and the rest)
 // is tested through test apps.
 
+#ifdef _WIN32
 #include <windows.h>
 #include <objbase.h>
+#endif
 
 #include <array>
 #include <atomic>
@@ -43,6 +45,14 @@
 using namespace gesher::media;
 
 namespace {
+
+// Portable sleep and tick helpers: the non-Windows modes build on Darwin too.
+void SleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+uint64_t TickMs() {
+  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                                   .count());
+}
 
 int failures = 0;
 
@@ -104,7 +114,7 @@ struct ToneCase {
 void WaitStopped(const std::shared_ptr<Track>& t, double seconds) {
   for (int i = 0; i < static_cast<int>(seconds * 1000 / 10) + 300; i++) {
     if (t->stopped()) return;
-    Sleep(10);
+    SleepMs(10);
   }
 }
 
@@ -136,13 +146,13 @@ int Tones() {
     }
     t->SetVolume(c.volume, c.volume);
     std::vector<uint8_t> data = Tone(c.fmt, c.channels, c.rate, c.hz, frames, 0.5);
-    int64_t start = GetTickCount64();
+    int64_t start = TickMs();
     if (c.is_static) {
       ssize_t n = t->Write(data.data(), data.size(), false);
       Expect(n == static_cast<ssize_t>(data.size()), std::string(c.name) + ": static data loaded");
       t->Start();
       // A static track stays playing at its end; wait for its position.
-      for (int i = 0; i < 400 && t->Position() < frames; i++) Sleep(10);
+      for (int i = 0; i < 400 && t->Position() < frames; i++) SleepMs(10);
       t->Stop();
     } else {
       t->Start();
@@ -151,14 +161,14 @@ int Tones() {
       t->Stop();
       WaitStopped(t, c.seconds);
     }
-    int64_t ms = GetTickCount64() - start;
+    int64_t ms = TickMs() - start;
     uint32_t pos = c.is_static ? static_cast<uint32_t>(frames) : t->Position();
     char line[256];
     snprintf(line, sizeof(line), "%s: %.0f Hz, position %u of %zu frames, %lld ms", c.name, c.hz,
              pos, frames, static_cast<long long>(ms));
     Expect(pos == frames && ms >= c.seconds * 1000 * 0.9, line);
     t->Release();
-    Sleep(300);
+    SleepMs(300);
   }
   // A static track looping twice: 3 x 0.2 s of 750 Hz.
   {
@@ -173,20 +183,20 @@ int Tones() {
     std::vector<uint8_t> data = Tone(PcmFormat::kS16, 1, 16000, 750, 3200, 0.5);
     t->Write(data.data(), data.size(), false);
     t->SetLoop(0, 3200, 2);
-    int64_t start = GetTickCount64();
+    int64_t start = TickMs();
     bool ended = false;
     TrackEvents ev;
     ev.end = [&ended] { ended = true; };
     t->SetEvents(ev);
     t->Start();
-    for (int i = 0; i < 300 && !ended; i++) Sleep(10);
-    int64_t ms = GetTickCount64() - start;
+    for (int i = 0; i < 300 && !ended; i++) SleepMs(10);
+    int64_t ms = TickMs() - start;
     char line[128];
     snprintf(line, sizeof(line), "static loop x2 (16-bit mono 16000 Hz, 750 Hz): ended after %lld ms",
              static_cast<long long>(ms));
     Expect(ended && ms >= 550 && ms < 1200, line);
     t->Release();
-    Sleep(300);
+    SleepMs(300);
   }
   // Markers and periodic positions on a streaming track: 0.5 s of 520 Hz.
   {
@@ -210,14 +220,14 @@ int Tones() {
     t->Start();
     t->Stop();
     WaitStopped(t, 0.5);
-    Sleep(50);
+    SleepMs(50);
     char line[128];
     snprintf(line, sizeof(line), "events: marker at %u (%d), %d periodic positions, final position %u",
              marker_at, markers, updates, t->Position());
     Expect(markers == 1 && marker_at == 8000 && updates == 5 && t->Position() == 16000, line);
     t->Release();
   }
-  Sleep(300);
+  SleepMs(300);
   printf("%s\n", failures == 0 ? "media_probe tones: all passed" : "media_probe tones: failed");
   return failures == 0 ? 0 : 1;
 }
@@ -255,15 +265,15 @@ int ResamplerPhases() {
     Expect(track->Write(input.data(), input.size(), false) == static_cast<ssize_t>(input.size()),
            std::string(c.name) + ": all actual PCM is owned before playback");
     Expect(track->Start() == kOk, std::string(c.name) + ": actual engine starts");
-    const ULONGLONG deadline = GetTickCount64() + 4000;
+    const uint64_t deadline = TickMs() + 4000;
     while ((observed->ends.load() == 0 || observed->markers.load() == 0 || observed->updates.load() < 3) &&
-           GetTickCount64() < deadline) Sleep(2);
+           TickMs() < deadline) SleepMs(2);
     const uint32_t position = track->Position();
     Expect(position == frames && observed->ends == 1 && observed->markers == 1 &&
                observed->marker_position == frames / 2 && observed->updates == 3,
            std::string(c.name) + ": exact source position and all real callbacks are delivered");
     track->Stop(); track->Release();
-    Sleep(300);
+    SleepMs(300);
   }
   printf("%s\n", failures == 0 ? "media_probe resampler-phases: all passed" : "media_probe resampler-phases: failed");
   return failures ? 1 : 0;
@@ -377,6 +387,7 @@ int Analyze(const char* path) {
   return 0;
 }
 
+#ifdef _WIN32
 int Wasapi() {
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   std::string error;
@@ -498,6 +509,16 @@ int MediaFoundation() {
   }
   return 0;
 }
+#else
+int Wasapi() {
+  printf("wasapi: unavailable on this platform\n");
+  return 0;
+}
+int MediaFoundation() {
+  printf("mf: unavailable on this platform\n");
+  return 0;
+}
+#endif
 
 // The capture engine (media3, ADR 0059): what the input is, and 2 s of it.
 int CaptureBuffers() {
