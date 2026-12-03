@@ -15,6 +15,10 @@ image is built and fails the job on any of those.  Python 3, stdlib only.
 
 Exit 0 = pass.  A failed check prints "GATE FAIL: <check>: <detail>" and
 exits 1 (checks run in the order a..h below and stop at the first failure).
+Before a..h, the gate verifies MANIFEST.json (size + sha256 per file): the
+header checks read headers only, so byte integrity comes from the manifest
+or nowhere.  Disassembly samples every oat and the string scan reads every
+image, not just the primary chunk.
 
 Format facts are hardcoded from ART android-16.0.0_r4 (aosp.lock's tag):
   runtime/oat/oat.h        OatHeader: kOatMagic "oat\\n", kOatVersion "265",
@@ -313,6 +317,43 @@ def check_files(args, lay):
             fail('files', 'missing %s in %s' % (name, d))
 
 
+def check_manifest(args, lay):
+    """Byte integrity: the header checks read headers only, so a truncated
+    tail or a bit-flip in a code section passes them (every checksum
+    comparison below is stored-vs-stored).  MANIFEST.json (written by
+    write-manifest.py earlier in the job) records size + sha256 per file;
+    verify every listed file against it, and require every layout file to
+    be listed.  A missing manifest fails: without it there is no byte
+    evidence at all."""
+    path = os.path.join(args.image_dir, 'MANIFEST.json')
+    if not os.path.isfile(path):
+        fail('manifest', 'MANIFEST.json missing from %s (write-manifest.py runs before the gate)' % args.image_dir)
+    try:
+        with open(path, encoding='utf-8') as f:
+            doc = json.load(f)
+    except (OSError, ValueError) as e:
+        fail('manifest', 'cannot read MANIFEST.json: %s' % e)
+    files = doc.get('files')
+    if not isinstance(files, dict) or not files:
+        fail('manifest', 'MANIFEST.json lists no files')
+    for name in lay.all_files:
+        if name not in files:
+            fail('manifest', 'MANIFEST.json does not list %s' % name)
+    for name, meta in sorted(files.items()):
+        p = os.path.join(args.image_dir, name)
+        if not os.path.isfile(p):
+            fail('manifest', 'MANIFEST.json lists %s but it is missing' % name)
+        if not isinstance(meta, dict):
+            fail('manifest', 'MANIFEST.json entry for %s is not an object' % name)
+        size = os.path.getsize(p)
+        if meta.get('size') != size:
+            fail('manifest', '%s: size %d != MANIFEST.json %r (truncated or stale artifact)' % (name, size, meta.get('size')))
+        digest = sha256(p)
+        if meta.get('sha256') != digest:
+            fail('manifest', '%s: sha256 %s != MANIFEST.json %s (corrupt bytes)' % (name, digest[:16], str(meta.get('sha256'))[:16]))
+    return len(files)
+
+
 def check_elf(args, lay, oats):
     for name in lay.all_files:
         if not name.endswith('.oat'):
@@ -504,17 +545,18 @@ def list_classes(args, oat_path):
     return found
 
 
-def check_disassembly(args, lay):
-    primary = os.path.join(args.image_dir, lay.chunks[0]['images'][0] + '.oat')
-    classes = [c for c in list_classes(args, primary) if c[2] in ('AllCompiled', 'SomeCompiled')]
+def sample_oat_disassembly(args, oat_path):
+    """Sample compiled methods from one oat; returns (sampled, saw_tr)."""
+    name = os.path.basename(oat_path)
+    classes = [c for c in list_classes(args, oat_path) if c[2] in ('AllCompiled', 'SomeCompiled')]
     if not classes:
-        fail('disassembly', '%s has no compiled classes to sample (compiler filter produced no code?)' % os.path.basename(primary))
+        fail('disassembly', '%s has no compiled classes to sample (compiler filter produced no code?)' % name)
     sampled, saw_tr = 0, False
     for desc, _status, _kind in classes[:args.disasm_classes]:
         dotted = desc[1:-1].replace('/', '.')
-        r, cmd = run_oatdump(args, ['--oat-file=' + primary, '--class-filter=' + dotted, '--no-dump:vmap'])
+        r, cmd = run_oatdump(args, ['--oat-file=' + oat_path, '--class-filter=' + dotted, '--no-dump:vmap'])
         if r.returncode != 0:
-            fail('disassembly', 'oatdump of %s exited %d: %s' % (dotted, r.returncode, (r.stderr or r.stdout)[-400:]))
+            fail('disassembly', 'oatdump of %s (%s) exited %d: %s' % (dotted, name, r.returncode, (r.stderr or r.stdout)[-400:]))
         text = r.stdout
         blocks = list(CODE_RE.finditer(text))
         for i, m in enumerate(blocks):
@@ -523,12 +565,12 @@ def check_disassembly(args, lay):
             end = blocks[i + 1].start() if i + 1 < len(blocks) else len(text)
             seg = text[m.end():end]
             if 'NO CODE!' in seg and not INSN_RE.search(seg):
-                fail('disassembly', '%s: method with code (size %s) printed NO CODE' % (dotted, m.group(1)))
+                fail('disassembly', '%s (%s): method with code (size %s) printed NO CODE' % (dotted, name, m.group(1)))
             if not INSN_RE.search(seg):
-                fail('disassembly', '%s: method with code (size %s) has no disassembly: oatdump cannot disassemble arm64 (F24)'
-                     % (dotted, m.group(1)))
+                fail('disassembly', '%s (%s): method with code (size %s) has no disassembly: oatdump cannot disassemble arm64 (F24)'
+                     % (dotted, name, m.group(1)))
             if re.search(r'\b(x86|rax|rsp|rbp|push|pushq)\b', seg) and not re.search(r'\b(sp|x\d+|w\d+)\b', seg):
-                fail('disassembly', '%s: disassembly is not arm64' % dotted)
+                fail('disassembly', '%s (%s): disassembly is not arm64' % (dotted, name))
             if re.search(r'\bx19\b', seg):
                 saw_tr = True
             sampled += 1
@@ -536,12 +578,32 @@ def check_disassembly(args, lay):
                 break
         if sampled >= args.disasm_methods:
             break
-    if sampled < args.disasm_methods:
-        fail('disassembly', 'only %d methods with code could be sampled, need %d' % (sampled, args.disasm_methods))
+    return sampled, saw_tr
+
+
+def check_disassembly(args, lay):
+    # Every oat is sampled, not just the primary: an extension oat with no
+    # compiled code (or code for the wrong ISA smuggled past its header
+    # fields) must fail here, since the Mac run never executes AOT code.
+    # The primary keeps the full budget requirement; each other oat must
+    # yield at least one method passing the same per-method checks.
+    primary_name = lay.chunks[0]['images'][0] + '.oat'
+    total, saw_tr, per_oat = 0, False, []
+    for name in lay.all_files:
+        if not name.endswith('.oat'):
+            continue
+        sampled, tr = sample_oat_disassembly(args, os.path.join(args.image_dir, name))
+        if sampled == 0:
+            fail('disassembly', '%s: no method with code could be sampled' % name)
+        if name == primary_name and sampled < args.disasm_methods:
+            fail('disassembly', 'only %d methods with code could be sampled from %s, need %d' % (sampled, name, args.disasm_methods))
+        per_oat.append('%s: %d' % (name, sampled))
+        total += sampled
+        saw_tr = saw_tr or tr
     # ART arm64 thread register is X19 (registers_arm64.h TR); a sanity assert, not a redesign trigger.
     if not saw_tr:
         fail('disassembly', 'no sampled method touches x19 (the ART thread register); code does not look like ART arm64')
-    return sampled
+    return total, per_oat
 
 
 def class_set(args, directory, lay):
@@ -578,7 +640,10 @@ def image_strings(args, lay):
     if args.strings_dump:
         with open(args.strings_dump, encoding='utf-8', errors='replace') as f:
             return f.read()
-    imgs = ':'.join(os.path.join(args.image_dir, c['images'][0] + '.art') for c in lay.chunks)
+    # Every image's strings, not just the first of each chunk: host state
+    # baked into a secondary image (boot-core-libart.art, boot-core-icu4j.art)
+    # is the same defect as in the primary.
+    imgs = ':'.join(os.path.join(args.image_dir, img + '.art') for c in lay.chunks for img in c['images'])
     r, cmd = run_oatdump(args, ['--image=' + imgs, '--no-disassemble', '--no-dump:vmap'])
     if r.returncode != 0:
         fail('strings', 'oatdump --image exited %d: %s' % (r.returncode, (r.stderr or r.stdout)[-400:]))
@@ -618,9 +683,6 @@ def check_determinism(args, lay):
         if sha256(pa) != sha256(pb):
             fail('determinism', '%s differs between %s and %s (sha256 %s vs %s)' % (name, a, b, sha256(pa)[:16], sha256(pb)[:16]))
     return len(lay.all_files)
-
-
-PARITY_FIELDS = ('art_commit', 'gc', 'read_barrier', 'page_size_agnostic')
 
 
 # Tokens that name the instruction set itself. --instruction-set must be
@@ -663,6 +725,16 @@ def normalise_cmdline(line):
 
 
 def check_parity(args):
+    # Check h proves dex2oat command-line parity only.  The build-info
+    # fields (art_commit, gc, read_barrier, page_size_agnostic) are recorded
+    # evidence about the one dex2oat build, written from workflow flags;
+    # comparing the two restatements proved nothing about the artifacts, so
+    # they are no longer compared.  The properties themselves are proven
+    # against the arm64 artifacts: page-size behaviour by check a (16 KiB
+    # PT_LOAD align/offset on every oat), GC/read-barrier side by check b
+    # (concurrent-copying pinned in every oat header).  Build identity
+    # rests on both images coming from the same dist in the same job, plus
+    # the command-line comparison below.
     docs = []
     for p in (args.build_info_a, args.build_info_b):
         try:
@@ -670,11 +742,6 @@ def check_parity(args):
                 docs.append(json.load(f))
         except (OSError, ValueError) as e:
             fail('parity', 'cannot read build info %s: %s' % (p, e))
-    for k in PARITY_FIELDS:
-        if k not in docs[0] or k not in docs[1]:
-            fail('parity', 'field %s missing from %s' % (k, args.build_info_a if k not in docs[0] else args.build_info_b))
-        if docs[0][k] != docs[1][k]:
-            fail('parity', '%s differs: %r (%s) vs %r (%s)' % (k, docs[0][k], args.build_info_a, docs[1][k], args.build_info_b))
     # The shared flags come from the command lines dex2oat actually ran
     # (recorded by compile.ps1), not from anything restated here: the two
     # images are built alike exactly when their normalised command lines
@@ -775,6 +842,8 @@ def run_gate(args):
         fail('oatdump', '%s not found' % args.oatdump)
 
     check_files(args, lay)
+    n = check_manifest(args, lay)
+    ok('manifest: %d files match MANIFEST.json (size + sha256)' % n)
     oats = {n: OatFile(os.path.join(args.image_dir, n)) for n in lay.all_files if n.endswith('.oat')}
     images = {n: ImageFile(os.path.join(args.image_dir, n)) for n in lay.all_files if n.endswith('.art')}
     check_elf(args, lay, oats)
@@ -786,8 +855,8 @@ def run_gate(args):
     check_vdex(args, lay, jar_crcs)
     ok('d. VDEX: magic/version, embedded dex checksums equal the jars')
     check_oatdump_header(args, lay)
-    n = check_disassembly(args, lay)
-    ok('e. disassembly: %d compiled methods disassembled as arm64' % n)
+    n, per_oat = check_disassembly(args, lay)
+    ok('e. disassembly: %d compiled methods disassembled as arm64 across %d oats (%s)' % (n, len(per_oat), ', '.join(per_oat)))
     n = check_classes(args, lay)
     ok('f. content: %d classes listed%s' % (n, ', equal to the reference' if args.compare_classes else ''))
     check_strings(args, lay)
@@ -801,7 +870,7 @@ def run_gate(args):
         if not (args.build_info_a and args.build_info_b):
             fail('parity', 'both --build-info-a and --build-info-b are needed')
         check_parity(args)
-        ok('h. parity: ART commit, GC, read barrier, page-size-agnostic match')
+        ok('h. parity: dex2oat command lines match beyond the instruction set')
     else:
         print('GATE skip: h. parity (no build-info files)')
     print('GATE PASS')

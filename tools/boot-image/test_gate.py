@@ -12,7 +12,9 @@ fails with the named check:
   (iii) a Windows path injected into the string dump     -> strings
 and more: 4 KiB alignment, wrong boot-image chain, stale vdex checksum, an
 oatdump that cannot disassemble arm64, class-set delta, nondeterministic
-rebuild, build-info parity, wrong ISA in the oatdump header.
+rebuild, build-info parity, wrong ISA in the oatdump header, stale/missing
+manifest byte integrity, an extension oat with no compiled code, host state
+in a secondary image's strings, os.name pinning, concurrent-copying.
 
   python tools/boot-image/test_gate.py          # exit 0 when every control behaves
 """
@@ -155,7 +157,9 @@ def build_image(root, name, **opt):
             if ci == 0:
                 entries = ['d/%08x' % gate.multidex_checksum(crcs[j]) for j in JARS[:n]]
             kv = {'dex2oat-cmdline': 'x', 'bootclasspath': bcp, 'bootclasspath-checksums': ':'.join(entries),
-                  'compiler-filter': flt, 'concurrent-copying': 'false', 'debuggable': 'false'}
+                  'compiler-filter': flt,
+                  'concurrent-copying': 'true' if opt.get('cc_true') and img_no == 1 else 'false',
+                  'debuggable': 'false'}
             make_oat(os.path.join(d, img + '.oat'), checksum=checksum, kv=kv,
                      machine=opt.get('machine', gate.EM_AARCH64), align=opt.get('align', PAGE))
             make_vdex(os.path.join(d, img + '.vdex'), crcs[jar])
@@ -183,7 +187,19 @@ def build_image(root, name, **opt):
         lay_pos += n
     if opt.get('stale_vdex'):
         make_vdex(os.path.join(d, 'boot-framework.vdex'), [0xDEADBEEF])
+    write_manifest(d)
     return d
+
+
+def write_manifest(d):
+    """MANIFEST.json in write-manifest.py's shape, over the files as they stand."""
+    files = {}
+    for name in sorted(os.listdir(d)):
+        p = os.path.join(d, name)
+        if os.path.isfile(p) and name not in ('MANIFEST.json', 'MANIFEST.txt'):
+            files[name] = {'size': os.path.getsize(p), 'sha256': gate.sha256(p)}
+    with open(os.path.join(d, 'MANIFEST.json'), 'w') as f:
+        json.dump({'instruction_set': 'arm64', 'files': files}, f)
 
 
 FAKE_OATDUMP = r'''#!%(py)s
@@ -195,8 +211,9 @@ if has('--header-only'):
     print('MAGIC:\noat\n\nINSTRUCTION SET:\n%%s\n\nINSTRUCTION SET FEATURES:\n%%s\n' %% (cfg['isa'], cfg['features']))
 elif has('--list-classes'):
     oat = [x for x in a if x.startswith('--oat-file=')][0].split('=', 1)[1]
+    kind = 'NotCompiled' if os.path.basename(oat) in cfg.get('no_code_oats', []) else 'AllCompiled'
     for i, c in enumerate(cfg['classes'].get(os.path.basename(oat), cfg['classes']['*'])):
-        print('%%d: %%s (offset=0x0000%%x) (type_idx=%%d) (Initialized) (AllCompiled)' %% (i, c, i, i))
+        print('%%d: %%s (offset=0x0000%%x) (type_idx=%%d) (Initialized) (%%s)' %% (i, c, i, i, kind))
 elif has('--class-filter='):
     for m in range(cfg['methods']):
         print('    CODE: (code_offset=0x00001000 size=32)...')
@@ -207,7 +224,12 @@ elif has('--class-filter='):
         else:
             print('      NO CODE!')
 elif has('--image='):
-    sys.stdout.write(open(cfg['strings']).read())
+    imgs = [x for x in a if x.startswith('--image=')][0].split('=', 1)[1].split(':')
+    if 'strings_by_image' in cfg:
+        for im in imgs:
+            sys.stdout.write(cfg['strings_by_image'].get(os.path.basename(im), ''))
+    else:
+        sys.stdout.write(open(cfg['strings']).read())
 else:
     sys.exit(2)
 '''
@@ -274,8 +296,32 @@ def main():
         data[off + 8 + 4 * 2] ^= 0x04        # instruction_set_features bitmap: toggles lse
         with open(p, 'wb') as f:
             f.write(data)
+        write_manifest(flipped)              # the defect under test is the byte, not stale bytes
         control('(ii) one byte flipped in the oat header features', 'oat-header',
                 ['--image-dir', flipped] + base[2:])
+
+        # manifest byte integrity: defects the header checks cannot see
+        stale = os.path.join(root, 'stale')
+        shutil.copytree(good, stale)
+        p = os.path.join(stale, 'boot.oat')
+        with open(p, 'r+b') as f:
+            f.seek(-1, os.SEEK_END)
+            last = f.read(1)
+            f.seek(-1, os.SEEK_END)
+            f.write(bytes([last[0] ^ 0xFF]))   # bit-flip in the oat tail, manifest not refreshed
+        control('manifest: byte flipped in an oat tail (stale manifest)', 'manifest',
+                ['--image-dir', stale] + base[2:])
+        trunc = os.path.join(root, 'trunc')
+        shutil.copytree(good, trunc)
+        with open(os.path.join(trunc, 'boot.art'), 'r+b') as f:
+            f.truncate(100)                    # header intact, tail gone
+        control('manifest: truncated boot.art (100 bytes)', 'manifest',
+                ['--image-dir', trunc] + base[2:])
+        noman = os.path.join(root, 'nomanifest')
+        shutil.copytree(good, noman)
+        os.remove(os.path.join(noman, 'MANIFEST.json'))
+        control('manifest: MANIFEST.json missing', 'manifest',
+                ['--image-dir', noman] + base[2:])
 
         # (iii) a Windows path injected into the string dump
         bad = os.path.join(root, 'strings-bad.txt')
@@ -303,7 +349,26 @@ def main():
         control('oatdump cannot disassemble arm64 (no skip)', 'disassembly',
                 ['--image-dir', good, '--jars-dir', jars, '--oatdump', make_oatdump(root, disassemble=False),
                  '--strings-dump', os.path.join(root, 'strings.txt')])
+        control('extension oat with no compiled code', 'disassembly',
+                ['--image-dir', good, '--jars-dir', jars,
+                 '--oatdump', make_oatdump(root, no_code_oats=['boot-framework.oat']),
+                 '--strings-dump', os.path.join(root, 'strings.txt')])
         oatdump = make_oatdump(root)   # restore
+        # host state only in a secondary image's strings (oatdump --image path)
+        by_image = {'boot.art': 'String "hello"\n',
+                    'boot-core-libart.art': 'String "C:\\\\build\\\\core"\n'}
+        control('host state only in boot-core-libart.art strings', 'strings',
+                ['--image-dir', good, '--jars-dir', jars,
+                 '--oatdump', make_oatdump(root, strings_by_image=by_image)])
+        oatdump = make_oatdump(root)   # restore
+        with open(bad, 'w') as f:
+            f.write('String "Linux"\n')
+        control('os.name Linux with --expect-os-name Mac OS X', 'strings',
+                base[:-1] + [bad, '--expect-os-name', 'Mac OS X'])
+        control('os.name Mac OS X passes with --expect-os-name', None,
+                base + ['--expect-os-name', 'Mac OS X'], expect_pass=True)
+        control('concurrent-copying=true oat (GC/read-barrier proof)', 'oat-header',
+                ['--image-dir', build_image(root, 'cctrue', cc_true=True)] + base[2:])
         # a reference with fewer classes (the fake lists the same classes for every oat, so use a saved list)
         ref = os.path.join(root, 'ref-classes.txt')
         with open(ref, 'w') as f:
@@ -347,7 +412,11 @@ def main():
         control('parity: no command lines recorded fails', 'parity', base + ['--build-info-a', a, '--build-info-b', b])
         write_cmds(cb, arm)
         write_bi(b, cb, gc='CC')
-        control('parity: GC type differs', 'parity', base + ['--build-info-a', a, '--build-info-b', b])
+        # The build-info fields are recorded evidence, not compared: parity
+        # proves command-line agreement; the GC/read-barrier property itself
+        # is proven against the artifacts by the concurrent-copying control.
+        control('parity: build-info GC field alone does not gate (cmdlines match)', None,
+                base + ['--build-info-a', a, '--build-info-b', b], expect_pass=True)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

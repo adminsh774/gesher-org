@@ -213,6 +213,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/boot-image/gate.py --image-dir boot-image/framework/arm64 --jars-dir dist --oatdump dist/oatdump.exe `
             --expect-features default `
+            --expect-os-name 'Mac OS X' `
             --compare-classes boot-image/framework/x86_64 `
             --compare-dir boot-image-b/framework/arm64 `
             --build-info-a boot-image/build-info-x86_64.json --build-info-b boot-image/build-info-arm64.json | Tee-Object -FilePath boot-image/gate-arm64.txt
