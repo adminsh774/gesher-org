@@ -49,9 +49,9 @@ static const GesherMacFormat kFormats[] = {
     {GESHER_AHB_R10G10B10A2_UNORM, "R10G10B10A2_UNORM", 1, FOURCC('l', '1', '0', 'r'), MTLPixelFormatBGR10A2Unorm, 4,
      "IOSurface l10r is B10G10R10A2 in memory: channel order differs from Android's R10G10B10A2, so the guest sees red/blue swapped unless it is told; probe prints whether Metal accepts it"},
     {GESHER_AHB_R8G8B8_UNORM, "R8G8B8_UNORM", 0, 0, 0, 3,
-     "no 3-byte Metal/IOSurface format: fallback only (CPU buffer, glTexImage2D)"},
+     "no 3-byte Metal/IOSurface format: zero-copy refused (ENOTSUP); fallback only (CPU buffer, glTexImage2D)"},
     {GESHER_AHB_R5G6B5_UNORM, "R5G6B5_UNORM", 0, 0, 0, 2,
-     "IOSurface has no 565 format Metal can view: fallback only"},
+     "IOSurface has no 565 format Metal can view: zero-copy refused (ENOTSUP); fallback only"},
     {0, NULL, 0, 0, 0, 0, NULL}};
 
 const GesherMacFormat* gesher_egl_mac_formats(void) { return kFormats; }
@@ -163,6 +163,10 @@ struct GesherMacImage {
 static id<MTLTexture> make_texture(EGLDisplay dpy, GesherMacBuffer* buf, MTLPixelFormat fmt) {
   id<MTLDevice> device = angle_device(dpy);
   if (!device) return nil;
+  // The shim enforces the view/surface format agreement itself: Metal on the paravirtual CI
+  // device (run 47035986491) accepted an R8 view over a 4-byte surface, so refusal cannot be
+  // left to newTextureWithDescriptor:iosurface:.
+  if ((int)fmt != (int)buf->format->mtl_pixel_format) return nil;
   MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
                                                                                width:buf->width
                                                                               height:buf->height
@@ -224,10 +228,22 @@ int gesher_egl_mac_image_bind_texture(GesherMacImage* im, unsigned target) {
 }
 
 int gesher_egl_mac_image_create_mismatched_for_test(EGLDisplay dpy, GesherMacBuffer* buf, EGLint* egl_error) {
-  // A view whose pixel format differs from the surface's (BGRA vs R8 etc.)
-  // must be refused by Metal; pick a format that is never the buffer's.
+  // A view whose pixel format differs from the surface's must be refused. The shim's own
+  // make_texture guard refuses it; the raw Metal behaviour is reported for information only
+  // (the paravirtual CI device accepts mismatched views, so Metal is not the contract).
   MTLPixelFormat wrong = buf->format->mtl_pixel_format == MTLPixelFormatR8Unorm ? MTLPixelFormatRGBA16Float
                                                                                  : MTLPixelFormatR8Unorm;
+  id<MTLDevice> device = angle_device(dpy);
+  if (device) {
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:wrong
+                                                                                 width:buf->width
+                                                                                height:buf->height
+                                                                             mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModeShared;
+    id<MTLTexture> raw = [device newTextureWithDescriptor:d iosurface:buf->surface plane:0];
+    fprintf(stderr, "angle.egl_mac.neg.format_mismatch.metal_raw=%s\n", raw ? "accepted" : "refused");
+  }
   id<MTLTexture> tex = make_texture(dpy, buf, wrong);
   if (egl_error) *egl_error = tex ? EGL_SUCCESS : EGL_BAD_MATCH;
   return tex ? GESHER_MAC_OK /* contract violation: caller treats OK as failure */ : GESHER_MAC_EINVAL;

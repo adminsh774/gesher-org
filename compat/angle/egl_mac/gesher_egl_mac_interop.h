@@ -167,7 +167,8 @@ void gesher_egl_mac_fence_signal_cpu(GesherMacFenceSlot* slot, uint64_t value);
 /* Needs current context: destroys syncs of already signaled values. */
 void gesher_egl_mac_fence_slot_collect(GesherMacFenceSlot* slot);
 /* [any] 1 signaled, 0 timeout, <0 error. Poll on the fd (timeout_ms < 0 = forever).
- * Contract: fd < 0 or a closed/invalid descriptor -> GESHER_MAC_EINVAL (never 1);
+ * Contract: fd < 0, a closed/invalid descriptor (POLLNVAL) or a descriptor in error
+ * (POLLERR) -> GESHER_MAC_EINVAL (never 1);
  * the slot destroyed before the signal (writer end closed, EOF) -> GESHER_MAC_ENODEV.
  * Level-triggered: a signaled fd keeps returning 1 until it is closed.
  * Destroy contract: gesher_egl_mac_fence_slot_destroy closes every pending pipe arm
