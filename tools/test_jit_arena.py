@@ -33,6 +33,15 @@ def main() -> int:
         subprocess.run(cxx + common + ["-c",
                                        str(ROOT / "compat/posix/src/darwin/mman_darwin.cc"),
                                        "-o", str(mman_obj)], check=True, timeout=300)
+        # mman_darwin resolves host symbols through host::HostDlsym
+        # (host_libc.h), defined in dlfcn_darwin.cc since the F66
+        # bootstrap. That TU is Darwin-only (<mach-o/dyld.h>), so
+        # the Linux test host links a stub returning the real
+        # ::dlsym instead (see host_dlsym_stub.cc).
+        dlfcn_obj = tmp / "host_dlsym_stub.o"
+        subprocess.run(cxx + common + ["-Werror", "-c",
+                                       str(ROOT / "tests/mac/jit_arena_platform/host_dlsym_stub.cc"),
+                                       "-o", str(dlfcn_obj)], check=True, timeout=300)
         # Interposer translating Darwin host mmap flags for a Linux
         # host (see host_mmap_shim.cc); RTLD_NEXT finds it before libc.
         subprocess.run(cxx + ["-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
@@ -44,7 +53,7 @@ def main() -> int:
         subprocess.run(cxx + common + ["-Werror",
                                        str(ROOT / "tests/mac/jit_arena_test.cc"),
                                        str(ROOT / "compat/posix/src/darwin/jit_toggle.cc"),
-                                       str(mman_obj), "-ldl", "-pthread",
+                                       str(mman_obj), str(dlfcn_obj), "-ldl", "-pthread",
                                        # --no-as-needed: the exe defines mmap
                                        # itself, so the linker would drop
                                        # the interposer as unneeded.
