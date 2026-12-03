@@ -104,7 +104,8 @@ int TimedLock(Lock* lock, const struct timespec* ts, Trylock trylock) {
 
 extern "C" {
 
-int gesher_errno_from_crt(int crt_errno) { return gesher::ErrnoFromHost(crt_errno); }
+// gesher_errno_from_crt is defined once, in errno_darwin.cc (ErrnoFromHost calls it, so a second
+// definition here was a duplicate symbol and would recurse).
 
 int gesher_pthread_create(pthread_t* thread, const pthread_attr_t* attr,
                           void* (*start)(void*), void* argument) {

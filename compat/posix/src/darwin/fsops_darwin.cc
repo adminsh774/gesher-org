@@ -251,45 +251,9 @@ int fchmodat(int dirfd, const char* path, mode_t mode, int flags) {
   return 0;
 }
 
-int chown(const char* path, uid_t owner, gid_t group) {
-  if (gesher::system_linker::RefuseChange(path) != 0) return -1;
-  gesher::HostPath host;
-  if (!gesher::Disk(path, &host)) return -1;
-  if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kWrite)) return -1;
-  if (gesher::host::chown()(host.c_str(), owner, group) < 0) return gesher::FailWithLastError();
-  return 0;
-}
-
-int lchown(const char* path, uid_t owner, gid_t group) {
-  gesher::HostPath host;
-  if (!gesher::Disk(path, &host)) return -1;
-  if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kWrite)) return -1;
-  if (gesher::host::lchown()(host.c_str(), owner, group) < 0) return gesher::FailWithLastError();
-  return 0;
-}
-
-int fchown(int fd, uid_t owner, gid_t group) {
-  if (gesher::system_linker::RefuseChangeHandle(fd) != 0) return -1;
-  gesher::FileOperationLease lease(fd);
-  if (lease.Error()) return errno = lease.Error(), -1;
-  if (!gesher::CheckExternalStorageHandle(fd, gesher::AccessKind::kWrite)) return -1;
-  if (gesher::host::fchown()(fd, owner, group) < 0) return gesher::FailWithLastError();
-  return 0;
-}
-
-int fchownat(int dirfd, const char* path, uid_t owner, gid_t group, int flags) {
-  if (path != nullptr && gesher::system_linker::RefuseChange(path) != 0) return -1;
-  std::string resolved;
-  if (!gesher::ResolveAt(dirfd, path, &resolved)) return -1;
-  gesher::HostPath host;
-  if (!gesher::Disk(resolved.c_str(), &host)) return -1;
-  if (!gesher::CheckExternalStorageAccess(host, gesher::AccessKind::kWrite)) return -1;
-  if (gesher::host::fchownat()(AT_FDCWD, host.c_str(), owner, group,
-                                gesher::HostAtFlags(flags)) < 0) {
-    return gesher::FailWithLastError();
-  }
-  return 0;
-}
+// chown/lchown/fchown/fchownat live in misc_darwin.cc: Android apps run as one uid, so ownership
+// changes succeed only when they change nothing (compat/posix/include/unistd.h). Defining them here
+// as well gave duplicate symbols in every binary that links libgesher_posix.a (probe run 109).
 
 int symlink(const char* target, const char* linkpath) {
   gesher::HostPath host;
