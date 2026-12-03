@@ -281,7 +281,13 @@ class Vdex:
 # ---------------------------------------------------------------- oatdump
 
 def run_oatdump(args, extra):
+    # A script oatdump (the test suite's fake, or a wrapper) cannot be
+    # exec'd directly on Windows (WinError 193: no shebang support), so
+    # run .py oatdumps through this interpreter. A real oatdump binary
+    # (oatdump.exe) is unaffected.
     cmd = [args.oatdump, '--instruction-set=arm64'] + extra
+    if args.oatdump.lower().endswith('.py'):
+        cmd = [sys.executable] + cmd
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=args.oatdump_timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
