@@ -22,8 +22,8 @@
 //                                   the CoreAudio sink and zero underruns
 //
 // Exit 0 when every check passed. Built by macos-probe.yml directly:
-//   clang++ -std=gnu++17 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio \
-//     tests/mac/audio_tone_test.cc compat/media/audio/{engine,sink_file,sink_coreaudio,shared_state,devices,devices_coreaudio}.cc \
+//   clang++ -std=gnu++17 -Wall -Wextra -Werror -DGESHER_MEDIA_STANDALONE -Icompat/media/audio
+//     tests/mac/audio_tone_test.cc compat/media/audio/{engine,sink_file,sink_coreaudio,shared_state,devices,devices_coreaudio}.cc
 //     -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -o audio_tone_test
 
 #include <chrono>
