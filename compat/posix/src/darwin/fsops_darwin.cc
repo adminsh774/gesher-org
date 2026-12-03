@@ -380,7 +380,15 @@ int gesher_ftruncate(int fd, off_t length) { return ftruncate(fd, length); }
 // posix_fadvise returns the error number and leaves errno alone. Hints are
 // nonbinding, so after Linux's checks (an open descriptor that is not O_PATH,
 // not a pipe, a valid advice and length) there is nothing to do; the host has
-// no posix_fadvise.
+// no posix_fadvise. The hints are deliberately not mapped to F_RDAHEAD /
+// F_NOCACHE: those are fd-wide and sticky (they set a property of the open
+// file description, seen by every later read on every dup), while
+// posix_fadvise is range-scoped and non-binding, and Linux never errors for
+// valid-but-unhonoured advice, so there is no error to return for advice
+// that cannot be honoured either. The offset is likewise unchecked beyond
+// Linux's own: a negative offset returns 0 on Linux (measured, glibc wrapper
+// and raw fadvise64), while a negative length and a bad advice are EINVAL,
+// as coded below.
 int posix_fadvise(int fd, off_t, off_t len, int advice) {
   const int saved_errno = errno;
   const int result = [&]() -> int {

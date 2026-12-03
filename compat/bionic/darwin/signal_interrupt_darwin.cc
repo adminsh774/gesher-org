@@ -32,6 +32,7 @@
 #include <time.h>
 
 #include <algorithm>
+#include <vector>
 
 namespace gesher::bionic {
 namespace {
@@ -81,26 +82,54 @@ bool SleepUntil(int64_t deadline, Now now, int64_t slice_ns, void (*observe)(voi
   }
 }
 
-// What DeliverAfterInterrupt compares against: the thread's handler counts at
-// its last attach (or last delivery).
-thread_local HandlerCounts t_counts_at_attach;
+// The attach brackets nest: a guest handler runs on the waiting thread,
+// inside the bracket (signal_darwin.cc's NudgeHandler delivers
+// synchronously), and a handler that blocks re-attaches. A single baseline
+// and a real detach per bracket would let the inner bracket overwrite the
+// outer baseline and unhook the outer wait (ConsumeInterrupt reads the
+// hooked cell fresh, so after an inner detach the outer wait could no
+// longer be interrupted). The brackets therefore form a per-thread stack:
+// only the outermost attach hooks the cell and only the outermost detach
+// unhooks it; every attach pushes the handler counts as its baseline and
+// DeliverAfterInterrupt pops the top one. RestartRecordLockWait's
+// detach -> deliver -> attach cycle is a balanced pop/push, so the
+// re-attach re-baselines after the delivery consumed the old baseline.
+// Noted limit, the same class a single baseline had: a handler that
+// longjmps out of a nested wait skips its detach and leaves the depth
+// elevated; there is no cheap mitigation.
+thread_local int t_attach_depth = 0;
+thread_local std::vector<HandlerCounts> t_baselines;
+thread_local ::gesher_futex_interrupt* t_cell = nullptr;
 
 }  // namespace
 
 void InstallSignalHook(bool /*authoritative*/) {}
 
 ::gesher_futex_interrupt* AttachSignalInterrupt() {
-  t_counts_at_attach = HandlerCounts::Now();
-  return gesher::AttachThreadFutexInterrupt();
+  const HandlerCounts baseline = HandlerCounts::Now();
+  if (t_attach_depth == 0) t_cell = gesher::AttachThreadFutexInterrupt();
+  ++t_attach_depth;
+  t_baselines.push_back(baseline);
+  return t_cell;
 }
 
-void DetachSignalInterrupt() { gesher::DetachThreadFutexInterrupt(); }
+void DetachSignalInterrupt() {
+  if (t_attach_depth > 0) --t_attach_depth;
+  if (t_attach_depth == 0) {
+    gesher::DetachThreadFutexInterrupt();
+    t_cell = nullptr;
+  }
+}
 
 int DeliverAfterInterrupt() {
+  // Pop before delivering: a handler run by the delivery may itself attach
+  // and deliver, and its bracket must not be mistaken for this one.
+  const bool have_baseline = !t_baselines.empty();
+  const HandlerCounts before = have_baseline ? t_baselines.back() : HandlerCounts{};
+  if (have_baseline) t_baselines.pop_back();
   gesher::DeliverPendingSignals();
+  if (!have_baseline) return kNoHandler;
   const HandlerCounts after = HandlerCounts::Now();
-  const HandlerCounts before = t_counts_at_attach;
-  t_counts_at_attach = after;
   if (after.ran == before.ran) return kNoHandler;
   return after.without_restart != before.without_restart ? kHandlersWithoutRestart
                                                          : kHandlersRestart;

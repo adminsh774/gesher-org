@@ -18,6 +18,8 @@
 //     trapped by the loader, so the handler is never called here;
 //     ProtectLoadedMemory and MapLoadedMemory take `raw_syscall` only to
 //     mirror the Windows signature.
+//     A Darwin reader of the installed handler must read g_raw_syscall below;
+//     nothing on this platform calls it.
 #include <gesher/elf_loader.h>
 
 #include <errno.h>
