@@ -81,6 +81,7 @@ enum {
   GESHER_MAC_ENOTSUP = -95,    /* format or path has no ANGLE-Metal zero-copy route */
   GESHER_MAC_ENODEV = -19,     /* no Metal device / extension missing */
   GESHER_MAC_EACCES = -13,     /* no current context on this thread */
+  GESHER_MAC_ENOMEM = -12,     /* allocation failed */
 };
 
 typedef struct GesherMacBuffer GesherMacBuffer; /* IOSurface-backed AHardwareBuffer */
@@ -165,7 +166,15 @@ int gesher_egl_mac_fence_arm_cpu(GesherMacFenceSlot* slot, void (*on_signal)(voi
 void gesher_egl_mac_fence_signal_cpu(GesherMacFenceSlot* slot, uint64_t value);
 /* Needs current context: destroys syncs of already signaled values. */
 void gesher_egl_mac_fence_slot_collect(GesherMacFenceSlot* slot);
-/* [any] 1 signaled, 0 timeout, <0 error. Poll on the fd (timeout_ms < 0 = forever). */
+/* [any] 1 signaled, 0 timeout, <0 error. Poll on the fd (timeout_ms < 0 = forever).
+ * Contract: fd < 0 or a closed/invalid descriptor -> GESHER_MAC_EINVAL (never 1);
+ * the slot destroyed before the signal (writer end closed, EOF) -> GESHER_MAC_ENODEV.
+ * Level-triggered: a signaled fd keeps returning 1 until it is closed.
+ * Destroy contract: gesher_egl_mac_fence_slot_destroy closes every pending pipe arm
+ * (waiters get ENODEV). Callback arms (on_signal != NULL) are NOT tracked: the callback
+ * may fire after slot_destroy on the slot's dispatch queue, so `user` must outlive it.
+ * ENOTSUP: a format with no zero-copy route and no fallback (BGRA8, R10G10B10A2)
+ * is refused by upload_to_texture and readback. */
 int gesher_egl_mac_fence_wait_fd(int fd, int timeout_ms);
 /* [any] eglDupNativeFenceFDANDROID: an independent duplicate. */
 int gesher_egl_mac_fence_dup_fd(int fd);
