@@ -37,6 +37,9 @@ RESOLVER = b"\x00" * 12
 # init: adrp x0, flag; add x0, x0, :lo12:flag; mov w1, #99; str w1, [x0]; ret
 INIT = b"\x00" * 20
 # tls bump (TLSDESC sequence for `counter`):
+#   str  x30, [sp, #-16]!   (the blr below clobbers the link register;
+#                            without this save the final ret returns to
+#                            the mrs site and the sequence loops forever)
 #   adrp x0, :tlsdesc:counter
 #   ldr  x1, [x0, :tlsdesc_lo12:counter]
 #   add  x0, x0, :tlsdesc_lo12:counter
@@ -47,8 +50,9 @@ INIT = b"\x00" * 20
 #   add  w1, w1, #1
 #   str  w1, [x0]
 #   mov  w0, w1
+#   ldr  x30, [sp], #16
 #   ret
-TLS_BUMP = b"\x00" * 44
+TLS_BUMP = b"\x00" * 52
 # msr roundtrip: mrs x0, tpidr_el0; msr tpidr_el0, x0; mrs x1, tpidr_el0;
 # cmp x0, x1; cset w0, eq; ret  -> 1 when both sites see the same TP
 MSR_ROUNDTRIP = struct.pack(
@@ -65,13 +69,18 @@ MSR_ROUNDTRIP = struct.pack(
 IFUNC_TLS_TARGET = b"\x00" * 12
 # ifunc_tls resolver: read counter via TLSDESC + mrs tpidr_el0 (the site
 # that must already be rewritten when resolvers run), store it to `seen`,
-# return the target address.
+# return the target address. x30 is saved around the blr: the TLSDESC
+# call clobbers the link register, and without the save the final ret
+# returns to the mrs site, looping resolver -> stub -> resolver forever
+# (probe 147's spin).
+#   str x30, [sp, #-16]!
 #   adrp x0, :tlsdesc:counter; ldr x1, [x0, :tlsdesc_lo12:counter]
 #   add x0, x0, :tlsdesc_lo12:counter; blr x1
 #   mrs x1, tpidr_el0; add x0, x0, x1; ldr w0, [x0]
 #   adrp x1, seen; add x1, x1, :lo12:seen; str w0, [x1]
-#   adrp x0, target; add x0, x0, :lo12:target; ret
-IFUNC_TLS_RESOLVER = b"\x00" * 52
+#   adrp x0, target; add x0, x0, :lo12:target
+#   ldr x30, [sp], #16; ret
+IFUNC_TLS_RESOLVER = b"\x00" * 60
 
 # data word: ldr w0, [pc, #8]; ret; .word 0xd53bd041 (mrs x1, tpidr_el0
 # encoding as a literal; $d mapping symbols mark the literal as data)
@@ -159,17 +168,19 @@ def main():
         0xD65F03C0,
     )
     tls_bump = struct.pack(
-        "<11I",
-        adrp(0, tls_bump_addr, tlsdesc_off),
+        "<13I",
+        0xF81F0FFE,  # str x30, [sp, #-16]!
+        adrp(0, tls_bump_addr + 4, tlsdesc_off),
         ldr_imm(1, 0, (tlsdesc_off & 0xFFF) >> 3),
         add_imm(0, 0, tlsdesc_off & 0xFFF),
         0xD63F0020,  # blr x1
-        0xD53BD040,  # mrs x1, tpidr_el0
+        0xD53BD041,  # mrs x1, tpidr_el0 (x0 holds the TLSDESC offset)
         0x8B010000,  # add x0, x0, x1
         0xB9400001,  # ldr w1, [x0]
         0x11000421,  # add w1, w1, #1
         0xB9000001,  # str w1, [x0]
         0x2A0103E0,  # mov w0, w1
+        0xF84107FE,  # ldr x30, [sp], #16
         0xD65F03C0,
     )
 
@@ -181,19 +192,21 @@ def main():
         0xD65F03C0,
     )
     ifunc_tls_resolver = struct.pack(
-        "<13I",
-        adrp(0, ifunc_tls_resolver_addr, tlsdesc_off),
+        "<15I",
+        0xF81F0FFE,  # str x30, [sp, #-16]!
+        adrp(0, ifunc_tls_resolver_addr + 4, tlsdesc_off),
         ldr_imm(1, 0, (tlsdesc_off & 0xFFF) >> 3),
         add_imm(0, 0, tlsdesc_off & 0xFFF),
         0xD63F0020,  # blr x1
-        0xD53BD040,  # mrs x1, tpidr_el0
+        0xD53BD041,  # mrs x1, tpidr_el0 (x0 holds the TLSDESC offset)
         0x8B010000,  # add x0, x0, x1
         0xB9400000,  # ldr w0, [x0]
-        adrp(1, ifunc_tls_resolver_addr + 28, seen_addr),
+        adrp(1, ifunc_tls_resolver_addr + 32, seen_addr),
         add_imm(1, 1, seen_addr & 0xFFF),
         0xB9000020,  # str w0, [x1]
-        adrp(0, ifunc_tls_resolver_addr + 40, ifunc_tls_target_addr),
+        adrp(0, ifunc_tls_resolver_addr + 44, ifunc_tls_target_addr),
         add_imm(0, 0, ifunc_tls_target_addr & 0xFFF),
+        0xF84107FE,  # ldr x30, [sp], #16
         0xD65F03C0,
     )
 
@@ -312,10 +325,10 @@ def main():
     image[ifunc_target_addr:ifunc_target_addr + len(IFUNC_TARGET)] = IFUNC_TARGET
     image[resolver_addr:resolver_addr + 12] = resolver
     image[init_addr:init_addr + 20] = init
-    image[tls_bump_addr:tls_bump_addr + 44] = tls_bump
+    image[tls_bump_addr:tls_bump_addr + len(tls_bump)] = tls_bump
     image[msr_addr:msr_addr + len(MSR_ROUNDTRIP)] = MSR_ROUNDTRIP
     image[ifunc_tls_target_addr:ifunc_tls_target_addr + 12] = ifunc_tls_target
-    image[ifunc_tls_resolver_addr:ifunc_tls_resolver_addr + 52] = ifunc_tls_resolver
+    image[ifunc_tls_resolver_addr:ifunc_tls_resolver_addr + len(ifunc_tls_resolver)] = ifunc_tls_resolver
     image[data_word_addr:data_word_addr + len(DATA_WORD)] = DATA_WORD
     image[shoff:shoff + len(shdrs)] = shdrs
     image[symtab_off:symtab_off + len(symtab)] = symtab
