@@ -253,6 +253,9 @@ void FreeRegion(uint8_t* p, size_t size) {
 // descriptor address; AAPCS64 is shared with the host.
 #ifdef GESHER_ELF_NATIVE_ARM64
 extern "C" uint64_t gesher_tlsdesc_static(const uint64_t* descriptor) {
+  std::fprintf(stderr, "gesher-trace: tlsdesc_static desc=%p offset=%llu\n",
+                 static_cast<const void*>(descriptor),
+                 static_cast<unsigned long long>(descriptor[1]));
   return descriptor[1];
 }
 #endif
@@ -263,7 +266,10 @@ namespace guest_arm64 {
 #ifdef GESHER_ELF_NATIVE_ARM64
 inline uint64_t CallIfuncResolver(void* addr) {
   using Resolver = void* (*)();
-  return reinterpret_cast<uint64_t>(reinterpret_cast<Resolver>(addr)());
+  uint64_t resolved = reinterpret_cast<uint64_t>(reinterpret_cast<Resolver>(addr)());
+  std::fprintf(stderr, "gesher-trace: ifunc resolver=%p resolved=%llx\n", addr,
+                 static_cast<unsigned long long>(resolved));
+  return resolved;
 }
 inline void* BindHostFunction(void* f) { return f; }
 inline void UnbindHostFunction(void*) {}
@@ -2579,6 +2585,9 @@ bool ApplyRelaAarch64(Library* lib, const Elf64_Rela& r, std::string* error) {
       jit_write.Exit();
       uint64_t resolved = guest_arm64::CallIfuncResolver(lib->load_bias + r.r_addend);
       jit_write.Enter();
+          std::fprintf(stderr, "gesher-trace: IRELATIVE where=%p value=%llx\n",
+                     static_cast<void*>(where),
+                     static_cast<unsigned long long>(resolved));
       *where = resolved;
 #else
       *where = guest_arm64::CallIfuncResolver(lib->load_bias + r.r_addend);
