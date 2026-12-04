@@ -213,11 +213,24 @@ struct PosixTimer {
   int overrun = 0;
   std::thread thread;
   std::atomic<bool> stop{false};
+  std::once_flag join_once;
+  // Stop the timer thread and join it exactly once. timer_delete, the
+  // destructor and the atexit sweep can race each other (a guest thread
+  // deleting a timer while another thread exits the process); joining
+  // one std::thread from two threads at once is undefined behaviour,
+  // so the join itself is serialised through join_once. Callers that
+  // lose the race block until the winner's join completes, which keeps
+  // timer_delete's "thread is gone on return" guarantee.
+  void StopAndJoin() {
+    stop.store(true);
+    std::call_once(join_once, [this] {
+      if (thread.joinable()) thread.join();
+    });
+  }
   ~PosixTimer() {
     // A timer the guest never deletes is destroyed with g_timers at
     // exit; a joinable std::thread member would call std::terminate.
-    stop.store(true);
-    if (thread.joinable()) thread.join();
+    StopAndJoin();
   }
 };
 
@@ -242,7 +255,7 @@ void StopAllTimersAtExit() {
     timer->stop.store(true);
   }
   for (auto& [id, timer] : timers) {
-    if (timer->thread.joinable()) timer->thread.join();
+    timer->StopAndJoin();
   }
 }
 
@@ -425,8 +438,7 @@ int timer_delete(timer_t timerid) {
     timer = it->second;
     gesher::g_timers.erase(it);
   }
-  timer->stop.store(true);
-  if (timer->thread.joinable()) timer->thread.join();
+  timer->StopAndJoin();
   return 0;
 }
 
