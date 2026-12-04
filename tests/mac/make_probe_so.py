@@ -215,15 +215,19 @@ def main():
         return struct.pack("<IBBHQQ", name_off.get(name, 0), (bind << 4) | typ, 0,
                            shndx, value, size)
 
+    # STT_GNU_IFUNC: st_value is the resolver address (gABI convention;
+    # gcc emits the resolver there). The IRELATIVE addends below already
+    # point at the resolvers; Lookup/SymbolAddress calls st_value, so a
+    # target-valued st_value returns 42 as an address (probe 160, elf 138).
     dynsym = b"".join([
         struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0),
         sym(b"gesher_probe_add", 1, 2, 1, add_addr, len(ADD)),
         sym(b"gesher_probe_tls_bump", 1, 2, 1, tls_bump_addr, len(TLS_BUMP)),
-        sym(b"gesher_probe_ifunc", 1, 10, 1, ifunc_target_addr, len(IFUNC_TARGET)),
+        sym(b"gesher_probe_ifunc", 1, 10, 1, resolver_addr, len(RESOLVER)),
         sym(b"counter", 1, 6, 1, 0, 4),  # TLS: st_value = offset in module
         sym(b"gesher_probe_init_flag", 1, 1, 1, flag_addr, 4),
         sym(b"gesher_probe_msr_roundtrip", 1, 2, 1, msr_addr, len(MSR_ROUNDTRIP)),
-        sym(b"gesher_probe_ifunc_tls", 1, 10, 1, ifunc_tls_target_addr, len(IFUNC_TLS_TARGET)),
+        sym(b"gesher_probe_ifunc_tls", 1, 10, 1, ifunc_tls_resolver_addr, len(IFUNC_TLS_RESOLVER)),
         sym(b"gesher_probe_ifunc_tls_seen", 1, 1, 1, seen_addr, 4),
         sym(b"gesher_probe_data_word", 1, 2, 1, data_word_addr, len(DATA_WORD)),
     ])
