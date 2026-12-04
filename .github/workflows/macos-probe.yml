@@ -108,7 +108,22 @@ jobs:
           mkdir -p "$RUNNER_TEMP/probe-logs"
           python3 tests/mac/make_probe_so.py "$RUNNER_TEMP/libprobe.so" 2>&1 | tee "$RUNNER_TEMP/probe-logs/elf-probe.log"
           ./out-macos-probe/elf_loader_probe "$RUNNER_TEMP/libprobe.so" 2>&1 | tee -a "$RUNNER_TEMP/probe-logs/elf-probe.log"
-          echo "elf_loader_probe exit: ${PIPESTATUS[0]}" | tee -a "$RUNNER_TEMP/probe-logs/elf-probe.log"
+          elf_exit=${PIPESTATUS[0]}
+          echo "elf_loader_probe exit: $elf_exit" | tee -a "$RUNNER_TEMP/probe-logs/elf-probe.log"
+          # Diagnostic fallback for the pre-banner __cxa_guard abort
+          # (probe 138: exit 134, no output): if the in-process
+          # backtrace handler produced no frames (abort before it
+          # armed, or backtrace failed mid-init), rerun under lldb
+          # so the cycling static is named either way.
+          if [ "$elf_exit" = "134" ] && ! grep -Eq '^[0-9]+[[:space:]]+elf_loader_probe[[:space:]]' "$RUNNER_TEMP/probe-logs/elf-probe.log"; then
+            echo "elf_loader_probe 134 without backtrace frames; lldb rerun" | tee -a "$RUNNER_TEMP/probe-logs/elf-probe.log"
+            if command -v lldb >/dev/null 2>&1; then
+              lldb -b -o run -o bt -o quit -- ./out-macos-probe/elf_loader_probe "$RUNNER_TEMP/libprobe.so" 2>&1 | tee -a "$RUNNER_TEMP/probe-logs/elf-probe.log"
+              echo "lldb rerun exit: ${PIPESTATUS[0]}" | tee -a "$RUNNER_TEMP/probe-logs/elf-probe.log"
+            else
+              echo "lldb not available on this runner" | tee -a "$RUNNER_TEMP/probe-logs/elf-probe.log"
+            fi
+          fi
       - name: Build and run system_cacerts test (F33)
         run: |
           set +e
@@ -246,7 +261,22 @@ jobs:
           echo "base_smoke build exit: ${PIPESTATUS[0]}" | tee -a "$RUNNER_TEMP/probe-logs/base-smoke-build.log"
           if [ -x ./out-macos-probe/base_smoke ]; then
             ./out-macos-probe/base_smoke 2>&1 | tee "$RUNNER_TEMP/probe-logs/base-smoke.log"
-            echo "base_smoke exit: ${PIPESTATUS[0]}" | tee -a "$RUNNER_TEMP/probe-logs/base-smoke.log"
+            bs_exit=${PIPESTATUS[0]}
+            echo "base_smoke exit: $bs_exit" | tee -a "$RUNNER_TEMP/probe-logs/base-smoke.log"
+            # Diagnostic fallback for the pre-banner __cxa_guard abort
+            # (probe 138: exit 134, no banner): if the in-process
+            # backtrace handler produced no frames (abort before it
+            # armed, or backtrace failed mid-init), rerun under lldb
+            # so the cycling static is named either way.
+            if [ "$bs_exit" = "134" ] && ! grep -Eq '^[0-9]+[[:space:]]+base_smoke[[:space:]]' "$RUNNER_TEMP/probe-logs/base-smoke.log"; then
+              echo "base_smoke 134 without backtrace frames; lldb rerun" | tee -a "$RUNNER_TEMP/probe-logs/base-smoke.log"
+              if command -v lldb >/dev/null 2>&1; then
+                lldb -b -o run -o bt -o quit -- ./out-macos-probe/base_smoke 2>&1 | tee -a "$RUNNER_TEMP/probe-logs/base-smoke.log"
+                echo "lldb rerun exit: ${PIPESTATUS[0]}" | tee -a "$RUNNER_TEMP/probe-logs/base-smoke.log"
+              else
+                echo "lldb not available on this runner" | tee -a "$RUNNER_TEMP/probe-logs/base-smoke.log"
+              fi
+            fi
           else
             echo "base_smoke did not build; see base-smoke-build.log" | tee "$RUNNER_TEMP/probe-logs/base-smoke.log"
           fi

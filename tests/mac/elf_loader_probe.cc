@@ -16,6 +16,35 @@
 
 #include <pthread.h>
 #include <sys/mman.h>
+#include <signal.h>
+#include <unistd.h>
+
+// Diagnostic: name the static-init cycle behind the pre-banner
+// __cxa_guard recursive-initialisation abort (probe 138: no banner,
+// one libc++abi line, exit 134). Armed at constructor priority 101 so
+// it is live before other initialisers run; writes a backtrace to fd 2
+// and exits 134, preserving the abort's exit code. The handler resets
+// SIGABRT to its default first so a fault inside backtrace terminates
+// instead of re-entering, and arming warms up backtrace() once so its
+// lazy unwind setup happens outside the handler.
+#include <execinfo.h>
+namespace {
+void AbortBacktrace(int) {
+  signal(SIGABRT, SIG_DFL);
+  void* frames[64];
+  int n = backtrace(frames, 64);
+  backtrace_symbols_fd(frames, n, 2);
+  _exit(134);
+}
+__attribute__((constructor(101))) void ArmAbortBacktrace() {
+  void* warm[8];
+  (void)backtrace(warm, 8);
+  struct sigaction sa {};
+  sa.sa_handler = &AbortBacktrace;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGABRT, &sa, nullptr);
+}
+}  // namespace
 
 #include <cerrno>
 #include <cstdint>
