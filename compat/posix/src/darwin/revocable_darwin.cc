@@ -113,8 +113,14 @@ int LockMutex(pthread_mutex_t* mutex, int timeout_ms) {
 // the mutex in place and take it. A live owner is never stolen from.
 int LockRegistry(SharedRegistry* reg) {
   constexpr int kRegistryLockTimeoutMs = 5000;
+  // First-lock bracket, once per process: names the registry mutex
+  // as the hang site when "locking" prints without "locked".
+  static std::atomic<bool> bracketed{false};
+  const bool bracket = !bracketed.exchange(true, std::memory_order_relaxed);
+  if (bracket) fprintf(stderr, "gesher: revocable registry locking\n");
   int result = LockMutex(&reg->mutex, kRegistryLockTimeoutMs);
   if (result == 0) {
+    if (bracket) fprintf(stderr, "gesher: revocable registry locked\n");
     __atomic_store_n(&reg->owner_pid, static_cast<int32_t>(getpid()), __ATOMIC_RELEASE);
     return 0;
   }
@@ -142,6 +148,7 @@ void UnlockRegistry(SharedRegistry* reg) {
 
 SharedRegistry* Registry() {
   static SharedRegistry* registry = [] {
+    fprintf(stderr, "gesher: revocable registry init: enter\n");
     using ShmOpenFn = int (*)(const char*, int, mode_t);
     static ShmOpenFn shm_open_fn = host::Resolve<ShmOpenFn>("shm_open");
     int fd = shm_open_fn("/gesher-revocable-registry", O_RDWR | O_CREAT, 0600);
@@ -165,6 +172,9 @@ SharedRegistry* Registry() {
       memset(reg, 0, sizeof(*reg));
       InitPsharedMutex(&reg->mutex);
       __atomic_store_n(&reg->magic, kRegistryMagic, __ATOMIC_RELEASE);
+      fprintf(stderr, "gesher: revocable registry init: created\n");
+    } else {
+      fprintf(stderr, "gesher: revocable registry init: existing\n");
     }
     return reg;
   }();
