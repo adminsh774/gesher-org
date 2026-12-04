@@ -144,7 +144,11 @@ def build_image(root, name, **opt):
     img_no = 0
     for ci, (stem, n, flt) in enumerate(zip(STEMS, CHUNKS, FILTERS)):
         cjars = JARS[lay_pos:lay_pos + n]
-        bcp = ':'.join(j + '.jar' for j in JARS[:lay_pos + n])
+        # r4 stamps bootclasspath as the chunk's own jars on chunk 0 and
+        # as the dependency (prior chunks' jars) on extension primaries
+        # (dex2oat.cc:1619-1641), and bootclasspath-checksums only on
+        # extension primaries, as i-entries for the prior chunks.
+        bcp = ':'.join(j + '.jar' for j in (JARS[:n] if ci == 0 else JARS[:lay_pos]))
         for ii, jar in enumerate(cjars):
             img = stem if ii == 0 else 'boot-' + jar
             checksum = 0x1000 + img_no
@@ -152,22 +156,52 @@ def build_image(root, name, **opt):
             entries = []
             for pi in range(ci):
                 entries.append('i;%d/%08x' % (CHUNKS[pi], first_hdrs[pi]['image_checksum']))
-            for j in JARS[lay_pos:lay_pos + n]:
-                entries.append('d/%08x' % gate.multidex_checksum(crcs[j]))
-            if ci == 0:
-                entries = ['d/%08x' % gate.multidex_checksum(crcs[j]) for j in JARS[:n]]
-            kv = {'dex2oat-cmdline': 'x', 'bootclasspath': bcp, 'bootclasspath-checksums': ':'.join(entries),
-                  'compiler-filter': flt,
-                  'concurrent-copying': 'true' if opt.get('cc_true') and img_no == 1 else 'false',
-                  'debuggable': 'false'}
-            make_oat(os.path.join(d, img + '.oat'), checksum=checksum, kv=kv,
+            # Real dex2oat stamps the key/value store on the chunk's primary
+            # oat only (CI 230: boot-core-libart.oat had no bootclasspath
+            # key); secondary oats carry no store at all.
+            if ii == 0:
+                kv = {'dex2oat-cmdline': 'x', 'bootclasspath': bcp,
+                      'compiler-filter': flt, 'concurrent-copying': 'false', 'debuggable': 'false'}
+                if ci > 0:
+                    kv['bootclasspath-checksums'] = ':'.join(entries)
+                if opt.get('drop_primary_bcp') and img_no == 0:
+                    del kv['bootclasspath']
+                if opt.get('cc_primary_true') and img_no == 0:
+                    kv['concurrent-copying'] = 'true'
+                if opt.get('d_entry_checksums') and img_no == 3:
+                    kv['bootclasspath-checksums'] += ':d/%08x' % gate.multidex_checksum(crcs[jar])
+                if opt.get('chunk0_checksums') and img_no == 0:
+                    kv['bootclasspath-checksums'] = ':'.join(
+                        'd/%08x' % gate.multidex_checksum(crcs[j]) for j in JARS[:n])
+                if opt.get('full_bcp_extension') and img_no == 3:
+                    kv['bootclasspath'] = ':'.join(j + '.jar' for j in JARS[:lay_pos + n])
+                if opt.get('drop_chunk1_checksums') and ci == 1:
+                    del kv['bootclasspath-checksums']
+                if opt.get('bad_chunk1_checksums') and ci == 1:
+                    kv['bootclasspath-checksums'] = 'd/00000000'
+            else:
+                # dex2oat stamps no store at all on secondary oats
+                # (dex2oat.cc:1715; ValidateOatFile image_space.cc:3473).
+                kv = {}
+                if opt.get('cc_true') and img_no == 1:
+                    kv['concurrent-copying'] = 'true'
+                if opt.get('bad_secondary_bcp') and img_no == 1:
+                    kv['bootclasspath'] = 'wrong.jar'
+                if opt.get('secondary_checksums') and img_no == 1:
+                    kv['bootclasspath-checksums'] = 'd/%08x' % gate.multidex_checksum(crcs[jar])
+            dex_count = len(crcs[jar])
+            if opt.get('bad_dex_count') and jar == 'framework':
+                dex_count += 1
+            if opt.get('short_dex_count') and jar == 'framework':
+                dex_count = 1
+            make_oat(os.path.join(d, img + '.oat'), checksum=checksum, kv=kv, dex_count=dex_count,
                      machine=opt.get('machine', gate.EM_AARCH64), align=opt.get('align', PAGE))
             make_vdex(os.path.join(d, img + '.vdex'), crcs[jar])
             begin = 0x60000000 + ci * 0x40000 + ii * 0x10000
             h = dict(components=n if ii == 0 else 0, reservation=0x30000 if ci == 0 and ii == 0 else
                      (0x10000 if ii == 0 else 0), image_begin=begin, image_checksum=image_checksum,
                      oat_checksum=checksum, oat_file_begin=0x70000000 + img_no * 0x100000,
-                     oat_data_begin=0x70000000 + img_no * 0x100000 + 0x4000,
+                     oat_data_begin=0x70000000 + img_no * 0x100000 + 0x4658,
                      oat_data_end=0x70000000 + img_no * 0x100000 + 0x40123,
                      oat_file_end=0x70000000 + img_no * 0x100000 + 0x80000)
             if ci > 0 and ii == 0:
@@ -182,6 +216,8 @@ def build_image(root, name, **opt):
                 first_hdrs.append(dict(h))
             if opt.get('four_k_image_begin') and img_no == 0:
                 h['image_begin'] = 0x60001000
+            if opt.get('misaligned_oat_data_begin') and img_no == 0:
+                h['oat_data_begin'] += 2
             make_art(os.path.join(d, img + '.art'), **h)
             img_no += 1
         lay_pos += n
@@ -338,6 +374,8 @@ def main():
         control('4 KiB-aligned oat segments', 'elf', ['--image-dir', build_image(root, 'align4k', align=4096)] + base[2:])
         control('image_begin not 16 KiB aligned', 'image-header',
                 ['--image-dir', build_image(root, 'img4k', four_k_image_begin=True)] + base[2:])
+        control('oat_data_begin not alignof(OatHeader) aligned', 'image-header',
+                ['--image-dir', build_image(root, 'oatdata2', misaligned_oat_data_begin=True)] + base[2:])
         control('boot image checksum chain broken', 'image-header',
                 ['--image-dir', build_image(root, 'chain', bad_chain=True)] + base[2:])
         control('vdex checksums do not match the jars', 'vdex',
@@ -369,6 +407,28 @@ def main():
                 base + ['--expect-os-name', 'Mac OS X'], expect_pass=True)
         control('concurrent-copying=true oat (GC/read-barrier proof)', 'oat-header',
                 ['--image-dir', build_image(root, 'cctrue', cc_true=True)] + base[2:])
+        control('primary oat without bootclasspath key', 'oat-header',
+                ['--image-dir', build_image(root, 'nobcp', drop_primary_bcp=True)] + base[2:])
+        control('secondary oat with a bootclasspath key', 'oat-header',
+                ['--image-dir', build_image(root, 'badbcp', bad_secondary_bcp=True)] + base[2:])
+        control('primary oat with concurrent-copying=true', 'oat-header',
+                ['--image-dir', build_image(root, 'ccprimary', cc_primary_true=True)] + base[2:])
+        control('extension checksums with a d-entry for its own jar', 'oat-header',
+                ['--image-dir', build_image(root, 'dentry', d_entry_checksums=True)] + base[2:])
+        control('chunk-0 primary oat with bootclasspath-checksums key', 'oat-header',
+                ['--image-dir', build_image(root, 'ck0sum', chunk0_checksums=True)] + base[2:])
+        control('extension bootclasspath is the full BCP, not the dependency', 'oat-header',
+                ['--image-dir', build_image(root, 'fullbcp', full_bcp_extension=True)] + base[2:])
+        control('secondary oat with bootclasspath-checksums key', 'oat-header',
+                ['--image-dir', build_image(root, 'secksum', secondary_checksums=True)] + base[2:])
+        control('framework oat dex_file_count above its jar dex count', 'oat-header',
+                ['--image-dir', build_image(root, 'baddex', bad_dex_count=True)] + base[2:])
+        control('framework oat dex_file_count=1 for a multidex jar', 'oat-header',
+                ['--image-dir', build_image(root, 'shortdex', short_dex_count=True)] + base[2:])
+        control('chunk-1 primary oat without checksums key (CI 236 shape)', 'oat-header',
+                ['--image-dir', build_image(root, 'nocksum1', drop_chunk1_checksums=True)] + base[2:])
+        control('chunk-1 primary oat with wrong checksums value', 'oat-header',
+                ['--image-dir', build_image(root, 'badcksum1', bad_chunk1_checksums=True)] + base[2:])
         # a reference with fewer classes (the fake lists the same classes for every oat, so use a saved list)
         ref = os.path.join(root, 'ref-classes.txt')
         with open(ref, 'w') as f:

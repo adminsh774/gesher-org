@@ -40,8 +40,14 @@ Where r4 differs from the F25 letter, the check is adapted and says so below
      gate checks the keys that exist: bootclasspath, bootclasspath-checksums,
      compiler-filter, debuggable, concurrent-copying.
   c. oat_data_end is the end of the unpadded oat data, so it is checked for
-     order, not alignment; oat_file_begin/oat_data_begin/oat_file_end are
-     16 KiB aligned.  "oat_checksum == the oat file's checksum" compares the
+     order, not alignment.  The r4 ImageHeader constructor
+     (runtime/oat/image.cc:73-79) aligns image_begin and oat_file_begin to
+     kElfSegmentAlignment (16 KiB here) but oat_data_begin only to
+     alignof(OatHeader) -- OatHeader is PACKED(4), so 4 bytes; real dex2oat
+     output puts the oat header at oat_file_begin + ELF header/program
+     header size (CI 253: boot.art oat_data_begin=0x60540658).  oat_file_end
+     carries no alignment requirement at r4, only order.  The gate mirrors
+     the constructor exactly.  "oat_checksum == the oat file's checksum" compares the
      image header's oat_checksum with the checksum stored in the paired oat's
      header (what ImageSpace validates at load); dex2oat computes it.
      Boot image checksum chain: ImageSpace XORs the image_checksum of the
@@ -382,8 +388,8 @@ def check_elf(args, lay, oats):
 
 def check_oat_headers(args, lay, oats, jar_crcs):
     want_bitmap = feature_string_to_bitmap(args.expect_features)
-    for c in lay.chunks:
-        for i, img in enumerate(c['images']):
+    for ci, c in enumerate(lay.chunks):
+        for i, (img, jar) in enumerate(zip(c['images'], c['jars'])):
             name = img + '.oat'
             oat = oats[name]
             if oat.version != OAT_VERSION:
@@ -394,23 +400,43 @@ def check_oat_headers(args, lay, oats, jar_crcs):
                 fail('oat-header', '%s: instruction_set_features bitmap 0x%x (%s) != expected 0x%x (%s) for --expect-features %s'
                      % (name, oat.features, bitmap_to_feature_string(oat.features), want_bitmap,
                         bitmap_to_feature_string(want_bitmap), args.expect_features))
-            if oat.dex_count != 1:
-                fail('oat-header', '%s: dex_file_count=%d, expected 1' % (name, oat.dex_count))
+            # The oat holds every dex file of its jar; multidex jars
+            # (framework.jar: classes.dex..classes5.dex) legitimately
+            # give dex_file_count > 1 (CI 235: boot-framework.oat
+            # dex_file_count=5). Expect exactly the jar's dex count.
+            if oat.dex_count != len(jar_crcs[jar]):
+                fail('oat-header', '%s: dex_file_count=%d, expected %d (%s.jar dex files)'
+                     % (name, oat.dex_count, len(jar_crcs[jar]), jar))
             if oat.base_oat_offset != oat.header_offset:
                 fail('oat-header', '%s: base_oat_offset=0x%x but oatdata is at file offset 0x%x'
                      % (name, oat.base_oat_offset, oat.header_offset))
-            bcp = oat.kv.get('bootclasspath')
-            want_bcp = ':'.join(j + '.jar' for j in c['bcp'])
-            if bcp != want_bcp:
-                fail('oat-header', '%s: bootclasspath=%r, expected %r' % (name, bcp, want_bcp))
-            if oat.kv.get('compiler-filter') != c['filter']:
-                fail('oat-header', '%s: compiler-filter=%r, expected %r'
-                     % (name, oat.kv.get('compiler-filter'), c['filter']))
+            # dex2oat stamps the key/value store on the chunk's primary oat
+            # only (dex2oat.cc:1715; CI 230, job 144571411119: boot.oat
+            # carried the full store, boot-core-libart.oat had no store at
+            # all). The store's bootclasspath is the chunk's own jars on
+            # chunk 0 (dex2oat.cc:1619-1622) and the dependency -- the
+            # prior chunks' jars -- on extension primaries
+            # (dex2oat.cc:1623-1641); the runtime requires both BCP keys
+            # empty on secondaries (image_space.cc:2943-2979). So the
+            # primary must carry bootclasspath exactly, and a secondary
+            # must not carry it at all.
+            primary = (i == 0)
+            def kv_check(key, want, suffix=''):
+                got = oat.kv.get(key)
+                if got is None and not primary:
+                    return
+                if got != want:
+                    fail('oat-header', '%s: %s=%r, expected %r%s' % (name, key, got, want, suffix))
+            if primary:
+                want_bcp = c['bcp'] if ci == 0 else c['bcp'][:c['prior']]
+                kv_check('bootclasspath', ':'.join(j + '.jar' for j in want_bcp))
+            elif oat.kv.get('bootclasspath') is not None:
+                fail('oat-header', '%s: secondary oat carries bootclasspath=%r; dex2oat stamps no store on secondaries and the runtime requires the key empty'
+                     % (name, oat.kv.get('bootclasspath')))
+            kv_check('compiler-filter', c['filter'])
             for key, want in (('debuggable', args.expect_debuggable),
                               ('concurrent-copying', args.expect_concurrent_copying)):
-                if oat.kv.get(key) != want:
-                    fail('oat-header', '%s: %s=%r, expected %r (Mac runtime build)'
-                         % (name, key, oat.kv.get(key), want))
+                kv_check(key, want, ' (Mac runtime build)')
             if args.oat_checks_extra:
                 pass
 
@@ -457,10 +483,10 @@ def check_image_headers(args, lay, oats, images, jar_crcs):
                          % (name, h.reservation, PAGE))
             elif h.reservation != 0:
                 fail('image-header', '%s: secondary image has image_reservation_size=0x%x, expected 0' % (name, h.reservation))
-            for label, v in (('oat_file_begin', h.oat_file_begin), ('oat_data_begin', h.oat_data_begin),
-                             ('oat_file_end', h.oat_file_end)):
-                if v % PAGE:
-                    fail('image-header', '%s: %s=0x%x is not %d-aligned' % (name, label, v, PAGE))
+            if h.oat_file_begin % PAGE:
+                fail('image-header', '%s: oat_file_begin=0x%x is not %d-aligned' % (name, h.oat_file_begin, PAGE))
+            if h.oat_data_begin % 4:
+                fail('image-header', '%s: oat_data_begin=0x%x is not alignof(OatHeader)-aligned' % (name, h.oat_data_begin))
             if not (h.oat_file_begin <= h.oat_data_begin <= h.oat_data_end <= h.oat_file_end):
                 fail('image-header', '%s: oat addresses out of order: file_begin=0x%x data_begin=0x%x data_end=0x%x file_end=0x%x'
                      % (name, h.oat_file_begin, h.oat_data_begin, h.oat_data_end, h.oat_file_end))
@@ -487,20 +513,33 @@ def check_image_headers(args, lay, oats, images, jar_crcs):
                         fail('image-header', '%s: image_begin=0x%x overlaps the previous chunk (ends 0x%x)'
                              % (name, h.image_begin, prev.image_begin + prev.reservation))
         first_headers.append(images[c['images'][0] + '.art'])
-    # oat key bootclasspath-checksums against jars and the chain
+    # Oat key bootclasspath-checksums: r4 stamps it only on extension
+    # primaries (dex2oat.cc:1623-1641), as i-entries for the prior
+    # chunks only; the chunk-0 branch stamps no such key
+    # (dex2oat.cc:1619-1622) and the runtime never reads one there
+    # (a primary with empty dependencies is checked on bootclasspath
+    # alone, image_space.cc:2943-2979), while secondaries must carry
+    # both BCP keys empty. A d-entry after the i-entries fails the
+    # runtime's own verification (image_space.cc:3722-3724), so the
+    # chunk's own jars must not appear here. CI 236's missing key on
+    # a chunk-1 primary stays a real failure: extension primaries
+    # are verified and an empty checksums string fails.
     first_headers = []
     for ci, c in enumerate(lay.chunks):
-        for img in c['images']:
+        for ii, img in enumerate(c['images']):
             oat = oats[img + '.oat']
             text = oat.kv.get('bootclasspath-checksums')
+            if ci == 0 or ii > 0:
+                if text is not None:
+                    fail('oat-header', '%s: bootclasspath-checksums=%r on a %s oat; r4 stamps the key only on extension primaries'
+                         % (oat.name, text, 'chunk-0 primary' if ci == 0 and ii == 0 else 'secondary'))
+                continue
             if text is None:
                 fail('oat-header', '%s: no bootclasspath-checksums key' % oat.name)
             entries = parse_bcp_checksums(text)
             want = []
             for pi, p in enumerate(lay.chunks[:ci]):
                 want.append(('i', len(p['jars']), images[p['images'][0] + '.art'].image_checksum))
-            for j in c['bcp'][c['prior']:]:
-                want.append(('d', 0, multidex_checksum(jar_crcs[j])))
             if entries != want:
                 fail('oat-header', '%s: bootclasspath-checksums %r != expected %r' % (oat.name, text, ':'.join(
                     'i;%d/%08x' % (n, v) if k == 'i' else 'd/%08x' % v for k, n, v in want)))
