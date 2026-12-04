@@ -18,6 +18,7 @@ extern "C" int pthread_threadid_np(pthread_t, uint64_t*);
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -511,7 +512,12 @@ uintptr_t GesherThreadBlock() {
   if (CurrentArena() == nullptr && g_building_arena != nullptr) return g_building_arena->tp;
 #endif
   if (!TlsSetupThread()) return 0;
-  return TlsCurrentThreadPointer();
+  uintptr_t tp = TlsCurrentThreadPointer();
+  static std::atomic<int> trace_count{0};
+  if (trace_count.fetch_add(1) < 20)
+    std::fprintf(stderr, "gesher-trace: GesherThreadBlock tp=%llx\n",
+                 static_cast<unsigned long long>(tp));
+  return tp;
 }
 
 void GesherSetThreadBlock(uintptr_t tp) {
