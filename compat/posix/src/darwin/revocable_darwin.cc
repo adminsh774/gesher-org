@@ -226,7 +226,14 @@ int32_t HostGetpid() {
 void HostSleepMs(int ms) {
   using NanosleepFn = int (*)(const struct timespec*, struct timespec*);
   static NanosleepFn nanosleep_fn = host::Resolve<NanosleepFn>("nanosleep");
-  if (nanosleep_fn == nullptr) return;
+  if (nanosleep_fn == nullptr) {
+    // A silent return would turn every wait in this file into a
+    // busy spin. The host libc always exports nanosleep; failing
+    // to resolve it means the host binding is broken, so stop
+    // loudly instead of spinning.
+    RegistryDiag("gesher: revocable host nanosleep unresolved; aborting\n");
+    __builtin_trap();
+  }
   struct timespec ts;
   ts.tv_sec = ms / 1000;
   ts.tv_nsec = (ms % 1000) * 1000000L;
@@ -456,7 +463,16 @@ SharedRegistry* Registry() {
     RegistryDiag("gesher: revocable registry init: enter\n");
     using ShmOpenFn = int (*)(const char*, int, mode_t);
     static ShmOpenFn shm_open_fn = host::Resolve<ShmOpenFn>("shm_open");
-    int fd = shm_open_fn("/gesher-revocable-registry-v3", O_RDWR | O_CREAT, 0600);
+    // O_EXCL makes exactly one process the first creator; racing
+    // creators would both memset + InitPsharedMutex with no
+    // inter-process lock. The loser opens the existing segment and
+    // waits for the creator to publish the magic below.
+    int fd = shm_open_fn("/gesher-revocable-registry-v3",
+                         O_RDWR | O_CREAT | O_EXCL, 0600);
+    const bool creator = fd >= 0;
+    if (!creator) {
+      fd = shm_open_fn("/gesher-revocable-registry-v3", O_RDWR, 0600);
+    }
     if (fd < 0) return static_cast<SharedRegistry*>(nullptr);
     using FtruncateFn = int (*)(int, off_t);
     static FtruncateFn ftruncate_fn = host::Resolve<FtruncateFn>("ftruncate");
@@ -471,13 +487,26 @@ SharedRegistry* Registry() {
     if (view == MAP_FAILED) return static_cast<SharedRegistry*>(nullptr);
     auto* reg = static_cast<SharedRegistry*>(view);
     // First creator initializes; the magic store publishes last. A
-    // segment from an older layout (or a poisoned one) fails the
-    // magic check and is reinitialised here.
-    if (reg->magic != kRegistryMagic) {
+    // non-creator never reinitialises: it waits (bounded, below) for
+    // the creator to publish the magic and fails closed if it never
+    // appears.
+    if (creator) {
       memset(reg, 0, sizeof(*reg));
       InitPsharedMutex(&reg->mutex);
       __atomic_store_n(&reg->magic, kRegistryMagic, __ATOMIC_RELEASE);
       RegistryDiag("gesher: revocable registry init: created\n");
+    } else if (reg->magic != kRegistryMagic) {
+      // Another process won creation and may still be initialising:
+      // wait for it to publish the magic. A segment whose creator
+      // died before publishing never gains it; bound the wait and
+      // fail closed (nullptr) rather than reinitialise under a live
+      // creator. 5 s is far beyond a memset + mutex init.
+      for (int waited_ms = 0;
+           __atomic_load_n(&reg->magic, __ATOMIC_ACQUIRE) != kRegistryMagic;
+           waited_ms += 10) {
+        if (waited_ms >= 5000) return static_cast<SharedRegistry*>(nullptr);
+        HostSleepMs(10);
+      }
     } else {
       RegistryDiag("gesher: revocable registry init: existing\n");
     }
