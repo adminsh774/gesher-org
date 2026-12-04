@@ -156,10 +156,27 @@ def build_image(root, name, **opt):
                 entries.append('d/%08x' % gate.multidex_checksum(crcs[j]))
             if ci == 0:
                 entries = ['d/%08x' % gate.multidex_checksum(crcs[j]) for j in JARS[:n]]
-            kv = {'dex2oat-cmdline': 'x', 'bootclasspath': bcp, 'bootclasspath-checksums': ':'.join(entries),
-                  'compiler-filter': flt,
-                  'concurrent-copying': 'true' if opt.get('cc_true') and img_no == 1 else 'false',
-                  'debuggable': 'false'}
+            # Real dex2oat stamps the key/value store on the chunk's primary
+            # oat only (CI 230: boot-core-libart.oat had no bootclasspath
+            # key); secondary oats carry a minimal store.
+            if ii == 0:
+                kv = {'dex2oat-cmdline': 'x', 'bootclasspath': bcp,
+                      'bootclasspath-checksums': ':'.join(entries),
+                      'compiler-filter': flt, 'concurrent-copying': 'false', 'debuggable': 'false'}
+                if opt.get('drop_primary_bcp') and img_no == 0:
+                    del kv['bootclasspath']
+                if opt.get('cc_primary_true') and img_no == 0:
+                    kv['concurrent-copying'] = 'true'
+                if opt.get('drop_primary_checksums') and img_no == 0:
+                    del kv['bootclasspath-checksums']
+            else:
+                # dex2oat stamps no store at all on secondary oats
+                # (dex2oat.cc:1715; ValidateOatFile image_space.cc:3473).
+                kv = {}
+                if opt.get('cc_true') and img_no == 1:
+                    kv['concurrent-copying'] = 'true'
+                if opt.get('bad_secondary_bcp') and img_no == 1:
+                    kv['bootclasspath'] = 'wrong.jar'
             make_oat(os.path.join(d, img + '.oat'), checksum=checksum, kv=kv,
                      machine=opt.get('machine', gate.EM_AARCH64), align=opt.get('align', PAGE))
             make_vdex(os.path.join(d, img + '.vdex'), crcs[jar])
@@ -369,6 +386,14 @@ def main():
                 base + ['--expect-os-name', 'Mac OS X'], expect_pass=True)
         control('concurrent-copying=true oat (GC/read-barrier proof)', 'oat-header',
                 ['--image-dir', build_image(root, 'cctrue', cc_true=True)] + base[2:])
+        control('primary oat without bootclasspath key', 'oat-header',
+                ['--image-dir', build_image(root, 'nobcp', drop_primary_bcp=True)] + base[2:])
+        control('secondary oat with wrong bootclasspath', 'oat-header',
+                ['--image-dir', build_image(root, 'badbcp', bad_secondary_bcp=True)] + base[2:])
+        control('primary oat with concurrent-copying=true', 'oat-header',
+                ['--image-dir', build_image(root, 'ccprimary', cc_primary_true=True)] + base[2:])
+        control('primary oat without bootclasspath-checksums key', 'oat-header',
+                ['--image-dir', build_image(root, 'nocksum', drop_primary_checksums=True)] + base[2:])
         # a reference with fewer classes (the fake lists the same classes for every oat, so use a saved list)
         ref = os.path.join(root, 'ref-classes.txt')
         with open(ref, 'w') as f:

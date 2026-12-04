@@ -399,18 +399,24 @@ def check_oat_headers(args, lay, oats, jar_crcs):
             if oat.base_oat_offset != oat.header_offset:
                 fail('oat-header', '%s: base_oat_offset=0x%x but oatdata is at file offset 0x%x'
                      % (name, oat.base_oat_offset, oat.header_offset))
-            bcp = oat.kv.get('bootclasspath')
-            want_bcp = ':'.join(j + '.jar' for j in c['bcp'])
-            if bcp != want_bcp:
-                fail('oat-header', '%s: bootclasspath=%r, expected %r' % (name, bcp, want_bcp))
-            if oat.kv.get('compiler-filter') != c['filter']:
-                fail('oat-header', '%s: compiler-filter=%r, expected %r'
-                     % (name, oat.kv.get('compiler-filter'), c['filter']))
+            # dex2oat stamps the key/value store on the chunk's primary oat
+            # only (CI 230, job 144571411119: boot.oat carried the full
+            # store, boot-core-libart.oat had no bootclasspath key at all).
+            # The runtime reads the store from the primary oat, so the
+            # primary must carry every key exactly; a secondary oat may
+            # omit a key, but a key it does carry must still match.
+            primary = (i == 0)
+            def kv_check(key, want, suffix=''):
+                got = oat.kv.get(key)
+                if got is None and not primary:
+                    return
+                if got != want:
+                    fail('oat-header', '%s: %s=%r, expected %r%s' % (name, key, got, want, suffix))
+            kv_check('bootclasspath', ':'.join(j + '.jar' for j in c['bcp']))
+            kv_check('compiler-filter', c['filter'])
             for key, want in (('debuggable', args.expect_debuggable),
                               ('concurrent-copying', args.expect_concurrent_copying)):
-                if oat.kv.get(key) != want:
-                    fail('oat-header', '%s: %s=%r, expected %r (Mac runtime build)'
-                         % (name, key, oat.kv.get(key), want))
+                kv_check(key, want, ' (Mac runtime build)')
             if args.oat_checks_extra:
                 pass
 
@@ -490,11 +496,13 @@ def check_image_headers(args, lay, oats, images, jar_crcs):
     # oat key bootclasspath-checksums against jars and the chain
     first_headers = []
     for ci, c in enumerate(lay.chunks):
-        for img in c['images']:
+        for ii, img in enumerate(c['images']):
             oat = oats[img + '.oat']
             text = oat.kv.get('bootclasspath-checksums')
             if text is None:
-                fail('oat-header', '%s: no bootclasspath-checksums key' % oat.name)
+                if ii == 0:
+                    fail('oat-header', '%s: no bootclasspath-checksums key' % oat.name)
+                continue   # secondary oat: dex2oat stamps the store on the primary only
             entries = parse_bcp_checksums(text)
             want = []
             for pi, p in enumerate(lay.chunks[:ci]):
