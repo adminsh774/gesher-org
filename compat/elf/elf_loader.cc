@@ -1912,10 +1912,17 @@ bool MapSegments(Library* lib, const uint8_t* data, size_t size, int fd, uint64_
     }
     // The copied bytes include code on MAP_JIT pages, and IFUNC
     // resolvers execute them during Link, before any later seal:
-    // invalidate the instruction cache over the whole span now, as
-    // every other code-writing path in this file does.
+    // invalidate the instruction cache over each executable
+    // segment's file bytes now. Per segment, never the whole span:
+    // gap pages have no read access (or no translation yet), and
+    // cache maintenance on them can fault at EL0.
 #ifdef GESHER_ELF_NATIVE_ARM64
-    FlushInstructionCache(lib->base, lib->map_size);
+    for (uint16_t i = 0; i < lib->file_phnum; ++i) {
+      const Elf64_Phdr& ph = lib->file_phdr[i];
+      if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_X) || ph.p_filesz == 0) continue;
+      FlushInstructionCache(lib->load_bias + ph.p_vaddr,
+                            static_cast<size_t>(ph.p_filesz));
+    }
 #endif
     if (!ProtectSegments(lib, data, error)) return false;
     // Pages of the span between segments: inaccessible and uncommitted, as
@@ -2892,11 +2899,23 @@ bool Relocate(Library* lib, std::string* error) {
   const bool ok = RelocateObject(lib, error);
 #ifdef GESHER_ELF_NATIVE_ARM64
   // Relocations write into the mapped image, executable segments
-  // included; on Apple Silicon the instruction cache is not coherent
-  // with those writes, so invalidate it over the whole span before
-  // Link runs any guest code (IRELATIVE resolvers, constructors).
-  if (ok && lib->base != nullptr && lib->map_size != 0)
-    FlushInstructionCache(lib->base, lib->map_size);
+  // included (text relocations write into .text); on Apple Silicon
+  // the instruction cache is not coherent with those writes, so
+  // invalidate it over each executable segment's file bytes, plus
+  // the stub island, before Link runs any guest code (IRELATIVE
+  // resolvers, constructors). Per segment, never the whole span:
+  // ProtectGaps leaves gap pages PROT_NONE, and cache maintenance
+  // on them can fault at EL0.
+  if (ok) {
+    for (uint16_t i = 0; i < lib->file_phnum; ++i) {
+      const Elf64_Phdr& ph = lib->file_phdr[i];
+      if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_X) || ph.p_filesz == 0) continue;
+      FlushInstructionCache(lib->load_bias + ph.p_vaddr,
+                            static_cast<size_t>(ph.p_filesz));
+    }
+    if (lib->island_size > 0)
+      FlushInstructionCache(lib->base + lib->island_offset, lib->island_size);
+  }
 #endif
   if (!lib->load_notes.empty()) {
     std::fwrite(lib->load_notes.data(), 1, lib->load_notes.size(), stderr);
