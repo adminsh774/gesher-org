@@ -303,10 +303,12 @@ int QueueWait(volatile int* addr, int expected, uint32_t bitset, const struct ti
     errno = EAGAIN;
     return -1;
   }
+  std::fprintf(stderr, "diag: QueueWait entry cell=%p requested=%d\n", (void*)cell, cell ? (int)cell->requested : -1);
   if (ConsumeInterrupt()) {
     errno = EINTR;
     return -1;
   }
+  std::fprintf(stderr, "diag: QueueWait no entry-consume, registering\n");
   queue->waiters.push_back(&waiter);
   if (cell != nullptr) PublishQueueWait(cell, &waiter, addr);
   // Registration recheck, word first (as at entry): a store that landed
@@ -329,6 +331,7 @@ int QueueWait(volatile int* addr, int expected, uint32_t bitset, const struct ti
     errno = EINTR;
     return -1;
   }
+  std::fprintf(stderr, "diag: QueueWait blocking\n");
   auto ready = [&] { return waiter.woken || waiter.interrupted; };
   int result = 0;
   if (timeout == nullptr) {
@@ -416,6 +419,7 @@ int PiLock(volatile int* addr, const struct timespec* timeout, clockid_t timeout
       return -1;
     }
   }
+  std::fprintf(stderr, "diag: QueueWait blocking\n");
   auto ready = [&] { return waiter.woken || waiter.interrupted; };
   if (timeout == nullptr) {
     waiter.cv.wait(lock, ready);

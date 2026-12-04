@@ -213,13 +213,17 @@ void TestSignalBeforeWait() {
   gesher_futex_interrupt_attach(&cell);
   volatile int word = 0;
   gesher_futex_interrupt_request(&cell);
+  std::printf("diag: S1 queue wait 1 enter\n"); std::fflush(stdout);
   Check(QueueWait(&word, 0, 0x1, 2000) == -1 && errno == EINTR,
         "S1 queue: pre-wait signal gives EINTR");
+  std::printf("diag: S1 queue wait 2 enter\n"); std::fflush(stdout);
   Check(QueueWait(&word, 0, 0x1, 200) == -1 && errno == ETIMEDOUT,
         "S1 queue: consumed once, next wait times out");
   gesher_futex_interrupt_request(&cell);
+  std::printf("diag: S2 ulock wait 1 enter\n"); std::fflush(stdout);
   Check(UlockWait(&word, 0, 2000) == -1 && errno == EINTR,
         "S2 ulock: pre-wait signal gives EINTR");
+  std::printf("diag: S2 ulock wait 2 enter\n"); std::fflush(stdout);
   Check(UlockWait(&word, 0, 200) == -1 && errno == ETIMEDOUT,
         "S2 ulock: consumed once, next wait times out");
   gesher_futex_interrupt_attach(nullptr);
@@ -403,6 +407,7 @@ void TestDetachWindow() {
   gesher_futex_interrupt_attach(nullptr);
   gesher_futex_interrupt_request(&cell);
   gesher_futex_interrupt_attach(&cell);
+  std::printf("diag: S1 queue wait 2 enter\n"); std::fflush(stdout);
   Check(QueueWait(&word, 0, 0x1, 200) == -1 && errno == ETIMEDOUT,
         "S9 detach-window nudge cleared by next attach");
   gesher_futex_interrupt_attach(nullptr);
