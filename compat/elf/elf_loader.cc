@@ -1910,6 +1910,13 @@ bool MapSegments(Library* lib, const uint8_t* data, size_t size, int fd, uint64_
       }
       // .bss (p_memsz > p_filesz) stays zero from the anonymous mapping.
     }
+    // The copied bytes include code on MAP_JIT pages, and IFUNC
+    // resolvers execute them during Link, before any later seal:
+    // invalidate the instruction cache over the whole span now, as
+    // every other code-writing path in this file does.
+#ifdef GESHER_ELF_NATIVE_ARM64
+    FlushInstructionCache(lib->base, lib->map_size);
+#endif
     if (!ProtectSegments(lib, data, error)) return false;
     // Pages of the span between segments: inaccessible and uncommitted, as
     // they are in a file-view load (and as bionic leaves a reservation's).
@@ -2883,6 +2890,14 @@ bool RelocateObject(Library* lib, std::string* error);
 // file shared by the app's processes), and libxul.so has some forty.
 bool Relocate(Library* lib, std::string* error) {
   const bool ok = RelocateObject(lib, error);
+#ifdef GESHER_ELF_NATIVE_ARM64
+  // Relocations write into the mapped image, executable segments
+  // included; on Apple Silicon the instruction cache is not coherent
+  // with those writes, so invalidate it over the whole span before
+  // Link runs any guest code (IRELATIVE resolvers, constructors).
+  if (ok && lib->base != nullptr && lib->map_size != 0)
+    FlushInstructionCache(lib->base, lib->map_size);
+#endif
   if (!lib->load_notes.empty()) {
     std::fwrite(lib->load_notes.data(), 1, lib->load_notes.size(), stderr);
     std::fflush(stderr);
