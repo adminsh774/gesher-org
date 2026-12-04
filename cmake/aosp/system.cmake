@@ -59,7 +59,9 @@ target_compile_options(ziparchive PRIVATE
 # Darwin backend. Built only on macOS; CI runs it in .github/workflows/macos-probe.yml.
 if(APPLE)
   add_executable(base_smoke ${CMAKE_SOURCE_DIR}/tests/mac/base_smoke.cc)
-  target_compile_options(base_smoke PRIVATE -Wall -Wextra -Werror)
+  # base_smoke's terminate handler rethrows to name the active exception
+  # (probe-122 diagnosis); the global -fno-exceptions would reject it.
+  target_compile_options(base_smoke PRIVATE -Wall -Wextra -Werror -fexceptions)
   target_link_libraries(base_smoke PRIVATE ziparchive base log z gesher_posix)
 endif()
 
