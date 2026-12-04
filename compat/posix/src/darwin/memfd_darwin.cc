@@ -39,11 +39,19 @@ std::unordered_map<int, bool> g_memfd_fds;  // fd -> allow_sealing
 
 SealTable* Table() {
   static SealTable* table = [] {
-    int fd = ::shm_open("/gesher-memfd-seals", O_RDWR | O_CREAT, 0600);
+    // Host entry points only: gesher's mmap consults the revocable
+    // registry and gesher's shm_open registers an OFD, so building this
+    // table through the guest surface re-enters static initialisation
+    // (Registry() -> mmap -> FdIsRevocable -> Registry()) and aborts in
+    // __cxa_guard_acquire. Internal shm views bypass guest policy.
+    using ShmOpenFn = int (*)(const char*, int, mode_t);
+    static ShmOpenFn shm_open_fn = gesher::host::Resolve<ShmOpenFn>("shm_open");
+    int fd = shm_open_fn("/gesher-memfd-seals", O_RDWR | O_CREAT, 0600);
     if (fd < 0) return static_cast<SealTable*>(nullptr);
-    ::ftruncate(fd, sizeof(SealTable));
-    void* p = ::mmap(nullptr, sizeof(SealTable), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    ::close(fd);
+    gesher::host::ftruncate()(fd, sizeof(SealTable));
+    void* p = gesher::host::mmap()(nullptr, sizeof(SealTable), PROT_READ | PROT_WRITE,
+                                   MAP_SHARED, fd, 0);
+    gesher::host::close()(fd);
     return p == MAP_FAILED ? nullptr : static_cast<SealTable*>(p);
   }();
   return table;

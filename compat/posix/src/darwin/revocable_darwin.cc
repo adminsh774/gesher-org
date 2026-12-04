@@ -105,7 +105,12 @@ SharedRegistry* Registry() {
     using FtruncateFn = int (*)(int, off_t);
     static FtruncateFn ftruncate_fn = host::Resolve<FtruncateFn>("ftruncate");
     ftruncate_fn(fd, sizeof(SharedRegistry));
-    void* view = mmap(nullptr, sizeof(SharedRegistry), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    // Host mmap, never gesher's: guest mmap consults FdIsRevocable ->
+    // RegistryLookup -> Registry(), so mapping the registry through it
+    // re-enters this in-progress static initialisation and aborts in
+    // __cxa_guard_acquire. Internal shm views bypass guest policy.
+    void* view = host::mmap()(nullptr, sizeof(SharedRegistry), PROT_READ | PROT_WRITE,
+                               MAP_SHARED, fd, 0);
     host::close()(fd);
     if (view == MAP_FAILED) return static_cast<SharedRegistry*>(nullptr);
     auto* reg = static_cast<SharedRegistry*>(view);
@@ -214,7 +219,8 @@ std::shared_ptr<RevocableFileGroup> OpenGroup(const char* id) {
     errno = EPERM;  // retired before adoption
     return {};
   }
-  void* view = mmap(nullptr, sizeof(SharedRevocation), PROT_READ, MAP_SHARED, group->segment_fd, 0);
+  void* view = host::mmap()(nullptr, sizeof(SharedRevocation), PROT_READ, MAP_SHARED,
+                            group->segment_fd, 0);
   if (view == MAP_FAILED) {
     FailWithLastError();
     return {};
@@ -285,8 +291,8 @@ uint64_t CreateRevocableFileGroup() {
     FailWithLastError();
     return 0;
   }
-  void* view = mmap(nullptr, sizeof(SharedRevocation), PROT_READ | PROT_WRITE, MAP_SHARED,
-                    group->segment_fd, 0);
+  void* view = host::mmap()(nullptr, sizeof(SharedRevocation), PROT_READ | PROT_WRITE,
+                            MAP_SHARED, group->segment_fd, 0);
   if (view == MAP_FAILED) {
     FailWithLastError();
     return 0;
