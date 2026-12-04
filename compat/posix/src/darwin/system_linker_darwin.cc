@@ -467,13 +467,13 @@ void EnsureMapped() {
       host::close()(fd);
       return;
     }
-    void* view = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+    void* view = host::mmap()(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
     host::close()(fd);
     if (view == MAP_FAILED) return;
     const std::string image = Image();
     if (static_cast<size_t>(st.st_size) < image.size() ||
         std::memcmp(view, image.data(), image.size()) != 0) {
-      munmap(view, static_cast<size_t>(st.st_size));
+      host::munmap()(view, static_cast<size_t>(st.st_size));
     }
   }();
   g_mapped.store(true, std::memory_order_release);

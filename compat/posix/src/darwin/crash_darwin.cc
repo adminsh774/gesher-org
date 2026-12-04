@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "../internal.h"
+#include "host_libc.h"
 
 namespace gesher {
 namespace {
@@ -29,7 +30,7 @@ bool TraceFaults() {
 void WriteText(const char* text) {
   size_t length = strlen(text);
   while (length > 0) {
-    ssize_t n = write(STDERR_FILENO, text, length);
+    ssize_t n = host::write()(STDERR_FILENO, text, length);
     if (n <= 0) return;
     text += n;
     length -= static_cast<size_t>(n);
