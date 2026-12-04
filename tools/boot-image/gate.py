@@ -40,8 +40,14 @@ Where r4 differs from the F25 letter, the check is adapted and says so below
      gate checks the keys that exist: bootclasspath, bootclasspath-checksums,
      compiler-filter, debuggable, concurrent-copying.
   c. oat_data_end is the end of the unpadded oat data, so it is checked for
-     order, not alignment; oat_file_begin/oat_data_begin/oat_file_end are
-     16 KiB aligned.  "oat_checksum == the oat file's checksum" compares the
+     order, not alignment.  The r4 ImageHeader constructor
+     (runtime/oat/image.cc:73-79) aligns image_begin and oat_file_begin to
+     kElfSegmentAlignment (16 KiB here) but oat_data_begin only to
+     alignof(OatHeader) -- OatHeader is PACKED(4), so 4 bytes; real dex2oat
+     output puts the oat header at oat_file_begin + ELF header/program
+     header size (CI 253: boot.art oat_data_begin=0x60540658).  oat_file_end
+     carries no alignment requirement at r4, only order.  The gate mirrors
+     the constructor exactly.  "oat_checksum == the oat file's checksum" compares the
      image header's oat_checksum with the checksum stored in the paired oat's
      header (what ImageSpace validates at load); dex2oat computes it.
      Boot image checksum chain: ImageSpace XORs the image_checksum of the
@@ -477,10 +483,10 @@ def check_image_headers(args, lay, oats, images, jar_crcs):
                          % (name, h.reservation, PAGE))
             elif h.reservation != 0:
                 fail('image-header', '%s: secondary image has image_reservation_size=0x%x, expected 0' % (name, h.reservation))
-            for label, v in (('oat_file_begin', h.oat_file_begin), ('oat_data_begin', h.oat_data_begin),
-                             ('oat_file_end', h.oat_file_end)):
-                if v % PAGE:
-                    fail('image-header', '%s: %s=0x%x is not %d-aligned' % (name, label, v, PAGE))
+            if h.oat_file_begin % PAGE:
+                fail('image-header', '%s: oat_file_begin=0x%x is not %d-aligned' % (name, h.oat_file_begin, PAGE))
+            if h.oat_data_begin % 4:
+                fail('image-header', '%s: oat_data_begin=0x%x is not alignof(OatHeader)-aligned' % (name, h.oat_data_begin))
             if not (h.oat_file_begin <= h.oat_data_begin <= h.oat_data_end <= h.oat_file_end):
                 fail('image-header', '%s: oat addresses out of order: file_begin=0x%x data_begin=0x%x data_end=0x%x file_end=0x%x'
                      % (name, h.oat_file_begin, h.oat_data_begin, h.oat_data_end, h.oat_file_end))

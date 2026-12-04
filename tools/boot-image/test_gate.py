@@ -201,7 +201,7 @@ def build_image(root, name, **opt):
             h = dict(components=n if ii == 0 else 0, reservation=0x30000 if ci == 0 and ii == 0 else
                      (0x10000 if ii == 0 else 0), image_begin=begin, image_checksum=image_checksum,
                      oat_checksum=checksum, oat_file_begin=0x70000000 + img_no * 0x100000,
-                     oat_data_begin=0x70000000 + img_no * 0x100000 + 0x4000,
+                     oat_data_begin=0x70000000 + img_no * 0x100000 + 0x4658,
                      oat_data_end=0x70000000 + img_no * 0x100000 + 0x40123,
                      oat_file_end=0x70000000 + img_no * 0x100000 + 0x80000)
             if ci > 0 and ii == 0:
@@ -216,6 +216,8 @@ def build_image(root, name, **opt):
                 first_hdrs.append(dict(h))
             if opt.get('four_k_image_begin') and img_no == 0:
                 h['image_begin'] = 0x60001000
+            if opt.get('misaligned_oat_data_begin') and img_no == 0:
+                h['oat_data_begin'] += 2
             make_art(os.path.join(d, img + '.art'), **h)
             img_no += 1
         lay_pos += n
@@ -372,6 +374,8 @@ def main():
         control('4 KiB-aligned oat segments', 'elf', ['--image-dir', build_image(root, 'align4k', align=4096)] + base[2:])
         control('image_begin not 16 KiB aligned', 'image-header',
                 ['--image-dir', build_image(root, 'img4k', four_k_image_begin=True)] + base[2:])
+        control('oat_data_begin not alignof(OatHeader) aligned', 'image-header',
+                ['--image-dir', build_image(root, 'oatdata2', misaligned_oat_data_begin=True)] + base[2:])
         control('boot image checksum chain broken', 'image-header',
                 ['--image-dir', build_image(root, 'chain', bad_chain=True)] + base[2:])
         control('vdex checksums do not match the jars', 'vdex',
