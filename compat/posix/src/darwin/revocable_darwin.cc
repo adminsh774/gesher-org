@@ -10,7 +10,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,17 +55,26 @@ struct RegistryEntry {
 
 constexpr size_t kRegistryEntries = 256;
 // The registry segment outlives every process (it is never unlinked),
-// so its layout version is its own magic: bumping it makes the first
-// opener reinitialise a segment left behind by an older build —
-// including one whose mutex a dead process still holds.
+// so its layout version is its own magic, and the segment name is
+// versioned with it: a new layout opens a new segment instead of
+// reinitialising the old build's segment in place, so a mixed-version
+// window cannot thrash one segment between two layouts (each build
+// would see the other's magic and wipe its entries). The magic check
+// still guards the segment this build opens: a segment whose mutex a
+// dead process still holds fails it only if its layout differs;
+// same-layout poisoning is LockRegistry's recovery path below.
 constexpr uint64_t kRegistryMagic = 0x3256455246485347ull;  // GSHFREV2
 struct SharedRegistry {
   uint64_t magic;
   pthread_mutex_t mutex;
   // Pid of the process holding `mutex`, 0 when free. Lets a waiter
-  // tell a dead owner (recoverable) from a slow one (wait).
+  // tell a dead owner (recoverable) from a slow one (wait). Also
+  // the recovery claim: a waiter CASes it from the dead pid to its
+  // own before reinitialising, so exactly one waiter recovers.
   int32_t owner_pid;
-  int32_t reserved;
+  // Bumped by each recovery. A waiter that acquires after the
+  // generation moved knows the mutex was reinitialised under it.
+  int32_t generation;
   RegistryEntry entries[kRegistryEntries];
 };
 
@@ -106,39 +114,124 @@ int LockMutex(pthread_mutex_t* mutex, int timeout_ms) {
   return result == ETIMEDOUT ? ETIMEDOUT : EIO;
 }
 
+// Registry diagnostics go to fd 2 through host::write: this lock
+// path runs on the guest mmap path, where stdio is guest-owned.
+void RegistryDiag(const char* text) {
+  host::write()(2, text, strlen(text));
+}
+
 // The registry mutex is process-shared and macOS has no robust
 // mutexes: a process that dies holding it leaves it locked forever,
 // and every later process blocks on its first file-backed mmap.
-// Bound the wait, and when the recorded owner is dead, reinitialise
-// the mutex in place and take it. A live owner is never stolen from.
+// Recovery protocol:
+// - Waits are sliced (500 ms). Between slices the waiter re-reads
+//   owner_pid, so no waiter stays parked in timedlock across a
+//   reinitialisation for more than one slice.
+// - A waiter that finds the recorded owner dead claims recovery
+//   with a CAS on owner_pid (dead pid -> its own pid). Only the
+//   CAS winner reinitialises: it waits one slice so waiters
+//   parked in timedlock drain, then reinitialises the mutex in
+//   place (the entries are never touched) and bumps `generation`.
+// - A live owner is never stolen from: the waiter keeps retrying
+//   while the owner is alive (EPERM counts as alive). Failing
+//   open here would make RegistryLookup report "not revocable"
+//   and silently drop revocation for that operation, so a
+//   wedged-but-alive owner blocks instead. A dead owner's pid
+//   recycled by an unrelated live process reads as a live owner
+//   and blocks the same way; that is the accepted cost of never
+//   stealing.
+// - owner_pid <= 0 means the owner is mid-unlock (UnlockRegistry
+//   clears it just before unlocking); the waiter just retries.
+// The liveness probe goes through host::Resolve("kill"): the
+// unqualified kill symbol is gesher's own guest definition
+// (signal_darwin.cc), whose ProcessKill shim forwards sig 0
+// correctly today but drags signal-subsystem init onto this
+// lock path.
 int LockRegistry(SharedRegistry* reg) {
-  constexpr int kRegistryLockTimeoutMs = 5000;
+  constexpr int kRegistryLockSliceMs = 500;
   // First-lock bracket, once per process: names the registry mutex
   // as the hang site when "locking" prints without "locked".
   static std::atomic<bool> bracketed{false};
   const bool bracket = !bracketed.exchange(true, std::memory_order_relaxed);
-  if (bracket) fprintf(stderr, "gesher: revocable registry locking\n");
-  int result = LockMutex(&reg->mutex, kRegistryLockTimeoutMs);
-  if (result == 0) {
-    if (bracket) fprintf(stderr, "gesher: revocable registry locked\n");
-    __atomic_store_n(&reg->owner_pid, static_cast<int32_t>(getpid()), __ATOMIC_RELEASE);
-    return 0;
+  if (bracket) RegistryDiag("gesher: revocable registry locking\n");
+  using KillFn = int (*)(pid_t, int);
+  static KillFn kill_fn = host::Resolve<KillFn>("kill");
+  using UsleepFn = int (*)(useconds_t);
+  static UsleepFn usleep_fn = host::Resolve<UsleepFn>("usleep");
+  static std::atomic<bool> live_owner_printed{false};
+  const int32_t generation_at_entry =
+      __atomic_load_n(&reg->generation, __ATOMIC_ACQUIRE);
+  bool claimed_recovery = false;
+  for (;;) {
+    int result = LockMutex(&reg->mutex, kRegistryLockSliceMs);
+    if (result == 0) {
+      __atomic_store_n(&reg->owner_pid, static_cast<int32_t>(getpid()),
+                       __ATOMIC_RELEASE);
+      if (bracket) RegistryDiag("gesher: revocable registry locked\n");
+      const int32_t generation =
+          __atomic_load_n(&reg->generation, __ATOMIC_ACQUIRE);
+      if (generation != generation_at_entry) {
+        char buf[160];
+        int n = snprintf(
+            buf, sizeof(buf),
+            "gesher: revocable registry mutex was reinitialised while "
+            "waiting (generation %d)\n",
+            generation);
+        if (n > 0) host::write()(2, buf, static_cast<size_t>(n));
+      }
+      return 0;
+    }
+    if (result != ETIMEDOUT) {
+      // Do not leave our pid recorded as owner of a mutex we do
+      // not hold.
+      if (claimed_recovery) {
+        __atomic_store_n(&reg->owner_pid, 0, __ATOMIC_RELEASE);
+      }
+      return result;
+    }
+    const int32_t owner = __atomic_load_n(&reg->owner_pid, __ATOMIC_ACQUIRE);
+    if (owner <= 0) continue;  // owner mid-unlock; retry
+    const int kill_result = kill_fn(owner, 0);
+    const int kill_errno = errno;
+    if (kill_result == 0 || kill_errno != ESRCH) {
+      if (!live_owner_printed.exchange(true, std::memory_order_relaxed)) {
+        char buf[160];
+        int n = snprintf(buf, sizeof(buf),
+                         "gesher: revocable registry lock held by live "
+                         "owner pid %d; waiting\n",
+                         owner);
+        if (n > 0) host::write()(2, buf, static_cast<size_t>(n));
+      }
+      continue;
+    }
+    // The owner is dead. Claim recovery atomically: two waiters
+    // timing out together must not both reinitialise.
+    int32_t expected = owner;
+    if (!__atomic_compare_exchange_n(&reg->owner_pid, &expected,
+                                     static_cast<int32_t>(getpid()), false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+      continue;  // another waiter claimed recovery; re-slice
+    }
+    claimed_recovery = true;
+    {
+      char buf[192];
+      int n = snprintf(buf, sizeof(buf),
+                       "gesher: revocable registry owner %d is dead "
+                       "(kill: ESRCH); reinitialising its mutex\n",
+                       owner);
+      if (n > 0) host::write()(2, buf, static_cast<size_t>(n));
+    }
+    // Drain waiters parked in timedlock (at most one slice each)
+    // before reinitialising the mutex under them.
+    if (usleep_fn != nullptr) {
+      usleep_fn(static_cast<useconds_t>((kRegistryLockSliceMs + 100) * 1000));
+    }
+    InitPsharedMutex(&reg->mutex);
+    __atomic_add_fetch(&reg->generation, 1, __ATOMIC_RELEASE);
+    // Loop: the next slice locks the reinitialised mutex.
+    // owner_pid already holds our pid from the CAS, so no other
+    // waiter can claim recovery in between.
   }
-  if (result != ETIMEDOUT) return result;
-  const int32_t owner = __atomic_load_n(&reg->owner_pid, __ATOMIC_ACQUIRE);
-  fprintf(stderr,
-          "gesher: revocable registry lock timed out after %d ms (owner pid %d)\n",
-          kRegistryLockTimeoutMs, owner);
-  if (owner <= 0 || kill(owner, 0) == 0 || errno != ESRCH) return ETIMEDOUT;
-  fprintf(stderr, "gesher: revocable registry owner %d is dead; reinitialising its mutex\n",
-          owner);
-  InitPsharedMutex(&reg->mutex);
-  __atomic_store_n(&reg->owner_pid, 0, __ATOMIC_RELEASE);
-  result = LockMutex(&reg->mutex, kRegistryLockTimeoutMs);
-  if (result == 0) {
-    __atomic_store_n(&reg->owner_pid, static_cast<int32_t>(getpid()), __ATOMIC_RELEASE);
-  }
-  return result;
 }
 
 void UnlockRegistry(SharedRegistry* reg) {
@@ -148,10 +241,10 @@ void UnlockRegistry(SharedRegistry* reg) {
 
 SharedRegistry* Registry() {
   static SharedRegistry* registry = [] {
-    fprintf(stderr, "gesher: revocable registry init: enter\n");
+    RegistryDiag("gesher: revocable registry init: enter\n");
     using ShmOpenFn = int (*)(const char*, int, mode_t);
     static ShmOpenFn shm_open_fn = host::Resolve<ShmOpenFn>("shm_open");
-    int fd = shm_open_fn("/gesher-revocable-registry", O_RDWR | O_CREAT, 0600);
+    int fd = shm_open_fn("/gesher-revocable-registry-v2", O_RDWR | O_CREAT, 0600);
     if (fd < 0) return static_cast<SharedRegistry*>(nullptr);
     using FtruncateFn = int (*)(int, off_t);
     static FtruncateFn ftruncate_fn = host::Resolve<FtruncateFn>("ftruncate");
@@ -172,9 +265,9 @@ SharedRegistry* Registry() {
       memset(reg, 0, sizeof(*reg));
       InitPsharedMutex(&reg->mutex);
       __atomic_store_n(&reg->magic, kRegistryMagic, __ATOMIC_RELEASE);
-      fprintf(stderr, "gesher: revocable registry init: created\n");
+      RegistryDiag("gesher: revocable registry init: created\n");
     } else {
-      fprintf(stderr, "gesher: revocable registry init: existing\n");
+      RegistryDiag("gesher: revocable registry init: existing\n");
     }
     return reg;
   }();
