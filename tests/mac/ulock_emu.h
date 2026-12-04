@@ -14,7 +14,16 @@
 #pragma once
 
 #include <cstdint>
+#include <sys/types.h>
 #include <thread>
+
+namespace gesher {
+// Production definition: signal_darwin.cc (outside this 3-file link).
+// The stub in ulock_emu.cc mirrors AssignLinuxTid: the main thread's
+// tid is the pid, other threads take pid+1, pid+2, ... — the small,
+// unique, FUTEX_TID_MASK-fitting ids the guest's gettid() returns.
+pid_t LinuxTid();
+}  // namespace gesher
 
 // Test hook: make the named thread's current/next __ulock_wait return
 // -EINTR, as a host signal interrupting the kernel wait would.

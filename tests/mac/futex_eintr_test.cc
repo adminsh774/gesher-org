@@ -140,13 +140,9 @@ int PiUnlock(volatile int* word) {
 }
 
 int32_t MyTid() {
-#if defined(__APPLE__)
-  uint64_t tid = 0;
-  pthread_threadid_np(pthread_self(), &tid);
-  return static_cast<int32_t>(tid);
-#else
-  return static_cast<int32_t>(syscall(SYS_gettid));
-#endif
+  // The tid the PI word carries: production futex code writes
+  // LinuxTid() (the guest's gettid()), never a raw host thread id.
+  return static_cast<int32_t>(gesher::LinuxTid());
 }
 
 struct Waiter {
@@ -321,8 +317,9 @@ void TestPiInterruptAndTimeout() {
 // the return boundary (the shim delivers the signal there), so the
 // next wait must not be poisoned.
 void TestPiOwnershipRace() {
-  int owns = 0, eintr = 0, inconsistent = 0;
+  int owns = 0, eintr = 0, inconsistent = 0, iterations = 0;
   for (int i = 0; i < 100; ++i) {
+    iterations = i + 1;
     volatile int word = 0;
     PiLock(&word, 1000);
     Waiter w;
@@ -354,7 +351,18 @@ void TestPiOwnershipRace() {
       }
       return result;
     });
-    WaitFor([&] { return w.Published(); });
+    if (!WaitFor([&] { return w.Published(); })) {
+      // The waiter never published: its PiLock returned without
+      // blocking (or is stuck before publishing). This iteration has
+      // already burned one full WaitFor deadline, and the scenario
+      // has failed, so stop here instead of paying that deadline on
+      // every remaining iteration and tripping the watchdog.
+      ++inconsistent;
+      request_issued.store(true);
+      PiUnlock(&word);
+      w.Join();
+      break;
+    }
     if (i % 2 == 0) {
       gesher_futex_interrupt_request(&w.cell);
       request_issued.store(true);
@@ -380,8 +388,10 @@ void TestPiOwnershipRace() {
                   word, w.Requested());
     }
   }
-  std::printf("S8 outcomes: owns=%d eintr=%d inconsistent=%d\n", owns, eintr, inconsistent);
-  Check(inconsistent == 0, "S8 ownership race: exactly one consistent outcome, 100/100");
+  std::printf("S8 outcomes: iterations=%d owns=%d eintr=%d inconsistent=%d\n", iterations, owns,
+              eintr, inconsistent);
+  Check(inconsistent == 0 && iterations == 100,
+        "S8 ownership race: exactly one consistent outcome in every iteration");
   Check(owns > 0, "S8 ownership outcome exercised");
 }
 
@@ -714,24 +724,62 @@ int main() {
   });
   watchdog.detach();
 
+  std::printf("futex_eintr_test: TestSignalBeforeWait\n");
+  std::fflush(stdout);
   TestSignalBeforeWait();
+  std::printf("futex_eintr_test: TestTargetedWake\n");
+  std::fflush(stdout);
   TestTargetedWake();
+  std::printf("futex_eintr_test: TestRegistrationRace\n");
+  std::fflush(stdout);
   TestRegistrationRace();
+  std::printf("futex_eintr_test: TestPiInterruptAndTimeout\n");
+  std::fflush(stdout);
   TestPiInterruptAndTimeout();
+  std::printf("futex_eintr_test: TestPiOwnershipRace\n");
+  std::fflush(stdout);
   TestPiOwnershipRace();
+  std::printf("futex_eintr_test: TestDetachWindow\n");
+  std::fflush(stdout);
   TestDetachWindow();
+  std::printf("futex_eintr_test: TestUlockUnpublish\n");
+  std::fflush(stdout);
   TestUlockUnpublish();
+  std::printf("futex_eintr_test: TestWakeWithoutStore\n");
+  std::fflush(stdout);
   TestWakeWithoutStore();
+  std::printf("futex_eintr_test: TestEagainPrecedence\n");
+  std::fflush(stdout);
   TestEagainPrecedence();
+  std::printf("futex_eintr_test: TestPiAcquireDoesNotConsume\n");
+  std::fflush(stdout);
   TestPiAcquireDoesNotConsume();
+  std::printf("futex_eintr_test: TestTwoUlockWaiters\n");
+  std::fflush(stdout);
   TestTwoUlockWaiters();
+  std::printf("futex_eintr_test: TestPlainWakeSkipsPi\n");
+  std::fflush(stdout);
   TestPlainWakeSkipsPi();
+  std::printf("futex_eintr_test: TestRecheckWordFirstQueue\n");
+  std::fflush(stdout);
   TestRecheckWordFirstQueue();
+  std::printf("futex_eintr_test: TestRecheckWordFirstUlock\n");
+  std::fflush(stdout);
   TestRecheckWordFirstUlock();
+  std::printf("futex_eintr_test: TestPiOwnershipLeavesFlag\n");
+  std::fflush(stdout);
   TestPiOwnershipLeavesFlag();
+  std::printf("futex_eintr_test: TestHostSignalEintr\n");
+  std::fflush(stdout);
   TestHostSignalEintr();
+  std::printf("futex_eintr_test: TestTimeout\n");
+  std::fflush(stdout);
   TestTimeout();
+  std::printf("futex_eintr_test: TestWakeCount\n");
+  std::fflush(stdout);
   TestWakeCount();
+  std::printf("futex_eintr_test: TestCmpRequeuePi\n");
+  std::fflush(stdout);
   TestCmpRequeuePi();
 
   std::printf("futex_eintr_test: %d checks, %d failures\n", g_checks, g_failures);

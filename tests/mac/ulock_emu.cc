@@ -6,6 +6,7 @@
 // contract modelled.
 #include "ulock_emu.h"
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -152,6 +153,24 @@ extern "C" int gesher_pthread_create(pthread_t* thread, const pthread_attr_t* at
 #endif
 
 namespace gesher {
+
+pid_t LinuxTid() {
+  // Mirror AssignLinuxTid (signal_darwin.cc): the main thread's tid is
+  // the pid; other threads take pid+1, pid+2, ... in first-use order.
+#if defined(__APPLE__)
+  if (pthread_main_np() != 0) return getpid();
+#else
+  if (syscall(SYS_gettid) == getpid()) return getpid();
+#endif
+  static std::atomic<int32_t> next{0};
+  thread_local int32_t mine = [] {
+    int32_t expected = 0;
+    next.compare_exchange_strong(expected, static_cast<int32_t>(getpid()) + 1);
+    return next.fetch_add(1);
+  }();
+  return mine;
+}
+
 // The stub above returns Linux-numbered errors (this TU compiles
 // against the shim <errno.h>), so the Darwin-to-Linux translation
 // production applies to real kernel returns is the identity at this
