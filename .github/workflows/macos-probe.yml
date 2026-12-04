@@ -103,12 +103,47 @@ jobs:
           exit 0
 
       - name: Run ELF loader probe
+        # Probes 143/144 hung in this step for 30+ minutes (ELF step has
+        # no timeout; the 90-minute job timeout was the only backstop,
+        # and the hung legs starved probe 145's runners). The probe
+        # itself finishes in seconds when healthy (probe 142: instant
+        # crash 139). Watchdog: sample a hung probe at 180 s, then
+        # SIGABRT so gesher's crash reporter prints its backtrace into
+        # the log, then SIGKILL. Step timeout is the outer backstop.
+        timeout-minutes: 6
         run: |
           set +e
           mkdir -p "$RUNNER_TEMP/probe-logs"
           python3 tests/mac/make_probe_so.py "$RUNNER_TEMP/libprobe.so" 2>&1 | tee "$RUNNER_TEMP/probe-logs/elf-probe.log"
-          ./out-macos-probe/elf_loader_probe "$RUNNER_TEMP/libprobe.so" 2>&1 | tee -a "$RUNNER_TEMP/probe-logs/elf-probe.log"
-          echo "elf_loader_probe exit: ${PIPESTATUS[0]}" | tee -a "$RUNNER_TEMP/probe-logs/elf-probe.log"
+          ./out-macos-probe/elf_loader_probe "$RUNNER_TEMP/libprobe.so" > "$RUNNER_TEMP/probe-logs/elf-probe-run.log" 2>&1 &
+          probe_pid=$!
+          (
+            sleep 180
+            if kill -0 "$probe_pid" 2>/dev/null; then
+              touch "$RUNNER_TEMP/probe-logs/elf-hang.marker"
+              {
+                echo "ELF probe hang watchdog: pid $probe_pid still running after 180s; sampling"
+                ps -o pid,stat,time,command -p "$probe_pid" 2>&1
+                sample "$probe_pid" 3 -file "$RUNNER_TEMP/probe-logs/elf-hang-sample.txt" 2>&1 || echo "sample unavailable"
+                echo "ELF probe hang watchdog: sending SIGABRT for crash-reporter backtrace"
+              } >> "$RUNNER_TEMP/probe-logs/elf-probe-run.log" 2>&1
+              kill -ABRT "$probe_pid" 2>/dev/null
+              sleep 5
+              kill -9 "$probe_pid" 2>/dev/null
+            fi
+          ) &
+          watchdog_pid=$!
+          wait "$probe_pid"
+          elf_exit=$?
+          kill "$watchdog_pid" 2>/dev/null
+          cat "$RUNNER_TEMP/probe-logs/elf-probe-run.log" >> "$RUNNER_TEMP/probe-logs/elf-probe.log"
+          if [ -f "$RUNNER_TEMP/probe-logs/elf-hang.marker" ]; then
+            elf_exit=124
+            echo "ELF probe hang watchdog: probe killed after 180s hang (sample in elf-hang-sample.txt)" | tee -a "$RUNNER_TEMP/probe-logs/elf-probe.log"
+          fi
+          echo "elf_loader_probe exit: ${elf_exit}" | tee -a "$RUNNER_TEMP/probe-logs/elf-probe.log"
+          echo "elf_exit=${elf_exit}" >> "$GITHUB_ENV"
+          exit 0
       - name: Build and run system_cacerts test (F33)
         run: |
           set +e
