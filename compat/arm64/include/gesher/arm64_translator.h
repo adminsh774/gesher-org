@@ -38,7 +38,7 @@ extern "C" {
 // Version 4 adds pending-load rollback/private TLS preparation and retains
 // version 3's tagged va_list.
 // Neither an old host/new DLL nor a new host/old DLL is compatible.
-#define GESHER_ARM64_API_VERSION 4
+#define GESHER_ARM64_API_VERSION 6
 
 // What the host gives the translator.
 struct gesher_arm64_host {

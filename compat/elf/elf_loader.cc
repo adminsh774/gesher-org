@@ -487,6 +487,19 @@ struct Library {
   std::vector<const char*> unresolved_data_names;
   // Relocation time only: the stubbed-import notes, written together (Relocate).
   std::string load_notes;
+
+  // Two-pass relocation state (LinkPrepare/LinkFinish).
+  // The TLS init image in the mapping, before tls.init_image is repointed
+  // at tls_image_copy; second-pass writes land here.
+  const uint8_t* tls_mapped_init_image = nullptr;
+  // The APS2 packed-relocation snapshot, taken once before the first
+  // pass: a first-pass write may overwrite the mapped APS2 bytes, so the
+  // second pass must decode the same snapshot, never the mapping.
+  std::vector<uint8_t> packed_rela_snapshot;
+  // Set once LinkPrepare has prepared this module's TLS; a first-pass
+  // relocation write into TLS after that point fails the load (see
+  // NoteTlsWrite).
+  bool tls_prepared = false;
 };
 
 namespace {
@@ -1910,6 +1923,20 @@ bool MapSegments(Library* lib, const uint8_t* data, size_t size, int fd, uint64_
       }
       // .bss (p_memsz > p_filesz) stays zero from the anonymous mapping.
     }
+    // The copied bytes include code on MAP_JIT pages, and IFUNC
+    // resolvers execute them during Link, before any later seal:
+    // invalidate the instruction cache over each executable
+    // segment's file bytes now. Per segment, never the whole span:
+    // gap pages have no read access (or no translation yet), and
+    // cache maintenance on them can fault at EL0.
+#ifdef GESHER_ELF_NATIVE_ARM64
+    for (uint16_t i = 0; i < lib->file_phnum; ++i) {
+      const Elf64_Phdr& ph = lib->file_phdr[i];
+      if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_X) || ph.p_filesz == 0) continue;
+      FlushInstructionCache(lib->load_bias + ph.p_vaddr,
+                            static_cast<size_t>(ph.p_filesz));
+    }
+#endif
     if (!ProtectSegments(lib, data, error)) return false;
     // Pages of the span between segments: inaccessible and uncommitted, as
     // they are in a file-view load (and as bionic leaves a reservation's).
@@ -2876,13 +2903,191 @@ bool DecodeAndroidRela(const uint8_t* p, size_t size, Visit&& visit, std::string
   return true;
 }
 
-bool RelocateObject(Library* lib, std::string* error);
+bool RelocateObject(Library* lib, std::string* error, bool second_pass);
+
+// The definition ResolveForReloc would pick for `reference`, found
+// without resolving: SymbolAddress runs an IFUNC resolver, so deciding
+// deferral must never call it. The search mirrors ResolveForReloc's
+// order exactly (local/non-default-visibility definition, symbolic
+// self, relocation globals, pending globals, self, dependencies, the
+// loaded set, the load scope); the shim fallback defines no guest
+// IFUNC and never defers.
+struct RelocDefinition {
+  const Library* lib = nullptr;
+  const Elf64_Sym* sym = nullptr;
+};
+
+RelocDefinition FindDefinitionForReloc(Library* lib, const Elf64_Sym* reference) {
+  if (reference->st_shndx != SHN_UNDEF &&
+      (ELF64_ST_BIND(reference->st_info) == STB_LOCAL ||
+       ELF64_ST_VISIBILITY(reference->st_other) != STV_DEFAULT)) {
+    return {lib, reference};
+  }
+  const char* name = lib->strtab + reference->st_name;
+  const uint32_t gh = GnuHash(name), sh = SysvHash(name);
+  auto lookup = [&](Library* candidate) -> RelocDefinition {
+    if (candidate->is_closed || candidate->is_closing ||
+        candidate->is_aarch64 != lib->is_aarch64) return {};
+    const Elf64_Sym* symbol = FindDefinedSymbol(candidate, name, gh, sh);
+    if (symbol == nullptr || ELF64_ST_BIND(symbol->st_info) == STB_LOCAL) return {};
+    return {candidate, symbol};
+  };
+  if (lib->symbolic_lookup) {
+    if (auto self = lookup(lib); self.sym != nullptr) return self;
+  }
+  for (Library* candidate : RelocationGlobals()) {
+    if (auto result = lookup(candidate); result.sym != nullptr) return result;
+  }
+  if (lib->pending_globals != nullptr) {
+    for (Library* candidate : *lib->pending_globals) {
+      if (auto result = lookup(candidate); result.sym != nullptr) return result;
+    }
+  }
+  if (auto self = lookup(lib); self.sym != nullptr) return self;
+  for (Library* dependency : lib->dependencies) {
+    if (auto result = lookup(dependency); result.sym != nullptr) return result;
+  }
+  for (Library* candidate : Loaded()) {
+    if (auto result = lookup(candidate); result.sym != nullptr) return result;
+  }
+  if (lib->load_scope != nullptr) {
+    for (Library* candidate : *lib->load_scope) {
+      if (auto result = lookup(candidate); result.sym != nullptr) return result;
+    }
+  }
+  return {};
+}
+
+// A relocation belongs to the second pass when applying it can run an
+// IFUNC resolver: IRELATIVE relocations call the resolver at
+// load_bias + addend in this object, and symbol resolution calls the
+// resolver of the STT_GNU_IFUNC definition it picks. The hazard is
+// the TLS a resolver reads, not the module it lives in: a resolver in
+// an already-loaded module can read this graph's TLS (through a
+// TLSDESC or __tls_get_addr) and retry on the unprepared zero read,
+// so every IFUNC definition defers, published or not. Resolvers may
+// read TLS, so they must run only after that TLS is prepared from
+// the relocated init image. LinkPrepare prepares every module's TLS
+// before LinkFinish runs any second pass, so a deferred resolver
+// always sees prepared TLS — including across dependency cycles,
+// where the old single pass could run a cyclic dependency's resolver
+// before its TLS existed. The check is type-agnostic and sits in the
+// shared apply step, so TLSDESC, TLS_DTPMOD64, TLS_DTPOFF64,
+// JUMP_SLOT, GLOB_DAT, ABS64 and COPY defer whenever their
+// resolution picks an IFUNC, across the RELA loop, the packed APS2
+// stream and jmprel alike. RELATIVE and RELR run no guest code and
+// stay in the first pass. The deferred set is identical in both
+// passes: the decision depends only on the definition the search
+// picks, and nothing in either pass changes that search.
+bool DeferToSecondPass(Library* lib, const Elf64_Rela& r) {
+  const uint32_t type = ELF64_R_TYPE(r.r_info);
+  if (type == (lib->is_aarch64 ? R_AARCH64_IRELATIVE : R_X86_64_IRELATIVE))
+    return true;
+  const uint32_t sym_index = ELF64_R_SYM(r.r_info);
+  if (sym_index == 0 || lib->symtab == nullptr) return false;
+  const RelocDefinition definition =
+      FindDefinitionForReloc(lib, &lib->symtab[sym_index]);
+  return definition.sym != nullptr &&
+         ELF64_ST_TYPE(definition.sym->st_info) == STT_GNU_IFUNC;
+}
+
+// Watches relocation writes into this object's TLS segment
+// [tls_vaddr, tls_vaddr + total_size) in both passes.
+//
+// Second pass: fails the load on any write into the TLS segment.
+// A .tdata write cannot be served: deferred resolvers run during
+// the second pass, before any refresh could copy the write into
+// the prepared thread block, so a resolver ordered after the
+// write would read the stale prepare-time value — and ordering
+// writes before reads is undecidable in general, since writes
+// depend on resolver results. A .tbss write (or one straddling
+// the init image's end) would be silently lost: preparation and
+// publication propagate only the init image. Failing loudly beats
+// both outcomes; no module in the current train writes TLS from a
+// deferred relocation.
+//
+// First pass: writes into the init image need no record —
+// LinkPrepare prepares TLS from the image after the first pass, so
+// they are copied with it. But a first-pass write into this
+// module's TLS after its TLS was prepared would leave a stale
+// cached block that preparation will not re-copy. With every IFUNC
+// deferred the first pass runs no guest code and this module is
+// unprepared throughout its own first pass, so the guard cannot
+// fire today; it exists so a future deferral regression (a
+// relocation type bypassing the shared apply step) fails the load
+// instead of silently serving stale TLS.
+bool NoteTlsWrite(Library* lib, const Elf64_Rela& r, bool second_pass,
+                  std::string* error) {
+  if (!lib->tls.present || lib->tls_mapped_init_image == nullptr) {
+    return true;
+  }
+  const uint8_t* target = lib->load_bias + r.r_offset;
+  if (target < lib->tls_mapped_init_image ||
+      target >= lib->tls_mapped_init_image + lib->tls.total_size) {
+    return true;
+  }
+  const uint32_t type = ELF64_R_TYPE(r.r_info);
+  size_t size = 8;  // ABS64/GLOB_DAT/JUMP_SLOT/IRELATIVE/64 all write 8
+  if (type == (lib->is_aarch64 ? R_AARCH64_COPY : R_X86_64_COPY)) {
+    const uint32_t sym_index = ELF64_R_SYM(r.r_info);
+    if (sym_index != 0 && lib->symtab != nullptr) {
+      const RelocDefinition definition =
+          FindDefinitionForReloc(lib, &lib->symtab[sym_index]);
+      if (definition.sym != nullptr) size = definition.sym->st_size;
+    }
+  }
+  const size_t offset = static_cast<size_t>(target - lib->tls_mapped_init_image);
+  if (!second_pass) {
+    if (lib->tls_prepared) {
+      Fail(error, lib->name +
+                      ": first-pass relocation writes TLS after preparation "
+                      "(deferral regression)");
+      return false;
+    }
+    return true;
+  }
+  if (offset + size > lib->tls.init_size) {
+    Fail(error, lib->name +
+                    ": second-pass relocation writes TLS outside the init "
+                    "image (.tbss); the write would be lost");
+    return false;
+  }
+  // A deferred resolver runs during the second pass and reads the
+  // prepare-time copy of the init image, so it can never see a
+  // second-pass .tdata write; ordering writes before reads is
+  // undecidable in general (writes depend on resolver results).
+  // Fail loudly instead of serving the stale prepare-time value.
+  Fail(error, lib->name +
+                  ": deferred relocation targets .tdata; a resolver "
+                  "would read the stale prepare-time value");
+  return false;
+}
 
 // The unresolved-import notes of one object's relocation go out in one write:
 // a write to the log can take tens of milliseconds (a process's stderr is a
 // file shared by the app's processes), and libxul.so has some forty.
-bool Relocate(Library* lib, std::string* error) {
-  const bool ok = RelocateObject(lib, error);
+bool Relocate(Library* lib, std::string* error, bool second_pass) {
+  const bool ok = RelocateObject(lib, error, second_pass);
+#ifdef GESHER_ELF_NATIVE_ARM64
+  // Relocations write into the mapped image, executable segments
+  // included (text relocations write into .text); on Apple Silicon
+  // the instruction cache is not coherent with those writes, so
+  // invalidate it over each executable segment's file bytes, plus
+  // the stub island, before Link runs any guest code (IRELATIVE
+  // resolvers, constructors). Per segment, never the whole span:
+  // ProtectGaps leaves gap pages PROT_NONE, and cache maintenance
+  // on them can fault at EL0.
+  if (ok) {
+    for (uint16_t i = 0; i < lib->file_phnum; ++i) {
+      const Elf64_Phdr& ph = lib->file_phdr[i];
+      if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_X) || ph.p_filesz == 0) continue;
+      FlushInstructionCache(lib->load_bias + ph.p_vaddr,
+                            static_cast<size_t>(ph.p_filesz));
+    }
+    if (lib->island_size > 0)
+      FlushInstructionCache(lib->base + lib->island_offset, lib->island_size);
+  }
+#endif
   if (!lib->load_notes.empty()) {
     std::fwrite(lib->load_notes.data(), 1, lib->load_notes.size(), stderr);
     std::fflush(stderr);
@@ -2891,14 +3096,16 @@ bool Relocate(Library* lib, std::string* error) {
   return ok;
 }
 
-bool RelocateObject(Library* lib, std::string* error) {
-  // DT_RELR is arch-neutral (load-bias add).
-  if (lib->relr && !ApplyRelr(lib, error)) return false;
-  // Keep the original validate-before-apply and snapshot semantics. A regular
-  // RELA, packed relocation or IFUNC may overwrite mapped APS2 metadata, and a
-  // resolver may reenter this loader. Own only its compact bytes for this load;
-  // do not retain an expanded 24-byte record for every relocation.
-  std::vector<uint8_t> packed;
+// Takes the APS2 snapshot both relocation passes decode, with the
+// original validate-before-apply semantics. A regular RELA, packed
+// relocation or IFUNC may overwrite mapped APS2 metadata, and a
+// resolver may reenter this loader, so the snapshot is taken once,
+// before the first pass writes anything, and shared by both passes.
+// Own only its compact bytes for this load; do not retain an expanded
+// 24-byte record for every relocation.
+bool SnapshotPackedRela(Library* lib, std::string* error) {
+  std::vector<uint8_t>& packed = lib->packed_rela_snapshot;
+  packed.clear();
   if (lib->android_rela != nullptr) {
     // Preserve the old header-only rejection: an invalid signature must not
     // make us copy or inspect the rest of the claimed section.
@@ -2922,28 +3129,49 @@ bool RelocateObject(Library* lib, std::string* error) {
     if (!DecodeAndroidRela<true>(packed.data(), packed.size(),
                                 [](const Elf64_Rela&) { return true; }, error)) return false;
   }
+  return true;
+}
+
+bool RelocateObject(Library* lib, std::string* error, bool second_pass) {
+  // DT_RELR is arch-neutral (load-bias add) and runs no guest code:
+  // first pass only. Running it again in the second pass would add
+  // the load bias twice.
+  if (!second_pass && lib->relr && !ApplyRelr(lib, error)) return false;
+  const std::vector<uint8_t>& packed = lib->packed_rela_snapshot;
+  // The pass filter sits in the apply step of every source (RELA loop,
+  // packed stream, jmprel): the packed decode itself is never skipped,
+  // because its offset deltas chain across entries. Each pass starts a
+  // fresh decode of the shared snapshot.
+  auto apply_aarch64 = [&](const Elf64_Rela& r) {
+    if (DeferToSecondPass(lib, r) != second_pass) return true;
+    if (!NoteTlsWrite(lib, r, second_pass, error)) return false;
+    return ApplyRelaAarch64(lib, r, error);
+  };
+  auto apply_x86 = [&](const Elf64_Rela& r) {
+    if (DeferToSecondPass(lib, r) != second_pass) return true;
+    if (!NoteTlsWrite(lib, r, second_pass, error)) return false;
+    return ApplyRela(lib, r, error);
+  };
   if (lib->is_aarch64) {
     for (size_t i = 0; i < lib->rela_count; ++i) {
-      if (!ApplyRelaAarch64(lib, lib->rela[i], error)) return false;
+      if (!apply_aarch64(lib->rela[i])) return false;
     }
     if (!packed.empty() &&
-        !DecodeAndroidRela<false>(packed.data(), packed.size(),
-                                 [&](const Elf64_Rela& r) { return ApplyRelaAarch64(lib, r, error); },
+        !DecodeAndroidRela<false>(packed.data(), packed.size(), apply_aarch64,
                                  error)) return false;
     for (size_t i = 0; i < lib->jmprel_count; ++i) {
-      if (!ApplyRelaAarch64(lib, lib->jmprel[i], error)) return false;
+      if (!apply_aarch64(lib->jmprel[i])) return false;
     }
     return true;
   }
   for (size_t i = 0; i < lib->rela_count; ++i) {
-    if (!ApplyRela(lib, lib->rela[i], error)) return false;
+    if (!apply_x86(lib->rela[i])) return false;
   }
   if (!packed.empty() &&
-      !DecodeAndroidRela<false>(packed.data(), packed.size(),
-                               [&](const Elf64_Rela& r) { return ApplyRela(lib, r, error); },
+      !DecodeAndroidRela<false>(packed.data(), packed.size(), apply_x86,
                                error)) return false;
   for (size_t i = 0; i < lib->jmprel_count; ++i) {
-    if (!ApplyRela(lib, lib->jmprel[i], error)) return false;
+    if (!apply_x86(lib->jmprel[i])) return false;
   }
   return true;
 }
@@ -3144,7 +3372,23 @@ class LoadTransaction {
       if (!RewriteThreadPointerAccess(node->library.get(), error)) return nullptr;
     }
 #endif
-    if (!Link(root, error)) return nullptr;
+    // Two link phases: prepare every module (first relocation pass,
+    // then its TLS image), then finish every module (second pass).
+    // Preparing the whole graph first is what lets a deferred IFUNC
+    // resolver run only after its own module's TLS exists, even when
+    // the resolver's module sits across a dependency cycle.
+    for (const auto& node : nodes_) {
+      if (!LinkPrepare(node->library.get(), error)) return nullptr;
+    }
+    // Finish in reverse staging order: Stage pushes a module before
+    // staging its dependencies, so later nodes are deeper in the
+    // dependency graph. Finishing dependencies first matches the old
+    // single-pass Link recursion and keeps a resolver from calling a
+    // dependency's not-yet-finished IFUNC through an unresolved GOT
+    // entry.
+    for (auto it = nodes_.rbegin(); it != nodes_.rend(); ++it) {
+      if (!LinkFinish((*it)->library.get(), error)) return nullptr;
+    }
     for (const auto& node : nodes_) {
       Library* lib = node->library.get();
       if (!ProtectSegments(lib, node->data, error)) return nullptr;
@@ -3200,7 +3444,7 @@ class LoadTransaction {
   }
 
  private:
-  enum class State { kMapped, kPrepared, kLinking, kLinked };
+  enum class State { kMapped, kPrepared, kLinking, kTlsReady, kLinked };
   struct Node {
     PendingLibrary library{nullptr, DiscardLibrary};
     std::unique_ptr<FileImage> image;
@@ -3390,16 +3634,25 @@ class LoadTransaction {
     return true;
   }
 
-  bool Link(Library* lib, std::string* error) {
+  // First link phase: dependencies first, the first relocation pass
+  // (every relocation that cannot run an IFUNC resolver), then this
+  // module's TLS image is prepared
+  // from the relocated init image. The second pass runs in LinkFinish,
+  // after every module in the graph is prepared.
+  bool LinkPrepare(Library* lib, std::string* error) {
     Node* node = nullptr;
     for (const auto& candidate : nodes_) {
       if (candidate->library.get() == lib) { node = candidate.get(); break; }
     }
-    if (node == nullptr || node->state == State::kLinked || node->state == State::kLinking)
+    if (node == nullptr || node->state == State::kLinked ||
+        node->state == State::kTlsReady || node->state == State::kLinking)
       return true;  // a committed dependency or an edge closing a cycle
     node->state = State::kLinking;
-    for (Library* dep : lib->dependencies) if (!Link(dep, error)) return false;
-    if (!Relocate(lib, error)) return false;
+    for (Library* dep : lib->dependencies) if (!LinkPrepare(dep, error)) return false;
+    if (!SnapshotPackedRela(lib, error)) return false;
+    lib->tls_mapped_init_image =
+        static_cast<const uint8_t*>(lib->tls.init_image);
+    if (!Relocate(lib, error, false)) return false;
     if (lib->tls.present && lib->mapped_by_caller && lib->tls.init_size != 0) {
       // The caller may unmap its reservation while the library is loaded
       // (ForgetReservedMappings); its TLS module, which stays registered,
@@ -3429,7 +3682,30 @@ class LoadTransaction {
         Fail(error, lib->name + ": cannot prepare relocated TLS image");
         return false;
       }
+      lib->tls_prepared = true;
     }
+    node->state = State::kTlsReady;
+    return true;
+  }
+
+  // Second link phase: the deferred relocations run their IFUNC
+  // resolvers now that every module's TLS is prepared. A second-pass
+  // relocation writing into this module's TLS fails the load in
+  // NoteTlsWrite (a resolver running during the pass could never
+  // see the write), so nothing needs refreshing afterwards.
+  bool LinkFinish(Library* lib, std::string* error) {
+    Node* node = nullptr;
+    for (const auto& candidate : nodes_) {
+      if (candidate->library.get() == lib) { node = candidate.get(); break; }
+    }
+    if (node == nullptr || node->state == State::kLinked) return true;
+    if (node->state != State::kTlsReady) {
+      Fail(error, lib->name + ": link finished before its TLS was prepared");
+      return false;
+    }
+    if (!Relocate(lib, error, true)) return false;
+    lib->packed_rela_snapshot.clear();
+    lib->packed_rela_snapshot.shrink_to_fit();
     node->state = State::kLinked;
     return true;
   }
