@@ -28,7 +28,6 @@
 #include <linux/futex.h>
 
 extern "C" {
-int pthread_threadid_np(pthread_t thread, uint64_t* thread_id);
 int __ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t timeout_us);
 int __ulock_wake(uint32_t operation, void* addr, uint64_t wake_value);
 }
@@ -72,9 +71,16 @@ std::shared_ptr<AddressQueue> QueueFor(const volatile void* addr, bool create) {
 }
 
 int32_t CurrentTid() {
-  uint64_t tid = 0;
-  pthread_threadid_np(nullptr, &tid);
-  return static_cast<int32_t>(tid);
+  // The PI futex word and the robust registry carry Linux tids: the
+  // guest compares the word's owner field against its gettid(), which
+  // is LinuxTid() (signal_darwin.cc AssignLinuxTid: the pid for the
+  // main thread, pid+1, pid+2, ... after). The raw pthread_threadid_np
+  // value must never be truncated into the word: low 32 bits above
+  // FUTEX_TID_MASK make every masked owner compare miss (unlocks
+  // EPERM, waiters time out), and low bits that collide across
+  // threads make waiters see EDEADLK or an unowned word and never
+  // publish their wait.
+  return static_cast<int32_t>(LinuxTid());
 }
 
 thread_local gesher_futex_interrupt* g_interrupt_cell = nullptr;
