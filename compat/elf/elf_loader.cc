@@ -3389,6 +3389,16 @@ class LoadTransaction {
     for (const auto& node : nodes_) {
       if (!LinkPrepare(node->library.get(), error)) return nullptr;
     }
+    // Build this thread's TLS arena now, while failure is still a clean
+    // load error. Every module is prepared, so the arena copies the same
+    // prepared images the lazy path would copy at a resolver's first TP
+    // read; the only change is the failure mode. Without this, an arena
+    // build failure (e.g. mmap OOM) surfaces inside an IFUNC resolver as
+    // a fault at TP=0+offset instead of failing the load here.
+    if (!SetupThreadTls()) {
+      if (error) *error = "TLS arena setup failed before IFUNC resolution";
+      return nullptr;
+    }
     // Finish in reverse staging order: Stage pushes a module before
     // staging its dependencies, so later nodes are deeper in the
     // dependency graph. Finishing dependencies first matches the old
