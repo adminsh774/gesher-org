@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,9 +55,18 @@ struct RegistryEntry {
 };
 
 constexpr size_t kRegistryEntries = 256;
+// The registry segment outlives every process (it is never unlinked),
+// so its layout version is its own magic: bumping it makes the first
+// opener reinitialise a segment left behind by an older build —
+// including one whose mutex a dead process still holds.
+constexpr uint64_t kRegistryMagic = 0x3256455246485347ull;  // GSHFREV2
 struct SharedRegistry {
   uint64_t magic;
   pthread_mutex_t mutex;
+  // Pid of the process holding `mutex`, 0 when free. Lets a waiter
+  // tell a dead owner (recoverable) from a slow one (wait).
+  int32_t owner_pid;
+  int32_t reserved;
   RegistryEntry entries[kRegistryEntries];
 };
 
@@ -96,6 +106,40 @@ int LockMutex(pthread_mutex_t* mutex, int timeout_ms) {
   return result == ETIMEDOUT ? ETIMEDOUT : EIO;
 }
 
+// The registry mutex is process-shared and macOS has no robust
+// mutexes: a process that dies holding it leaves it locked forever,
+// and every later process blocks on its first file-backed mmap.
+// Bound the wait, and when the recorded owner is dead, reinitialise
+// the mutex in place and take it. A live owner is never stolen from.
+int LockRegistry(SharedRegistry* reg) {
+  constexpr int kRegistryLockTimeoutMs = 5000;
+  int result = LockMutex(&reg->mutex, kRegistryLockTimeoutMs);
+  if (result == 0) {
+    __atomic_store_n(&reg->owner_pid, static_cast<int32_t>(getpid()), __ATOMIC_RELEASE);
+    return 0;
+  }
+  if (result != ETIMEDOUT) return result;
+  const int32_t owner = __atomic_load_n(&reg->owner_pid, __ATOMIC_ACQUIRE);
+  fprintf(stderr,
+          "gesher: revocable registry lock timed out after %d ms (owner pid %d)\n",
+          kRegistryLockTimeoutMs, owner);
+  if (owner <= 0 || kill(owner, 0) == 0 || errno != ESRCH) return ETIMEDOUT;
+  fprintf(stderr, "gesher: revocable registry owner %d is dead; reinitialising its mutex\n",
+          owner);
+  InitPsharedMutex(&reg->mutex);
+  __atomic_store_n(&reg->owner_pid, 0, __ATOMIC_RELEASE);
+  result = LockMutex(&reg->mutex, kRegistryLockTimeoutMs);
+  if (result == 0) {
+    __atomic_store_n(&reg->owner_pid, static_cast<int32_t>(getpid()), __ATOMIC_RELEASE);
+  }
+  return result;
+}
+
+void UnlockRegistry(SharedRegistry* reg) {
+  __atomic_store_n(&reg->owner_pid, 0, __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&reg->mutex);
+}
+
 SharedRegistry* Registry() {
   static SharedRegistry* registry = [] {
     using ShmOpenFn = int (*)(const char*, int, mode_t);
@@ -114,11 +158,13 @@ SharedRegistry* Registry() {
     host::close()(fd);
     if (view == MAP_FAILED) return static_cast<SharedRegistry*>(nullptr);
     auto* reg = static_cast<SharedRegistry*>(view);
-    // First creator initializes; the magic store publishes last.
-    if (reg->magic != kMagic) {
+    // First creator initializes; the magic store publishes last. A
+    // segment from an older layout (or a poisoned one) fails the
+    // magic check and is reinitialised here.
+    if (reg->magic != kRegistryMagic) {
       memset(reg, 0, sizeof(*reg));
       InitPsharedMutex(&reg->mutex);
-      __atomic_store_n(&reg->magic, kMagic, __ATOMIC_RELEASE);
+      __atomic_store_n(&reg->magic, kRegistryMagic, __ATOMIC_RELEASE);
     }
     return reg;
   }();
@@ -128,7 +174,7 @@ SharedRegistry* Registry() {
 bool RegistryLookup(int64_t dev, uint64_t ino, char group_out[33]) {
   SharedRegistry* reg = Registry();
   if (reg == nullptr) return false;
-  if (LockMutex(&reg->mutex, -1) != 0) return false;
+  if (LockRegistry(reg) != 0) return false;
   bool found = false;
   for (auto& entry : reg->entries) {
     if (entry.refs > 0 && entry.dev == dev && entry.ino == ino) {
@@ -137,14 +183,14 @@ bool RegistryLookup(int64_t dev, uint64_t ino, char group_out[33]) {
       break;
     }
   }
-  pthread_mutex_unlock(&reg->mutex);
+  UnlockRegistry(reg);
   return found;
 }
 
 bool RegistryAdd(int64_t dev, uint64_t ino, const char* group) {
   SharedRegistry* reg = Registry();
   if (reg == nullptr) return false;
-  if (LockMutex(&reg->mutex, -1) != 0) return false;
+  if (LockRegistry(reg) != 0) return false;
   bool ok = false;
   for (auto& entry : reg->entries) {
     if (entry.refs > 0 && entry.dev == dev && entry.ino == ino) {
@@ -167,7 +213,7 @@ bool RegistryAdd(int64_t dev, uint64_t ino, const char* group) {
       }
     }
   }
-  pthread_mutex_unlock(&reg->mutex);
+  UnlockRegistry(reg);
   return ok;
 }
 
