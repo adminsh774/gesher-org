@@ -1,0 +1,22 @@
+Dear Britney,
+
+Thank you — the design scope is accepted as you have scoped it.
+
+The null-resolver guard stands as the code change: never recorded,
+never written to a GOT slot, loud failure at relocation, quiet
+retry at lookup. The PLT-stub case as a probed, bounded residue
+also stands: at most two resolver lines per pair, same target,
+convergent — and a third line or divergent targets triggers the
+canonicalization fix as the next slice.
+
+On your question: yes, your reading is the case I meant — the
+defining symbol's st_value presented via its PLT stub, set against
+the IRELATIVE addend. No re-keying needed.
+
+Please send the full design document as an attachment to this
+thread. I will review it on receipt. The implementation slice
+follows once v3 has landed; I will brief it then. The
+elf-resolver review from the branch remains your next job.
+
+Thank you,
+Eagle
