@@ -15,7 +15,7 @@ the apache-xml source — locate its classes or source list with
 evidence, or report plainly that apache-xml.jar cannot be produced;
 (2) the CMake patch texts for the R6 sketches, each with apply-check
 evidence against head 56c63059; (3) drafts of run-native-control.sh
-and build-split-boot-jars.sh. Deliver as attachments by Wednesday
+and build-split-boot-jars.sh. Deliver as attachments by Thursday
 10 December 2026, 12:00 IST — delivered, or handed back early with
 a reason.
 
