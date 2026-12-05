@@ -1,0 +1,47 @@
+diff --git a/tools/boot-image/gate.py b/tools/boot-image/gate.py
+index 19ffaa1cf..ff4101181 100644
+--- a/tools/boot-image/gate.py
++++ b/tools/boot-image/gate.py
+@@ -597,12 +597,15 @@ def sample_oat_disassembly(args, oat_path):
+     if not classes:
+         fail('disassembly', '%s has no compiled classes to sample (compiler filter produced no code?)' % name)
+     sampled, saw_tr = 0, False
++    saw_x19 = saw_w19 = False
++    classes_examined = 0
+     first_seg = ''
+     # The method budget is a floor, not a cap, for the thread-register
+     # search: the first compiled classes can be trivial methods that
+     # never touch x19 (CI 255), so keep sampling until the TR is seen
+     # or the class list is exhausted.
+     for desc, _status, _kind in classes:
++        classes_examined += 1
+         dotted = desc[1:-1].replace('/', '.')
+         r, cmd = run_oatdump(args, ['--oat-file=' + oat_path, '--class-filter=' + dotted, '--no-dump:vmap'])
+         if r.returncode != 0:
+@@ -623,7 +626,11 @@ def sample_oat_disassembly(args, oat_path):
+                 fail('disassembly', '%s (%s): disassembly is not arm64' % (dotted, name))
+             if not first_seg:
+                 first_seg = seg.strip().splitlines()[0] if seg.strip() else ''
+-            if re.search(r'\b[xw]19\b', seg):
++            if re.search(r'\bx19\b', seg):
++                saw_x19 = True
++            if re.search(r'\bw19\b', seg):
++                saw_w19 = True
++            if saw_x19 or saw_w19:
+                 saw_tr = True
+             sampled += 1
+             if sampled >= args.disasm_methods and saw_tr:
+@@ -631,8 +638,11 @@ def sample_oat_disassembly(args, oat_path):
+         if sampled >= args.disasm_methods and saw_tr:
+             break
+     if not saw_tr:
+-        print('  disassembly evidence (%s): %d methods sampled, first: %s'
+-              % (name, sampled, first_seg[:160]))
++        print('  disassembly evidence (%s): %d methods sampled across %d/%d '
++              'classes (%s); x19 seen: %s; w19 seen: %s; first: %s'
++              % (name, sampled, classes_examined, len(classes),
++                 'exhausted' if classes_examined == len(classes) else 'stopped early',
++                 saw_x19, saw_w19, first_seg[:160]))
+     return sampled, saw_tr
+ 
+ 

@@ -1,0 +1,107 @@
+diff --git a/tests/mac/ulock_emu.cc b/tests/mac/ulock_emu.cc
+index d92a80b34..02465fc68 100644
+--- a/tests/mac/ulock_emu.cc
++++ b/tests/mac/ulock_emu.cc
+@@ -145,6 +145,102 @@ extern "C" int pthread_threadid_np(pthread_t /*thread*/, uint64_t* thread_id) {
+ 
+ extern "C" int gesher_errno_from_crt(int crt_errno) { return crt_errno; }
+ 
++// The shim <time.h> numbers clocks with Linux ids and declares
++// clock_gettime for production's translating definition
++// (src/darwin/time_darwin.cc, outside this 3-file link). Without a
++// definition here, the test's clock_gettime calls bind libSystem's
++// with Linux ids: CLOCK_MONOTONIC (1) is not a Darwin clock, so the
++// host call fails EINVAL and leaves the timespec untouched — the
++// wait deadlines built from it are stack garbage, and a timed wait
++// sleeps past the watchdog. Interpose the same translation
++// production applies (time_darwin.cc HostClock), resolving the
++// host entry point past this definition.
++#include <dlfcn.h>
++#include <mach/mach_time.h>
++
++namespace {
++
++int HostClockId(int clockid, int* host_clock) {
++  switch (clockid) {
++    case 0:  // CLOCK_REALTIME
++    case 5:  // CLOCK_REALTIME_COARSE
++    case 8:  // CLOCK_REALTIME_ALARM
++    case 9:  // CLOCK_BOOTTIME_ALARM
++      *host_clock = 0;  // Darwin CLOCK_REALTIME
++      return 0;
++    case 1:  // CLOCK_MONOTONIC
++    case 6:  // CLOCK_MONOTONIC_COARSE
++      *host_clock = 6;  // Darwin CLOCK_MONOTONIC
++      return 0;
++    case 2:  // CLOCK_PROCESS_CPUTIME_ID
++      *host_clock = 12;  // Darwin CLOCK_PROCESS_CPUTIME_ID
++      return 0;
++    case 3:  // CLOCK_THREAD_CPUTIME_ID
++      *host_clock = 16;  // Darwin CLOCK_THREAD_CPUTIME_ID
++      return 0;
++    case 4:  // CLOCK_MONOTONIC_RAW
++      *host_clock = 4;  // Darwin CLOCK_MONOTONIC_RAW
++      return 0;
++    case 7:  // CLOCK_BOOTTIME: production reads mach_continuous_time
++      *host_clock = -2;
++      return 0;
++    default:
++      return -1;
++  }
++}
++
++int HostClockGettime(int host_clock, struct timespec* ts) {
++  using Fn = int (*)(int, struct timespec*);
++  static Fn fn = reinterpret_cast<Fn>(dlsym(RTLD_NEXT, "clock_gettime"));
++  if (fn == nullptr) {
++    errno = EINVAL;
++    return -1;
++  }
++  return fn(host_clock, ts);
++}
++
++}  // namespace
++
++extern "C" int clock_gettime(clockid_t clockid, struct timespec* ts) {
++  if (ts == nullptr) {
++    errno = EINVAL;
++    return -1;
++  }
++  int host_clock = 0;
++  if (HostClockId(clockid, &host_clock) < 0) {
++    errno = EINVAL;
++    return -1;
++  }
++  if (host_clock == -2) {
++    // Mirror production MachToNs (time_darwin.cc): cached timebase,
++    // __int128 so the multiply cannot overflow.
++    static mach_timebase_info_data_t info = [] {
++      mach_timebase_info_data_t value{};
++      mach_timebase_info(&value);
++      return value;
++    }();
++    __int128 ns =
++        static_cast<__int128>(mach_continuous_time()) * info.numer / info.denom;
++    ts->tv_sec = static_cast<time_t>(ns / 1000000000);
++    ts->tv_nsec = static_cast<long>(ns % 1000000000);
++    return 0;
++  }
++  return HostClockGettime(host_clock, ts);
++}
++
++extern "C" int clock_getres(clockid_t clockid, struct timespec* res) {
++  int host_clock = 0;
++  if (HostClockId(clockid, &host_clock) < 0) {
++    errno = EINVAL;
++    return -1;
++  }
++  if (res != nullptr) {
++    res->tv_sec = 0;
++    res->tv_nsec = 1;
++  }
++  return 0;
++}
++
+ #undef pthread_create
+ extern "C" int gesher_pthread_create(pthread_t* thread, const pthread_attr_t* attr,
+                                      void* (*start)(void*), void* argument) {

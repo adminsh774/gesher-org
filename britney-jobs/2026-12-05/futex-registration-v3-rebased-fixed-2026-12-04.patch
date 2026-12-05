@@ -1,0 +1,151 @@
+diff --git a/compat/posix/src/darwin/futex_darwin.cc b/compat/posix/src/darwin/futex_darwin.cc
+index 3f0cb99f0..91ab7825f 100644
+--- a/compat/posix/src/darwin/futex_darwin.cc
++++ b/compat/posix/src/darwin/futex_darwin.cc
+@@ -734,10 +734,11 @@ void FutexAfterFork() {
+ // --- gesher/futex_interrupt.h + gesher/robust_futex.h (Darwin) ----------------
+ 
+ extern "C" void gesher_futex_interrupt_attach(gesher_futex_interrupt* cell) {
+-  // Serialized with gesher_futex_interrupt_request under the cell lock:
+-  // a request that lands in the detach window sets `requested` on the
+-  // unhooked cell, and the next attach clears it here instead of letting
+-  // it poison the next wait as a spurious EINTR.
++  // Serialized with gesher_futex_interrupt_request under the cell lock.
++  // A pending request is NOT cleared here: a signal recorded before the
++  // wait bracket opened must end the first wait inside it (probe 162).
++  // The cost is at most one spurious EINTR when a request lands in the
++  // detach window, which futex waiters must already handle.
+   gesher_futex_interrupt* old = gesher::g_interrupt_cell;
+   if (old != nullptr && old != cell) {
+     pthread_mutex_lock(&old->lock);
+@@ -747,7 +748,6 @@ extern "C" void gesher_futex_interrupt_attach(gesher_futex_interrupt* cell) {
+   }
+   if (cell != nullptr) {
+     pthread_mutex_lock(&cell->lock);
+-    __atomic_store_n(&cell->requested, 0, __ATOMIC_RELEASE);
+     cell->waiter = nullptr;
+     cell->address = nullptr;
+     pthread_mutex_unlock(&cell->lock);
+diff --git a/compat/posix/src/darwin/signal_darwin.cc b/compat/posix/src/darwin/signal_darwin.cc
+index f28f5c5f0..307e44fe9 100644
+--- a/compat/posix/src/darwin/signal_darwin.cc
++++ b/compat/posix/src/darwin/signal_darwin.cc
+@@ -128,10 +128,12 @@ bool Blocked(const ThreadState* thread, int sig) {
+ 
+ void Nudge(const std::shared_ptr<ThreadState>& thread) {
+   // A wait on a futex word has no host signal to end it early on its own
+-  // (ulock waits restart): ask the attached cell.
+-  if (thread->futex_attached.load(std::memory_order_acquire)) {
+-    gesher_futex_interrupt_request(&thread->futex_cell);
+-  }
++  // (ulock waits restart): ask the cell. Record the request whether or
++  // not the thread is inside a wait bracket: a signal that arrives
++  // before the wait must still end that wait (probe 162 S1 hang: the
++  // request was dropped for unattached threads and the wait slept to
++  // the watchdog).
++  gesher_futex_interrupt_request(&thread->futex_cell);
+   using Fn = int (*)(pthread_t, int);
+   static Fn fn = host::Resolve<Fn>("pthread_kill");
+   fn(thread->thread, kHostNudge);
+@@ -224,6 +226,23 @@ void DeliverOne(ThreadState* thread, const PendingSignal& pending) {
+     action.handler(sig);
+   }
+   thread->mask = saved_mask;
++  // The causing signal is handled now. If no futex wait is published,
++  // clear the recorded interrupt so it cannot EINTR a later bracket's
++  // first wait; an in-wait delivery leaves `requested` for
++  // ConsumeInterrupt (the queue wake already set the interrupted flag).
++  // trylock, never a blocking lock: DeliverOne runs in async
++  // host-signal context and this thread can already hold the cell
++  // lock (publish/unpublish/attach), so blocking here would deadlock
++  // on the non-recursive mutex. Skipping the clear when the lock is
++  // held is safe: the request is consumed by the wait's
++  // ConsumeInterrupt or cleared on a later delivery.
++  if (pthread_mutex_trylock(&thread->futex_cell.lock) == 0) {
++    if (thread->futex_cell.waiter == nullptr &&
++        thread->futex_cell.address == nullptr) {
++      __atomic_store_n(&thread->futex_cell.requested, 0, __ATOMIC_RELEASE);
++    }
++    pthread_mutex_unlock(&thread->futex_cell.lock);
++  }
+   if (action.flags & SA_RESETHAND) {
+     std::lock_guard<std::mutex> lock(g_mutex);
+     g_actions[sig].handler = SIG_DFL;
+@@ -471,6 +490,9 @@ extern "C" void FaultHandler(int host_sig, siginfo_t* host_info, void* host_cont
+     action.handler(sig);
+   }
+   thread->mask = saved_mask;
++  // No futex-request clear here: a synchronous fault never goes
++  // through Nudge, so any recorded request belongs to a still-pending
++  // async signal; DeliverOne clears it when that signal is delivered.
+   if (action.flags & SA_RESETHAND) {
+     std::lock_guard<std::mutex> lock(g_mutex);
+     g_actions[sig].handler = SIG_DFL;
+@@ -613,18 +635,27 @@ void SignalHandlerCounts(uint64_t* ran, uint64_t* without_restart) {
+ 
+ gesher_futex_interrupt* AttachThreadFutexInterrupt() {
+   ThreadState* self = Self();
+-  // Hook the cell (clearing any stale request) before Nudge can see the
+-  // thread as attached; detach reverses the order. A Nudge that still
+-  // lands in the detach window is serialized by the cell lock inside
+-  // gesher_futex_interrupt_request/attach and cleared by the next attach.
++  // Hook the cell before Nudge can see the thread as attached; detach
++  // reverses the order. A pending request is preserved across attach:
++  // a signal recorded before the bracket opened ends the first wait
++  // inside it. Detach clears any leftover so a handled signal cannot
++  // poison a later bracket.
+   gesher_futex_interrupt_attach(&self->futex_cell);
+   self->futex_attached.store(true, std::memory_order_release);
+   return &self->futex_cell;
+ }
+ 
+ void DetachThreadFutexInterrupt() {
+-  Self()->futex_attached.store(false, std::memory_order_release);
++  ThreadState* self = Self();
++  self->futex_attached.store(false, std::memory_order_release);
+   gesher_futex_interrupt_attach(nullptr);
++  // Bracket end: a leftover request belongs to this bracket (its
++  // signal may still be pending delivery, which runs the handler
++  // regardless of the cell flag), so it must not EINTR the next
++  // bracket's first wait.
++  pthread_mutex_lock(&self->futex_cell.lock);
++  __atomic_store_n(&self->futex_cell.requested, 0, __ATOMIC_RELEASE);
++  pthread_mutex_unlock(&self->futex_cell.lock);
+ }
+ 
+ int ThreadKillState(const std::shared_ptr<ThreadState>& target, int sig) {
+diff --git a/tests/mac/futex_eintr_test.cc b/tests/mac/futex_eintr_test.cc
+index 2a2c70abb..997dfbcfd 100644
+--- a/tests/mac/futex_eintr_test.cc
++++ b/tests/mac/futex_eintr_test.cc
+@@ -210,7 +210,14 @@ void SleepMs(long ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms
+ // S1/S2: a signal requested before the wait is consumed exactly once.
+ void TestSignalBeforeWait() {
+   gesher_futex_interrupt cell = GESHER_FUTEX_INTERRUPT_INIT;
++  // S1b: request recorded before attach must survive it and end the
++  // first wait (probe 162 registration loss).
++  gesher_futex_interrupt_request(&cell);
+   gesher_futex_interrupt_attach(&cell);
++  volatile int word0 = 0;
++  Check(QueueWait(&word0, 0, 0x1, 2000) == -1 && errno == EINTR,
++        "S1b queue: request before attach gives EINTR");
++  // Stay attached: S1 below runs in the same bracket.
+   volatile int word = 0;
+   gesher_futex_interrupt_request(&cell);
+   Check(QueueWait(&word, 0, 0x1, 2000) == -1 && errno == EINTR,
+@@ -403,8 +410,14 @@ void TestDetachWindow() {
+   gesher_futex_interrupt_attach(nullptr);
+   gesher_futex_interrupt_request(&cell);
+   gesher_futex_interrupt_attach(&cell);
++  // Registry level: the detach-window request is preserved, ends the
++  // first wait once, and is then consumed. Production non-poisoning
++  // for handled signals comes from DeliverOne clearing `requested`
++  // when no wait is published (signal_darwin.cc, outside this TU).
++  Check(QueueWait(&word, 0, 0x1, 2000) == -1 && errno == EINTR,
++        "S9 detach-window request preserved by next attach");
+   Check(QueueWait(&word, 0, 0x1, 200) == -1 && errno == ETIMEDOUT,
+-        "S9 detach-window nudge cleared by next attach");
++        "S9 detach-window request consumed exactly once");
+   gesher_futex_interrupt_attach(nullptr);
+ }
+ 

@@ -1,0 +1,60 @@
+diff --git a/tools/boot-image/gate.py b/tools/boot-image/gate.py
+index ff4101181..157d99859 100644
+--- a/tools/boot-image/gate.py
++++ b/tools/boot-image/gate.py
+@@ -599,6 +599,8 @@ def sample_oat_disassembly(args, oat_path):
+     sampled, saw_tr = 0, False
+     saw_x19 = saw_w19 = False
+     classes_examined = 0
++    examined_names = []
++    x19_class = w19_class = ''
+     first_seg = ''
+     # The method budget is a floor, not a cap, for the thread-register
+     # search: the first compiled classes can be trivial methods that
+@@ -607,6 +609,7 @@ def sample_oat_disassembly(args, oat_path):
+     for desc, _status, _kind in classes:
+         classes_examined += 1
+         dotted = desc[1:-1].replace('/', '.')
++        examined_names.append(dotted)
+         r, cmd = run_oatdump(args, ['--oat-file=' + oat_path, '--class-filter=' + dotted, '--no-dump:vmap'])
+         if r.returncode != 0:
+             fail('disassembly', 'oatdump of %s (%s) exited %d: %s' % (dotted, name, r.returncode, (r.stderr or r.stdout)[-400:]))
+@@ -628,8 +631,10 @@ def sample_oat_disassembly(args, oat_path):
+                 first_seg = seg.strip().splitlines()[0] if seg.strip() else ''
+             if re.search(r'\bx19\b', seg):
+                 saw_x19 = True
++                x19_class = x19_class or dotted
+             if re.search(r'\bw19\b', seg):
+                 saw_w19 = True
++                w19_class = w19_class or dotted
+             if saw_x19 or saw_w19:
+                 saw_tr = True
+             sampled += 1
+@@ -638,11 +643,16 @@ def sample_oat_disassembly(args, oat_path):
+         if sampled >= args.disasm_methods and saw_tr:
+             break
+     if not saw_tr:
++        shown = ', '.join(examined_names[:5])
++        if len(examined_names) > 5:
++            shown += ', ... (+%d more)' % (len(examined_names) - 5)
+         print('  disassembly evidence (%s): %d methods sampled across %d/%d '
+-              'classes (%s); x19 seen: %s; w19 seen: %s; first: %s'
++              'classes (%s); x19 seen: %s (first in %s); w19 seen: %s '
++              '(first in %s); classes sampled: %s; first: %s'
+               % (name, sampled, classes_examined, len(classes),
+                  'exhausted' if classes_examined == len(classes) else 'stopped early',
+-                 saw_x19, saw_w19, first_seg[:160]))
++                 saw_x19, x19_class or '-', saw_w19, w19_class or '-',
++                 shown, first_seg[:160]))
+     return sampled, saw_tr
+ 
+ 
+@@ -667,7 +677,7 @@ def check_disassembly(args, lay):
+         saw_tr = saw_tr or tr
+     # ART arm64 thread register is X19 (registers_arm64.h TR); a sanity assert, not a redesign trigger.
+     if not saw_tr:
+-        fail('disassembly', 'no sampled method touches x19 (the ART thread register); code does not look like ART arm64')
++        fail('disassembly', 'no sampled method touches x19 (the ART thread register); code does not look like ART arm64 (%d methods sampled across %d oats: %s)' % (total, len(per_oat), ', '.join(per_oat)))
+     return total, per_oat
+ 
+ 

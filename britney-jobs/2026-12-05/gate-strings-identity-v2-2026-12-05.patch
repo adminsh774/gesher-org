@@ -1,0 +1,122 @@
+diff --git a/tools/boot-image/compile.ps1 b/tools/boot-image/compile.ps1
+index 766dc06..a649d54 100644
+--- a/tools/boot-image/compile.ps1
++++ b/tools/boot-image/compile.ps1
+@@ -88,6 +88,17 @@ if ($InstructionSet -eq 'arm64') {
+   $common += '--instruction-set-variant=default', '--instruction-set-features=default'
+ }
+ 
++# Pin the target identity the runtime reports while dex2oat initialises
++# classes: without this, initialisation on the Windows host can bake host
++# os.name/os.arch values into the arm64 image. The gate's strings check
++# asserts the arm64 values; its parity check maps both sides' values to a
++# placeholder (the keys must be present on both sides).
++if ($InstructionSet -eq 'arm64') {
++  $common += '--runtime-arg', '-Dos.name=Mac OS X', '--runtime-arg', '-Dos.arch=aarch64'
++} else {
++  $common += '--runtime-arg', '-Dos.name=Windows', '--runtime-arg', '-Dos.arch=x86_64'
++}
++
+ # The boot image profile: the text profiles, concatenated, in binary form for
+ # the boot class path's jars (profman --output-profile-type=boot, as Soong's
+ # boot image profile rule runs it), with the image's dex locations.
+@@ -160,7 +171,9 @@ function Compile([int] $first, [int] $count, [string] $boot, [string] $filter) {
+     $a += "--profile-file=$bootProfile"
+   }
+   if ($env:BOOT_IMAGE_VERBOSE) { $a += '--runtime-arg', "-verbose:$env:BOOT_IMAGE_VERBOSE", '--dump-timings' }
+-  Add-Content -Path $cmdlineFile -Value ($a -join ' ')
++  # Quote space-bearing arguments (e.g. -Dos.name=Mac OS X) so the gate's
++  # parity tokenisation recovers them whole.
++  Add-Content -Path $cmdlineFile -Value (($a | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' ')
+   $what = "$($jars[$first..($first + $count - 1)] -join ', ') ($filter)"
+   Write-Host "dex2oat: $what"
+   $log = Join-Path $root "dex2oat-$first.log"
+diff --git a/tools/boot-image/gate.py b/tools/boot-image/gate.py
+index 157d998..1e52522 100644
+--- a/tools/boot-image/gate.py
++++ b/tools/boot-image/gate.py
+@@ -62,6 +62,7 @@ import hashlib
+ import json
+ import os
+ import re
++import shlex
+ import struct
+ import subprocess
+ import sys
+@@ -768,6 +769,14 @@ def check_determinism(args, lay):
+ ISA_VALUE_TOKENS = ('--instruction-set=',)
+ ISA_DROPPED_TOKENS = ('--instruction-set-variant=', '--instruction-set-features=')
+ 
++# Target-identity runtime properties: os.name/os.arch name the target the
++# image is built for, so their values legitimately differ across targets
++# exactly as --instruction-set does. Parity maps the values to a placeholder
++# and still requires both keys on both sides; the arm64 values themselves are
++# asserted by the strings check, the x86_64 values are the host identity
++# compile.ps1 pins.
++TARGET_IDENTITY_TOKENS = ('-Dos.name=', '-Dos.arch=')
++
+ 
+ def normalise_path_value(v):
+     # Paths differ by build layout (instruction-set directories, output
+@@ -782,12 +791,26 @@ def normalise_path_value(v):
+ 
+ def normalise_cmdline(line):
+     out = []
+-    for tok in line.split():
++    # compile.ps1 quotes space-bearing arguments in the recorded command
++    # lines (e.g. "-Dos.name=Mac OS X"); tokenise respecting the quotes so
++    # such a value stays one token. Unquoted lines tokenise as before.
++    try:
++        tokens = shlex.split(line, posix=False)
++    except ValueError:
++        # Unbalanced quote in a recorded line: fall back to whitespace
++        # tokenisation so the parity comparison fails closed with a
++        # diagnostic instead of crashing.
++        tokens = line.split()
++    for raw in tokens:
++        tok = raw[1:-1] if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"' else raw
+         if tok.startswith(ISA_DROPPED_TOKENS):
+             continue
+         if tok.startswith(ISA_VALUE_TOKENS):
+             out.append('--instruction-set=<isa>')
+             continue
++        if tok.startswith(TARGET_IDENTITY_TOKENS):
++            out.append(tok.split('=', 1)[0] + '=<target>')
++            continue
+         if '=' in tok:
+             k, v = tok.split('=', 1)
+             out.append(k + '=' + normalise_path_value(v))
+diff --git a/tools/boot-image/test_gate.py b/tools/boot-image/test_gate.py
+index e81af5b..88cb7f4 100644
+--- a/tools/boot-image/test_gate.py
++++ b/tools/boot-image/test_gate.py
+@@ -495,6 +495,29 @@ def main():
+         # is proven against the artifacts by the concurrent-copying control.
+         control('parity: build-info GC field alone does not gate (cmdlines match)', None,
+                 base + ['--build-info-a', a, '--build-info-b', b], expect_pass=True)
++        # Target-identity -D properties: values differ per target by
++        # construction; parity maps them to a placeholder but still requires
++        # both keys on both sides, and a flipped shared flag still fails.
++        x86_id = [x86[0].replace('--runtime-arg -Xms64m',
++                    '--runtime-arg -Xms64m --runtime-arg -Dos.name=Windows --runtime-arg -Dos.arch=x86_64')]
++        arm_id = [arm[0].replace('--runtime-arg -Xms64m',
++                    '--runtime-arg -Xms64m --runtime-arg "-Dos.name=Mac OS X" --runtime-arg -Dos.arch=aarch64')]
++        write_cmds(ca, x86_id)
++        write_cmds(cb, arm_id)
++        write_bi(a, ca)
++        write_bi(b, cb)
++        control('parity: per-target -D identity differences pass', None, base + ['--build-info-a', a, '--build-info-b', b], expect_pass=True)
++        write_cmds(cb, [arm_id[0].replace(' --runtime-arg -Dos.arch=aarch64', '')])
++        write_bi(b, cb)
++        control('parity: missing -Dos.arch on the arm64 side fails', 'parity', base + ['--build-info-a', a, '--build-info-b', b])
++        write_cmds(cb, [arm_id[0].replace('--compiler-filter=speed-profile', '--compiler-filter=speed')])
++        write_bi(b, cb)
++        control('parity: flipped shared flag with -D identity present still fails', 'parity', base + ['--build-info-a', a, '--build-info-b', b])
++        write_cmds(ca, [x86_id[0].replace(' --runtime-arg -Dos.name=Windows', '')])
++        write_cmds(cb, arm_id)
++        write_bi(a, ca)
++        write_bi(b, cb)
++        control('parity: -Dos.name on one side only fails', 'parity', base + ['--build-info-a', a, '--build-info-b', b])
+     finally:
+         shutil.rmtree(root, ignore_errors=True)
+ 

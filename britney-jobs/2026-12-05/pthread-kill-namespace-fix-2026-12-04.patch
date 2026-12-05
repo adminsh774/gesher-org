@@ -1,0 +1,157 @@
+diff --git a/compat/posix/src/darwin/pthread_darwin.cc b/compat/posix/src/darwin/pthread_darwin.cc
+index 25c46b5b..b41e5536 100644
+--- a/compat/posix/src/darwin/pthread_darwin.cc
++++ b/compat/posix/src/darwin/pthread_darwin.cc
+@@ -14,7 +14,6 @@
+ #include "../internal.h"
+ #include "host_libc.h"
+ 
+-extern "C" int pthread_threadid_np(pthread_t thread, uint64_t* thread_id);
+ extern "C" void* pthread_get_stackaddr_np(pthread_t thread);
+ extern "C" size_t pthread_get_stacksize_np(pthread_t thread);
+ 
+@@ -24,7 +23,7 @@
+ void UnregisterThread(pthread_t thread);
+ sigset_t CurrentMask();
+ void OnThreadExit();
+-int ThreadKill(int tid, int sig);
++int ThreadKillPthread(pthread_t thread, int sig);
+ 
+ namespace {
+ 
+@@ -124,9 +123,7 @@
+ }
+ 
+ int gesher_pthread_kill(pthread_t thread, int sig) {
+-  uint64_t tid = 0;
+-  if (pthread_threadid_np(thread, &tid) != 0) return ESRCH;
+-  if (gesher::ThreadKill(static_cast<int>(tid), sig) < 0) return errno;
++  if (gesher::ThreadKillPthread(thread, sig) < 0) return errno;
+   return 0;
+ }
+ 
+diff --git a/compat/posix/src/darwin/signal_darwin.cc b/compat/posix/src/darwin/signal_darwin.cc
+index b4c73378..f28f5c5f 100644
+--- a/compat/posix/src/darwin/signal_darwin.cc
++++ b/compat/posix/src/darwin/signal_darwin.cc
+@@ -549,25 +549,38 @@
+   return 0;
+ }
+ 
+-int EnqueueThread(int32_t tid, const PendingSignal& pending) {
+-  std::shared_ptr<ThreadState> target;
++std::shared_ptr<ThreadState> FindByTid(int32_t tid) {
++  std::lock_guard<std::mutex> lock(g_mutex);
++  for (auto& [thread, state] : g_threads) {
++    if (state->tid == tid) return state;
++  }
++  return nullptr;
++}
++
++std::shared_ptr<ThreadState> FindByPthread(pthread_t thread) {
++  std::lock_guard<std::mutex> lock(g_mutex);
++  auto it = g_threads.find(thread);
++  if (it == g_threads.end()) return nullptr;
++  return it->second;
++}
++
++int EnqueueState(const std::shared_ptr<ThreadState>& target, const PendingSignal& pending) {
+   {
+     std::lock_guard<std::mutex> lock(g_mutex);
+-    for (auto& [thread, state] : g_threads) {
+-      if (state->tid == tid) {
+-        state->pending.push_back(pending);
+-        target = state;
+-        break;
+-      }
+-    }
+-  }
++    target->pending.push_back(pending);
++  }
++  target->cv.notify_all();
++  if (!Blocked(target.get(), pending.signo)) Nudge(target);
++  return 0;
++}
++
++int EnqueueThread(int32_t tid, const PendingSignal& pending) {
++  std::shared_ptr<ThreadState> target = FindByTid(tid);
+   if (target == nullptr) {
+     errno = ESRCH;
+     return -1;
+   }
+-  target->cv.notify_all();
+-  if (!Blocked(target.get(), pending.signo)) Nudge(target);
+-  return 0;
++  return EnqueueState(target, pending);
+ }
+ 
+ }  // namespace
+@@ -614,34 +627,46 @@
+   gesher_futex_interrupt_attach(nullptr);
+ }
+ 
++int ThreadKillState(const std::shared_ptr<ThreadState>& target, int sig) {
++  if (sig < 0 || sig >= 65) {
++    errno = EINVAL;
++    return -1;
++  }
++  if (target == nullptr) {
++    errno = ESRCH;
++    return -1;
++  }
++  if (sig == 0) return 0;
++  if (sig == SIGKILL) {
++    using Fn = int (*)(pthread_t, int);
++    static Fn fn = host::Resolve<Fn>("pthread_kill");
++    fn(target->thread, 9);
++    return 0;
++  }
++  return EnqueueState(target, MakeKillSignal(sig, -6 /* SI_TKILL */, nullptr));
++}
++
+ int ThreadKill(int tid, int sig) {
+   if (sig < 0 || sig >= 65) {
+     errno = EINVAL;
+     return -1;
+   }
+   EnsureInitialized();
+-  if (sig == 0) {
+-    std::lock_guard<std::mutex> lock(g_mutex);
+-    for (auto& [thread, state] : g_threads) {
+-      if (state->tid == tid) return 0;
+-    }
+-    errno = ESRCH;
+-    return -1;
+-  }
+-  if (sig == SIGKILL) {
+-    using Fn = int (*)(pthread_t, int);
+-    static Fn fn = host::Resolve<Fn>("pthread_kill");
+-    std::lock_guard<std::mutex> lock(g_mutex);
+-    for (auto& [thread, state] : g_threads) {
+-      if (state->tid == tid) {
+-        fn(thread, 9);
+-        return 0;
+-      }
+-    }
+-    errno = ESRCH;
+-    return -1;
+-  }
+-  return EnqueueThread(tid, MakeKillSignal(sig, -6 /* SI_TKILL */, nullptr));
++  return ThreadKillState(FindByTid(tid), sig);
++}
++
++int ThreadKillPthread(pthread_t thread, int sig) {
++  if (sig < 0 || sig >= 65) {
++    errno = EINVAL;
++    return -1;
++  }
++  EnsureInitialized();
++  std::shared_ptr<ThreadState> target = FindByPthread(thread);
++  if (target == nullptr && pthread_equal(thread, pthread_self()) != 0) {
++    Self();
++    target = FindByPthread(thread);
++  }
++  return ThreadKillState(target, sig);
+ }
+ 
+ int ProcessKill(int pid, int sig) {

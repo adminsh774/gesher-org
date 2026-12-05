@@ -1,0 +1,235 @@
+--- a/tests/native/elf_packed_relocations_host.cc.in
++++ b/tests/native/elf_packed_relocations_host.cc.in
+@@ -51,6 +51,33 @@
+ 
+ struct Elf64_Rela { uint64_t r_offset = 0, r_info = 0; int64_t r_addend = 0; };
+ using Elf64_Relr = uint64_t;
++// The production twopass deferral helpers (FindDefinitionForReloc,
++// DeferToSecondPass, NoteTlsWrite) are inside the extracted region, so the
++// fixture carries the ELF symbol types and constants they read. Layouts and
++// values match <elf.h> and the production definitions in elf_loader.cc.
++struct Elf64_Sym {
++  uint32_t st_name = 0;
++  uint8_t st_info = 0;
++  uint8_t st_other = 0;
++  uint16_t st_shndx = 0;
++  uint64_t st_value = 0;
++  uint64_t st_size = 0;
++};
++using Elf64_Addr = uint64_t;
++using Elf32_Addr = uint32_t;
++constexpr uint16_t SHN_UNDEF = 0;
++constexpr uint8_t STB_LOCAL = 0;
++constexpr uint8_t STV_DEFAULT = 0;
++constexpr uint8_t STT_GNU_IFUNC = 10;
++constexpr uint8_t ELF64_ST_BIND(uint8_t info) { return info >> 4; }
++constexpr uint8_t ELF64_ST_TYPE(uint8_t info) { return info & 0xf; }
++constexpr uint8_t ELF64_ST_VISIBILITY(uint8_t other) { return other & 0x3; }
++constexpr uint32_t ELF64_R_SYM(uint64_t info) { return static_cast<uint32_t>(info >> 32); }
++constexpr uint32_t ELF64_R_TYPE(uint64_t info) { return static_cast<uint32_t>(info); }
++constexpr uint32_t R_X86_64_COPY = 5;
++constexpr uint32_t R_X86_64_IRELATIVE = 37;
++constexpr uint32_t R_AARCH64_COPY = 1024;
++constexpr uint32_t R_AARCH64_IRELATIVE = 1032;
+ bool operator==(const Elf64_Rela& a, const Elf64_Rela& b) {
+   return a.r_offset == b.r_offset && a.r_info == b.r_info && a.r_addend == b.r_addend;
+ }
+@@ -97,7 +124,63 @@
+   Library* reenter = nullptr;
+   Relocator relocate = nullptr;
+   bool reenter_ok = true;
++  // Production fields the extracted twopass helpers read. Defaults keep the
++  // fixture's symbol-less libraries on the no-deferral, no-TLS paths:
++  // symtab is null, there are no dependencies or loaded-set peers, and no
++  // TLS segment is present.
++  std::string name;
++  const Elf64_Sym* symtab = nullptr;
++  const char* strtab = nullptr;
++  bool symbolic_lookup = false;
++  bool is_closed = false;
++  bool is_closing = false;
++  std::vector<Library*> dependencies;
++  const std::vector<Library*>* load_scope = nullptr;
++  const std::vector<Library*>* pending_globals = nullptr;
++  std::vector<uint8_t> packed_rela_snapshot;
++  struct Tls {
++    bool present = false;
++    size_t total_size = 0;
++    size_t init_size = 0;
++  } tls;
++  const uint8_t* tls_mapped_init_image = nullptr;
++  bool tls_prepared = false;
+ };
++
++// Production hash algorithms (elf_loader.cc), copied so the extracted
++// FindDefinitionForReloc hashes names exactly as production does.
++uint32_t GnuHash(const char* name) {
++  uint32_t h = 5381;
++  for (const uint8_t* p = reinterpret_cast<const uint8_t*>(name); *p != 0; ++p) {
++    h += (h << 5) + *p;
++  }
++  return h;
++}
++uint32_t SysvHash(const char* name) {
++  uint32_t h = 0, g;
++  for (const uint8_t* p = reinterpret_cast<const uint8_t*>(name); *p != 0; ++p) {
++    h = (h << 4) + *p;
++    g = h & 0xf0000000;
++    if (g != 0) h ^= g >> 24;
++    h &= ~g;
++  }
++  return h;
++}
++// Fixture libraries carry no dynamic symbol tables or hash tables, so no
++// definition can be found in them; production reaches the same result for
++// such a library. The loaded set and relocation globals are empty: fixture
++// libraries are relocated standalone, never as part of a loaded graph.
++const Elf64_Sym* FindDefinedSymbol(const Library*, const char*, uint32_t, uint32_t) {
++  return nullptr;
++}
++std::vector<Library*>& Loaded() {
++  static std::vector<Library*> loaded;
++  return loaded;
++}
++std::vector<Library*>& RelocationGlobals() {
++  static std::vector<Library*> globals;
++  return globals;
++}
+ // Model the readable/writable bits of the loader's Windows protection boundary.
+ int LoadProt(const Library* lib, uint32_t flags) {
+   return ((flags & PF_R) || (lib->is_aarch64 && (flags & PF_X)) ? PROT_READ : 0) |
+@@ -153,8 +236,37 @@
+ }
+ #endif
+ 
++// Production now splits relocation into SnapshotPackedRela (LinkPrepare,
++// before any first-pass write, RELR included), a first pass, and a second
++// pass (LinkFinish), clearing the snapshot afterwards. The fixture's
++// single-call contract drives that same sequence.
++bool CandidateRelocate(Library* lib, std::string* error) {
++  // Release, not just clear: shrink_to_fit is non-binding (and a no-op
++  // under -fno-exceptions with libstdc++), while the allocation contract
++  // below measures that no snapshot storage outlives the relocation.
++  const auto clear_snapshot = [&] {
++    std::vector<uint8_t>().swap(lib->packed_rela_snapshot);
++  };
++  if (!candidate::SnapshotPackedRela(lib, error)) { clear_snapshot(); return false; }
++  if (!candidate::Relocate(lib, error, false)) { clear_snapshot(); return false; }
++  const bool ok = candidate::Relocate(lib, error, true);
++  clear_snapshot();
++  return ok;
++}
++#if HAS_REFERENCE
++bool ReferenceRelocate(Library* lib, std::string* error) {
++  return reference::Relocate(lib, error);
++}
++#endif
++
+ namespace {
+ size_t checks = 0, failures = 0;
++// The twopass loader snapshots the packed stream before the first pass
++// writes anything (RELR included); pre-twopass sources applied RELR first
++// and snapshotted afterwards. The three checks that pin this ordering read
++// the flag so a --compare-ref oracle run against an older source checks the
++// contract that source actually implements.
++bool snapshot_precedes_relr = true;
+ void Check(bool value, const char* label) {
+   ++checks;
+   if (!value) {
+@@ -259,8 +371,11 @@
+   lib.rela = &ordinary; lib.rela_count = 1; lib.observed = &observed; lib.order = &order;
+   std::string error;
+   Check(!relocate(&lib, &error), "malformed packed input rejected");
+-  Check(!error.empty() && observed.empty() && order == std::vector<int>{0},
+-        "packed validation precedes ordinary application; RELR still runs first");
++  Check(!error.empty() && observed.empty() &&
++            (snapshot_precedes_relr ? order.empty() : order == std::vector<int>{0}),
++        snapshot_precedes_relr
++            ? "packed snapshot validation precedes RELR and ordinary application"
++            : "packed validation precedes ordinary application; RELR still runs first");
+ }
+ 
+ void Ownership(Relocator relocate, bool arch) {
+@@ -292,7 +407,9 @@
+     Check(lib.reenter_ok && child_observed == child.values, "nested relocation has independent storage");
+     Check(!lib.wrong_arch && !nested.wrong_arch, "reentry preserves both architecture dispatches");
+   }
+-  // RELR is deliberately allowed to change the bytes that will be snapshotted.
++  // The snapshot is taken before the first pass writes anything, RELR
++  // included, so a RELR write that would repair the APS2 signature arrives
++  // too late: the corrupted header is rejected at snapshot time.
+   Encoded data = input;
+   data.bytes[0] = 'X';
+   const Elf64_Relr relr = 0;
+@@ -302,7 +419,13 @@
+   MappedBytes(lib, data.bytes.data(), data.bytes.size());
+   lib.relr_mutate = data.bytes.data(); lib.relr_value = 'A'; lib.observed = &observed;
+   std::string error;
+-  Check(relocate(&lib, &error) && observed == data.values, "packed snapshot occurs after RELR effects");
++  if (snapshot_precedes_relr) {
++    Check(!relocate(&lib, &error) && observed.empty(),
++          "packed snapshot precedes RELR effects; RELR cannot repair the header");
++  } else {
++    Check(relocate(&lib, &error) && observed == data.values,
++          "packed snapshot occurs after RELR effects");
++  }
+ }
+ 
+ void Failures(Relocator relocate, bool arch) {
+@@ -330,7 +453,11 @@
+   lib.relr = &relr; lib.relr_ok = false;
+   lib.android_rela = reinterpret_cast<const uint8_t*>("bad"); lib.android_rela_size = 3;
+   std::string error;
+-  Check(!relocate(&lib, &error) && error == "relr application rejected", "RELR failure precedes packed validation");
++  Check(!relocate(&lib, &error) &&
++            error == (snapshot_precedes_relr ? "DT_ANDROID_RELA is not APS2-packed"
++                                             : "relr application rejected"),
++        snapshot_precedes_relr ? "packed header rejection precedes RELR application"
++                               : "RELR failure precedes packed validation");
+ }
+ 
+ void Behavior(Relocator relocate) {
+@@ -599,22 +726,24 @@
+ 
+ int main(int argc, char** argv) {
+   const bool gate = argc < 2 || std::strcmp(argv[1], "measure") != 0;
+-  Behavior(candidate::Relocate); Concurrent(candidate::Relocate);
++  Behavior(CandidateRelocate); Concurrent(CandidateRelocate);
+   // This mode is used only with the new defined unsigned addend accumulation.
+   // Old-source runs retain the entire valid-input/malformed regression suite.
+   @CORRUPTION@
+   @RANGE_CHECKS@
+ #if HAS_REFERENCE
+-  Behavior(reference::Relocate); Concurrent(reference::Relocate);
++  snapshot_precedes_relr = false;
++  Behavior(ReferenceRelocate); Concurrent(ReferenceRelocate);
++  snapshot_precedes_relr = true;
+ #endif
+   for (size_t count : {size_t{32}, size_t{4096}, size_t{281843}})
+     for (unsigned mode : {0u, 1u, 2u, 3u}) {
+ #if HAS_REFERENCE
+-      const Measurement current = Measure(candidate::Relocate, count, mode, gate, "candidate");
+-      const Measurement previous = Measure(reference::Relocate, count, mode, false, "reference");
++      const Measurement current = Measure(CandidateRelocate, count, mode, gate, "candidate");
++      const Measurement previous = Measure(ReferenceRelocate, count, mode, false, "reference");
+       Check(current.checksum == previous.checksum, "measured destinations match exact baseline");
+ #else
+-      Measure(candidate::Relocate, count, mode, gate, "candidate");
++      Measure(CandidateRelocate, count, mode, gate, "candidate");
+ #endif
+     }
+   std::printf("ELF packed relocation contracts: %zu checks, %zu failures\n", checks, failures);
+--- a/tools/test_elf_packed_relocations.py
++++ b/tools/test_elf_packed_relocations.py
+@@ -41,9 +41,9 @@
+     reference = production(args.compare_ref) if args.compare_ref else ""
+     fixture = (ROOT / "tests/native/elf_packed_relocations_host.cc.in").read_text()
+     fixture = fixture.replace("@CANDIDATE@", candidate).replace("@REFERENCE@", reference)
+-    fixture = fixture.replace("@CORRUPTION@", "Corruption(candidate::Relocate);" if
++    fixture = fixture.replace("@CORRUPTION@", "Corruption(CandidateRelocate);" if
+                               "template <bool ValidateOnly" in candidate else "(void)Corruption;")
+-    fixture = fixture.replace("@RANGE_CHECKS@", "MappedRanges(candidate::Relocate);" if
++    fixture = fixture.replace("@RANGE_CHECKS@", "MappedRanges(CandidateRelocate);" if
+                               "bool ReadablePackedRange" in candidate else "(void)MappedRanges;")
+     print("packed relocation source SHA256 " + hashlib.sha256(candidate.encode()).hexdigest(), flush=True)
+     if reference:

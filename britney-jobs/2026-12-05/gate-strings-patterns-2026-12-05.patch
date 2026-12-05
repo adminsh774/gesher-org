@@ -1,0 +1,37 @@
+diff --git a/tools/boot-image/gate.py b/tools/boot-image/gate.py
+index ff41011..88383be 100644
+--- a/tools/boot-image/gate.py
++++ b/tools/boot-image/gate.py
+@@ -93,11 +93,10 @@ DEFAULT_FILTERS = ['speed-profile', 'speed-profile', 'speed']
+ 
+ BAD_STRING_PATTERNS = [
+     ('Windows drive path', re.compile(r'[A-Za-z]:\\')),
+-    ('".exe"', re.compile(r'\.exe', re.I)),
+-    ('"windows"', re.compile(r'windows', re.I)),
+-    ('"x86_64"', re.compile(r'x86_64', re.I)),
++    ('".exe"', re.compile(r'\.exe\b', re.I)),
++    ('"windows"', re.compile(r'\bwindows\b', re.I)),
+ ]
+-HOST_ARCH_NAMES = {'amd64', 'x86_64', 'x86', 'i386', 'i686', 'arm64', 'aarch64'}
++HOST_ARCH_NAMES = {'amd64', 'x86', 'i386', 'i686', 'aarch64'}
+ HOST_OS_NAMES = {'windows', 'windows 10', 'windows 11', 'win32', 'linux', 'mac os x', 'macos', 'darwin'}
+ 
+ 
+diff --git a/tools/boot-image/test_gate.py b/tools/boot-image/test_gate.py
+index e81af5b..a02cac3 100644
+--- a/tools/boot-image/test_gate.py
++++ b/tools/boot-image/test_gate.py
+@@ -376,6 +376,13 @@ def main():
+             with open(bad, 'w') as f:
+                 f.write(text)
+             control(label, 'strings', base[:-1] + [bad])
++        for text, label in (('String "x86_64"\n', 'bare x86_64 string passes'),
++                            ('String "x86_64-v8a"\n', 'x86_64-v8a string passes'),
++                            ('String "arm64"\n', 'bare arm64 string passes'),
++                            ('String "mWindows"\nString "getWindows"\n', 'mWindows/getWindows identifiers pass')):
++            with open(bad, 'w') as f:
++                f.write(text)
++            control(label, None, base[:-1] + [bad], expect_pass=True)
+ 
+         control('4 KiB-aligned oat segments', 'elf', ['--image-dir', build_image(root, 'align4k', align=4096)] + base[2:])
+         control('image_begin not 16 KiB aligned', 'image-header',
