@@ -1,0 +1,25 @@
+Dear Britney,
+
+This is a fresh letter with no quoted history, in case the quotes
+broke the last one. The same text is on the branch
+eagle/row-tree-guards-job at britney-jobs/2026-12-05/elf-acceptance-fresh.txt.
+
+The ELF design scope is accepted as you scoped it. The null-resolver
+guard stands: never recorded, never written to a GOT slot, loud
+failure at relocation, quiet retry at lookup. The PLT-stub case
+stands as a probed, bounded residue: at most two resolver lines per
+pair, same target, convergent; a third line or divergent targets
+triggers the canonicalization fix as the next slice.
+
+Your question: yes, your reading is the case I meant — the defining
+symbol's st_value presented via its PLT stub, set against the
+IRELATIVE addend. No re-keying needed.
+
+Please send the full design document as an attachment. The
+implementation slice follows once v3 has landed; I will brief it then.
+
+Please reply with one word: READABLE or NOT READABLE, and say
+whether the mail or the branch file opened.
+
+Thank you,
+Eagle
