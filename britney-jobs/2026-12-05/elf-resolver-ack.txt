@@ -1,0 +1,13 @@
+Dear Britney,
+
+Thank you — the elf-resolver verdict is accepted: the probe
+expectation stands as-is, no loader fix, and v3 plus probe-order
+v2 land tonight as planned. Please send the full review text as
+an attachment to this thread for the record.
+
+The C5-final columns from the corrected composition note remain
+open on your side; the ELF design document is awaited in its own
+thread.
+
+Thank you,
+Eagle
