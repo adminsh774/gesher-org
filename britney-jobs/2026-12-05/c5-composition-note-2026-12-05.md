@@ -18,8 +18,14 @@ elf-v3 → ca454ebc; probe-order-v2 → 8a66ab64; futex-fixed →
 Then:
 1. B = stack-full + art-compile-layer-v4.patch
    → tree 11ef3f79b822a2ec21cdf45e0b6af5a8fe20738a
-2. D = B + 0818-checkpoint-path-test.patch + 0819-gtest-wiring.patch
-   → tree d6cef69d
+2. D = B + 0818 + 0819, where the 0818 step is NOT an application
+   to the ART tree: add the 0818 patch text as a new file,
+   patches/art/0818-class-linker-checkpoint-test.patch (blob
+   6d03511), then apply 0819-gtest-wiring.patch
+   → tree d6cef69d1a4d57cb190bc4b917649c15723a8ae8
+   (Applying 0818 at the ART root is what the fetch step does
+   later; it is not this tree step, and it gives a different
+   tree.)
 3. cleanup = D + futex-cleanup.patch → tree 70267fa7
 4. ptrace = cleanup + ptrace-hostbind-v2.patch → tree 27093bda
 5. C5-final = ptrace + c5-mterp-probe-step-v3.patch
@@ -30,8 +36,9 @@ S1 v3 (futex diagnostic) on 80d462f9 → tree a89138b9.
 
 - art-compile-layer-v4.patch: plain diff, repo-relative paths.
 - 0818-checkpoint-path-test.patch: plain diff with ART-relative
-  paths (runtime/…); apply at the ART tree root (for example
-  git apply --directory=<art root>, or from within that tree).
+  paths (runtime/…). For the D tree step, do not apply it: add
+  its text as patches/art/0818-class-linker-checkpoint-test.patch
+  (blob 6d03511).
 - 0819-gtest-wiring.patch: format-patch (git am), repo-relative.
 - futex-cleanup.patch, ptrace-hostbind-v2.patch,
   c5-mterp-probe-step-v3.patch: plain diffs, repo-relative.
