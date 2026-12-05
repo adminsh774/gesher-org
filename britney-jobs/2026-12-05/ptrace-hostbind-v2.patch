@@ -1,0 +1,53 @@
+diff --git a/compat/posix/src/darwin/ptrace_state_darwin.cc b/compat/posix/src/darwin/ptrace_state_darwin.cc
+index f860620..13a5b87 100644
+--- a/compat/posix/src/darwin/ptrace_state_darwin.cc
++++ b/compat/posix/src/darwin/ptrace_state_darwin.cc
+@@ -221,11 +221,14 @@ void CreateLocked() {
+   static ShmUnlinkFn shm_unlink_fn = host::Resolve<ShmUnlinkFn>("shm_unlink");
+   int fd = shm_open_fn(section.c_str(), O_RDWR | O_CREAT, 0600);
+   if (fd < 0) return;
+-  if (ftruncate(fd, sizeof(SharedState)) < 0) {
++  // Host entry points only: this internal shm view must not route
++  // through gesher's guest mmap/ftruncate (revocable-registry policy
++  // and static-initialisation re-entry — see revocable_darwin.cc).
++  if (host::ftruncate()(fd, sizeof(SharedState)) < 0) {
+     host::close()(fd);
+     return;
+   }
+-  void* memory = mmap(nullptr, sizeof(SharedState), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++  void* memory = host::mmap()(nullptr, sizeof(SharedState), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+   if (memory == MAP_FAILED) {
+     host::close()(fd);
+     return;
+@@ -398,19 +401,19 @@ bool OpenRemote(DWORD pid, Remote* out, int64_t start) {
+   static ShmOpenFn shm_open_fn = host::Resolve<ShmOpenFn>("shm_open");
+   int fd = shm_open_fn(SectionName(static_cast<pid_t>(pid)).c_str(), O_RDWR, 0600);
+   if (fd < 0) return false;
+-  void* memory = mmap(nullptr, sizeof(SharedState), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++  void* memory = host::mmap()(nullptr, sizeof(SharedState), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+   if (memory == MAP_FAILED) {
+     host::close()(fd);
+     return false;
+   }
+   auto* state = static_cast<SharedState*>(memory);
+   if (state->version != kStateVersion || state->pid != static_cast<int32_t>(pid)) {
+-    munmap(memory, sizeof(SharedState));
++    host::munmap()(memory, sizeof(SharedState));
+     host::close()(fd);
+     return false;
+   }
+   if (start != 0 && state->start != start) {
+-    munmap(memory, sizeof(SharedState));
++    host::munmap()(memory, sizeof(SharedState));
+     host::close()(fd);
+     return false;
+   }
+@@ -424,7 +427,7 @@ bool OpenRemote(DWORD pid, Remote* out, int64_t start) {
+ }
+ 
+ void CloseRemote(Remote* remote) {
+-  if (remote->state != nullptr) munmap(remote->state, sizeof(SharedState));
++  if (remote->state != nullptr) host::munmap()(remote->state, sizeof(SharedState));
+   if (remote->section >= 0) host::close()(remote->section);
+   if (remote->request != nullptr) sem_close(static_cast<sem_t*>(remote->request));
+   if (remote->done != nullptr) sem_close(static_cast<sem_t*>(remote->done));

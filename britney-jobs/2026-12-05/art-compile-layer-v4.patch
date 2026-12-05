@@ -1,0 +1,1765 @@
+diff --git a/cmake/aosp/libart_srcs.cmake b/cmake/aosp/libart_srcs.cmake
+index c280ac9..f7e1bf9 100644
+--- a/cmake/aosp/libart_srcs.cmake
++++ b/cmake/aosp/libart_srcs.cmake
+@@ -13,7 +13,11 @@ set(LIBART_RUNTIME_SRCS
+   arch/memcmp16.cc
+   arch/riscv64/instruction_set_features_riscv64.cc
+   arch/riscv64/registers_riscv64.cc
+-  arch/x86/fault_handler_x86.cc
++  # fault_handler_x86.cc is x86-only fault handling; on Darwin arm64 the
++  # arm64 fault handler below provides the same FaultManager entry points
++  # (the x86 file's __APPLE__ branch assumes an x86 Mac and does not compile
++  # for arm64).
++  $<$<NOT:$<PLATFORM_ID:Darwin>>:arch/x86/fault_handler_x86.cc>
+   arch/x86/instruction_set_features_x86.cc
+   arch/x86/registers_x86.cc
+   # Host-arch runtime files (context, entrypoints init, thread): the
+diff --git a/compat/posix/include/sched.h b/compat/posix/include/sched.h
+index 46c81e8..358bf80 100644
+--- a/compat/posix/include/sched.h
++++ b/compat/posix/include/sched.h
+@@ -74,6 +74,9 @@ int sched_getaffinity(pid_t pid, size_t size, cpu_set_t* set);
+ int unshare(int flags);
+ int sched_getparam(pid_t pid, struct sched_param* param);
+ int sched_setparam(pid_t pid, const struct sched_param* param);
++int sched_getscheduler(pid_t pid);
++int sched_setscheduler(pid_t pid, int policy, const struct sched_param* param);
++int sched_rr_get_interval(pid_t pid, struct timespec* tp);
+ #endif
+ 
+ #ifdef __cplusplus
+diff --git a/compat/posix/include/signal.h b/compat/posix/include/signal.h
+index 9f76189..12aef46 100644
+--- a/compat/posix/include/signal.h
++++ b/compat/posix/include/signal.h
+@@ -106,6 +106,10 @@ extern "C" {
+ #define SI_TKILL   (-6)
+ #define SEGV_MAPERR 1
+ #define SEGV_ACCERR 2
++#define SEGV_BNDERR 3
++#define SEGV_PKUERR 4
++#define SEGV_MTEAERR 8
++#define SEGV_MTESERR 9
+ #define BUS_ADRALN  1
+ #define BUS_ADRERR  2
+ #define BUS_OBJERR  3
+diff --git a/patches/art/0816-art-darwin-compile-layer.patch b/patches/art/0816-art-darwin-compile-layer.patch
+new file mode 100644
+index 0000000..6994e15
+--- /dev/null
++++ b/patches/art/0816-art-darwin-compile-layer.patch
+@@ -0,0 +1,1713 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Eagle <eagle@gesher.local>
++Date: Thu, 3 Dec 2026 09:50:00 +0200
++Subject: [PATCH] macos: ART runtime compile layer for Darwin arm64
++
++Probe 115/116 stops: context_arm64 uintptr_t/uint64_t pointer mismatches
++(Darwin typedefs differ), and Mach-O assembler rejection of the DWARF
++CFI stream plus ELF-only directives (.hidden/.type/.size) and
++unprefixed C symbol references in the arm64 entrypoints and mterp.
++Files touched: runtime/arch/arm64/asm_support_arm64.S,
++runtime/arch/arm64/context_arm64.cc,
++runtime/arch/arm64/jni_entrypoints_arm64.S,
++runtime/arch/arm64/native_entrypoints_arm64.S,
++runtime/arch/arm64/quick_entrypoints_arm64.S (including the two raw
++art_quick_read_barrier_mark_introspection_* labels), and
++runtime/interpreter/mterp/arm64ng/{array,control_flow,floating_point,
++invoke,main,object,other}.S.
++
++context_arm64.cc: on Darwin uintptr_t is unsigned long while uint64_t
++is unsigned long long; on Linux and Windows the two coincide. Three
++pointer assignments therefore need reinterpret_casts, each gated on
++__APPLE__ so non-Apple builds keep the original text byte for byte:
++- FillCalleeSaves: fprs_[fp_reg] (uint64_t*) assigned from
++  CalleeSaveAddress (uintptr_t*);
++- SetGPR: DCHECK_NE(gprs_[reg], &gZero) (uintptr_t* against uint64_t*);
++- SmashCallerSaves: gprs_[X0] (uintptr_t*) assigned from &gZero
++  (uint64_t*).
++
++CFI: the Mach-O assembler rejects ART's DWARF CFI stream, so every raw
++.cfi_* directive is dropped on __APPLE__. The cost is deliberate and
++stated here rather than silent: CFI is the unwinding metadata libunwind
++and debuggers use, and patch 0007 records that the DEX PC is defined in
++the CFI so that libunwind can resolve it. Dropping it therefore loses
++DEX PC attribution in native backtraces and crash traces through ART
++code on macOS. That is debugger/profiler visibility only: ART unwinds
++from its own stack maps, so runtime unwinding and guest behaviour are
++unaffected. Symbol references go through the ASM_SYMBOL_PREFIX macros
++from 0813.
++Fold (2026-12-03, Britney re-review f990ced4, F-NEW-1/2/3): the four
++remaining raw bl sites now use CALL_SYMBOL (native_entrypoints_arm64.S
++artFindNativeMethod / artFindNativeMethodRunnable;
++quick_entrypoints_arm64.S artRecordLongRunningMethodTraceEvent x2),
++and the mterp FAST_COMPILER_SUPPORTED block spells
++Thread::jit_sensitive_thread_ as __ZN3art6Thread21jit_sensitive_thread_E
++with @PAGE/@PAGEOFF on __APPLE__ (non-Apple text byte-identical in the
++#else branch).
++Fold (2026-12-03, Britney fold verification 7741169b, F-NEW-4):
++LOAD_RUNTIME_INSTANCE in asm_support_arm64.S spells
++Runtime::instance_ as __ZN3art7Runtime9instance_E with
++@PAGE/@PAGEOFF on __APPLE__ (both ELF adrp forms and the #:lo12: ldr
++byte-identical in the #else branch). The sweep that missed it took
++the first operand of two-operand instructions (adrp \reg read as the
++target) and never scanned ldr #:lo12: lines; the re-sweep takes the
++last operand and covers ldr symbol operands across every arm64 .S
++file in this patch and is clean. C4 closes; C9 (macOS CI) remains
++the merge gate.
++---
++diff --git a/runtime/arch/arm64/asm_support_arm64.S b/runtime/arch/arm64/asm_support_arm64.S
++index fe20a3b..25f9fe4 100644
++--- a/runtime/arch/arm64/asm_support_arm64.S
+++++ b/runtime/arch/arm64/asm_support_arm64.S
++@@ -74,6 +74,18 @@
++     b.eq ASM_SYMBOL_PREFIX\symbol
++ .endm
++ 
+++.macro BRANCH_SYMBOL_HS symbol
+++    b.hs ASM_SYMBOL_PREFIX\symbol
+++.endm
+++
+++.macro BRANCH_SYMBOL_LE symbol
+++    b.le ASM_SYMBOL_PREFIX\symbol
+++.endm
+++
+++.macro BRANCH_SYMBOL_CBNZ reg, symbol
+++    cbnz \reg, ASM_SYMBOL_PREFIX\symbol
+++.endm
+++
++ .macro CFI_EXPRESSION_BREG n, b, offset
++     .if (-0x40 <= (\offset)) && ((\offset) < 0x40)
++         CFI_EXPRESSION_BREG_1(\n, \b, \offset)
++@@ -101,15 +113,23 @@
++ .endm
++ 
++ .macro CFI_REMEMBER_STATE
+++// Mach-O's assembler rejects the DWARF CFI stream ART emits (non-private
+++// labels between .cfi_startproc/.cfi_endproc, .cfi_advance_loc label
+++// expressions). ART unwinds from its own stack maps, so CFI is debugger
+++// metadata only; drop it on Darwin.
+++#if !defined(__APPLE__)
++     .cfi_remember_state
+++#endif
++ .endm
++ 
++ // The spec is not clear whether the CFA is part of the saved state and tools
++ // differ in the behaviour, so explicitly set the CFA to avoid any ambiguity.
++ // The restored CFA state should match the CFA state during CFI_REMEMBER_STATE.
++ .macro CFI_RESTORE_STATE_AND_DEF_CFA reg, offset
+++#if !defined(__APPLE__)
++     .cfi_restore_state
++     .cfi_def_cfa \reg, \offset
+++#endif
++ .endm
++ 
++ .macro ENTRY_ALIGNED name, alignment
++@@ -125,7 +145,9 @@ ASM_SYMBOL_PREFIX\name:
++     .balign \alignment
++ \name:
++ #endif
+++#if !defined(__APPLE__)
++     .cfi_startproc
+++#endif
++ .endm
++ 
++ .macro ENTRY name
++@@ -133,7 +155,9 @@ ASM_SYMBOL_PREFIX\name:
++ .endm
++ 
++ .macro END name
+++#if !defined(__APPLE__)
++     .cfi_endproc
+++#endif
++ #if !defined(__APPLE__)
++     .size \name, .-\name
++ #endif
++@@ -161,22 +185,30 @@ ASM_SYMBOL_PREFIX\name:
++ 
++ .macro INCREASE_FRAME frame_adjustment
++     sub sp, sp, #(\frame_adjustment)
+++#if !defined(__APPLE__)
++     .cfi_adjust_cfa_offset (\frame_adjustment)
+++#endif
++ .endm
++ 
++ .macro DECREASE_FRAME frame_adjustment
++     add sp, sp, #(\frame_adjustment)
+++#if !defined(__APPLE__)
++     .cfi_adjust_cfa_offset -(\frame_adjustment)
+++#endif
++ .endm
++ 
++ .macro SAVE_REG reg, offset
++     str \reg, [sp, #(\offset)]
+++#if !defined(__APPLE__)
++     .cfi_rel_offset \reg, (\offset)
+++#endif
++ .endm
++ 
++ .macro RESTORE_REG_BASE base, reg, offset
++     ldr \reg, [\base, #(\offset)]
+++#if !defined(__APPLE__)
++     .cfi_restore \reg
+++#endif
++ .endm
++ 
++ .macro RESTORE_REG reg, offset
++@@ -185,8 +217,10 @@ ASM_SYMBOL_PREFIX\name:
++ 
++ .macro SAVE_TWO_REGS_BASE base, reg1, reg2, offset
++     stp \reg1, \reg2, [\base, #(\offset)]
+++#if !defined(__APPLE__)
++     .cfi_rel_offset \reg1, (\offset)
++     .cfi_rel_offset \reg2, (\offset) + 8
+++#endif
++ .endm
++ 
++ .macro SAVE_TWO_REGS reg1, reg2, offset
++@@ -195,15 +229,19 @@ ASM_SYMBOL_PREFIX\name:
++ 
++ .macro SAVE_TWO_REGS_INCREASE_FRAME reg1, reg2, frame_adjustment
++     stp \reg1, \reg2, [sp, #-(\frame_adjustment)]!
+++#if !defined(__APPLE__)
++     .cfi_adjust_cfa_offset (\frame_adjustment)
++     .cfi_rel_offset \reg1, 0
++     .cfi_rel_offset \reg2, 8
+++#endif
++ .endm
++ 
++ .macro RESTORE_TWO_REGS_BASE base, reg1, reg2, offset
++     ldp \reg1, \reg2, [\base, #(\offset)]
+++#if !defined(__APPLE__)
++     .cfi_restore \reg1
++     .cfi_restore \reg2
+++#endif
++ .endm
++ 
++ .macro RESTORE_TWO_REGS reg1, reg2, offset
++@@ -212,9 +250,11 @@ ASM_SYMBOL_PREFIX\name:
++ 
++ .macro RESTORE_TWO_REGS_DECREASE_FRAME reg1, reg2, frame_adjustment
++     ldp \reg1, \reg2, [sp], #(\frame_adjustment)
+++#if !defined(__APPLE__)
++     .cfi_restore \reg1
++     .cfi_restore \reg2
++     .cfi_adjust_cfa_offset -(\frame_adjustment)
+++#endif
++ .endm
++ 
++ #define ALL_ARGS_SIZE (/*x0-x7*/ 8 * 8 + /*d0-d7*/ 8 * 8)
++@@ -222,7 +262,9 @@ ASM_SYMBOL_PREFIX\name:
++ .macro SAVE_ALL_ARGS_INCREASE_FRAME extra_space
++     // Save register args x0-x7, d0-d7 and return address.
++     stp    x0, x1, [sp, #-(ALL_ARGS_SIZE + \extra_space)]!
+++#if !defined(__APPLE__)
++     .cfi_adjust_cfa_offset (ALL_ARGS_SIZE + \extra_space)
+++#endif
++     stp    x2, x3, [sp, #16]
++     stp    x4, x5, [sp, #32]
++     stp    x6, x7, [sp, #48]
++@@ -241,16 +283,26 @@ ASM_SYMBOL_PREFIX\name:
++     ldp    d4, d5, [sp, #96]
++     ldp    d6, d7, [sp, #112]
++     ldp    x0, x1, [sp], #(ALL_ARGS_SIZE + \extra_space)
+++#if !defined(__APPLE__)
++     .cfi_adjust_cfa_offset -(ALL_ARGS_SIZE + \extra_space)
+++#endif
++ .endm
++ 
++ .macro LOAD_RUNTIME_INSTANCE reg
+++#if defined(__APPLE__)
+++    // Mach-O: the symbol carries the leading underscore and takes the
+++    // @PAGE/@PAGEOFF relocation spellings (the ELF :pg_hi21_nc:/:lo12:
+++    // forms in the #else branch are not Mach-O).
+++    adrp \reg, __ZN3art7Runtime9instance_E@PAGE
+++    ldr \reg, [\reg, __ZN3art7Runtime9instance_E@PAGEOFF]
+++#else
++ #if __has_feature(hwaddress_sanitizer)
++     adrp \reg, :pg_hi21_nc:_ZN3art7Runtime9instance_E
++ #else
++     adrp \reg, _ZN3art7Runtime9instance_E
++ #endif
++     ldr \reg, [\reg, #:lo12:_ZN3art7Runtime9instance_E]
+++#endif
++ .endm
++ 
++ // Macro to refresh the Marking Register (W20).
++@@ -309,7 +361,9 @@ ASM_SYMBOL_PREFIX\name:
++     // barriers, as it is overwritten by REFRESH_MARKING_REGISTER
++     // later; but it's not worth handling this special case.
++     stp xIP0, x20, [sp]
+++#if !defined(__APPLE__)
++     .cfi_rel_offset x20, 8
+++#endif
++ 
++     // Place sp in Thread::Current()->top_quick_frame.
++     mov xIP0, sp
++@@ -355,7 +409,9 @@ ASM_SYMBOL_PREFIX\name:
++     // barriers, as it is overwritten by REFRESH_MARKING_REGISTER
++     // later; but it's not worth handling this special case.
++     stp x7, x20, [\base, #128]
+++#if !defined(__APPLE__)
++     .cfi_rel_offset x20, 136
+++#endif
++     SAVE_TWO_REGS_BASE \base, x21, x22, 144
++     SAVE_TWO_REGS_BASE \base, x23, x24, 160
++     SAVE_TWO_REGS_BASE \base, x25, x26, 176
++@@ -384,7 +440,9 @@ ASM_SYMBOL_PREFIX\name:
++     // read barriers, as it is overwritten by REFRESH_MARKING_REGISTER
++     // later; but it's not worth handling this special case.
++     ldp x7, x20, [\base, #128]
+++#if !defined(__APPLE__)
++     .cfi_restore x20
+++#endif
++     RESTORE_TWO_REGS_BASE \base, x21, x22, 144
++     RESTORE_TWO_REGS_BASE \base, x23, x24, 160
++     RESTORE_TWO_REGS_BASE \base, x25, x26, 176
++diff --git a/runtime/arch/arm64/context_arm64.cc b/runtime/arch/arm64/context_arm64.cc
++index 9b5afb5..01f4ef7 100644
++--- a/runtime/arch/arm64/context_arm64.cc
+++++ b/runtime/arch/arm64/context_arm64.cc
++@@ -60,7 +60,14 @@ void Arm64Context::FillCalleeSaves(uint8_t* frame, const QuickMethodFrameInfo& f
++ 
++   // FP registers come second, from the highest down to the lowest.
++   for (uint32_t fp_reg : HighToLowBits(frame_info.FpSpillMask())) {
+++#if defined(__APPLE__)
+++    // Darwin's uintptr_t is unsigned long while uint64_t is unsigned long long,
+++    // so the pointer types differ there (they coincide on Linux).
+++    fprs_[fp_reg] = reinterpret_cast<uint64_t*>(
+++        CalleeSaveAddress<InstructionSet::kArm64>(frame, spill_pos, frame_size));
+++#else
++     fprs_[fp_reg] = CalleeSaveAddress<InstructionSet::kArm64>(frame, spill_pos, frame_size);
+++#endif
++     ++spill_pos;
++   }
++   DCHECK_EQ(spill_pos, POPCOUNT(frame_info.CoreSpillMask()) + POPCOUNT(frame_info.FpSpillMask()));
++@@ -70,7 +77,11 @@ void Arm64Context::SetGPR(uint32_t reg, uintptr_t value) {
++   DCHECK_LT(reg, arraysize(gprs_));
++   // Note: we use kPC == XZR, so do not ensure that reg != XZR.
++   DCHECK(IsAccessibleGPR(reg));
+++#if defined(__APPLE__)
+++  DCHECK_NE(gprs_[reg], reinterpret_cast<uintptr_t*>(const_cast<uint64_t*>(&gZero)));  // Can't overwrite this static value since they are never reset.
+++#else
++   DCHECK_NE(gprs_[reg], &gZero);  // Can't overwrite this static value since they are never reset.
+++#endif
++   *gprs_[reg] = value;
++ }
++ 
++@@ -83,7 +94,11 @@ void Arm64Context::SetFPR(uint32_t reg, uintptr_t value) {
++ 
++ void Arm64Context::SmashCallerSaves() {
++   // This needs to be 0 because we want a null/zero return value.
+++#if defined(__APPLE__)
+++  gprs_[X0] = reinterpret_cast<uintptr_t*>(const_cast<uint64_t*>(&gZero));
+++#else
++   gprs_[X0] = const_cast<uint64_t*>(&gZero);
+++#endif
++   gprs_[X1] = nullptr;
++   gprs_[X2] = nullptr;
++   gprs_[X3] = nullptr;
++diff --git a/runtime/arch/arm64/jni_entrypoints_arm64.S b/runtime/arch/arm64/jni_entrypoints_arm64.S
++index 02bf4fa..9b1c7c8 100644
++--- a/runtime/arch/arm64/jni_entrypoints_arm64.S
+++++ b/runtime/arch/arm64/jni_entrypoints_arm64.S
++@@ -22,7 +22,9 @@ ENTRY \name
++     // Save args and LR.
++     SAVE_ALL_ARGS_INCREASE_FRAME /*padding*/ 8 + /*LR*/ 8
++     str    lr, [sp, #(ALL_ARGS_SIZE + /*padding*/ 8)]
+++#if !defined(__APPLE__)
++     .cfi_rel_offset lr, ALL_ARGS_SIZE + /*padding*/ 8
+++#endif
++     // Call `cxx_name()`.
++     .ifnc \arg1, none
++         mov x0, \arg1                          // Pass arg1.
++@@ -30,7 +32,9 @@ ENTRY \name
++     CALL_SYMBOL \cxx_name                      // Call cxx_name(...).
++     // Restore LR and args and return.
++     ldr    lr, [sp, #(ALL_ARGS_SIZE + /*padding*/ 8)]
+++#if !defined(__APPLE__)
++     .cfi_restore lr
+++#endif
++     RESTORE_ALL_ARGS_DECREASE_FRAME /*padding*/ 8 + /*LR*/ 8
++     ret
++ END \name
++@@ -41,8 +45,10 @@ END \name
++ ENTRY \name
++     // Save return registers and return address.
++     stp    x0, lr, [sp, #-32]!
+++#if !defined(__APPLE__)
++     .cfi_adjust_cfa_offset 32
++     .cfi_rel_offset lr, 8
+++#endif
++     str    d0, [sp, #16]
++     // Call `cxx_name()`.
++     mov    x0, \arg1                           // Pass arg1.
++@@ -53,8 +59,10 @@ ENTRY \name
++     // Restore return registers and return.
++     ldr    d0, [sp, #16]
++     ldp    x0, lr, [sp], #32
+++#if !defined(__APPLE__)
++     .cfi_adjust_cfa_offset -32
++     .cfi_restore lr
+++#endif
++     ret
++ END \name
++ .endm
++@@ -74,7 +82,9 @@ ENTRY art_jni_dlsym_lookup_critical_stub
++     // Save args, the hidden arg and caller PC. No CFI needed for args and the hidden arg.
++     SAVE_ALL_ARGS_INCREASE_FRAME 2 * 8
++     stp   x15, lr, [sp, #ALL_ARGS_SIZE]
+++#if !defined(__APPLE__)
++     .cfi_rel_offset lr, ALL_ARGS_SIZE + 8
+++#endif
++ 
++     // Call artCriticalNativeFrameSize(method, caller_pc)
++     mov   x0, x15  // x0 := method (from hidden arg)
++@@ -86,7 +96,9 @@ ENTRY art_jni_dlsym_lookup_critical_stub
++ 
++     // Restore args, the hidden arg and caller PC.
++     ldp   x15, lr, [sp, #128]
+++#if !defined(__APPLE__)
++     .cfi_restore lr
+++#endif
++     RESTORE_ALL_ARGS_DECREASE_FRAME 2 * 8
++ 
++     // Reserve space for a SaveRefsAndArgs managed frame, either for the actual runtime
++@@ -201,7 +213,9 @@ ENTRY art_jni_dlsym_lookup_critical_stub
++     ldp   x3, x4, [x29, #96]
++     ldp   x5, x6, [x29, #112]
++     ldp   x7, x20, [x29, #128]
+++#if !defined(__APPLE__)
++     .cfi_restore x20
+++#endif
++     RESTORE_TWO_REGS_BASE x29, x21, x22, 144
++     RESTORE_TWO_REGS_BASE x29, x23, x24, 160
++     RESTORE_TWO_REGS_BASE x29, x25, x26, 176
++@@ -345,20 +359,26 @@ ENTRY art_jni_lock_object_no_inline
++     // Save args and LR.
++     SAVE_ALL_ARGS_INCREASE_FRAME /*padding*/ 8 + /*LR*/ 8
++     str    lr, [sp, #(ALL_ARGS_SIZE + /*padding*/ 8)]
+++#if !defined(__APPLE__)
++     .cfi_rel_offset lr, ALL_ARGS_SIZE + /*padding*/ 8
+++#endif
++     // Call `artLockObjectFromCode()`.
++     mov    x0, x15                                   // Pass the object to lock.
++     mov    x1, xSELF                                 // Pass Thread::Current().
++     CALL_SYMBOL artLockObjectFromCode                // (Object* obj, Thread*)
++     // Restore return address.
++     ldr    lr, [sp, #(ALL_ARGS_SIZE + /*padding*/ 8)]
+++#if !defined(__APPLE__)
++     .cfi_restore lr
+++#endif
++     // Check result.
++     cbnz   x0, 1f
++     // Restore register args x0-x7, d0-d7 and return.
++     RESTORE_ALL_ARGS_DECREASE_FRAME /*padding*/ 8 + /*LR*/ 8
++     ret
+++#if !defined(__APPLE__)
++     .cfi_adjust_cfa_offset (ALL_ARGS_SIZE + /*padding*/ 8 + /*LR*/ 8)
+++#endif
++ 1:
++     // All args are irrelevant when throwing an exception. Remove the spill area.
++     DECREASE_FRAME (ALL_ARGS_SIZE + /*padding*/ 8 + /*LR*/ 8)
++diff --git a/runtime/arch/arm64/native_entrypoints_arm64.S b/runtime/arch/arm64/native_entrypoints_arm64.S
++index 00558c2..bf9576f 100644
++--- a/runtime/arch/arm64/native_entrypoints_arm64.S
+++++ b/runtime/arch/arm64/native_entrypoints_arm64.S
++@@ -51,8 +51,10 @@ ENTRY art_jni_dlsym_lookup_stub
++     // spill regs.
++     SAVE_ALL_ARGS_INCREASE_FRAME 2 * 8
++     stp   x29, x30, [sp, ALL_ARGS_SIZE]
+++#if !defined(__APPLE__)
++     .cfi_rel_offset x29, ALL_ARGS_SIZE
++     .cfi_rel_offset x30, ALL_ARGS_SIZE + 8
+++#endif
++     add   x29, sp, ALL_ARGS_SIZE
++ 
++     mov x0, xSELF   // pass Thread::Current()
++@@ -70,17 +72,19 @@ ENTRY art_jni_dlsym_lookup_stub
++ #endif
++     tst   xIP0, xIP1
++     b.ne  .Llookup_stub_fast_or_critical_native
++-    bl    artFindNativeMethod
+++    CALL_SYMBOL artFindNativeMethod
++     b     .Llookup_stub_continue
++     .Llookup_stub_fast_or_critical_native:
++-    bl    artFindNativeMethodRunnable
+++    CALL_SYMBOL artFindNativeMethodRunnable
++ .Llookup_stub_continue:
++     mov   x17, x0    // store result in scratch reg.
++ 
++     // load spill regs.
++     ldp   x29, x30, [sp, #ALL_ARGS_SIZE]
+++#if !defined(__APPLE__)
++     .cfi_restore x29
++     .cfi_restore x30
+++#endif
++     RESTORE_ALL_ARGS_DECREASE_FRAME 2 * 8
++ 
++     cbz   x17, 1f   // is method code null ?
++diff --git a/runtime/arch/arm64/quick_entrypoints_arm64.S b/runtime/arch/arm64/quick_entrypoints_arm64.S
++index 9fbb9f4..38c06ea 100644
++--- a/runtime/arch/arm64/quick_entrypoints_arm64.S
+++++ b/runtime/arch/arm64/quick_entrypoints_arm64.S
++@@ -22,14 +22,18 @@
++ 
++ .macro SAVE_REG_INCREASE_FRAME reg, frame_adjustment
++     str \reg, [sp, #-(\frame_adjustment)]!
+++#if !defined(__APPLE__)
++     .cfi_adjust_cfa_offset (\frame_adjustment)
++     .cfi_rel_offset \reg, 0
+++#endif
++ .endm
++ 
++ .macro RESTORE_REG_DECREASE_FRAME reg, frame_adjustment
++     ldr \reg, [sp], #(\frame_adjustment)
+++#if !defined(__APPLE__)
++     .cfi_restore \reg
++     .cfi_adjust_cfa_offset -(\frame_adjustment)
+++#endif
++ .endm
++ 
++ .macro POP_SAVE_REFS_ONLY_FRAME
++@@ -323,8 +327,10 @@ NO_ARG_RUNTIME_EXCEPTION_SAVE_EVERYTHING \
++ ENTRY art_quick_throw_null_pointer_exception_from_signal
++     // The fault handler pushes the gc map address, i.e. "return address", to stack
++     // and passes the fault address in LR. So we need to set up the CFI info accordingly.
+++#if !defined(__APPLE__)
++     .cfi_def_cfa_offset __SIZEOF_POINTER__
++     .cfi_rel_offset lr, 0
+++#endif
++     // Save all registers as basis for long jump context.
++     INCREASE_FRAME (FRAME_SIZE_SAVE_EVERYTHING - __SIZEOF_POINTER__)
++     SAVE_REG x29, (FRAME_SIZE_SAVE_EVERYTHING - 2 * __SIZEOF_POINTER__)  // LR already saved.
++@@ -422,7 +428,9 @@ SAVE_SIZE=8*8   // x4, x5, <padding>, x19, x20, x21, FP, LR saved.
++     SAVE_TWO_REGS xFP, xLR, 48
++ 
++     mov xFP, sp                            // Use xFP for frame pointer, as it's callee-saved.
+++#if !defined(__APPLE__)
++     .cfi_def_cfa_register xFP
+++#endif
++ 
++     add x10, x2, #(__SIZEOF_POINTER__ + 0xf) // Reserve space for ArtMethod*, arguments and
++     and x10, x10, # ~0xf                   // round up for 16-byte stack alignment.
++@@ -465,7 +473,9 @@ SAVE_SIZE=8*8   // x4, x5, <padding>, x19, x20, x21, FP, LR saved.
++ 
++     // Pop the ArtMethod* (null), arguments and alignment padding from the stack.
++     mov sp, xFP
+++#if !defined(__APPLE__)
++     .cfi_def_cfa_register sp
+++#endif
++ 
++     // Restore saved registers including value address and shorty address.
++     RESTORE_REG      x19,      24
++@@ -759,7 +769,9 @@ ENTRY art_quick_osr_stub
++     CFI_RESTORE_STATE_AND_DEF_CFA sp, (SAVE_SIZE+16)
++ 
++     mov x9, sp                             // Save stack pointer.
+++#if !defined(__APPLE__)
++     .cfi_def_cfa_register x9
+++#endif
++ 
++     // Update stack pointer for the callee
++     sub sp, sp, x1
++@@ -849,8 +861,10 @@ ENTRY art_quick_do_long_jump
++ 
++     // Set SP. Do not access fprs_ and gprs_ from now, they are below SP.
++     mov sp, xIP0
+++#if !defined(__APPLE__)
++     .cfi_def_cfa_offset 0
++     .cfi_register xLR, xIP1
+++#endif
++ 
++     REFRESH_MARKING_REGISTER
++     REFRESH_SUSPEND_CHECK_REGISTER
++@@ -956,7 +970,9 @@ END art_quick_check_instance_of
++ .macro POP_REG_NE xReg, offset, xExclude
++     .ifnc \xReg, \xExclude
++         ldr \xReg, [sp, #\offset]     // restore xReg
+++#if !defined(__APPLE__)
++         .cfi_restore \xReg
+++#endif
++     .endif
++ .endm
++ 
++@@ -972,8 +988,10 @@ END art_quick_check_instance_of
++             ldp \xReg1, \xReg2, [sp, #\offset]  // restore xReg1 and xReg2
++         .endif
++     .endif
+++#if !defined(__APPLE__)
++     .cfi_restore \xReg1
++     .cfi_restore \xReg2
+++#endif
++ .endm
++ 
++     // Helper macros for `art_quick_aput_obj`.
++@@ -1772,7 +1790,9 @@ ENTRY art_quick_generic_jni_trampoline
++ 
++     // Save SP, so we can have static CFI info.
++     mov x28, sp
+++#if !defined(__APPLE__)
++     .cfi_def_cfa_register x28
+++#endif
++ 
++     mov xIP0, #GENERIC_JNI_TRAMPOLINE_RESERVED_AREA
++     sub sp, sp, xIP0
++@@ -1843,7 +1863,9 @@ ENTRY art_quick_generic_jni_trampoline
++ .Lcall_method_exit_hook_done:
++ 
++     // Tear down the callee-save frame.
+++#if !defined(__APPLE__)
++     .cfi_def_cfa_register sp
+++#endif
++     // Restore callee-saves and LR as in `RESTORE_SAVE_REFS_AND_ARGS_FRAME`
++     // but do not restore argument registers.
++     // Note: Likewise, we could avoid restoring X20 in the case of Baker
++@@ -2421,15 +2443,27 @@ ENTRY_ALIGNED art_quick_read_barrier_mark_introspection, 512
++     // array switch cases. Should we go a little bit over the limit, we can
++     // move some code after the array switch cases and return switch cases.
++     .balign 256
+++#if defined(__APPLE__)
+++    .private_extern _art_quick_read_barrier_mark_introspection_arrays
+++    .global _art_quick_read_barrier_mark_introspection_arrays
+++_art_quick_read_barrier_mark_introspection_arrays:
+++#else
++     .hidden art_quick_read_barrier_mark_introspection_arrays
++     .global art_quick_read_barrier_mark_introspection_arrays
++ art_quick_read_barrier_mark_introspection_arrays:
+++#endif
++     FOR_XREGISTERS INTROSPECTION_ARRAY_LOAD, BRK0_BRK0
++ .Lmark_introspection_return_switch:
++     FOR_WREGISTERS MOV_WIP0_TO_WREG_AND_BL_LR, BRK0_BRK0
+++#if defined(__APPLE__)
+++    .private_extern _art_quick_read_barrier_mark_introspection_gc_roots
+++    .global _art_quick_read_barrier_mark_introspection_gc_roots
+++_art_quick_read_barrier_mark_introspection_gc_roots:
+++#else
++     .hidden art_quick_read_barrier_mark_introspection_gc_roots
++     .global art_quick_read_barrier_mark_introspection_gc_roots
++ art_quick_read_barrier_mark_introspection_gc_roots:
+++#endif
++     READ_BARRIER_MARK_INTROSPECTION_SLOW_PATH BAKER_MARK_INTROSPECTION_GC_ROOT_LDR_OFFSET
++ END art_quick_read_barrier_mark_introspection
++ 
++@@ -2616,7 +2650,7 @@ ENTRY art_quick_record_long_running_entry_trace_event
++     ldr x0, [sp, #FRAME_SIZE_SAVE_EVERYTHING] // pass ArtMethod*
++     mov x1, xSELF                             // pass Thread::Current
++     mov x2, 1                                 // set to true for entry events
++-    bl  artRecordLongRunningMethodTraceEvent // (ArtMethod*, Thread*, is_entry)
+++    CALL_SYMBOL artRecordLongRunningMethodTraceEvent // (ArtMethod*, Thread*, is_entry)
++     RESTORE_SAVE_EVERYTHING_FRAME             // Note: will restore xSELF
++     REFRESH_MARKING_REGISTER
++     ret
++@@ -2668,7 +2702,7 @@ ENTRY art_quick_record_long_running_exit_trace_event
++     ldr xzr, [sp, #FRAME_SIZE_SAVE_EVERYTHING] // pass nullptr. ArtMethod* isn't required for exits
++     mov x1, xSELF                              // pass Thread::Current
++     mov x2, 0                                  // set to false for exit events
++-    bl  artRecordLongRunningMethodTraceEvent   // (ArtMethod*, Thread*, is_entry)
+++    CALL_SYMBOL artRecordLongRunningMethodTraceEvent   // (ArtMethod*, Thread*, is_entry)
++     RESTORE_SAVE_EVERYTHING_FRAME              // Note: will restore xSELF
++     REFRESH_MARKING_REGISTER
++     ret
++diff --git a/runtime/interpreter/mterp/arm64ng/array.S b/runtime/interpreter/mterp/arm64ng/array.S
++index a08fbe1..675bdbe 100644
++--- a/runtime/interpreter/mterp/arm64ng/array.S
+++++ b/runtime/interpreter/mterp/arm64ng/array.S
++@@ -29,7 +29,7 @@
++     SET_VREG_OBJECT w2, w9              // vAA<- w2
++     GOTO_OPCODE x10                     // jump to next instruction
++ 2:
++-    bl art_quick_read_barrier_mark_reg02
+++    CALL_SYMBOL art_quick_read_barrier_mark_reg02
++     b 1b
++     .else
++     $load   w2, [x0, #$data_offset]     // w2<- vBB[vCC]
++@@ -86,7 +86,7 @@
++     .if $wide
++     $store  x2, [x0, #$data_offset]     // vBB[vCC]<- x2
++     .elseif $is_object
++-    bl art_quick_aput_obj
+++    CALL_SYMBOL art_quick_aput_obj
++     .else
++     $store  w2, [x0, #$data_offset]     // vBB[vCC]<- w2
++     .endif
++@@ -134,7 +134,7 @@
++     orr     x0, x0, x1, lsl #16         // x0<- ssssssssBBBBbbbb
++     GET_VREG w1, w3                     // w1<- vAA (array object)
++     add     x0, xPC, x0, lsl #1         // x0<- PC + ssssssssBBBBbbbb*2 (array data off.)
++-    bl      art_quick_handle_fill_data
+++    CALL_SYMBOL art_quick_handle_fill_data
++     FETCH_ADVANCE_INST 3                // advance rPC, load rINST
++     GET_INST_OPCODE ip                  // extract opcode from rINST
++     GOTO_OPCODE ip                      // jump to next instruction
++@@ -152,7 +152,7 @@
++     ldr     x1, [sp]
++     mov     x2, xFP
++     mov     x3, xPC
++-    bl      $helper
+++    CALL_SYMBOL $helper
++     FETCH_ADVANCE_INST 3                // advance rPC, load rINST
++     GET_INST_OPCODE ip                  // extract opcode from rINST
++     GOTO_OPCODE ip                      // jump to next instruction
++@@ -181,8 +181,8 @@
++    mov x0, xSELF
++    ldr x1, [sp, 0]
++    mov x2, xPC
++-   bl nterp_get_class
+++   CALL_SYMBOL nterp_get_class
++    b 1b
++ 3:
++-   bl art_quick_read_barrier_mark_reg00
+++   CALL_SYMBOL art_quick_read_barrier_mark_reg00
++    b 1b
++diff --git a/runtime/interpreter/mterp/arm64ng/control_flow.S b/runtime/interpreter/mterp/arm64ng/control_flow.S
++index 7873ca6..920e1fd 100644
++--- a/runtime/interpreter/mterp/arm64ng/control_flow.S
+++++ b/runtime/interpreter/mterp/arm64ng/control_flow.S
++@@ -131,7 +131,7 @@
++     orr     x0, x0, x1, lsl #16         // x0<- ssssssssBBBBbbbb
++     GET_VREG w1, w3                     // w1<- vAA
++     add     x0, xPC, x0, lsl #1         // x0<- PC + ssssssssBBBBbbbb*2
++-    bl      $func                       // w0<- code-unit branch offset
+++    CALL_SYMBOL $func                       // w0<- code-unit branch offset
++     sxtw    xINST, w0
++     BRANCH
++ 
++@@ -161,13 +161,19 @@
++         .endif
++       .endif
++     .endif
+++#if !defined(__APPLE__)
++     .cfi_remember_state
+++#endif
++     ldr ip, [xREFS, #-8]
++     mov sp, ip
+++#if !defined(__APPLE__)
++     .cfi_def_cfa sp, CALLEE_SAVES_SIZE
+++#endif
++     RESTORE_ALL_CALLEE_SAVES
++     ret
+++#if !defined(__APPLE__)
++     .cfi_restore_state
+++#endif
++     CFI_DEF_CFA_BREG_PLUS_UCONST CFI_REFS, -8, CALLEE_SAVES_SIZE
++ 
++ %def op_return_object():
++@@ -184,5 +190,5 @@
++   lsr      w2, wINST, #8               // r2<- AA
++   GET_VREG w0, w2                      // r0<- vAA (exception object)
++   mov x1, xSELF
++-  bl art_quick_deliver_exception
+++  CALL_SYMBOL art_quick_deliver_exception
++   brk 0
++diff --git a/runtime/interpreter/mterp/arm64ng/floating_point.S b/runtime/interpreter/mterp/arm64ng/floating_point.S
++index a91fcf7..32b131a 100644
++--- a/runtime/interpreter/mterp/arm64ng/floating_point.S
+++++ b/runtime/interpreter/mterp/arm64ng/floating_point.S
++@@ -270,7 +270,7 @@
++     and     w1, w0, #255                // w1<- BB
++     GET_VREG_DOUBLE d1, w2              // d1<- vCC
++     GET_VREG_DOUBLE d0, w1              // d0<- vBB
++-    bl  fmod
+++    CALL_SYMBOL fmod
++     lsr     w4, wINST, #8               // w4<- AA
++     FETCH_ADVANCE_INST 2                // advance rPC, load rINST
++     GET_INST_OPCODE ip                  // extract opcode from rINST
++@@ -284,7 +284,7 @@
++     ubfx    w2, wINST, #8, #4           // w2<- A
++     GET_VREG_DOUBLE d1, w1              // d1<- vB
++     GET_VREG_DOUBLE d0, w2              // d0<- vA
++-    bl fmod
+++    CALL_SYMBOL fmod
++     ubfx    w2, wINST, #8, #4           // w2<- A (need to reload - killed across call)
++     FETCH_ADVANCE_INST 1                // advance rPC, load rINST
++     GET_INST_OPCODE ip                  // extract opcode from rINST
++@@ -302,7 +302,7 @@
++     ubfx    w9, wINST, #8, #4           // w9<- A
++     GET_VREG s1, w3
++     GET_VREG s0, w9
++-    bl  fmodf
+++    CALL_SYMBOL fmodf
++     ubfx    w9, wINST, #8, #4           // w9<- A
++     FETCH_ADVANCE_INST 1                // advance rPC, load rINST
++     GET_INST_OPCODE ip                  // extract opcode from rINST
++diff --git a/runtime/interpreter/mterp/arm64ng/invoke.S b/runtime/interpreter/mterp/arm64ng/invoke.S
++index cf92c2d..ba17183 100644
++--- a/runtime/interpreter/mterp/arm64ng/invoke.S
+++++ b/runtime/interpreter/mterp/arm64ng/invoke.S
++@@ -26,7 +26,7 @@
++    ldr x1, [sp]
++    mov x2, xPC
++    mov x3, xFP
++-   bl nterp_get_method
+++   CALL_SYMBOL nterp_get_method
++    .if $is_super
++    b 1b
++    .else
++@@ -120,7 +120,7 @@
++    ldr x1, [sp]
++    mov x2, xPC
++    mov x3, xFP
++-   bl nterp_get_method
+++   CALL_SYMBOL nterp_get_method
++    mov x26, x0
++    b .L${opcode}_resume
++ 
++@@ -140,7 +140,7 @@
++    ldr x1, [sp]
++    mov x2, xPC
++    mov x3, xFP
++-   bl nterp_get_method
+++   CALL_SYMBOL nterp_get_method
++    b $helper
++ 
++ %def op_invoke_static():
++@@ -170,7 +170,7 @@
++    ldr x1, [sp]
++    mov x2, xPC
++    mov x3, xFP
++-   bl nterp_get_method
+++   CALL_SYMBOL nterp_get_method
++    mov x2, x0
++    b 1b
++ 
++diff --git a/runtime/interpreter/mterp/arm64ng/main.S b/runtime/interpreter/mterp/arm64ng/main.S
++index a92ce43..2a14ef4 100644
++--- a/runtime/interpreter/mterp/arm64ng/main.S
+++++ b/runtime/interpreter/mterp/arm64ng/main.S
++@@ -248,24 +248,41 @@
++ 
++ // An assembly entry for nterp.
++ .macro OAT_ENTRY name
+++#if defined(__APPLE__)
+++    .private_extern ASM_SYMBOL_PREFIX\name
+++    .global ASM_SYMBOL_PREFIX\name
+++    .balign 16
+++ASM_SYMBOL_PREFIX\name:
+++#else
++     .type \name, #function
++     .hidden \name
++     .global \name
++     .balign 16
++ \name:
+++#endif
++ .endm
++ 
++ .macro SIZE name
+++#if !defined(__APPLE__)
++     .size \name, .-\name
+++#endif
++ .endm
++ 
++ .macro NAME_START name
+++#if defined(__APPLE__)
+++    /* Handler labels are internal (dispatch is arithmetic from
+++       artNterpAsmInstructionStart); keep the spelling, drop the ELF
+++       directives Mach-O rejects. */
+++    .balign 16
+++\name:
+++#else
++     .type \name, #function
++     .hidden \name  // Hide this as a global symbol, so we do not incur plt calls.
++     .global \name
++     /* Cache alignment for function entry */
++     .balign 16
++ \name:
+++#endif
++ .endm
++ 
++ .macro NAME_END name
++@@ -278,11 +295,11 @@
++ .macro NTERP_TRAMPOLINE name, helper
++ ENTRY \name
++   SETUP_SAVE_REFS_ONLY_FRAME
++-  bl \helper
+++  CALL_SYMBOL \helper
++   RESTORE_SAVE_REFS_ONLY_FRAME
++   REFRESH_MARKING_REGISTER
++   ldr xIP0, [xSELF, # THREAD_EXCEPTION_OFFSET]   // Get exception field.
++-  cbnz xIP0, nterp_deliver_pending_exception
+++  BRANCH_SYMBOL_CBNZ xIP0, nterp_deliver_pending_exception
++   ret
++ END \name
++ .endm
++@@ -358,7 +375,9 @@ END \name
++ 
++     // Now setup the stack pointer.
++     mov x28, sp
+++#if !defined(__APPLE__)
++     .cfi_def_cfa_register x28
+++#endif
++     mov sp, x14
++     str x28, [\refs, #-8]
++     CFI_DEF_CFA_BREG_PLUS_UCONST \cfi_refs, -8, CALLEE_SAVES_SIZE
++@@ -401,10 +420,18 @@ END \name
++ 4:
++     mov x1, xzr
++     mov x2, xFP
++-    bl nterp_hot_method
+++    CALL_SYMBOL nterp_hot_method
++     b 2b
++ #if FAST_COMPILER_SUPPORTED
++ 5:
+++#if defined(__APPLE__)
+++    // Mach-O: the symbol carries the leading underscore and takes the
+++    // @PAGE/@PAGEOFF relocation spellings (the ELF :pg_hi21_nc:/:lo12:
+++    // forms in the #else branch are not Mach-O).
+++    adrp x1, __ZN3art6Thread21jit_sensitive_thread_E@PAGE
+++    // We quickly want compiled code for the sensitive thread.
+++    ldr x1, [x1, __ZN3art6Thread21jit_sensitive_thread_E@PAGEOFF]
+++#else
++ #if __has_feature(hwaddress_sanitizer)
++     adrp x1, :pg_hi21_nc:_ZN3art6Thread21jit_sensitive_thread_E
++ #else
++@@ -412,9 +439,10 @@ END \name
++ #endif
++     // We quickly want compiled code for the sensitive thread.
++     ldr x1, [x1, #:lo12:_ZN3art6Thread21jit_sensitive_thread_E]
+++#endif
++     cmp x1, x19
++     b.ne 1b
++-    bl nterp_try_fast_compile
+++    CALL_SYMBOL nterp_try_fast_compile
++     b 1b
++ #endif
++ .endm
++@@ -638,17 +666,17 @@ END \name
++    .if \is_polymorphic
++    ldr x0, [sp, #16]
++    mov x1, xPC
++-   bl NterpGetShortyFromInvokePolymorphic
+++   CALL_SYMBOL NterpGetShortyFromInvokePolymorphic
++    .elseif \is_custom
++    ldr x0, [sp, #16]
++    mov x1, xPC
++-   bl NterpGetShortyFromInvokeCustom
+++   CALL_SYMBOL NterpGetShortyFromInvokeCustom
++    .elseif \is_interface
++    ldr x0, [sp, #16]
++    FETCH w1, 1
++-   bl NterpGetShortyFromMethodId
+++   CALL_SYMBOL NterpGetShortyFromMethodId
++    .else
++-   bl NterpGetShorty
+++   CALL_SYMBOL NterpGetShorty
++    .endif
++    mov \dest, x0
++    ldp x0, x1, [sp], #16
++@@ -662,9 +690,9 @@ END \name
++    .if \is_interface
++    ldr x0, [sp, #32]
++    FETCH w1, 1
++-   bl NterpGetShortyFromMethodId
+++   CALL_SYMBOL NterpGetShortyFromMethodId
++    .else
++-   bl NterpGetShorty
+++   CALL_SYMBOL NterpGetShorty
++    .endif
++    mov \dest, x0
++    ldr w2, [sp, #16]
++@@ -680,7 +708,7 @@ END \name
++ 
++ .macro DO_ENTRY_POINT_CHECK call_compiled_code
++    // On entry, the method is x0, the instance is x1
++-   adr x2, ExecuteNterpImpl
+++   LOAD_PC_REL_ADDRESS x2, ExecuteNterpImpl
++    ldr x3, [x0, #ART_METHOD_QUICK_CODE_OFFSET_64]
++    cmp x2, x3
++    b.ne  \call_compiled_code
++@@ -992,9 +1020,9 @@ END \name
++    LOOP_OVER_SHORTY_LOADING_GPRS x5, w5, x11, x9, x10, .Lgpr_setup_finished_\suffix
++ .Lgpr_setup_finished_\suffix:
++    .if \is_polymorphic
++-   bl art_quick_invoke_polymorphic
+++   CALL_SYMBOL art_quick_invoke_polymorphic
++    .elseif \is_custom
++-   bl art_quick_invoke_custom
+++   CALL_SYMBOL art_quick_invoke_custom
++    .else
++       .if \is_interface
++       // Setup hidden argument.
++@@ -1347,9 +1375,9 @@ END \name
++    LOOP_RANGE_OVER_INTs x9, w10, w11, .Lgpr_setup_finished_range_\suffix
++ .Lgpr_setup_finished_range_\suffix:
++    .if \is_polymorphic
++-   bl art_quick_invoke_polymorphic
+++   CALL_SYMBOL art_quick_invoke_polymorphic
++    .elseif \is_custom
++-   bl art_quick_invoke_custom
+++   CALL_SYMBOL art_quick_invoke_custom
++    .else
++       .if \is_interface
++       // Setup hidden argument.
++@@ -1560,7 +1588,7 @@ END \name
++     tst wip, #THREAD_SUSPEND_OR_CHECKPOINT_REQUEST
++     b.eq \continue_label
++     EXPORT_PC
++-    bl    art_quick_test_suspend
+++    CALL_SYMBOL art_quick_test_suspend
++ .endm
++ 
++ %def entry():
++@@ -1573,7 +1601,9 @@ END \name
++  */
++ 
++ OAT_ENTRY ExecuteNterpWithClinitImpl
+++#if !defined(__APPLE__)
++     .cfi_startproc
+++#endif
++     // For simplicity, we don't do a read barrier here, but instead rely
++     // on art_quick_resolution_trampoline to always have a suspend point before
++     // calling back here.
++@@ -1581,28 +1611,38 @@ OAT_ENTRY ExecuteNterpWithClinitImpl
++     ldr wip2, [ip, #MIRROR_CLASS_STATUS_OFFSET]
++     lsr wip2, wip2, #MIRROR_CLASS_STATUS_SHIFT
++     cmp wip2, #MIRROR_CLASS_STATUS_VISIBLY_INITIALIZED
++-    b.hs ExecuteNterpImpl
+++    BRANCH_SYMBOL_HS ExecuteNterpImpl
++     cmp wip2, #MIRROR_CLASS_STATUS_INITIALIZED
++     b.lo .Linitializing_check
++     dmb ish
++-    b ExecuteNterpImpl
+++    BRANCH_SYMBOL ExecuteNterpImpl
++ .Linitializing_check:
++     cmp wip2, #MIRROR_CLASS_STATUS_INITIALIZING
++     b.lo .Lresolution_trampoline
++     ldr wip2, [ip, #MIRROR_CLASS_CLINIT_THREAD_ID_OFFSET]
++     ldr wip, [xSELF, #THREAD_TID_OFFSET]
++     cmp wip, wip2
++-    b.eq ExecuteNterpImpl
+++    BRANCH_SYMBOL_EQ ExecuteNterpImpl
++ .Lresolution_trampoline:
++-    b art_quick_resolution_trampoline
+++    BRANCH_SYMBOL art_quick_resolution_trampoline
+++#if !defined(__APPLE__)
++     .cfi_endproc
+++#endif
+++#if defined(__APPLE__)
+++    .private_extern _EndExecuteNterpWithClinitImpl
+++    .global _EndExecuteNterpWithClinitImpl
+++_EndExecuteNterpWithClinitImpl:
+++#else
++     .type EndExecuteNterpWithClinitImpl, #function
++     .hidden EndExecuteNterpWithClinitImpl
++     .global EndExecuteNterpWithClinitImpl
++ EndExecuteNterpWithClinitImpl:
+++#endif
++ 
++ OAT_ENTRY ExecuteNterpImpl
+++#if !defined(__APPLE__)
++     .cfi_startproc
+++#endif
++     sub x16, sp, #STACK_OVERFLOW_RESERVED_BYTES
++     ldr wzr, [x16]
++     /* Spill callee save regs */
++@@ -1647,7 +1687,7 @@ OAT_ENTRY ExecuteNterpImpl
++ .Lsetup_with_shorty:
++     // TODO: Get shorty in a better way and remove below
++     SPILL_ALL_ARGUMENTS
++-    bl NterpGetShorty
+++    CALL_SYMBOL NterpGetShorty
++     // Save shorty in callee-save xIBASE.
++     mov xIBASE, x0
++     RESTORE_ALL_ARGUMENTS
++@@ -1689,7 +1729,7 @@ OAT_ENTRY ExecuteNterpImpl
++     CFI_DEFINE_DEX_PC_WITH_OFFSET(CFI_TMP, CFI_DEX, 0)
++ 
++     // Set rIBASE
++-    adr xIBASE, artNterpAsmInstructionStart
+++    LOAD_PC_REL_ADDRESS xIBASE, artNterpAsmInstructionStart
++     /* start executing the instruction at xPC */
++     START_EXECUTING_INSTRUCTIONS
++     /* NOTE: no fallthrough */
++@@ -1725,18 +1765,18 @@ NAME_START nterp_helper
++ // as the assembler compiled each interpreter separately.
++ common_errDivideByZero:
++     EXPORT_PC
++-    bl art_quick_throw_div_zero
+++    CALL_SYMBOL art_quick_throw_div_zero
++ 
++ // Expect index in w1, length in w3.
++ common_errArrayIndex:
++     EXPORT_PC
++     mov x0, x1
++     mov x1, x3
++-    bl art_quick_throw_array_bounds
+++    CALL_SYMBOL art_quick_throw_array_bounds
++ 
++ common_errNullObject:
++     EXPORT_PC
++-    bl art_quick_throw_null_pointer_exception
+++    CALL_SYMBOL art_quick_throw_null_pointer_exception
++ 
++ NterpCommonInvokeStatic:
++     COMMON_INVOKE_NON_RANGE is_static=1, suffix="invokeStatic"
++@@ -1796,13 +1836,15 @@ NterpHotnessCheck:
++ 4:
++     mov x1, xPC
++     mov x2, xFP
++-    bl nterp_hot_method
+++    CALL_SYMBOL nterp_hot_method
++     cbz x0, 2b
++ 
++     // Drop the current frame.
++     ldr ip, [xREFS, #-8]
++     mov sp, ip
+++#if !defined(__APPLE__)
++     .cfi_def_cfa sp, CALLEE_SAVES_SIZE
+++#endif
++ 
++     // The transition frame of type SaveAllCalleeSaves saves x19 and x20,
++     // but not managed ABI. So we need to restore callee-saves of the nterp frame,
++@@ -1833,7 +1875,9 @@ NterpHotnessCheck:
++ 
++     // Remember CFA in a callee-save register.
++     mov xINST, sp
+++#if !defined(__APPLE__)
++     .cfi_def_cfa_register xINST
+++#endif
++ 
++     sub sp, sp, x1
++ 
++@@ -1848,7 +1892,7 @@ NterpHotnessCheck:
++     ldr xFP, [x0, #OSR_DATA_NATIVE_PC]
++ 
++     // Free the memory holding OSR Data.
++-    bl free
+++    CALL_SYMBOL free
++ 
++     // Jump to the compiled code.
++     br xFP
++@@ -1856,52 +1900,84 @@ NterpHotnessCheck:
++ // This is the logical end of ExecuteNterpImpl, where the frame info applies.
++ // EndExecuteNterpImpl includes the methods below as we want the runtime to
++ // see them as part of the Nterp PCs.
+++#if !defined(__APPLE__)
++ .cfi_endproc
+++#endif
++ 
++ nterp_to_nterp_static_non_range:
+++#if !defined(__APPLE__)
++     .cfi_startproc
+++#endif
++     SETUP_STACK_FOR_INVOKE
++     SETUP_NON_RANGE_ARGUMENTS_AND_EXECUTE is_static=1, is_string_init=0
+++#if !defined(__APPLE__)
++     .cfi_endproc
+++#endif
++ 
++ nterp_to_nterp_string_init_non_range:
+++#if !defined(__APPLE__)
++     .cfi_startproc
+++#endif
++     SETUP_STACK_FOR_INVOKE
++     SETUP_NON_RANGE_ARGUMENTS_AND_EXECUTE is_static=0, is_string_init=1
+++#if !defined(__APPLE__)
++     .cfi_endproc
+++#endif
++ 
++ nterp_to_nterp_instance_non_range:
+++#if !defined(__APPLE__)
++     .cfi_startproc
+++#endif
++     SETUP_STACK_FOR_INVOKE
++     SETUP_NON_RANGE_ARGUMENTS_AND_EXECUTE is_static=0, is_string_init=0
+++#if !defined(__APPLE__)
++     .cfi_endproc
+++#endif
++ 
++ nterp_to_nterp_static_range:
+++#if !defined(__APPLE__)
++     .cfi_startproc
+++#endif
++     SETUP_STACK_FOR_INVOKE
++     SETUP_RANGE_ARGUMENTS_AND_EXECUTE is_static=1
+++#if !defined(__APPLE__)
++     .cfi_endproc
+++#endif
++ 
++ nterp_to_nterp_instance_range:
+++#if !defined(__APPLE__)
++     .cfi_startproc
+++#endif
++     SETUP_STACK_FOR_INVOKE
++     SETUP_RANGE_ARGUMENTS_AND_EXECUTE is_static=0
+++#if !defined(__APPLE__)
++     .cfi_endproc
+++#endif
++ 
++ nterp_to_nterp_string_init_range:
+++#if !defined(__APPLE__)
++     .cfi_startproc
+++#endif
++     SETUP_STACK_FOR_INVOKE
++     SETUP_RANGE_ARGUMENTS_AND_EXECUTE is_static=0, is_string_init=1
+++#if !defined(__APPLE__)
++     .cfi_endproc
+++#endif
++ 
++ NAME_END nterp_helper
++ 
++ // This is the end of PCs contained by the OatQuickMethodHeader created for the interpreter
++ // entry point.
+++#if defined(__APPLE__)
+++    .private_extern _EndExecuteNterpImpl
+++    .global _EndExecuteNterpImpl
+++_EndExecuteNterpImpl:
+++#else
++     .type EndExecuteNterpImpl, #function
++     .hidden EndExecuteNterpImpl
++     .global EndExecuteNterpImpl
++ EndExecuteNterpImpl:
+++#endif
++ 
++ // Entrypoints into runtime.
++ NTERP_TRAMPOLINE nterp_get_static_field, NterpGetStaticField
++@@ -1923,10 +1999,16 @@ END nterp_deliver_pending_exception
++ // within [ExecuteNterpImpl, EndExecuteNterpImpl).
++ %def instruction_end():
++ 
+++#if defined(__APPLE__)
+++    .private_extern _artNterpAsmInstructionEnd
+++    .global _artNterpAsmInstructionEnd
+++_artNterpAsmInstructionEnd:
+++#else
++     .type artNterpAsmInstructionEnd, #function
++     .hidden artNterpAsmInstructionEnd
++     .global artNterpAsmInstructionEnd
++ artNterpAsmInstructionEnd:
+++#endif
++     // artNterpAsmInstructionEnd is used as landing pad for exception handling.
++     FETCH_INST
++     GET_INST_OPCODE ip
++@@ -1934,10 +2016,16 @@ artNterpAsmInstructionEnd:
++ 
++ %def instruction_start():
++ 
+++#if defined(__APPLE__)
+++    .private_extern _artNterpAsmInstructionStart
+++    .global _artNterpAsmInstructionStart
+++_artNterpAsmInstructionStart = .L_op_nop
+++#else
++     .type artNterpAsmInstructionStart, #function
++     .hidden artNterpAsmInstructionStart
++     .global artNterpAsmInstructionStart
++ artNterpAsmInstructionStart = .L_op_nop
+++#endif
++     .text
++ 
++ %def opcode_name_prefix():
++diff --git a/runtime/interpreter/mterp/arm64ng/object.S b/runtime/interpreter/mterp/arm64ng/object.S
++index 941974e..a59ac53 100644
++--- a/runtime/interpreter/mterp/arm64ng/object.S
+++++ b/runtime/interpreter/mterp/arm64ng/object.S
++@@ -20,7 +20,7 @@
++    mov     x0, xSELF
++    ldr     x1, [sp]
++    mov     x2, xPC
++-   bl      nterp_get_class
+++   CALL_SYMBOL nterp_get_class
++    mov     x1, x0
++    b       1b
++ 
++@@ -45,10 +45,10 @@
++    TEST_IF_MARKING 4f
++ 3:
++    EXPORT_PC
++-   bl      art_quick_check_instance_of
+++   CALL_SYMBOL art_quick_check_instance_of
++    b       .L${opcode}_resume
++ 4:
++-   bl      art_quick_read_barrier_mark_reg01
+++   CALL_SYMBOL art_quick_read_barrier_mark_reg01
++    b       3b
++ 5:
++    // Class in w1 is an array, w3 is the component type.
++@@ -96,7 +96,7 @@
++    mov     x0, xSELF
++    ldr     x1, [sp]
++    mov     x2, xPC
++-   bl      nterp_get_class
+++   CALL_SYMBOL nterp_get_class
++    mov     x1, x0
++    b       1b
++ 
++@@ -139,10 +139,10 @@
++    cset    w0, eq
++    b       .L${opcode}_resume
++ 4:
++-   bl      art_quick_read_barrier_mark_reg01
+++   CALL_SYMBOL art_quick_read_barrier_mark_reg01
++ 5:
++    EXPORT_PC
++-   bl      artInstanceOfFromCode
+++   CALL_SYMBOL artInstanceOfFromCode
++    b       .L${opcode}_resume
++ 
++ %def op_iget_boolean():
++@@ -184,7 +184,7 @@
++    GOTO_OPCODE ip
++    .if $is_object
++ .L${opcode}_read_barrier:
++-   bl      art_quick_read_barrier_mark_reg00
+++   CALL_SYMBOL art_quick_read_barrier_mark_reg00
++    b       .L${opcode}_resume_after_read_barrier
++    .endif
++ 
++@@ -196,7 +196,7 @@
++    // See comment in `NterpGetLocalInstanceFieldInternal`.
++    ldr     w0, [x0, ART_METHOD_DECLARING_CLASS_OFFSET]
++    mov     x1, xPC
++-   bl      NterpGetLocalInstanceField
+++   CALL_SYMBOL NterpGetLocalInstanceField
++    tbz     w0, #31, .L${opcode}_resume
++ .L${opcode}_slow_path_continue:
++    mov     x0, xSELF
++@@ -204,7 +204,7 @@
++    mov     x2, xPC
++    mov     x3, xFP
++    EXPORT_PC
++-   bl      nterp_get_instance_field_offset
+++   CALL_SYMBOL nterp_get_instance_field_offset
++    // Zero extension (nterp_get_instance_field_offset returns uint32_t) of the return value is
++    // needed as the value is used below via wider X0 register - AARCH64 AAPCS specifies that
++    // "... any unused bits in the register have unspecified value" (see 6.8.2, 6.9).
++@@ -285,9 +285,9 @@
++    ldr     w0, [x0, ART_METHOD_DECLARING_CLASS_OFFSET]
++    mov     x1, xPC
++    .if $is_object
++-   bl      NterpGetLocalInstanceFieldForIPutObject
+++   CALL_SYMBOL NterpGetLocalInstanceFieldForIPutObject
++    .else
++-   bl      NterpGetLocalInstanceField
+++   CALL_SYMBOL NterpGetLocalInstanceField
++    .endif
++    tbz     w0, #31, .L${opcode}_resume
++ .L${opcode}_slow_path_continue:
++@@ -296,7 +296,7 @@
++    mov     x2, xPC
++    mov     x3, xFP
++    EXPORT_PC
++-   bl      nterp_get_instance_field_offset
+++   CALL_SYMBOL nterp_get_instance_field_offset
++    // Zero extension (nterp_get_instance_field_offset returns uint32_t) of the return value is
++    // needed as the value is used below via wider X0 register - AARCH64 AAPCS specifies that
++    // "... any unused bits in the register have unspecified value" (see 6.8.2, 6.9).
++@@ -368,13 +368,13 @@
++    GET_INST_OPCODE ip
++    GOTO_OPCODE ip
++ .L${opcode}_read_barrier:
++-   bl      art_quick_read_barrier_mark_reg00
+++   CALL_SYMBOL art_quick_read_barrier_mark_reg00
++    .if $is_object
++    $load   w0, [x0, x1]
++    UNPOISON_HEAP_REF w0
++ .L${opcode}_mark_after_load:
++    // Here, we know the marking register is set.
++-   bl      art_quick_read_barrier_mark_reg00
+++   CALL_SYMBOL art_quick_read_barrier_mark_reg00
++    b       .L${opcode}_after_reference_load
++    .else
++    b       .L${opcode}_resume_after_read_barrier
++@@ -388,7 +388,7 @@
++    // See comment in `NterpGetLocalStaticFieldInternal`.
++    ldr     w0, [x0, ART_METHOD_DECLARING_CLASS_OFFSET]
++    mov     x1, xPC
++-   bl      NterpGetLocalStaticField
+++   CALL_SYMBOL NterpGetLocalStaticField
++    cbnz    x0, .L${opcode}_resume
++ .L${opcode}_slow_path_continue:
++    mov     x0, xSELF
++@@ -396,7 +396,7 @@
++    mov     x2, xPC
++    mov     x3, #0
++    EXPORT_PC
++-   bl      nterp_get_static_field
+++   CALL_SYMBOL nterp_get_static_field
++    tbz     x0, #0, .L${opcode}_resume
++    CLEAR_STATIC_VOLATILE_MARKER x0
++    ldr     w1, [x0, #ART_FIELD_OFFSET_OFFSET]
++@@ -422,7 +422,7 @@
++    GET_INST_OPCODE ip
++    GOTO_OPCODE ip
++ .L${opcode}_slow_path_read_barrier:
++-   bl      art_quick_read_barrier_mark_reg00
+++   CALL_SYMBOL art_quick_read_barrier_mark_reg00
++    b       .L${opcode}_slow_path_resume_after_read_barrier
++ 
++ %def op_sget_wide():
++@@ -469,7 +469,7 @@
++    GET_INST_OPCODE ip
++    GOTO_OPCODE ip
++ .L${opcode}_read_barrier:
++-   bl      art_quick_read_barrier_mark_reg00
+++   CALL_SYMBOL art_quick_read_barrier_mark_reg00
++    b       .L${opcode}_resume_after_read_barrier
++ 
++ %def op_sput_slow_path(volatile_store, wide, is_object):
++@@ -481,9 +481,9 @@
++    ldr     w0, [x0, ART_METHOD_DECLARING_CLASS_OFFSET]
++    mov     x1, xPC
++    .if $is_object
++-   bl      NterpGetLocalStaticFieldForSPutObject
+++   CALL_SYMBOL NterpGetLocalStaticFieldForSPutObject
++    .else
++-   bl      NterpGetLocalStaticField
+++   CALL_SYMBOL NterpGetLocalStaticField
++    .endif
++    cbnz    x0, .L${opcode}_resume
++ .L${opcode}_slow_path_continue:
++@@ -496,7 +496,7 @@
++    mov     x3, #0
++    .endif
++    EXPORT_PC
++-   bl      nterp_get_static_field
+++   CALL_SYMBOL nterp_get_static_field
++    .if $is_object
++    // Reload the value as it may have moved.
++    lsr     w2, wINST, #8               // w2 <- A
++@@ -520,7 +520,7 @@
++    GET_INST_OPCODE ip
++    GOTO_OPCODE ip
++ .L${opcode}_slow_path_read_barrier:
++-   bl      art_quick_read_barrier_mark_reg00
+++   CALL_SYMBOL art_quick_read_barrier_mark_reg00
++    b       .L${opcode}_slow_path_resume_after_read_barrier
++ 
++ %def op_sput_wide():
++@@ -548,8 +548,8 @@
++    mov     x0, xSELF
++    ldr     x1, [sp]
++    mov     x2, xPC
++-   bl      nterp_allocate_object
+++   CALL_SYMBOL nterp_allocate_object
++    b       1b
++ 3:
++-   bl      art_quick_read_barrier_mark_reg00
+++   CALL_SYMBOL art_quick_read_barrier_mark_reg00
++    b       4b
++diff --git a/runtime/interpreter/mterp/arm64ng/other.S b/runtime/interpreter/mterp/arm64ng/other.S
++index 820d008..97cb074 100644
++--- a/runtime/interpreter/mterp/arm64ng/other.S
+++++ b/runtime/interpreter/mterp/arm64ng/other.S
++@@ -56,7 +56,7 @@
++    SET_VREG_OBJECT w0, w1              // vAA <- value
++    GOTO_OPCODE ip                      // jump to next instruction
++ 1:
++-   bl art_quick_read_barrier_mark_reg00
+++   CALL_SYMBOL art_quick_read_barrier_mark_reg00
++    b .L${opcode}_resume
++ 
++ %def op_const_object_slow_path(helper):
++@@ -64,7 +64,7 @@
++    mov x0, xSELF
++    ldr x1, [sp]
++    mov x2, xPC
++-   bl $helper
+++   CALL_SYMBOL $helper
++    b .L${opcode}_resume
++ 
++ %def op_const_class():
++@@ -137,7 +137,7 @@
++     EXPORT_PC
++     lsr      w2, wINST, #8               // w2<- AA
++     GET_VREG w0, w2
++-    bl art_quick_lock_object
+++    CALL_SYMBOL art_quick_lock_object
++     FETCH_ADVANCE_INST 1
++     GET_INST_OPCODE ip                   // extract opcode from rINST
++     GOTO_OPCODE ip                       // jump to next instruction
++@@ -154,7 +154,7 @@
++     EXPORT_PC
++     lsr      w2, wINST, #8               // w2<- AA
++     GET_VREG w0, w2
++-    bl art_quick_unlock_object
+++    CALL_SYMBOL art_quick_unlock_object
++     FETCH_ADVANCE_INST 1
++     GET_INST_OPCODE ip                   // extract opcode from rINST
++     GOTO_OPCODE ip                       // jump to next instruction
++diff --git a/runtime/arch/arm64/jni_entrypoints_arm64.S b/runtime/arch/arm64/jni_entrypoints_arm64.S
++index 9b1c7c8..28d9652 100644
++--- a/runtime/arch/arm64/jni_entrypoints_arm64.S
+++++ b/runtime/arch/arm64/jni_entrypoints_arm64.S
++@@ -17,7 +17,7 @@
++ #include "asm_support_arm64.S"
++ 
++ .macro JNI_SAVE_MANAGED_ARGS_TRAMPOLINE name, cxx_name, arg1 = "none"
++-    .extern \cxx_name
+++    .extern ASM_SYMBOL_PREFIX\cxx_name
++ ENTRY \name
++     // Save args and LR.
++     SAVE_ALL_ARGS_INCREASE_FRAME /*padding*/ 8 + /*LR*/ 8
++@@ -41,7 +41,7 @@ END \name
++ .endm
++ 
++ .macro JNI_SAVE_RETURN_VALUE_TRAMPOLINE name, cxx_name, arg1, arg2 = "none"
++-    .extern \cxx_name
+++    .extern ASM_SYMBOL_PREFIX\cxx_name
++ ENTRY \name
++     // Save return registers and return address.
++     stp    x0, lr, [sp, #-32]!
++@@ -353,7 +353,7 @@ END art_jni_lock_object
++      *     Callee-save registers have been saved and can be used as temporaries.
++      *     All argument registers need to be preserved.
++      */
++-    .extern artLockObjectFromCode
+++    .extern ASM_SYMBOL_PREFIXartLockObjectFromCode
++ ENTRY art_jni_lock_object_no_inline
++     // This is also the slow path for art_jni_lock_object.
++     // Save args and LR.
++diff --git a/runtime/arch/arm64/native_entrypoints_arm64.S b/runtime/arch/arm64/native_entrypoints_arm64.S
++index bf9576f..7223ff5 100644
++--- a/runtime/arch/arm64/native_entrypoints_arm64.S
+++++ b/runtime/arch/arm64/native_entrypoints_arm64.S
++@@ -45,8 +45,8 @@ END ExecuteSwitchImplAsm
++     /*
++      * Jni dlsym lookup stub.
++      */
++-    .extern artFindNativeMethod
++-    .extern artFindNativeMethodRunnable
+++    .extern ASM_SYMBOL_PREFIXartFindNativeMethod
+++    .extern ASM_SYMBOL_PREFIXartFindNativeMethodRunnable
++ ENTRY art_jni_dlsym_lookup_stub
++     // spill regs.
++     SAVE_ALL_ARGS_INCREASE_FRAME 2 * 8
++diff --git a/runtime/arch/arm64/quick_entrypoints_arm64.S b/runtime/arch/arm64/quick_entrypoints_arm64.S
++index 38c06ea..dac1964 100644
++--- a/runtime/arch/arm64/quick_entrypoints_arm64.S
+++++ b/runtime/arch/arm64/quick_entrypoints_arm64.S
++@@ -265,7 +265,7 @@
++ .endm
++ 
++ .macro NO_ARG_RUNTIME_EXCEPTION c_name, cxx_name
++-    .extern \cxx_name
+++    .extern ASM_SYMBOL_PREFIX\cxx_name
++ ENTRY \c_name
++     SETUP_SAVE_ALL_CALLEE_SAVES_FRAME    // save all registers as basis for long jump context
++     mov x0, xSELF                        // pass Thread::Current
++@@ -276,7 +276,7 @@ END \c_name
++ .endm
++ 
++ .macro NO_ARG_RUNTIME_EXCEPTION_SAVE_EVERYTHING c_name, cxx_name
++-    .extern \cxx_name
+++    .extern ASM_SYMBOL_PREFIX\cxx_name
++ ENTRY \c_name
++     SETUP_SAVE_EVERYTHING_FRAME          // save all registers as basis for long jump context
++     mov x0, xSELF                        // pass Thread::Current
++@@ -287,7 +287,7 @@ END \c_name
++ .endm
++ 
++ .macro ONE_ARG_RUNTIME_EXCEPTION c_name, cxx_name
++-    .extern \cxx_name
+++    .extern ASM_SYMBOL_PREFIX\cxx_name
++ ENTRY \c_name
++     SETUP_SAVE_ALL_CALLEE_SAVES_FRAME    // save all registers as basis for long jump context.
++     mov x1, xSELF                        // pass Thread::Current.
++@@ -298,7 +298,7 @@ END \c_name
++ .endm
++ 
++ .macro TWO_ARG_RUNTIME_EXCEPTION_SAVE_EVERYTHING c_name, cxx_name
++-    .extern \cxx_name
+++    .extern ASM_SYMBOL_PREFIX\cxx_name
++ ENTRY \c_name
++     SETUP_SAVE_EVERYTHING_FRAME          // save all registers as basis for long jump context
++     mov x2, xSELF                        // pass Thread::Current
++@@ -323,7 +323,7 @@ NO_ARG_RUNTIME_EXCEPTION_SAVE_EVERYTHING \
++     /*
++      * Call installed by a signal handler to create and deliver a NullPointerException.
++      */
++-    .extern art_quick_throw_null_pointer_exception_from_signal
+++    .extern ASM_SYMBOL_PREFIXart_quick_throw_null_pointer_exception_from_signal
++ ENTRY art_quick_throw_null_pointer_exception_from_signal
++     // The fault handler pushes the gc map address, i.e. "return address", to stack
++     // and passes the fault address in LR. So we need to set up the CFI info accordingly.
++@@ -385,7 +385,7 @@ NO_ARG_RUNTIME_EXCEPTION art_quick_throw_stack_overflow, artThrowStackOverflowFr
++      * Clobbers xIP0.
++      */
++ .macro INVOKE_TRAMPOLINE_BODY cxx_name
++-    .extern \cxx_name
+++    .extern ASM_SYMBOL_PREFIX\cxx_name
++     SETUP_SAVE_REFS_AND_ARGS_FRAME        // save callee saves in case allocation triggers GC
++     // Helper signature is always
++     // (method_idx, *this_object, *caller_method, *self, sp)
++@@ -885,7 +885,7 @@ END art_quick_lock_object
++      * Entry from managed code that calls `artLockObjectFromCode()`, may block for GC.
++      * x0 holds the possibly null object to lock.
++      */
++-    .extern artLockObjectFromCode
+++    .extern ASM_SYMBOL_PREFIXartLockObjectFromCode
++ ENTRY art_quick_lock_object_no_inline
++     // This is also the slow path for art_quick_lock_object.
++     SETUP_SAVE_REFS_ONLY_FRAME         // save callee saves in case we block
++@@ -910,7 +910,7 @@ END art_quick_unlock_object
++      * and delivers exception on failure.
++      * x0 holds the possibly null object to unlock.
++      */
++-    .extern artUnlockObjectFromCode
+++    .extern ASM_SYMBOL_PREFIXartUnlockObjectFromCode
++ ENTRY art_quick_unlock_object_no_inline
++     // This is also the slow path for art_quick_unlock_object.
++     SETUP_SAVE_REFS_ONLY_FRAME           // save callee saves in case exception allocation
++@@ -926,8 +926,8 @@ END art_quick_unlock_object_no_inline
++      * Entry from managed code that calls artInstanceOfFromCode and on failure calls
++      * artThrowClassCastExceptionForObject.
++      */
++-    .extern artInstanceOfFromCode
++-    .extern artThrowClassCastExceptionForObject
+++    .extern ASM_SYMBOL_PREFIXartInstanceOfFromCode
+++    .extern ASM_SYMBOL_PREFIXartThrowClassCastExceptionForObject
++ ENTRY art_quick_check_instance_of
++     // Type check using the bit string passes null as the target class. In that case just throw.
++     cbz x1, .Lthrow_class_cast_exception_for_bitstring_check
++@@ -1016,7 +1016,7 @@ END art_quick_check_instance_of
++     mov lr, x5                                         // Restore LR.
++ .endm
++ #else  // USE_BAKER_READ_BARRIER
++-    .extern artReadBarrierSlow
+++    .extern ASM_SYMBOL_PREFIXartReadBarrierSlow
++ .macro READ_BARRIER_SLOW xDest, wDest, xObj, offset
++     // Store registers used in art_quick_aput_obj (x0-x4, LR), stack is 16B aligned.
++     SAVE_TWO_REGS_INCREASE_FRAME x0, x1, 48
++@@ -1153,7 +1153,7 @@ END art_quick_aput_obj
++ 
++ // Macro to facilitate adding new allocation entrypoints.
++ .macro ONE_ARG_DOWNCALL name, entrypoint, return
++-    .extern \entrypoint
+++    .extern ASM_SYMBOL_PREFIX\entrypoint
++ ENTRY \name
++     SETUP_SAVE_REFS_ONLY_FRAME        // save callee saves in case of GC
++     mov    x1, xSELF                  // pass Thread::Current
++@@ -1166,7 +1166,7 @@ END \name
++ 
++ // Macro to facilitate adding new allocation entrypoints.
++ .macro TWO_ARG_DOWNCALL name, entrypoint, return
++-    .extern \entrypoint
+++    .extern ASM_SYMBOL_PREFIX\entrypoint
++ ENTRY \name
++     SETUP_SAVE_REFS_ONLY_FRAME        // save callee saves in case of GC
++     mov    x2, xSELF                  // pass Thread::Current
++@@ -1179,7 +1179,7 @@ END \name
++ 
++ // Macro to facilitate adding new allocation entrypoints.
++ .macro THREE_ARG_DOWNCALL name, entrypoint, return
++-    .extern \entrypoint
+++    .extern ASM_SYMBOL_PREFIX\entrypoint
++ ENTRY \name
++     SETUP_SAVE_REFS_ONLY_FRAME        // save callee saves in case of GC
++     mov    x3, xSELF                  // pass Thread::Current
++@@ -1192,7 +1192,7 @@ END \name
++ 
++ // Macro to facilitate adding new allocation entrypoints.
++ .macro FOUR_ARG_DOWNCALL name, entrypoint, return
++-    .extern \entrypoint
+++    .extern ASM_SYMBOL_PREFIX\entrypoint
++ ENTRY \name
++     SETUP_SAVE_REFS_ONLY_FRAME        // save callee saves in case of GC
++     mov    x4, xSELF                  // pass Thread::Current
++@@ -1209,7 +1209,7 @@ END \name
++      */
++ .macro ONE_ARG_SAVE_EVERYTHING_DOWNCALL \
++         name, entrypoint, runtime_method_offset = RUNTIME_SAVE_EVERYTHING_METHOD_OFFSET
++-    .extern \entrypoint
+++    .extern ASM_SYMBOL_PREFIX\entrypoint
++ ENTRY \name
++     SETUP_SAVE_EVERYTHING_FRAME \runtime_method_offset       // save everything for stack crawl
++     mov   x1, xSELF                   // pass Thread::Current
++@@ -1607,7 +1607,7 @@ GENERATE_ALLOC_ARRAY_TLAB art_quick_alloc_array_resolved64_tlab, \
++     /*
++      * Called by managed code when the thread has been asked to suspend.
++      */
++-    .extern artTestSuspendFromCode
+++    .extern ASM_SYMBOL_PREFIXartTestSuspendFromCode
++ ENTRY art_quick_test_suspend
++                                         // Save callee saves for stack crawl.
++     SETUP_SAVE_EVERYTHING_FRAME RUNTIME_SAVE_EVERYTHING_FOR_SUSPEND_CHECK_METHOD_OFFSET
++@@ -1633,7 +1633,7 @@ END art_quick_test_suspend
++     /*
++      * Redirection point from implicit suspend check fault handler.
++      */
++-    .extern artImplicitSuspendFromCode
+++    .extern ASM_SYMBOL_PREFIXartImplicitSuspendFromCode
++ ENTRY art_quick_implicit_suspend
++                                            // Save callee saves for stack crawl.
++     SETUP_SAVE_EVERYTHING_FRAME RUNTIME_SAVE_EVERYTHING_FOR_SUSPEND_CHECK_METHOD_OFFSET
++@@ -1660,7 +1660,7 @@ END art_quick_implicit_suspend
++      * x0 holds the proxy method and x1 holds the receiver; The frame size of the invoked proxy
++      * method agrees with a ref and args callee save frame.
++      */
++-     .extern artQuickProxyInvokeHandler
+++     .extern ASM_SYMBOL_PREFIXartQuickProxyInvokeHandler
++ ENTRY art_quick_proxy_invoke_handler
++     SETUP_SAVE_REFS_AND_ARGS_FRAME_WITH_METHOD_IN_X0
++     mov     x2, xSELF                            // pass Thread::Current
++@@ -1784,7 +1784,7 @@ END art_quick_resolution_trampoline
++     /*
++      * Called to do a generic JNI down-call
++      */
++-    .extern artQuickGenericJniTrampoline
+++    .extern ASM_SYMBOL_PREFIXartQuickGenericJniTrampoline
++ ENTRY art_quick_generic_jni_trampoline
++     SETUP_SAVE_REFS_AND_ARGS_FRAME_WITH_METHOD_IN_X0
++ 
++@@ -1942,7 +1942,7 @@ ONE_ARG_RUNTIME_EXCEPTION art_invoke_obsolete_method_stub, artInvokeObsoleteMeth
++      * Compiled code has requested that we deoptimize into the interpreter. The deoptimization
++      * will long jump to the upcall with a special exception of -1.
++      */
++-    .extern artDeoptimizeFromCompiledCode
+++    .extern ASM_SYMBOL_PREFIXartDeoptimizeFromCompiledCode
++ ENTRY art_quick_deoptimize_from_compiled_code
++     SETUP_SAVE_EVERYTHING_FRAME
++     mov    x1, xSELF                           // Pass thread.
++@@ -2073,7 +2073,7 @@ ENTRY art_quick_indexof
++ #endif
++ END art_quick_indexof
++ 
++-    .extern artStringBuilderAppend
+++    .extern ASM_SYMBOL_PREFIXartStringBuilderAppend
++ ENTRY art_quick_string_builder_append
++     SETUP_SAVE_REFS_ONLY_FRAME          // save callee saves in case of GC
++     add    x1, sp, #(FRAME_SIZE_SAVE_REFS_ONLY + __SIZEOF_POINTER__)  // pass args
++@@ -2467,7 +2467,7 @@ art_quick_read_barrier_mark_introspection_gc_roots:
++     READ_BARRIER_MARK_INTROSPECTION_SLOW_PATH BAKER_MARK_INTROSPECTION_GC_ROOT_LDR_OFFSET
++ END art_quick_read_barrier_mark_introspection
++ 
++-.extern artInvokePolymorphic
+++.extern ASM_SYMBOL_PREFIXartInvokePolymorphic
++ ENTRY art_quick_invoke_polymorphic
++     SETUP_SAVE_REFS_AND_ARGS_FRAME      // Save callee saves in case allocation triggers GC.
++     mov     x0, x1                      // x0 := receiver
++@@ -2487,7 +2487,7 @@ END art_quick_invoke_polymorphic
++      * expectation of the underlying method when MethodHandle targets a method. That also affects
++      * the way arguments are spilled onto the stack.
++      */
++-.extern artInvokePolymorphicWithHiddenReceiver
+++.extern ASM_SYMBOL_PREFIXartInvokePolymorphicWithHiddenReceiver
++ ENTRY art_quick_invoke_polymorphic_with_hidden_receiver
++                                         // On entry: w0 := receiver
++     SETUP_SAVE_REFS_AND_ARGS_FRAME      // Save callee saves in case allocation triggers GC.
++@@ -2500,7 +2500,7 @@ ENTRY art_quick_invoke_polymorphic_with_hidden_receiver
++     RETURN_OR_DELIVER_PENDING_EXCEPTION
++ END art_quick_invoke_polymorphic_with_hidden_receiver
++ 
++-.extern artInvokeCustom
+++.extern ASM_SYMBOL_PREFIXartInvokeCustom
++ ENTRY art_quick_invoke_custom
++     SETUP_SAVE_REFS_AND_ARGS_FRAME    // Save callee saves in case allocation triggers GC.
++                                       // x0 := call_site_idx
++@@ -2708,7 +2708,7 @@ ENTRY art_quick_record_long_running_exit_trace_event
++     ret
++ END art_quick_record_long_running_exit_trace_event
++ 
++-    .extern artMethodEntryHook
+++    .extern ASM_SYMBOL_PREFIXartMethodEntryHook
++ ENTRY art_quick_method_entry_hook
++     SETUP_SAVE_EVERYTHING_FRAME
++ 
++@@ -2732,7 +2732,7 @@ ENTRY art_quick_method_entry_hook
++     brk 0  // Unreached
++ END art_quick_method_entry_hook
++ 
++-    .extern artMethodExitHook
+++    .extern ASM_SYMBOL_PREFIXartMethodExitHook
++ ENTRY art_quick_method_exit_hook
++     SETUP_SAVE_EVERYTHING_FRAME
++ 

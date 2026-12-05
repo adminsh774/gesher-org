@@ -1,0 +1,61 @@
+From 8676ae472e0b7c83009b25d915c504d9a48c52ec Mon Sep 17 00:00:00 2001
+From: Eagle <eagle@local>
+Date: Sat, 5 Dec 2026 05:49:18 +0000
+Subject: [PATCH] test: wire checkpoint-path gtest (0819)
+
+---
+ cmake/aosp/art_gtests.cmake         | 8 ++++++++
+ docs/posix.md                       | 7 +++++++
+ tests/art-gtests/build-test-jars.sh | 5 ++++-
+ 3 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/cmake/aosp/art_gtests.cmake b/cmake/aosp/art_gtests.cmake
+index de1ae253c..a44cdf570 100644
+--- a/cmake/aosp/art_gtests.cmake
++++ b/cmake/aosp/art_gtests.cmake
+@@ -96,3 +96,11 @@ art_gtest(art_libdexfile_tests SOURCES
+   ${_dxt}/test_dex_file_builder_test.cc
+   ${_dxt}/type_lookup_table_test.cc
+   ${_dxt}/utf_test.cc)
++
++# --- art_class_linker_tests (runtime/class_linker_test.cc) ----------------------
++# The ClassLinker checkpoint-path test (R3, patch 0818) + the rest of
++# ClassLinkerTest. Needs the test jars (tests/art-gtests/build-test-jars.sh)
++# and the bootclasspath jars (E2); not run on Windows CI until E2 lands
++# (docs/posix.md).
++art_gtest(art_class_linker_tests SOURCES
++  ${_art}/runtime/class_linker_test.cc)
+diff --git a/docs/posix.md b/docs/posix.md
+index be591cac4..16c2ff2ab 100644
+--- a/docs/posix.md
++++ b/docs/posix.md
+@@ -386,3 +386,10 @@ close the cross-process notifications gap.
+ (TerminateProcess); the exec track's waitpid should decode it the same way.
+ `app/build.prop`'s `persist.sys.timezone=UTC` should go if RuntimeInit's time
+ zone supplier is ever installed.
++
++Not run on Windows: `art_class_linker_tests` (R3 checkpoint-path
++test, patch 0818) — its fixture, `CommonRuntimeTest`, starts a
++runtime on the host build's whole boot class path, which the
++gtest layout does not have (E2); the runtime aborts without it,
++as with `FlagsTests*`. The Linux control (S5) rides as a
++follow-up PR after D (native-toolchain leg).
+diff --git a/tests/art-gtests/build-test-jars.sh b/tests/art-gtests/build-test-jars.sh
+index 0f23fa463..81e739295 100755
+--- a/tests/art-gtests/build-test-jars.sh
++++ b/tests/art-gtests/build-test-jars.sh
+@@ -34,7 +34,10 @@ with zipfile.ZipFile(jar, "w", zipfile.ZIP_DEFLATED) as z:
+ PY
+ }
+ 
+-for name in Main Nested Lookup GetMethodSignature MultiDex; do
++for name in Main Nested Lookup GetMethodSignature MultiDex MyClass CheckpointTest AllFields ErroneousInit Interfaces MethodTypes Statics StaticsFromCode; do
++# MultiDexContainer: no test/ source dir in r4 (pre-existing gap, E2) —
++# GetDexFilesFromMultiDexContainer needs its jar produced another way
++# before the full ClassLinkerTest suite can run.
+   mkdir -p "$work/$name/classes" "$work/$name/dex"
+   javac -encoding UTF-8 --release 8 -nowarn -proc:none -d "$work/$name/classes" \
+     $(find "$tests/$name" -name '*.java')
+-- 
+2.43.0
+
