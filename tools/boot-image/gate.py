@@ -93,12 +93,19 @@ DEFAULT_FILTERS = ['speed-profile', 'speed-profile', 'speed']
 
 BAD_STRING_PATTERNS = [
     ('Windows drive path', re.compile(r'[A-Za-z]:\\')),
-    ('".exe"', re.compile(r'\.exe', re.I)),
-    ('"windows"', re.compile(r'windows', re.I)),
+    # Extension, not substring: ".Executor" (java.util.concurrent) is
+    # not host state (CI #275).
+    ('".exe"', re.compile(r'\.exe(?![A-Za-z0-9])', re.I)),
+    ('"windows"', re.compile(r'\bwindows\b', re.I)),
     ('"x86_64"', re.compile(r'x86_64', re.I)),
 ]
 HOST_ARCH_NAMES = {'amd64', 'x86_64', 'x86', 'i386', 'i686', 'arm64', 'aarch64'}
 HOST_OS_NAMES = {'windows', 'windows 10', 'windows 11', 'win32', 'linux', 'mac os x', 'macos', 'darwin'}
+# Synonyms name the same platform; host contamination shows as a
+# different platform (amd64/windows), not as the synonym spelling.
+ARCH_SYNONYMS = {'aarch64': 'arm64', 'arm64': 'aarch64'}
+OS_SYNONYMS = {'mac os x': {'macos', 'darwin'}, 'macos': {'mac os x', 'darwin'},
+               'darwin': {'mac os x', 'macos'}}
 
 
 class GateFail(Exception):
@@ -867,9 +874,9 @@ def check_strings(args, lay):
                 fail('strings', 'host state in the image: %s at dump line %d: %s' % (label, lineno, line.strip()[:160]))
         for m in re.finditer(r'"([^"]*)"', line):
             v = m.group(1).strip().lower()
-            if v in HOST_ARCH_NAMES and v != args.expect_os_arch.lower():
+            if v in HOST_ARCH_NAMES and v != args.expect_os_arch.lower() and ARCH_SYNONYMS.get(v) != args.expect_os_arch.lower():
                 fail('strings', 'os.arch-like value %r (expected %r) at dump line %d' % (m.group(1), args.expect_os_arch, lineno))
-            if args.expect_os_name and v in HOST_OS_NAMES and v != args.expect_os_name.lower():
+            if args.expect_os_name and v in HOST_OS_NAMES and v != args.expect_os_name.lower() and v not in OS_SYNONYMS.get(args.expect_os_name.lower(), set()):
                 fail('strings', 'os.name-like value %r (expected %r) at dump line %d' % (m.group(1), args.expect_os_name, lineno))
 
 

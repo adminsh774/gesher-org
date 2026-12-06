@@ -412,6 +412,9 @@ def main():
         with open(bad, 'w') as f:
             f.write('String "hello"\nString "C:\\Users\\runneradmin\\boot-image"\n')
         control('(iii) Windows path in the string dump', 'strings', base[:-1] + [bad])
+        with open(bad, 'w') as f:
+            f.write('processReaperExecutor: null   java.util.concurrent.Executor\nString "arm64"\nString "Mac OS X"\n')
+        control('".Executor" + os.arch synonym arm64 pass', None, base[:-1] + [bad], expect_pass=True)
         for text, label in (('String "gesher.exe"\n', '".exe" in the string dump'),
                             ('String "Windows 10"\n', '"windows" in the string dump'),
                             ('String "amd64"\n', 'os.arch amd64 in the string dump')):
