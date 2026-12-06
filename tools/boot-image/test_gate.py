@@ -283,9 +283,13 @@ elif has('--image='):
         # Real ART rejects bare boot-image locations (CI #270).
         sys.stderr.write('Boot image location must have a / in it\n')
         sys.exit(1)
-    if not any(x.startswith('-Xbootclasspath:') and len(x) > 16 for x in a):
+    if any(x.startswith('-Xbootclasspath') for x in a):
+        # Real oatdump rejects runtime -X arguments (CI #272).
+        sys.stderr.write('Unknown argument\n')
+        sys.exit(1)
+    if not os.environ.get('BOOTCLASSPATH'):
         # Real ART creates a runtime and refuses an empty boot
-        # classpath (CI #271).
+        # classpath (CI #271); oatdump takes it from the environment.
         sys.stderr.write('Boot classpath is empty\n')
         sys.exit(1)
     if cfg.get('require_jars_beside_image'):

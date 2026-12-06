@@ -294,7 +294,7 @@ def _cap(text):
     return text[:1000] + '\n...[truncated]...\n' + text[-1000:]
 
 
-def run_oatdump(args, extra, cwd=None):
+def run_oatdump(args, extra, cwd=None, env_extra=None):
     # A script oatdump (the test suite's fake, or a wrapper) cannot be
     # exec'd directly on Windows (WinError 193: no shebang support), so
     # run .py oatdumps through this interpreter. A real oatdump binary
@@ -308,7 +308,11 @@ def run_oatdump(args, extra, cwd=None):
     if args.oatdump.lower().endswith('.py'):
         cmd = [sys.executable] + cmd
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=args.oatdump_timeout, cwd=cwd)
+        env = None
+        if env_extra:
+            env = dict(os.environ)
+            env.update(env_extra)
+        r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=args.oatdump_timeout, cwd=cwd, env=env)
     except (OSError, subprocess.TimeoutExpired) as e:
         fail('oatdump', 'cannot run %s: %s' % (' '.join(cmd[:3]), e))
     return r, cmd
@@ -829,11 +833,13 @@ def image_strings(args, lay):
         jars += sorted(j for j in os.listdir(stage)
                        if j.endswith('.jar') and j not in jars)
         bcp = ':'.join('./' + j for j in jars)
+        # oatdump rejects -Xbootclasspath as an argument (CI #272);
+        # its runtime takes the boot classpath from the BOOTCLASSPATH
+        # environment variable (the on-device route).
         r, cmd = run_oatdump(args, ['--image=' + imgs,
-                                    '-Xbootclasspath:' + bcp,
-                                    '-Xbootclasspath-locations:' + ':'.join(jars),
                                     '--no-disassemble', '--no-dump:vmap'],
-                             cwd=os.path.abspath(stage))
+                             cwd=os.path.abspath(stage),
+                             env_extra={'BOOTCLASSPATH': bcp})
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     if r.returncode != 0:
