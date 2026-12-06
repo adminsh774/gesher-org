@@ -810,12 +810,19 @@ def image_strings(args, lay):
     # corrupt the list (CI #268 usage error).
     stage = tempfile.mkdtemp(prefix='gate-strings-', dir='.')
     try:
+        # ART resolves image components through GetSystemImageFilename,
+        # which inserts the ISA subdir before the basename: location
+        # ./boot.art is opened as ./arm64/boot.art (CI #274). Stage
+        # images/oats/vdex under arm64/; jars stay flat (the runtime
+        # resolves BCP jars against the stage root, CI #274 log).
+        isa_dir = os.path.join(stage, 'arm64')
+        os.makedirs(isa_dir, exist_ok=True)
         for c in lay.chunks:
             for img in c['images']:
                 for ext in ('.art', '.oat', '.vdex'):
                     src = os.path.join(args.image_dir, img + ext)
                     if os.path.exists(src):
-                        shutil.copy2(src, os.path.join(stage, img + ext))
+                        shutil.copy2(src, os.path.join(isa_dir, img + ext))
         for name in os.listdir(args.jars_dir):
             if name.endswith('.jar'):
                 shutil.copy2(os.path.join(args.jars_dir, name), os.path.join(stage, name))

@@ -295,6 +295,15 @@ elif has('--image='):
         # the BOOTCLASSPATH env var alone leaves it empty (CI #273).
         sys.stderr.write('Boot classpath is empty\n')
         sys.exit(1)
+    # ART inserts the ISA subdir before the image basename
+    # (GetSystemImageFilename): ./boot.art opens ./arm64/boot.art;
+    # a flat-only stage aborts with "No image spaces" (CI #274).
+    for _im in imgs:
+        _d = os.path.dirname(_im)
+        _sys = os.path.join(_d, 'arm64', os.path.basename(_im)) if _d else _im
+        if not os.path.exists(_sys):
+            sys.stderr.write('Unable to open file "%%s": No such file or directory\nNo image spaces. Unable to continue.\n' %% _sys)
+            sys.exit(1)
     if cfg.get('require_jars_beside_image'):
         d = os.path.dirname(imgs[0]) or '.'
         if not any(n.endswith('.jar') for n in os.listdir(d)):
