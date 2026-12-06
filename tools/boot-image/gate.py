@@ -297,7 +297,7 @@ def run_oatdump(args, extra):
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=args.oatdump_timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
-        fail('oatdump', 'cannot run %s: %s' % (' '.join(cmd[:3]), e))
+        fail('oatdump', 'cannot run %s: %s' % (' '.join(cmd), e))
     return r, cmd
 
 
@@ -598,11 +598,14 @@ def sample_oat_disassembly(args, oat_path):
         fail('disassembly', '%s has no compiled classes to sample (compiler filter produced no code?)' % name)
     sampled, saw_tr = 0, False
     first_seg = ''
+    classes_examined = 0
+    exhausted = True
     # The method budget is a floor, not a cap, for the thread-register
     # search: the first compiled classes can be trivial methods that
     # never touch x19 (CI 255), so keep sampling until the TR is seen
     # or the class list is exhausted.
     for desc, _status, _kind in classes:
+        classes_examined += 1
         dotted = desc[1:-1].replace('/', '.')
         r, cmd = run_oatdump(args, ['--oat-file=' + oat_path, '--class-filter=' + dotted, '--no-dump:vmap'])
         if r.returncode != 0:
@@ -627,12 +630,15 @@ def sample_oat_disassembly(args, oat_path):
                 saw_tr = True
             sampled += 1
             if sampled >= args.disasm_methods and saw_tr:
+                exhausted = False
                 break
         if sampled >= args.disasm_methods and saw_tr:
+            exhausted = False
             break
     if not saw_tr:
-        print('  disassembly evidence (%s): %d methods sampled, first: %s'
-              % (name, sampled, first_seg[:160]))
+        print('  disassembly evidence (%s): %d methods sampled, %d of %d compiled classes examined, class list %s, first: %s'
+              % (name, sampled, classes_examined, len(classes),
+                 'EXHAUSTED' if exhausted else 'not exhausted', first_seg[:160]))
     return sampled, saw_tr
 
 

@@ -257,7 +257,7 @@ elif has('--class-filter='):
             for k in range(4):
                 print('      0x%%08x: d10083ff\tsub sp, sp, #0x20 (32)' %% (0x1000 + 4 * k))
             filt = [x for x in a if x.startswith('--class-filter=')][0].split('=', 1)[1]
-            if not (cfg.get('tr_late') and filt == 'java.lang.Object'):
+            if not cfg.get('no_tr') and not (cfg.get('tr_late') and filt == 'java.lang.Object'):
                 print('      0x00001010: f9400a73\tldr x19, [x19, #16]')
         else:
             print('      NO CODE!')
@@ -393,6 +393,22 @@ def main():
                 ['--image-dir', good, '--jars-dir', jars,
                  '--oatdump', make_oatdump(root, tr_late=True, methods=3),
                  '--strings-dump', os.path.join(root, 'strings.txt')], expect_pass=True)
+        control('thread register beyond the method budget still passes (floor, not cap)', None,
+                ['--image-dir', good, '--jars-dir', jars,
+                 '--oatdump', make_oatdump(root, tr_late=True, methods=10),
+                 '--strings-dump', os.path.join(root, 'strings.txt')], expect_pass=True)
+        control('no thread register anywhere fails the gate', 'disassembly',
+                ['--image-dir', good, '--jars-dir', jars,
+                 '--oatdump', make_oatdump(root, no_tr=True),
+                 '--strings-dump', os.path.join(root, 'strings.txt')])
+        code, out = run_gate('--image-dir', good, '--jars-dir', jars,
+                             '--oatdump', make_oatdump(root, no_tr=True),
+                             '--strings-dump', os.path.join(root, 'strings.txt'))
+        okk = (code == 1 and 'no sampled method touches x19' in out
+               and '3 of 3 compiled classes examined, class list EXHAUSTED' in out)
+        results.append(('x19-absent evidence lines report exhaustive coverage', okk))
+        print('%s %-62s %s' % ('PASS' if okk else 'FAIL', 'x19-absent evidence lines report exhaustive coverage',
+                               'EXHAUSTED evidence present' if okk else out.strip()[-200:]))
         control('extension oat with no compiled code', 'disassembly',
                 ['--image-dir', good, '--jars-dir', jars,
                  '--oatdump', make_oatdump(root, no_code_oats=['boot-framework.oat']),
