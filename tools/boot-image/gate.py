@@ -598,17 +598,22 @@ def word_touches_tr(w):
     if (w & 0x3F000000) == 0x39000000 and rn == 19:
         return True
     # LDR/STR (immediate, pre/post-index and unscaled): xx 111 0 00
-    if (w & 0x3F200C00) == 0x38000400 and rn == 19:
+    if (w & 0x3F200C00) in (0x38000400, 0x38000000) and rn == 19:
         return True
     # LDR literal: xx 011 0 00
     if (w & 0x3F000000) == 0x18000000 and rd == 19:
         return True
-    # Data-processing (register) and immediate: Rd/Rn/Rm == 19
-    if (w & 0x1C000000) in (0x0A000000, 0x10000000, 0x12000000, 0x1A000000):
+    # Data-processing (register): Rd/Rn/Rm == 19 (all three are registers)
+    if (w & 0x0E000000) == 0x0A000000:
         return 19 in (rd, rn, rm)
-    # Move wide / PC-rel: Rd == 19
-    if (w & 0x1F000000) in (0x10000000, 0x12000000, 0x1A000000):
+    # Move wide / PC-rel: Rd == 19 (checked before DP-immediate:
+    # MOVZ x0,#0x13 has 19 in its immediate bits, not a register)
+    if (w & 0x1F800000) == 0x12800000 or (w & 0x1F000000) == 0x10000000:
         return rd == 19
+    # Data-processing (immediate): Rd/Rn are registers, Rm field is
+    # immediate bits
+    if (w & 0x1C000000) == 0x10000000:
+        return 19 in (rd, rn)
     return False
 
 

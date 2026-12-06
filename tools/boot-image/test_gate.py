@@ -257,6 +257,10 @@ elif has('--class-filter='):
             # oatdump built without a disassembler: hex word rows only.
             filt = [x for x in a if x.startswith('--class-filter=')][0].split('=', 1)[1]
             words = ['d10083ff', 'd10083ff', 'd10083ff', 'd10083ff']
+            if cfg.get('fp_words'):
+                # immediate bits that must not read as x19: MOVZ x0,#0x13,
+                # ADR x0,#0x104c, ADD x0,x0,#0x4c0
+                words = ['d2800260', '1000a280', '91013000', 'd10083ff']
             if not cfg.get('no_tr') and not (cfg.get('tr_late') and filt == 'java.lang.Object'):
                 words[3] = 'f9400a73'
             print('      0x00001000: ' + ' '.join(words))
@@ -423,6 +427,10 @@ def main():
         control('hex-only output without the thread register fails', 'disassembly',
                 ['--image-dir', good, '--jars-dir', jars,
                  '--oatdump', make_oatdump(root, hex_only=True, no_tr=True),
+                 '--strings-dump', os.path.join(root, 'strings.txt')])
+        control('hex-only immediate fields do not read as the thread register', 'disassembly',
+                ['--image-dir', good, '--jars-dir', jars,
+                 '--oatdump', make_oatdump(root, hex_only=True, no_tr=True, fp_words=True),
                  '--strings-dump', os.path.join(root, 'strings.txt')])
         control('extension oat with no compiled code', 'disassembly',
                 ['--image-dir', good, '--jars-dir', jars,
