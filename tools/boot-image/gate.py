@@ -97,7 +97,7 @@ BAD_STRING_PATTERNS = [
     # not host state (CI #275).
     ('".exe"', re.compile(r'\.exe(?![A-Za-z0-9])', re.I)),
     ('"windows"', re.compile(r'\bwindows(?:_nt|10|11)?\b', re.I)),
-    ('"x86_64"', re.compile(r'x86_64', re.I)),
+    ('"x86_64"', re.compile(r'(?:[/=\-])x86_64|x86_64(?:/|\.(?:oat|art|so|vdex))', re.I)),
 ]
 HOST_ARCH_NAMES = {'amd64', 'x86_64', 'x86', 'i386', 'i686', 'arm64', 'aarch64'}
 HOST_OS_NAMES = {'windows', 'windows 10', 'windows 11', 'win32', 'linux', 'mac os x', 'macos', 'darwin'}
@@ -868,18 +868,24 @@ def image_strings(args, lay):
 
 def check_strings(args, lay):
     text = image_strings(args, lay)
+    hits = []
     for lineno, line in enumerate(text.splitlines(), 1):
         scan = re.sub(r'%\d+\$[#0\- +]*\d*(?:\.\d+)?[diouxXeEfFgGaAcspn]', '', line)
         scan = re.sub(r'%[#0\- +]*\d*(?:\.\d+)?[diouxXeEfFgGaAcspn%]', '', scan)
         for label, rx in BAD_STRING_PATTERNS:
             if rx.search(scan):
-                fail('strings', 'host state in the image: %s at dump line %d: %s' % (label, lineno, line.strip()[:160]))
+                hits.append('host state in the image: %s at dump line %d: %s' % (label, lineno, line.strip()[:160]))
+        low = line.lower()
         for m in re.finditer(r'"([^"]*)"', line):
             v = m.group(1).strip().lower()
-            if v in HOST_ARCH_NAMES and v != args.expect_os_arch.lower() and ARCH_SYNONYMS.get(v) != args.expect_os_arch.lower():
-                fail('strings', 'os.arch-like value %r (expected %r) at dump line %d' % (m.group(1), args.expect_os_arch, lineno))
-            if args.expect_os_name and v in HOST_OS_NAMES and v != args.expect_os_name.lower() and v not in OS_SYNONYMS.get(args.expect_os_name.lower(), set()):
-                fail('strings', 'os.name-like value %r (expected %r) at dump line %d' % (m.group(1), args.expect_os_name, lineno))
+            if 'os.arch' in low and v in HOST_ARCH_NAMES and v != args.expect_os_arch.lower() and ARCH_SYNONYMS.get(v) != args.expect_os_arch.lower():
+                hits.append('os.arch value %r (expected %r) at dump line %d: %s' % (m.group(1), args.expect_os_arch, lineno, line.strip()[:160]))
+            if 'os.name' in low and args.expect_os_name and v in HOST_OS_NAMES and v != args.expect_os_name.lower() and v not in OS_SYNONYMS.get(args.expect_os_name.lower(), set()):
+                hits.append('os.name value %r (expected %r) at dump line %d: %s' % (m.group(1), args.expect_os_name, lineno, line.strip()[:160]))
+    if hits:
+        shown = hits[:25]
+        extra = '' if len(hits) <= 25 else ' (+%d more)' % (len(hits) - 25)
+        fail('strings', '%d hit(s)%s: %s' % (len(hits), extra, ' | '.join(shown)))
 
 
 def sha256(path):

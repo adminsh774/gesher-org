@@ -465,10 +465,16 @@ def main():
         control('drive path after space still fails', 'strings', base[:-1] + [bad])
         for text, label in (('String "gesher.exe"\n', '".exe" in the string dump'),
                             ('String "Windows 10"\n', '"windows" in the string dump'),
-                            ('String "amd64"\n', 'os.arch amd64 in the string dump')):
+                            ('const-string "os.arch" "amd64"\n', 'os.arch amd64 in property context')):
             with open(bad, 'w') as f:
                 f.write(text)
             control(label, 'strings', base[:-1] + [bad])
+        with open(bad, 'w') as f:
+            f.write('const-string "x86"\nconst-string "x86_64"\nconst-string "Gesher runs x86_64 and arm64-v8a"\n')
+        control('bare arch const-strings pass (string-table entries)', None, base[:-1] + [bad], expect_pass=True)
+        with open(bad, 'w') as f:
+            f.write('const-string "--instruction-set=x86_64"\n')
+        control('x86_64 in flag context still fails', 'strings', base[:-1] + [bad])
 
         control('4 KiB-aligned oat segments', 'elf', ['--image-dir', build_image(root, 'align4k', align=4096)] + base[2:])
         control('image_begin not 16 KiB aligned', 'image-header',
@@ -547,7 +553,7 @@ def main():
                  '--oatdump', make_oatdump(root, strings_by_image=by_image)])
         oatdump = make_oatdump(root)   # restore
         with open(bad, 'w') as f:
-            f.write('String "Linux"\n')
+            f.write('const-string "os.name" "Linux"\n')
         control('os.name Linux with --expect-os-name Mac OS X', 'strings',
                 base[:-1] + [bad, '--expect-os-name', 'Mac OS X'])
         control('os.name Mac OS X passes with --expect-os-name', None,
