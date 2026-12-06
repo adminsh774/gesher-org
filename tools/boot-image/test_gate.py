@@ -256,7 +256,9 @@ elif has('--class-filter='):
         if cfg['disassemble']:
             for k in range(4):
                 print('      0x%%08x: d10083ff\tsub sp, sp, #0x20 (32)' %% (0x1000 + 4 * k))
-            print('      0x00001010: f9400a73\tldr x19, [x19, #16]')
+            filt = [x for x in a if x.startswith('--class-filter=')][0].split('=', 1)[1]
+            if not (cfg.get('tr_late') and filt == 'java.lang.Object'):
+                print('      0x00001010: f9400a73\tldr x19, [x19, #16]')
         else:
             print('      NO CODE!')
 elif has('--image='):
@@ -387,6 +389,10 @@ def main():
         control('oatdump cannot disassemble arm64 (no skip)', 'disassembly',
                 ['--image-dir', good, '--jars-dir', jars, '--oatdump', make_oatdump(root, disassemble=False),
                  '--strings-dump', os.path.join(root, 'strings.txt')])
+        control('thread register only in later classes still passes', None,
+                ['--image-dir', good, '--jars-dir', jars,
+                 '--oatdump', make_oatdump(root, tr_late=True, methods=3),
+                 '--strings-dump', os.path.join(root, 'strings.txt')], expect_pass=True)
         control('extension oat with no compiled code', 'disassembly',
                 ['--image-dir', good, '--jars-dir', jars,
                  '--oatdump', make_oatdump(root, no_code_oats=['boot-framework.oat']),

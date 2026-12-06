@@ -597,7 +597,12 @@ def sample_oat_disassembly(args, oat_path):
     if not classes:
         fail('disassembly', '%s has no compiled classes to sample (compiler filter produced no code?)' % name)
     sampled, saw_tr = 0, False
-    for desc, _status, _kind in classes[:args.disasm_classes]:
+    first_seg = ''
+    # The method budget is a floor, not a cap, for the thread-register
+    # search: the first compiled classes can be trivial methods that
+    # never touch x19 (CI 255), so keep sampling until the TR is seen
+    # or the class list is exhausted.
+    for desc, _status, _kind in classes:
         dotted = desc[1:-1].replace('/', '.')
         r, cmd = run_oatdump(args, ['--oat-file=' + oat_path, '--class-filter=' + dotted, '--no-dump:vmap'])
         if r.returncode != 0:
@@ -616,13 +621,18 @@ def sample_oat_disassembly(args, oat_path):
                      % (dotted, name, m.group(1)))
             if re.search(r'\b(x86|rax|rsp|rbp|push|pushq)\b', seg) and not re.search(r'\b(sp|x\d+|w\d+)\b', seg):
                 fail('disassembly', '%s (%s): disassembly is not arm64' % (dotted, name))
-            if re.search(r'\bx19\b', seg):
+            if not first_seg:
+                first_seg = seg.strip().splitlines()[0] if seg.strip() else ''
+            if re.search(r'\b[xw]19\b', seg):
                 saw_tr = True
             sampled += 1
-            if sampled >= args.disasm_methods:
+            if sampled >= args.disasm_methods and saw_tr:
                 break
-        if sampled >= args.disasm_methods:
+        if sampled >= args.disasm_methods and saw_tr:
             break
+    if not saw_tr:
+        print('  disassembly evidence (%s): %d methods sampled, first: %s'
+              % (name, sampled, first_seg[:160]))
     return sampled, saw_tr
 
 
