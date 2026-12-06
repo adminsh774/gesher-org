@@ -415,6 +415,12 @@ def main():
         with open(bad, 'w') as f:
             f.write('processReaperExecutor: null   java.util.concurrent.Executor\nString "arm64"\nString "Mac OS X"\n')
         control('".Executor" + os.arch synonym arm64 pass', None, base[:-1] + [bad], expect_pass=True)
+        with open(bad, 'w') as f:
+            f.write('String "CredOwner:\\n\\tPrincipal Class = {0}"\n')
+        control('CredOwner drive-letter false positive pass', None, base[:-1] + [bad], expect_pass=True)
+        with open(bad, 'w') as f:
+            f.write('String "C:\\Windows\\System32"\n')
+        control('real drive path still fails', 'strings', base[:-1] + [bad])
         for text, label in (('String "gesher.exe"\n', '".exe" in the string dump'),
                             ('String "Windows 10"\n', '"windows" in the string dump'),
                             ('String "amd64"\n', 'os.arch amd64 in the string dump')):
