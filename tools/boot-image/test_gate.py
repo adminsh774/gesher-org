@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -365,6 +366,36 @@ def main():
 
         control('baseline: good arm64 image passes', None, base, expect_pass=True)
 
+        # dex-origin subtraction units: hand-built dex string table
+        def make_dex_with_strings(strings):
+            header = bytearray(0x70)
+            header[0:4] = b'dex\n'
+            ids_off = 0x70
+            data_off = ids_off + 4 * len(strings)
+            ids = b''
+            blob = b''
+            for s in strings:
+                ids += struct.pack('<I', data_off + len(blob))
+                raw = s.encode('utf-8')
+                blob += bytes([len(s)]) + raw + b'\x00'
+            struct.pack_into('<II', header, 0x38, len(strings), ids_off)
+            out = bytes(header) + ids + blob
+            out = out[:0x20] + struct.pack('<I', len(out)) + out[0x24:]
+            return out
+        dexdir = os.path.join(root, 'dexjars')
+        os.makedirs(dexdir)
+        with zipfile.ZipFile(os.path.join(dexdir, 'x.jar'), 'w') as z:
+            z.writestr('classes.dex', make_dex_with_strings(['C:\\Windows', '--instruction-set=x86_64', 'Separate windows', 'tab\tsep']))
+        got = gate.dex_string_constants(dexdir)
+        okk = got == {'C:\\Windows', '--instruction-set=x86_64', 'Separate windows', 'tab\tsep'}
+        results.append(('dex string constants extracted exact', okk))
+        print('%s %-62s %s' % ('PASS' if okk else 'FAIL', 'dex string constants extracted exact', sorted(got)))
+        okk = gate._unescape_dump_value('tab\\tsep') == 'tab\tsep' and gate._unescape_dump_value('C:\\\\Windows') == 'C:\\Windows'
+        okk = okk and gate._unescape_dump_value('a\\\\nb') == 'a\\nb' and gate._unescape_dump_value('caf\\u00e9') == 'café' and gate._unescape_dump_value('x\\0y') == 'x\x00y'
+        okk = okk and gate._unescape_dump_value('\\ud83d\\ude00') == '\U0001f600'
+        results.append(('dump value unescape round-trips', okk))
+        print('%s %-62s %s' % ('PASS' if okk else 'FAIL', 'dump value unescape round-trips', ''))
+
         # (i) the x86_64 image passed as the arm64 image
         x86 = build_image(root, 'x86', machine=62)
         control('(i) x86_64 image as the arm64 image (e_machine)', 'elf',
@@ -475,6 +506,18 @@ def main():
         with open(bad, 'w') as f:
             f.write('const-string "--instruction-set=x86_64"\n')
         control('x86_64 in flag context still fails', 'strings', base[:-1] + [bad])
+        with open(bad, 'w') as f:
+            f.write('const-string "x86_64-linux-gnu"\n')
+        control('x86_64 target triple still fails', 'strings', base[:-1] + [bad])
+        with open(bad, 'w') as f:
+            f.write('String "os.arch"\nString "x86"\n')
+        control('os.arch key/value on adjacent lines fails', 'strings', base[:-1] + [bad])
+        for text, label in (('const-string "x86_64:"\n', 'x86_64 colon form fails'),
+                            ('const-string "(x86_64)"\n', 'x86_64 paren form fails'),
+                            ('const-string "x86_64.jar"\n', 'x86_64 jar form fails')):
+            with open(bad, 'w') as f:
+                f.write(text)
+            control(label, 'strings', base[:-1] + [bad])
 
         control('4 KiB-aligned oat segments', 'elf', ['--image-dir', build_image(root, 'align4k', align=4096)] + base[2:])
         control('image_begin not 16 KiB aligned', 'image-header',

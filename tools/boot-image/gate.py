@@ -97,7 +97,7 @@ BAD_STRING_PATTERNS = [
     # not host state (CI #275).
     ('".exe"', re.compile(r'\.exe(?![A-Za-z0-9])', re.I)),
     ('"windows"', re.compile(r'\bwindows(?:_nt|10|11)?\b', re.I)),
-    ('"x86_64"', re.compile(r'(?:[/=\-])x86_64|x86_64(?:/|\.(?:oat|art|so|vdex))', re.I)),
+    ('"x86_64"', re.compile(r'(?:[/=\-])x86_64|x86_64(?:/|\.(?:oat|art|so|vdex|jar|dex))|x86_64-(?:linux|gnu|android|pc|apple|mingw|msvc)|x86_64(?=[:\)\]])|\\x86_64\\', re.I)),
 ]
 HOST_ARCH_NAMES = {'amd64', 'x86_64', 'x86', 'i386', 'i686', 'arm64', 'aarch64'}
 HOST_OS_NAMES = {'windows', 'windows 10', 'windows 11', 'win32', 'linux', 'mac os x', 'macos', 'darwin'}
@@ -173,6 +173,98 @@ def multidex_checksum(crcs):
     for x in crcs:
         c ^= x
     return c
+
+
+def _uleb128(data, off):
+    result = 0
+    shift = 0
+    while True:
+        b = data[off]
+        off += 1
+        result |= (b & 0x7F) << shift
+        if not b & 0x80:
+            return result, off
+        shift += 7
+
+
+def _mutf8_decode(raw):
+    out = []
+    i = 0
+    while i < len(raw):
+        b = raw[i]
+        if b < 0x80:
+            out.append(chr(b))
+            i += 1
+        elif b & 0xE0 == 0xC0:
+            out.append(chr(((b & 0x1F) << 6) | (raw[i + 1] & 0x3F)))
+            i += 2
+        else:
+            out.append(chr(((b & 0x0F) << 12) | ((raw[i + 1] & 0x3F) << 6) | (raw[i + 2] & 0x3F)))
+            i += 3
+    s = ''.join(out)
+    return s.encode('utf-16-le', 'surrogatepass').decode('utf-16-le', 'replace')
+
+
+def dex_string_constants(jars_dir):
+    """Exact string-constant values of every classes*.dex in the input jars.
+
+    The strings scan subtracts these: a dump string explainable by input
+    dex is product content by design, whatever it mentions. Host state is
+    what remains unexplained."""
+    values = set()
+    for name in sorted(os.listdir(jars_dir)):
+        if not name.endswith('.jar'):
+            continue
+        try:
+            zf = zipfile.ZipFile(os.path.join(jars_dir, name))
+        except zipfile.BadZipFile:
+            fail('strings', 'input jar %s is not a readable zip' % name)
+        with zf as z:
+            for info in z.infolist():
+                if not re.fullmatch(r'classes\d*\.dex', info.filename):
+                    continue
+                data = z.read(info.filename)
+                if data[:4] != b'dex\n' or len(data) < 0x40:
+                    continue
+                if struct.unpack_from('<I', data, 0x20)[0] != len(data):
+                    continue
+                try:
+                    size, off = struct.unpack_from('<II', data, 0x38)
+                    if off + 4 * size > len(data):
+                        raise ValueError('string_ids table out of bounds')
+                    for i in range(size):
+                        soff = struct.unpack_from('<I', data, off + 4 * i)[0]
+                        if soff >= len(data):
+                            raise ValueError('string offset out of bounds')
+                        _, p = _uleb128(data, soff)
+                        end = data.index(b'\x00', p)
+                        values.add(_mutf8_decode(data[p:end]))
+                except (struct.error, IndexError, ValueError) as e:
+                    fail('strings', 'dex %s in %s does not parse: %s' % (info.filename, name, e))
+    return values
+
+
+def _unescape_dump_value(v):
+    def rep(m):
+        e = m.group(1)
+        if e == 'n':
+            return '\n'
+        if e == 't':
+            return '\t'
+        if e == 'r':
+            return '\r'
+        if e == '0':
+            return '\x00'
+        if e == '"':
+            return '"'
+        if e == '\\':
+            return '\\'
+        if e.startswith('u'):
+            return chr(int(e[1:], 16))
+        if e.startswith('x'):
+            return chr(int(e[1:], 16))
+        return m.group(0)
+    return re.sub(r'\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)', rep, v).encode('utf-16-le', 'surrogatepass').decode('utf-16-le', 'replace')
 
 
 class Elf:
@@ -868,20 +960,26 @@ def image_strings(args, lay):
 
 def check_strings(args, lay):
     text = image_strings(args, lay)
+    dex_values = dex_string_constants(args.jars_dir)
     hits = []
+    armed = None
     for lineno, line in enumerate(text.splitlines(), 1):
         scan = re.sub(r'%\d+\$[#0\- +]*\d*(?:\.\d+)?[diouxXeEfFgGaAcspn]', '', line)
         scan = re.sub(r'%[#0\- +]*\d*(?:\.\d+)?[diouxXeEfFgGaAcspn%]', '', scan)
+        scan = re.sub(r'"((?:\\.|[^"\\])*)"',
+                      lambda m: '""' if _unescape_dump_value(m.group(1)) in dex_values else m.group(0),
+                      scan)
         for label, rx in BAD_STRING_PATTERNS:
             if rx.search(scan):
                 hits.append('host state in the image: %s at dump line %d: %s' % (label, lineno, line.strip()[:160]))
         low = line.lower()
-        for m in re.finditer(r'"([^"]*)"', line):
+        for m in re.finditer(r'"((?:\\.|[^"\\])*)"', line):
             v = m.group(1).strip().lower()
-            if 'os.arch' in low and v in HOST_ARCH_NAMES and v != args.expect_os_arch.lower() and ARCH_SYNONYMS.get(v) != args.expect_os_arch.lower():
+            if ('os.arch' in low or armed == 'os.arch') and v in HOST_ARCH_NAMES and v != args.expect_os_arch.lower() and ARCH_SYNONYMS.get(v) != args.expect_os_arch.lower():
                 hits.append('os.arch value %r (expected %r) at dump line %d: %s' % (m.group(1), args.expect_os_arch, lineno, line.strip()[:160]))
-            if 'os.name' in low and args.expect_os_name and v in HOST_OS_NAMES and v != args.expect_os_name.lower() and v not in OS_SYNONYMS.get(args.expect_os_name.lower(), set()):
+            if ('os.name' in low or armed == 'os.name') and args.expect_os_name and v in HOST_OS_NAMES and v != args.expect_os_name.lower() and v not in OS_SYNONYMS.get(args.expect_os_name.lower(), set()):
                 hits.append('os.name value %r (expected %r) at dump line %d: %s' % (m.group(1), args.expect_os_name, lineno, line.strip()[:160]))
+            armed = v if v in ('os.arch', 'os.name') else None
     if hits:
         shown = hits[:25]
         extra = '' if len(hits) <= 25 else ' (+%d more)' % (len(hits) - 25)
