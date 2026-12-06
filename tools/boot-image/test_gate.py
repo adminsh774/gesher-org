@@ -422,6 +422,30 @@ def main():
             f.write('const-string v4, "%s:\\tintCompact %d %d"\n')
         control('printf %s drive-letter false positive pass', None, base[:-1] + [bad], expect_pass=True)
         with open(bad, 'w') as f:
+            f.write('const-string v4, "%1$s:\\tintCompact"\n')
+        control('printf family 0 drive-letter false positive pass', None, base[:-1] + [bad], expect_pass=True)
+        with open(bad, 'w') as f:
+            f.write('const-string v4, "%-s:\\tintCompact"\n')
+        control('printf family 1 drive-letter false positive pass', None, base[:-1] + [bad], expect_pass=True)
+        with open(bad, 'w') as f:
+            f.write('const-string v4, "%2$s:\\tintCompact"\n')
+        control('printf family 2 drive-letter false positive pass', None, base[:-1] + [bad], expect_pass=True)
+        with open(bad, 'w') as f:
+            f.write('const-string v4, "%*d:\\tintCompact"\n')
+        control('printf family 3 drive-letter false positive pass', None, base[:-1] + [bad], expect_pass=True)
+        with open(bad, 'w') as f:
+            f.write('const-string v4, "%#x:\\tintCompact"\n')
+        control('printf family 4 drive-letter false positive pass', None, base[:-1] + [bad], expect_pass=True)
+        with open(bad, 'w') as f:
+            f.write('const-string v4, "% s:\\tintCompact"\n')
+        control('printf family 5 drive-letter false positive pass', None, base[:-1] + [bad], expect_pass=True)
+        with open(bad, 'w') as f:
+            f.write('const-string v4, "%+d:\\tintCompact"\n')
+        control('printf family 6 drive-letter false positive pass', None, base[:-1] + [bad], expect_pass=True)
+        with open(bad, 'w') as f:
+            f.write('const-string v4, "%.s:\\tintCompact"\n')
+        control('printf family 7 drive-letter false positive pass', None, base[:-1] + [bad], expect_pass=True)
+        with open(bad, 'w') as f:
             f.write('String "C:\\Windows\\System32"\n')
         control('real drive path still fails', 'strings', base[:-1] + [bad])
         with open(bad, 'w') as f:
