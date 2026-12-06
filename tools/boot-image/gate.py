@@ -581,6 +581,18 @@ INSN_RE = re.compile(r'^\s*0x[0-9a-fA-F]+:\s+[0-9a-fA-F]{8}\s+\S+', re.M)
 INSN_WORD_RE = re.compile(r'^\s*0x[0-9a-fA-F]+:\s+([0-9a-fA-F]{8})\b', re.M)
 
 
+# Decoder scope (Britney fd216da6 condition): covered families are
+# load/store unsigned-immediate, unscaled and pre/post-index forms,
+# data-processing register (Rd/Rn/Rm) and immediate (Rd/Rn), and
+# move-wide/PC-relative (Rd only). Out of scope: register-offset
+# loads/stores, LDP/STP pairs, CBZ/CBNZ, BR/BLR, and Rt=19 forms.
+# Encounter mechanism: an out-of-scope instruction decodes as
+# no-touch (a missed touch), never as a touch -- a false pass would
+# require a covered form with register field 19, which out-of-scope
+# forms cannot produce. The gate fails when no sampled method decodes
+# a touch, so out-of-scope families can only cause a false fail
+# (fail-closed for proving thread-register presence), never a
+# false pass.
 def word_touches_tr(w):
     """True if an AArch64 instruction word references x19/w19 (ART TR).
 
@@ -596,7 +608,7 @@ def word_touches_tr(w):
     if (w & 0x3F000000) == 0x39000000 and rn == 19:
         return True
     # LDR/STR (immediate, pre/post-index and unscaled): xx 111 0 00
-    if (w & 0x3F200C00) in (0x38000400, 0x38000000) and rn == 19:
+    if (w & 0x3F200C00) in (0x38000400, 0x38000000, 0x38000C00) and rn == 19:
         return True
     if (w & 0x3F000000) == 0x18000000 and rd == 19:
         return True
@@ -768,8 +780,28 @@ def image_strings(args, lay):
     # Every image's strings, not just the first of each chunk: host state
     # baked into a secondary image (boot-core-libart.art, boot-core-icu4j.art)
     # is the same defect as in the primary.
-    imgs = ':'.join(os.path.join(args.image_dir, img + '.art') for c in lay.chunks for img in c['images'])
-    r, cmd = run_oatdump(args, ['--image=' + imgs, '--no-disassemble', '--no-dump:vmap'])
+    # oatdump --image creates a runtime, which resolves the boot
+    # classpath jar names from the oat header against the oat file's
+    # directory (CI #266: "Boot classpath is empty" when the jars live
+    # only in --jars-dir). Stage images and jars side by side in a
+    # temp dir so the runtime can find them.
+    import shutil
+    import tempfile
+    stage = tempfile.mkdtemp(prefix='gate-strings-')
+    try:
+        for c in lay.chunks:
+            for img in c['images']:
+                for ext in ('.art', '.oat', '.vdex'):
+                    src = os.path.join(args.image_dir, img + ext)
+                    if os.path.exists(src):
+                        shutil.copy2(src, os.path.join(stage, img + ext))
+        for name in os.listdir(args.jars_dir):
+            if name.endswith('.jar'):
+                shutil.copy2(os.path.join(args.jars_dir, name), os.path.join(stage, name))
+        imgs = ':'.join(os.path.join(stage, img + '.art') for c in lay.chunks for img in c['images'])
+        r, cmd = run_oatdump(args, ['--image=' + imgs, '--no-disassemble', '--no-dump:vmap'])
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
     if r.returncode != 0:
         fail('strings', 'oatdump --image exited %d: %s' % (r.returncode, (r.stderr or r.stdout)[-400:]))
     if not r.stdout.strip():

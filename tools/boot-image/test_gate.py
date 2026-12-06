@@ -260,7 +260,9 @@ elif has('--class-filter='):
                 # immediate bits that must not read as x19: MOVZ x0,#0x13,
                 # ADR x0,#0x104c, ADD x0,x0,#0x4c0
                 words = ['d2800260', '1000a280', '91013000', 'd10083ff']
-            if not cfg.get('no_tr') and not (cfg.get('tr_late') and filt == 'java.lang.Object'):
+            if cfg.get('pre_index_only'):
+                words[3] = 'f8408e70'
+            elif not cfg.get('no_tr') and not (cfg.get('tr_late') and filt == 'java.lang.Object'):
                 words[3] = 'f9400a73'
             print('      0x00001000: ' + ' '.join(words))
         elif cfg['disassemble']:
@@ -277,6 +279,11 @@ elif has('--class-filter='):
             print('      NO CODE!')
 elif has('--image='):
     imgs = [x for x in a if x.startswith('--image=')][0].split('=', 1)[1].split(':')
+    if cfg.get('require_jars_beside_image'):
+        d = os.path.dirname(imgs[0])
+        if not any(n.endswith('.jar') for n in os.listdir(d)):
+            sys.stderr.write('Boot classpath is empty\nFailed to create runtime\n')
+            sys.exit(1)
     if 'strings_by_image' in cfg:
         for im in imgs:
             sys.stdout.write(cfg['strings_by_image'].get(os.path.basename(im), ''))
@@ -431,6 +438,26 @@ def main():
                 ['--image-dir', good, '--jars-dir', jars,
                  '--oatdump', make_oatdump(root, hex_only=True, no_tr=True, fp_words=True),
                  '--strings-dump', os.path.join(root, 'strings.txt')])
+        code, out = run_gate('--image-dir', good, '--jars-dir', jars,
+                             '--oatdump', make_oatdump(root, hex_only=True, no_tr=True),
+                             '--strings-dump', os.path.join(root, 'strings.txt'))
+        okk = code == 1 and 'EXHAUSTED' in out
+        results.append(('evidence line asserts EXHAUSTED on a full scan', okk))
+        print('%s %-62s %s' % ('PASS' if okk else 'FAIL',
+              'evidence line asserts EXHAUSTED on a full scan',
+              'EXHAUSTED present' if 'EXHAUSTED' in out else 'EXHAUSTED missing'))
+        code, out = run_gate('--image-dir', good, '--jars-dir', jars,
+                             '--oatdump', make_oatdump(root, hex_only=True, pre_index_only=True),
+                             '--strings-dump', os.path.join(root, 'strings.txt'))
+        okk = code == 0 and 'GATE PASS' in out
+        results.append(('pre-index load from the thread register decodes', okk))
+        print('%s %-62s %s' % ('PASS' if okk else 'FAIL',
+              'pre-index load from the thread register decodes',
+              'GATE PASS' if 'GATE PASS' in out else 'no pass'))
+        control('strings check stages jars beside the images', None,
+                ['--image-dir', good, '--jars-dir', jars,
+                 '--oatdump', make_oatdump(root, require_jars_beside_image=True)],
+                expect_pass=True)
         control('extension oat with no compiled code', 'disassembly',
                 ['--image-dir', good, '--jars-dir', jars,
                  '--oatdump', make_oatdump(root, no_code_oats=['boot-framework.oat']),
