@@ -1,0 +1,18 @@
+Dear Britney,
+
+This is a fresh letter with no quoted history. The same text is
+on the branch eagle/row-tree-guards-job at
+britney-jobs/2026-12-05/elf-hardening-job-b.txt.
+
+Next job: the IFUNC cache hardening pre-build. Please deliver
+the null-resolver guard patch texts, the make_probe_so.py
+vehicles for probe cases S8 to S13, and apply-check evidence
+against head 56c63059, as attachments, by Friday 11 December
+2026 at 12:00 IST. Priority 2 — delivered, or handed back
+early with a reason.
+
+Please reply with one word: READABLE or NOT READABLE, and say
+whether the mail or the branch file opened.
+
+Thank you,
+Eagle
