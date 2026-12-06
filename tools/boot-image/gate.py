@@ -577,6 +577,52 @@ def check_oatdump_header(args, lay):
 
 CODE_RE = re.compile(r'CODE: (?:0x[0-9a-fA-F]+ )?\(code_offset=0x[0-9a-fA-F]+ size=(\d+)\)')
 INSN_RE = re.compile(r'^\s*0x[0-9a-fA-F]+:\s+[0-9a-fA-F]{8}\s+\S+', re.M)
+
+INSN_WORD_RE = re.compile(r'^\s*0x[0-9a-fA-F]+:\s+([0-9a-fA-F]{8})\b', re.M)
+MNEMONIC_RE = re.compile(r'^\s*0x[0-9a-fA-F]+:\s+[0-9a-fA-F]{8}\s+([a-zA-Z][a-zA-Z0-9.]*)', re.M)
+
+
+def word_touches_tr(w):
+    """True if an AArch64 instruction word references x19/w19 (ART TR).
+
+    Decodes register fields directly so the check works on hex-only
+    oatdump output (CI oatdump links no disassembler and prints hex
+    rows). Load/store unsigned-offset families with Rn==19 are the
+    thread-register loads ART emits constantly; the generic field
+    checks cover the remaining common formats.
+    """
+    rn = (w >> 5) & 0x1F
+    rd = w & 0x1F
+    rm = (w >> 16) & 0x1F
+    # LDR/STR (immediate, unsigned offset), 64/32-bit: size xx 111 0 01
+    if (w & 0x3F000000) == 0x39000000 and rn == 19:
+        return True
+    # LDR/STR (immediate, pre/post-index and unscaled): xx 111 0 00
+    if (w & 0x3F200C00) == 0x38000400 and rn == 19:
+        return True
+    # LDR literal: xx 011 0 00
+    if (w & 0x3F000000) == 0x18000000 and rd == 19:
+        return True
+    # Data-processing (register) and immediate: Rd/Rn/Rm == 19
+    if (w & 0x1C000000) in (0x0A000000, 0x10000000, 0x12000000, 0x1A000000):
+        return 19 in (rd, rn, rm)
+    # Move wide / PC-rel: Rd == 19
+    if (w & 0x1F000000) in (0x10000000, 0x12000000, 0x1A000000):
+        return rd == 19
+    return False
+
+
+def seg_touches_tr(seg):
+    if re.search(r'\b[xw]19\b', seg):
+        return True
+    words = []
+    for line in seg.splitlines():
+        m = INSN_WORD_RE.search(line)
+        if m:
+            # hex-only rows carry several words per line; take them all
+            words.extend(re.findall(r'\b[0-9a-fA-F]{8}\b', line[m.start(1):]))
+    return any(word_touches_tr(int(h, 16)) for h in words)
+
 CLASS_RE = re.compile(r'^\d+: (L[^ ]+;) \(offset=0x[0-9a-fA-F]+\) \(type_idx=\d+\) \((\w+)\) \((\w+)\)', re.M)
 
 
@@ -626,7 +672,7 @@ def sample_oat_disassembly(args, oat_path):
                 fail('disassembly', '%s (%s): disassembly is not arm64' % (dotted, name))
             if not first_seg:
                 first_seg = seg.strip().splitlines()[0] if seg.strip() else ''
-            if re.search(r'\b[xw]19\b', seg):
+            if seg_touches_tr(seg):
                 saw_tr = True
             sampled += 1
             if sampled >= args.disasm_methods and saw_tr:

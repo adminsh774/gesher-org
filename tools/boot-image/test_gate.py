@@ -253,7 +253,14 @@ elif has('--list-classes'):
 elif has('--class-filter='):
     for m in range(cfg['methods']):
         print('    CODE: (code_offset=0x00001000 size=32)...')
-        if cfg['disassemble']:
+        if cfg.get('hex_only'):
+            # oatdump built without a disassembler: hex word rows only.
+            filt = [x for x in a if x.startswith('--class-filter=')][0].split('=', 1)[1]
+            words = ['d10083ff', 'd10083ff', 'd10083ff', 'd10083ff']
+            if not cfg.get('no_tr') and not (cfg.get('tr_late') and filt == 'java.lang.Object'):
+                words[3] = 'f9400a73'
+            print('      0x00001000: ' + ' '.join(words))
+        elif cfg['disassemble']:
             for k in range(4):
                 print('      0x%%08x: d10083ff\tsub sp, sp, #0x20 (32)' %% (0x1000 + 4 * k))
             filt = [x for x in a if x.startswith('--class-filter=')][0].split('=', 1)[1]
@@ -409,6 +416,14 @@ def main():
         results.append(('x19-absent evidence lines report exhaustive coverage', okk))
         print('%s %-62s %s' % ('PASS' if okk else 'FAIL', 'x19-absent evidence lines report exhaustive coverage',
                                'EXHAUSTED evidence present' if okk else out.strip()[-200:]))
+        control('hex-only oatdump output still finds the thread register', None,
+                ['--image-dir', good, '--jars-dir', jars,
+                 '--oatdump', make_oatdump(root, hex_only=True),
+                 '--strings-dump', os.path.join(root, 'strings.txt')], expect_pass=True)
+        control('hex-only output without the thread register fails', 'disassembly',
+                ['--image-dir', good, '--jars-dir', jars,
+                 '--oatdump', make_oatdump(root, hex_only=True, no_tr=True),
+                 '--strings-dump', os.path.join(root, 'strings.txt')])
         control('extension oat with no compiled code', 'disassembly',
                 ['--image-dir', good, '--jars-dir', jars,
                  '--oatdump', make_oatdump(root, no_code_oats=['boot-framework.oat']),
