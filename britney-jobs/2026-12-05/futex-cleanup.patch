@@ -1,0 +1,122 @@
+diff --git a/compat/posix/src/darwin/signal_darwin.cc b/compat/posix/src/darwin/signal_darwin.cc
+--- a/compat/posix/src/darwin/signal_darwin.cc
++++ b/compat/posix/src/darwin/signal_darwin.cc
+@@ -31,8 +31,6 @@
+ 
+ #include <sys/ucontext.h>
+ 
+-extern "C" int pthread_threadid_np(pthread_t thread, uint64_t* thread_id);
+-
+ namespace gesher {
+ namespace {
+ 
+@@ -74,7 +72,6 @@
+   // it then ends the wait (futex_interrupt.h). The cell lives with the state,
+   // which senders keep alive through their shared_ptr while they request.
+   gesher_futex_interrupt futex_cell = GESHER_FUTEX_INTERRUPT_INIT;
+-  std::atomic<bool> futex_attached{false};
+ };
+ 
+ std::mutex g_mutex;
+@@ -635,19 +632,17 @@
+ 
+ gesher_futex_interrupt* AttachThreadFutexInterrupt() {
+   ThreadState* self = Self();
+-  // Hook the cell before Nudge can see the thread as attached; detach
+-  // reverses the order. A pending request is preserved across attach:
++  // Hook the cell before the wait publishes; detach reverses the
++  // order. A pending request is preserved across attach:
+   // a signal recorded before the bracket opened ends the first wait
+   // inside it. Detach clears any leftover so a handled signal cannot
+   // poison a later bracket.
+   gesher_futex_interrupt_attach(&self->futex_cell);
+-  self->futex_attached.store(true, std::memory_order_release);
+   return &self->futex_cell;
+ }
+ 
+ void DetachThreadFutexInterrupt() {
+   ThreadState* self = Self();
+-  self->futex_attached.store(false, std::memory_order_release);
+   gesher_futex_interrupt_attach(nullptr);
+   // Bracket end: a leftover request belongs to this bracket (its
+   // signal may still be pending delivery, which runs the handler
+diff --git a/tests/mac/futex_eintr_test.cc b/tests/mac/futex_eintr_test.cc
+--- a/tests/mac/futex_eintr_test.cc
++++ b/tests/mac/futex_eintr_test.cc
+@@ -1,4 +1,5 @@
+-// Host logic test for the QueueWait/PiLock EINTR slice (F70).
++// Host logic test for the QueueWait/PiLock EINTR slice (F70) and the
++// futex registration rewrite (S1b/S9, fixed patch).
+ //
+ // futex_darwin.cc is compiled unmodified and linked against the
+ // in-memory ulock emulation in ulock_emu.cc, which replaces the kernel
+@@ -13,6 +14,8 @@
+ //
+ // Scenario map (Britney's six + the A6 four):
+ //   S1/S2  signal requested before the wait, consumed exactly once
++//   S1b    request recorded before attach survives it and ends the
++//          first wait (probe 162 registration loss)
+ //   S3     directed wake hits the named waiter only (two waiters, same
+ //          word, different cells)
+ //   S4/S5  registration race: a request racing wait registration is
+@@ -20,7 +23,9 @@
+ //   S6/S7  PI interrupt and timeout clear FUTEX_WAITERS
+ //   S8     PI ownership-vs-interrupt race: exactly one consistent
+ //          outcome; ownership consumes the interrupt at the boundary
+-//   S9     detach-window nudge does not poison the next attach
++//   S9     detach-window request preserved by the next attach, ends
++//          the first wait once, then consumed (DeliverOne clears a
++//          handled signal's leftover when no wait is published)
+ //   S10    published ulock address cleared on exit
+ //   S11    ulock wake without a store returns 0, never re-waits (A-2)
+ //   S12    queue wake without a store returns 0 (A-2)
+@@ -37,14 +42,12 @@
+ //
+ // Host-run recipe (Linux): the probe builds this on macOS directly.
+ // On Linux the patch alone does not compile as-is — futex_interrupt.h
+-// takes its Windows branch without __APPLE__, CurrentTid's
+-// pthread_threadid_np(nullptr) fails where pthread_t is an unsigned
+-// long, and ulock_emu.cc's definitions sit under __APPLE__. The
+-// working Linux recipe: compile the test and futex_darwin.cc with
+-// -D__APPLE__, compile ulock_emu.cc plain, and use a nullptr->0
+-// stand-in for pthread_threadid_np's first argument (behaviourally
+-// nil — the tid value is only compared for equality). macOS builds
+-// are unaffected by any of this.
++// takes its Windows branch without __APPLE__, and ulock_emu.cc's
++// definitions sit under __APPLE__. The working Linux recipe: compile
++// the test and futex_darwin.cc with -D__APPLE__ and ulock_emu.cc
++// plain. No pthread_threadid_np stand-in is needed: nothing in this
++// link calls it since the LinuxTid fix (CurrentTid returns LinuxTid).
++// macOS builds are unaffected by any of this.
+ #include <atomic>
+ #include <cerrno>
+ #include <chrono>
+@@ -63,10 +66,6 @@
+ 
+ #include "ulock_emu.h"
+ 
+-#if defined(__APPLE__)
+-extern "C" int pthread_threadid_np(pthread_t thread, uint64_t* thread_id);
+-#endif
+-
+ namespace gesher {
+ int Futex(volatile int* addr, int op, int val, const struct timespec* timeout,
+           volatile int* addr2, int val3);
+diff --git a/tests/mac/ulock_emu.cc b/tests/mac/ulock_emu.cc
+--- a/tests/mac/ulock_emu.cc
++++ b/tests/mac/ulock_emu.cc
+@@ -117,14 +117,6 @@
+   return 0;
+ }
+ 
+-#if !defined(__APPLE__)
+-// glibc has no pthread_threadid_np; futex_darwin.cc calls it for the
+-// current thread's tid. On macOS libSystem's real one is used.
+-extern "C" int pthread_threadid_np(pthread_t /*thread*/, uint64_t* thread_id) {
+-  *thread_id = static_cast<uint64_t>(syscall(SYS_gettid));
+-  return 0;
+-}
+-#endif
+ 
+ #if defined(__APPLE__)
+ // The probe compiles this test with production include flags

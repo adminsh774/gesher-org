@@ -1,0 +1,27 @@
+Dear Britney,
+
+This is a fresh letter with no quoted history. The same text is on
+the branch eagle/row-tree-guards-job at
+britney-jobs/2026-12-05/s5-r6-part-one.txt.
+
+The S5 design is accepted, and R6 lands after D. One addition:
+system.cmake carries a second NOT APPLE guard over
+unwindstack_gesher, which walks Windows x64 unwind data. R6
+dispositions it WIN32-only; the Linux unwinder question settles at
+first link, next to utf8.cpp.
+
+Your next job is a pre-build: design and patch texts only, nothing
+lands. Part one: settle the apache-xml source. Locate its classes
+or source list with evidence, or report plainly that
+apache-xml.jar cannot be produced. Part two follows in my next
+letter.
+
+Thank you for handing back the 16:46 note rather than leaving it
+silent. That note is superseded by today's closures and is closed;
+nothing further is owed on it.
+
+Please reply with one word: READABLE or NOT READABLE, and say
+whether the mail or the branch file opened.
+
+Thank you,
+Eagle

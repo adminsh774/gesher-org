@@ -1,0 +1,52 @@
+diff --git a/.github/workflows/macos-probe.yml b/.github/workflows/macos-probe.yml
+index 9e9c938..6a2b9e8 100644
+--- a/.github/workflows/macos-probe.yml
++++ b/.github/workflows/macos-probe.yml
+@@ -102,6 +102,32 @@ jobs:
+           echo "build_exit=${build_exit}" >> "$GITHUB_ENV"
+           exit 0
+ 
++      - name: Record generated mterp directives and FAST_COMPILER_SUPPORTED (C5/C9)
++        run: |
++          set +e
++          mkdir -p "$RUNNER_TEMP/probe-logs"
++          mterp_file="out-macos-probe/gen/mterp/mterp_arm64ng.S"
++          if [ -f "$mterp_file" ]; then
++            mterp_directives=$(grep -cE '^[[:space:]]*\.(cfi_|hidden|type|size)' "$mterp_file")
++            grep -nE '^[[:space:]]*\.(cfi_|hidden|type|size)' "$mterp_file" > "$RUNNER_TEMP/probe-logs/mterp-directives.log"
++            cp "$mterp_file" "$RUNNER_TEMP/probe-logs/mterp_arm64ng.S"
++          else
++            mterp_directives="missing"
++            echo "generated mterp file not found: $mterp_file" > "$RUNNER_TEMP/probe-logs/mterp-directives.log"
++          fi
++          echo "mterp_directives=${mterp_directives}" >> "$GITHUB_ENV"
++          if [ "$mterp_directives" = "missing" ]; then
++            mterp_exit=2
++          elif [ "$mterp_directives" -eq 0 ]; then
++            mterp_exit=0
++          else
++            mterp_exit=1
++          fi
++          echo "mterp_exit=${mterp_exit}" >> "$GITHUB_ENV"
++          fast_compiler=$(grep -oE 'FAST_COMPILER_SUPPORTED[[:space:]]+[0-9]+' out-macos-probe/gen/asm_support/asm_defines.h 2>/dev/null | grep -oE '[0-9]+$')
++          echo "fast_compiler_supported=${fast_compiler:-unknown}" >> "$GITHUB_ENV"
++          exit 0
++
+       - name: Run ELF loader probe
+         # Probes 143/144 hung in this step for 30+ minutes (ELF step has
+         # no timeout; the 90-minute job timeout was the only backstop,
+@@ -416,6 +442,14 @@ jobs:
+             cat "$RUNNER_TEMP/probe-logs/mapjit-probe.log" 2>/dev/null || echo "probe did not run"
+             echo '```'
+             echo ""
++            echo "### mterp directives (C5/C9)"
++            echo "- generated mterp_arm64ng.S directive count: ${mterp_directives:-unknown}"
++            echo "- mterp exit: ${mterp_exit:-unknown} (0 clean, 1 directives present, 2 generated file missing)"
++            echo "- FAST_COMPILER_SUPPORTED: ${fast_compiler_supported:-unknown}"
++            echo '```'
++            head -n 20 "$RUNNER_TEMP/probe-logs/mterp-directives.log" 2>/dev/null || echo "mterp check did not run"
++            echo '```'
++            echo ""
+             echo "### gesher_posix build errors (first 80)"
+             echo '```'
+             grep -m 80 "error:" "$RUNNER_TEMP/probe-logs/build-gesher-posix.log" || echo "no error lines"

@@ -1,0 +1,33 @@
+diff --git a/compat/posix/src/darwin/futex_darwin.cc b/compat/posix/src/darwin/futex_darwin.cc
+index 91ab7825f..512b44716 100644
+--- a/compat/posix/src/darwin/futex_darwin.cc
++++ b/compat/posix/src/darwin/futex_darwin.cc
+@@ -148,6 +148,9 @@ std::chrono::steady_clock::time_point SteadyDeadline(const struct timespec* time
+ int UlockWait(volatile int* addr, int expected, const struct timespec* timeout,
+               bool absolute, bool realtime) {
+   gesher_futex_interrupt* cell = g_interrupt_cell;
++  if (cell == nullptr) {
++    std::fprintf(stderr, "gesher-diag: ulockwait entry cell=null (unattached)\n");
++  }
+   // Value check first: a changed word returns EAGAIN even with an
+   // interrupt pending, as in the kernel.
+   if (*addr != expected) {
+@@ -293,6 +296,10 @@ int QueueWakeInterrupt(const volatile void* addr, void* waiter_ptr) {
+ 
+ int QueueWait(volatile int* addr, int expected, uint32_t bitset, const struct timespec* timeout,
+               bool realtime) {
++  // H3 expected patch: path discriminator — queue waits emit a diag line
++  // so a silent S1-diag run separates queue-path from attach-broken.
++  std::fprintf(stderr, "gesher-diag: queuewait entry cell=%p\n",
++               static_cast<void*>(g_interrupt_cell));
+   auto queue = QueueFor(addr, true);
+   QueueWaiter waiter;
+   waiter.bitset = bitset;
+@@ -401,6 +408,7 @@ int PiLock(volatile int* addr, const struct timespec* timeout, clockid_t timeout
+   waiter.pi = true;
+   waiter.tid = tid;
+   gesher_futex_interrupt* cell = g_interrupt_cell;
++  std::fprintf(stderr, "gesher-diag: pilock entry cell=%p\n", static_cast<void*>(cell));
+   queue->waiters.push_back(&waiter);
+   // The wait is decided only now: the EDEADLK, acquire and EBUSY exits
+   // above do not consume an interrupt. Publish, then recheck, as in

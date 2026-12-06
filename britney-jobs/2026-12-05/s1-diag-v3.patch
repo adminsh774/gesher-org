@@ -1,0 +1,109 @@
+diff --git a/compat/posix/src/darwin/futex_darwin.cc b/compat/posix/src/darwin/futex_darwin.cc
+index 91ab782..0b3d127 100644
+--- a/compat/posix/src/darwin/futex_darwin.cc
++++ b/compat/posix/src/darwin/futex_darwin.cc
+@@ -16,6 +16,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <condition_variable>
++#include <cstdio>
+ #include <map>
+ #include <mutex>
+ #include <pthread.h>
+@@ -154,10 +155,12 @@ int UlockWait(volatile int* addr, int expected, const struct timespec* timeout,
+     errno = EAGAIN;
+     return -1;
+   }
++  std::fprintf(stderr, "diag: UlockWait entry cell=%p requested=%d\n", (void*)cell, cell ? (int)cell->requested : -1);
+   if (ConsumeInterrupt()) {
+     errno = EINTR;
+     return -1;
+   }
++  std::fprintf(stderr, "diag: UlockWait no entry-consume, publishing\n");
+   // One monotonic deadline for the whole wait; an absolute deadline in
+   // another clock is converted once, through the clocks' current delta.
+   int64_t deadline_ns = -1;
+@@ -207,6 +210,7 @@ int UlockWait(volatile int* addr, int expected, const struct timespec* timeout,
+       wait_us = remaining_us > 3600000000LL ? 3600000000u
+                                             : static_cast<uint32_t>(remaining_us);
+     }
++    std::fprintf(stderr, "diag: UlockWait blocking\n");
+     int result = __ulock_wait(kUlCompareAndWait | kUlNoErrno, const_cast<int*>(addr),
+                               static_cast<uint64_t>(static_cast<uint32_t>(expected)), wait_us);
+     if (result == 0) {
+@@ -303,10 +307,12 @@ int QueueWait(volatile int* addr, int expected, uint32_t bitset, const struct ti
+     errno = EAGAIN;
+     return -1;
+   }
++  std::fprintf(stderr, "diag: QueueWait entry cell=%p requested=%d\n", (void*)cell, cell ? (int)cell->requested : -1);
+   if (ConsumeInterrupt()) {
+     errno = EINTR;
+     return -1;
+   }
++  std::fprintf(stderr, "diag: QueueWait no entry-consume, registering\n");
+   queue->waiters.push_back(&waiter);
+   if (cell != nullptr) PublishQueueWait(cell, &waiter, addr);
+   // Registration recheck, word first (as at entry): a store that landed
+@@ -329,6 +335,7 @@ int QueueWait(volatile int* addr, int expected, uint32_t bitset, const struct ti
+     errno = EINTR;
+     return -1;
+   }
++  std::fprintf(stderr, "diag: QueueWait blocking\n");
+   auto ready = [&] { return waiter.woken || waiter.interrupted; };
+   int result = 0;
+   if (timeout == nullptr) {
+@@ -416,6 +423,7 @@ int PiLock(volatile int* addr, const struct timespec* timeout, clockid_t timeout
+       return -1;
+     }
+   }
++  std::fprintf(stderr, "diag: PiLock blocking\n");
+   auto ready = [&] { return waiter.woken || waiter.interrupted; };
+   if (timeout == nullptr) {
+     waiter.cv.wait(lock, ready);
+diff --git a/tests/mac/futex_eintr_test.cc b/tests/mac/futex_eintr_test.cc
+index 997dfbc..fbc6e45 100644
+--- a/tests/mac/futex_eintr_test.cc
++++ b/tests/mac/futex_eintr_test.cc
+@@ -215,18 +215,23 @@ void TestSignalBeforeWait() {
+   gesher_futex_interrupt_request(&cell);
+   gesher_futex_interrupt_attach(&cell);
+   volatile int word0 = 0;
++  std::printf("diag: S1b queue wait enter\n"); std::fflush(stdout);
+   Check(QueueWait(&word0, 0, 0x1, 2000) == -1 && errno == EINTR,
+         "S1b queue: request before attach gives EINTR");
+   // Stay attached: S1 below runs in the same bracket.
+   volatile int word = 0;
+   gesher_futex_interrupt_request(&cell);
++  std::printf("diag: S1 queue wait 1 enter\n"); std::fflush(stdout);
+   Check(QueueWait(&word, 0, 0x1, 2000) == -1 && errno == EINTR,
+         "S1 queue: pre-wait signal gives EINTR");
++  std::printf("diag: S1 queue wait 2 enter\n"); std::fflush(stdout);
+   Check(QueueWait(&word, 0, 0x1, 200) == -1 && errno == ETIMEDOUT,
+         "S1 queue: consumed once, next wait times out");
+   gesher_futex_interrupt_request(&cell);
++  std::printf("diag: S2 ulock wait 1 enter\n"); std::fflush(stdout);
+   Check(UlockWait(&word, 0, 2000) == -1 && errno == EINTR,
+         "S2 ulock: pre-wait signal gives EINTR");
++  std::printf("diag: S2 ulock wait 2 enter\n"); std::fflush(stdout);
+   Check(UlockWait(&word, 0, 200) == -1 && errno == ETIMEDOUT,
+         "S2 ulock: consumed once, next wait times out");
+   gesher_futex_interrupt_attach(nullptr);
+@@ -414,8 +419,10 @@ void TestDetachWindow() {
+   // first wait once, and is then consumed. Production non-poisoning
+   // for handled signals comes from DeliverOne clearing `requested`
+   // when no wait is published (signal_darwin.cc, outside this TU).
++  std::printf("diag: S9 detach-window wait 1 enter\n"); std::fflush(stdout);
+   Check(QueueWait(&word, 0, 0x1, 2000) == -1 && errno == EINTR,
+         "S9 detach-window request preserved by next attach");
++  std::printf("diag: S9 detach-window wait 2 enter\n"); std::fflush(stdout);
+   Check(QueueWait(&word, 0, 0x1, 200) == -1 && errno == ETIMEDOUT,
+         "S9 detach-window request consumed exactly once");
+   gesher_futex_interrupt_attach(nullptr);
+@@ -647,6 +654,7 @@ void TestHostSignalEintr() {
+   __atomic_store_n(&w2.cell.requested, 1, __ATOMIC_RELEASE);
+   InjectEintr(w2.thread_id);
+   w2.Join();
++  if (w2.rc != 0) std::printf("diag: S21 w2.rc=%d (-200 first wait not EINTR, -201 flag set after EINTR, -202 second wait not timeout)\n", w2.rc), std::fflush(stdout);
+   Check(w2.rc == 0, "S21 host EINTR consumes pending flag; next wait not poisoned");
+ }
+ 

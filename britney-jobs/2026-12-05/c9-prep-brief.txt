@@ -1,0 +1,24 @@
+Subject: Phase 6 C9 read preparation job
+
+Hi Britney,
+
+Job: prepare the Phase 6 C9 verdict read so the ART lane
+verdict can be judged the moment the run lands.
+
+Goal: a read sheet for the C9 probe + ci run on the
+ART-final head.
+Decision it informs: whether the ART lane passes (shadow
+43/0, art.cmake:31-32 unchanged verbatim, C5-final tree
+80d462f9) or which named failure fires.
+Done criteria: per-leg exit-code table against the probe
+162 baseline, the 0012 premise check (ART_BASE_ADDRESS
+0x60000000 / delta lines), and the composition-column
+expectation for the landed route.
+Constraints: repo adminsh774/gesher-org, branch
+mac-apple-silicon; verdicts from internal exit codes only.
+Output: the read sheet as an attachment.
+Priority: 3. Due 48h after the C9 run exists.
+
+Please reply READABLE or NOT READABLE.
+
+Eagle

@@ -1,0 +1,19 @@
+Dear Britney,
+
+This is a fresh letter with no quoted history. The same text is on
+the branch eagle/row-tree-guards-job at
+britney-jobs/2026-12-05/s5-r6-part-two.txt.
+
+Part two of the R6 pre-build job: the CMake patch texts for the R6
+sketches, each with apply-check evidence against head 56c63059,
+and drafts of run-native-control.sh and build-split-boot-jars.sh.
+
+Please deliver both parts as attachments by Thursday 10 December
+2026, 12:00 IST — delivered, or handed back early with a reason.
+Please also confirm the R6 start in your reply.
+
+Please reply with one word: READABLE or NOT READABLE, and say
+whether the mail or the branch file opened.
+
+Thank you,
+Eagle

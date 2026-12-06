@@ -1,0 +1,60 @@
+sha256 OK pthread-kill-namespace-fix-2026-12-04.patch
+sha256 OK packed-relocations-fixture-fix-2026-12-04.patch
+sha256 OK futex-clock-stub-v2-2026-12-04.patch
+sha256 OK elf-ifunc-lookup-resolution-v3-2026-12-04.patch
+sha256 OK probe-ifunc-order-v2-2026-12-04.patch
+sha256 OK futex-registration-v3-rebased-fixed-2026-12-04.patch
+sha256 OK gate-tr-search-2026-12-04.patch
+sha256 OK gate-tr-controls-v2-2026-12-04.patch
+sha256 OK gate-tr-evidence-2026-12-04.patch
+sha256 OK gate-tr-evidence-v2-2026-12-04.patch
+sha256 OK gate-strings-patterns-2026-12-05.patch
+sha256 OK gate-strings-identity-v2-2026-12-05.patch
+heads verified: mac=56c63059407168e629c9f6fac9ab92d61a157777 gate=15ba548f7f2d400d2ce7d3eb25da89dbe85a6d4c
+gate+tr-search tree: 2206d0786833b55aae9d3c4dd4b177ab8f923cc7
+gate+controls-v2 tree: 812e21902b55e06e30c3fedf56df3532f1784526
+gate+evidence tree: e6899ba1210e9aa533622791eeb89d8a9b89d851
+gate+evidence-v2 tree: 7dea5bcda1c3a80c98eb09a05b23f619751cfbd8
+merge exit: 0 merged tree: 55aaf3a318889264994d85f93dc4ad4b82340f6e
+EXPECT OK merged-base-tree 55aaf3a318889264994d85f93dc4ad4b82340f6e
+k1 +1 pthread_kill tree: 0fdc99cf525dcf2c70deb96c86f3adf8d73b3dba
+EXPECT OK k1 0fdc99cf525dcf2c70deb96c86f3adf8d73b3dba
+k2 +2 packed tree: f8d76d2cb0d20b4196978f0f19b75147cf18ded1
+EXPECT OK k2 f8d76d2cb0d20b4196978f0f19b75147cf18ded1
+neither +4 elf_v3 tree: 33bef391860816dc8c0fbe379aec25dd4b44437c
+ROW neither (1,2,4) tree: 33bef391860816dc8c0fbe379aec25dd4b44437c
+EXPECT OK neither-vs-runbook 33bef391860816dc8c0fbe379aec25dd4b44437c
+B-only +6 futex_fixed tree: ec64f015b15f4f278db4fdc2a051423e66c05214
+ROW B-only (1,2,4,6) tree: ec64f015b15f4f278db4fdc2a051423e66c05214
+EXPECT OK B-only-vs-runbook ec64f015b15f4f278db4fdc2a051423e66c05214
+B-only rebuilt-prefix 67b6bef0 NOT matched (got ec64f015b15f4f278db4fdc2a051423e66c05214)
+k3 +3 clock_v2 tree: d3a8d2d0bd1622406ac9cedd68008fad2372c4d1
+DIAG (1,2,3) tree: d3a8d2d0bd1622406ac9cedd68008fad2372c4d1
+EXPECT OK k3-label-check d3a8d2d0bd1622406ac9cedd68008fad2372c4d1
+P34 +4 elf_v3 tree: ca454ebcf5d192055a3572898a47ad43970a7aa4
+ROW P34 (1,2,3,4) tree: ca454ebcf5d192055a3572898a47ad43970a7aa4
+EXPECT OK P34 ca454ebcf5d192055a3572898a47ad43970a7aa4
+P346 +6 futex_fixed tree: e60b882d9abca59b35013d5bd73c33c187243731
+ROW P346 (1,2,3,4,6) tree: e60b882d9abca59b35013d5bd73c33c187243731
+EXPECT OK P346-vs-runbook e60b882d9abca59b35013d5bd73c33c187243731
+A-only +5 probe_order_v2 tree: 8a66ab64d2d00abbac0f383765dfd948fa6c3d5d
+ROW A-only (1,2,3,4,5) tree: 8a66ab64d2d00abbac0f383765dfd948fa6c3d5d
+EXPECT OK A-only 8a66ab64d2d00abbac0f383765dfd948fa6c3d5d
+full +6 futex_fixed tree: 63dabc39931d93562f53dad07fe4a8867c784230
+ROW A+B full (1,2,3,4,5,6) tree: 63dabc39931d93562f53dad07fe4a8867c784230
+EXPECT OK full 63dabc39931d93562f53dad07fe4a8867c784230
+CONV P346+5 tree: 63dabc39931d93562f53dad07fe4a8867c784230
+EXPECT OK convergence P346+5=full 63dabc39931d93562f53dad07fe4a8867c784230
+composition paths: tools/boot-image/gate.py tools/boot-image/test_gate.py tools/boot-image/compile.ps1
+strings patterns on base tree: 0b151c0d15d4aa8b2235185c1362f86dcc99637e
+strings identity-v2 on base tree: 6310375f6331309772afdf05c9646a6616dcbff2
+COMPOSITION stack-full P tree: e869466f74d11a3674a62f716f2ca165a8e54226
+EXPECT OK stack-full P e869466f74d11a3674a62f716f2ca165a8e54226
+COMPOSITION stack-full S tree: 5e12f2c6bcbb70c0835163713260754bbbba7ee8
+EXPECT OK stack-full S 5e12f2c6bcbb70c0835163713260754bbbba7ee8
+strings identity-v2 over patterns tree: 69aecde5dbbde70b982ff0e3c4ecc57a9a2dd96c
+COMPOSITION stack-full PS tree: 15b5e0758c9e65fa294cf895132e685a66983b58
+EXPECT OK stack-full PS 15b5e0758c9e65fa294cf895132e685a66983b58
+SUMMARY neither=33bef391860816dc8c0fbe379aec25dd4b44437c Bonly=ec64f015b15f4f278db4fdc2a051423e66c05214 P34=ca454ebcf5d192055a3572898a47ad43970a7aa4 P346=e60b882d9abca59b35013d5bd73c33c187243731 Aonly=8a66ab64d2d00abbac0f383765dfd948fa6c3d5d full=63dabc39931d93562f53dad07fe4a8867c784230
+FAIL_FLAG=0
+RECOMPUTE_V2_DONE

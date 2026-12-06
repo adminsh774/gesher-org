@@ -1,0 +1,25 @@
+STAGING (outside body): fire only after the R1 verdict packet lands; precondition: stack landed (tree 63dabc39). Send boundary: body = Subject:→EOF (735 B, sha256 4f28721ccc8fd408b67367c20de75d8e5215d3cbf3999c93491884a85997eb84).
+
+Subject: Phase 4 stack review job
+
+Hi Britney,
+
+Job: review the Phase 4 landing stack as landed (pthread,
+packed, clock v2, elf v3, probe-order v2, futex-fixed;
+stack tree 63dabc39 on the Phase 3 merge).
+
+Goal: an independent read of the landed stack before the
+post-stack probe verdict is judged.
+Decision it informs: whether the stack stands as landed or
+a named fix-forward slice fires.
+Done criteria: per-patch verdict (stands / fix named),
+with file:line evidence; the futex and ELF expectations
+checked against the landed code.
+Constraints: repo adminsh774/gesher-org, branch
+mac-apple-silicon; read-only review.
+Output: the review as an attachment.
+Priority: 2. Due 48h from send.
+
+Please reply READABLE or NOT READABLE.
+
+Eagle

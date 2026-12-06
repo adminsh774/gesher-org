@@ -1,0 +1,43 @@
+diff --git a/tests/mac/elf_loader_probe.cc b/tests/mac/elf_loader_probe.cc
+index 8ee0c678d..46a22a492 100644
+--- a/tests/mac/elf_loader_probe.cc
++++ b/tests/mac/elf_loader_probe.cc
+@@ -133,19 +133,31 @@ int main(int argc, char** argv) {
+   Check(ifunc != nullptr, "Lookup gesher_probe_ifunc");
+   if (ifunc != nullptr) Check(ifunc() == 42, "gesher_probe_ifunc() == 42 (IRELATIVE)");
+ 
+-  auto bump = reinterpret_cast<IntFn>(elf::Lookup(lib, "gesher_probe_tls_bump"));
+-  Check(bump != nullptr, "Lookup gesher_probe_tls_bump");
+-  if (bump != nullptr) {
+-    Check(bump() == 8, "tls_bump() == 8 (TLSDESC + rewritten mrs tpidr_el0)");
+-    Check(bump() == 9, "tls_bump() == 9 (counter persists)");
+-  }
+-
+   // The resolver read the TLS counter through tpidr_el0 while Link was
+   // running; 7 proves the TP rewrite happened before IFUNC resolution.
++  // The loader resolves an IFUNC once and records the target
++  // (ifunc_resolved), so Lookup returns that recorded target without
++  // re-running the resolver. The check still runs before the tls_bump
++  // calls: with the counter at its initial 7, a resolver that did
++  // re-run at lookup time would also read 7, so the check stays valid
++  // under either semantics, and the repeated lookup below exercises
++  // the recorded-target path.
+   auto ifunc_tls = reinterpret_cast<IntFn>(elf::Lookup(lib, "gesher_probe_ifunc_tls"));
+   Check(ifunc_tls != nullptr, "Lookup gesher_probe_ifunc_tls");
+   if (ifunc_tls != nullptr)
+     Check(ifunc_tls() == 7, "ifunc resolver read TLS counter 7 at resolve time");
++  // A repeated lookup returns the same recorded target.
++  auto ifunc_tls_again =
++      reinterpret_cast<IntFn>(elf::Lookup(lib, "gesher_probe_ifunc_tls"));
++  Check(ifunc_tls_again == ifunc_tls,
++        "repeated IFUNC lookup returns the same implementation");
++
++  auto bump = reinterpret_cast<IntFn>(elf::Lookup(lib, "gesher_probe_tls_bump"));
++  Check(bump != nullptr, "Lookup gesher_probe_tls_bump");
++  if (bump != nullptr) {
++    Check(bump() == 8, "tls_bump() == 8 (TLSDESC + rewritten mrs tpidr_el0)");
++    Check(bump() == 9, "tls_bump() == 9 (counter persists)");
++  }
+ 
+   // The literal-pool word matches the mrs encoding; $d mapping symbols
+   // mark it as data, so the TP scan must leave it byte-identical.

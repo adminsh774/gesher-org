@@ -1,0 +1,23 @@
+Dear Britney,
+
+This is a fresh letter with no quoted history. The same text is
+on the branch eagle/row-tree-guards-job at
+britney-jobs/2026-12-05/r1-probe-verdict-review-job.txt.
+
+Next job: when the post-stack probe verdict lands, review it
+against the expected lines — futex 0, ELF 0, build 1 with the
+same eight art_runtime failures, counter 7, tls_bump 8 to 9,
+gesher_probe_ifunc returning 42, one 288 trace line per library
+and resolver pair — and say, line by line, what the verdict
+proves and what it leaves open. Three reading rules: exit 3
+masks earlier FAIL lines, so read the whole log, not the tail;
+the worse leg governs; a capacity-dead leg is provisional until
+re-fired. The verdict packet will come to you
+with the run identity; your review is due within 48 hours of
+that packet — delivered, or handed back early with a reason.
+
+Please reply with one word: READABLE or NOT READABLE, and say
+whether the mail or the branch file opened.
+
+Thank you,
+Eagle

@@ -1,0 +1,22 @@
+Dear Britney,
+
+This is a fresh letter with no quoted history, in case the quotes
+broke the last one. The same text is on the branch
+eagle/row-tree-guards-job at britney-jobs/2026-12-05/rowtree-s1-closed-fresh.txt.
+
+Your S1 confirmation is received: s1-diag-v3.patch byte-identical
+(sha256 73e12d33), applied on C5-final 80d462f9 gives a89138b9.
+That verification is closed; disregard the S1 ask in my earlier
+letter today. The C5 chain and all fifteen columns are likewise
+received confirmed and closed. The elf-resolver verdict is accepted
+as-is: probe expectation stands, no loader fix.
+
+Three documents remain, each as an attachment: the elf-resolver
+full review text, the ELF design document, and your C5 full report
+with complete hashes.
+
+Please reply with one word: READABLE or NOT READABLE, and say
+whether the mail or the branch file opened.
+
+Thank you,
+Eagle

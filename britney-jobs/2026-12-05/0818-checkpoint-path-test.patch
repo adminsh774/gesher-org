@@ -1,0 +1,337 @@
+diff --git a/runtime/class_linker_test.cc b/runtime/class_linker_test.cc
+index a6dbfb8..c4bf81f 100644
+--- a/runtime/class_linker_test.cc
++++ b/runtime/class_linker_test.cc
+@@ -16,14 +16,20 @@
+ 
+ #include "class_linker.h"
+ 
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
+ #include <memory>
++#include <mutex>
+ #include <string>
+ #include <string_view>
++#include <thread>
+ 
+ #include "android-base/strings.h"
+ 
+ #include "art_field-inl.h"
+ #include "art_method-inl.h"
++#include "base/membarrier.h"
+ #include "base/pointer_size.h"
+ #include "class_linker-inl.h"
+ #include "class_root-inl.h"
+@@ -997,6 +1003,276 @@ TEST_F(ClassLinkerTest, FindClass) {
+   AssertNonExistentClass("[[[[LNonExistentClass;");
+ }
+ 
++// Checkpoint-path test (R3): MakeInitializedClassesVisiblyInitialized must
++// not mark a class visibly initialized until every thread that was live when
++// the flush was issued has run the visibility closure (RunCheckpoint), and
++// must then fix up the static trampolines. See
++// files/gesher-art-checkpoint-path-test-design.md (S1-S5, F1-F4).
++//
++// Construction: a spinner thread stays runnable without hitting a suspend
++// point until the test releases it; the test thread initializes CheckpointTest
++// (its <clinit> runs, counter becomes 42) and issues a wait=false flush, which
++// installs the pending callback and runs MakeVisible (RunCheckpoint, count =
++// test thread + spinner). A helper thread attached after that flush then calls
++// the wait=true flush: it must block (S2) until the spinner checkpoints (S3),
++// and only then does the class become visibly initialized and the entry point
++// of getCounter() move from the resolution trampoline to the compiled code
++// (S4). The degenerate single-thread case is covered by
++// CheckpointPathVisibleInitializationSingleThread below.
++//
++// On the membarrier path (Linux, S5) the same flush marks the class visible
++// immediately, without waiting for the spinner; the probe below selects the
++// expectations by calling the same art::membarrier the ClassLinker
++// constructor calls, so the probe cannot disagree with the product's path
++// decision. (On x86 the class skips kInitialized entirely, so the test is
++// skipped when EnsureInitialized already leaves it visibly initialized.)
++//
++// R-1 disposition: EnsureInitialized's first-init path does not run
++// MakeVisible (MarkClassInitialized returns null until the callback is full),
++// so the wait=false flush is the flush that installs the pending callback and
++// the wait=true flush only attaches a Barrier to the running callback; a
++// second flush can never re-run MakeVisible against the counter DCHECK.
++// R-2 disposition: the helper attaches after the wait=false flush, so it is
++// not in the RunCheckpoint count, which is fixed when the flush captures the
++// thread list; it calls the wait=true flush from kNative, so the flush's
++// AssertNotHeld holds.
++//
++// Both helper threads attach as daemons: daemon-ness does not affect the
++// checkpoint count, but it keeps a blocked helper (F3) from stalling runtime
++// teardown in ThreadList::ShutDown, which waits only for non-daemon threads.
++// The coordination state is heap-allocated (shared_ptr) so a detached helper
++// on the F3 path never touches destroyed stack state.
++TEST_F(ClassLinkerTest, CheckpointPathVisibleInitialization) {
++  ScopedObjectAccess soa(Thread::Current());
++  Thread* self = soa.Self();
++  StackHandleScope<2> hs(self);
++  Handle<mirror::ClassLoader> class_loader(
++      hs.NewHandle(soa.Decode<mirror::ClassLoader>(LoadDex("CheckpointTest"))));
++  Handle<mirror::Class> klass = hs.NewHandle(FindClass("LCheckpointTest;", class_loader));
++  ASSERT_TRUE(klass.Get() != nullptr);
++
++  // The <clinit> assigns counter = 42; getCounter() is the static method whose
++  // entry point the visibility flip fixes up (S4).
++  ArtField* counter = klass->FindStaticField("counter", "I");
++  ASSERT_TRUE(counter != nullptr);
++  ArtMethod* get_counter = klass->FindClassMethod("getCounter", "()I", kRuntimePointerSize);
++  ASSERT_TRUE(get_counter != nullptr);
++  EXPECT_TRUE(get_counter->NeedsClinitCheckBeforeCall());
++  const void* entry_before = get_counter->GetEntryPointFromQuickCompiledCode();
++
++  // S5 probe: true when the product takes the membarrier path. Re-registering
++  // on Linux is idempotent; on Darwin the stub returns -1 (ENOSYS).
++  const bool use_membarrier =
++      (art::membarrier(art::MembarrierCommand::kRegisterPrivateExpedited) == 0);
++
++  struct CheckpointTestState {
++    std::atomic<bool> allow_checkpoint{false};
++    std::atomic<bool> spinner_attached{false};
++    std::atomic<bool> helper_waiting{false};
++    std::atomic<bool> flush_returned{false};
++    std::mutex flush_mu;
++    std::condition_variable flush_cv;
++  };
++  std::shared_ptr<CheckpointTestState> state = std::make_shared<CheckpointTestState>();
++
++  auto wait_for_flag = [](const std::atomic<bool>& flag, std::chrono::seconds timeout) {
++    const auto deadline = std::chrono::steady_clock::now() + timeout;
++    while (!flag.load(std::memory_order_acquire)) {
++      if (std::chrono::steady_clock::now() >= deadline) {
++        return false;
++      }
++      std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++    return true;
++  };
++
++  // The spinner: attached (kNative), runnable, spinning on allow_checkpoint
++  // without hitting a suspend point, so its visibility closure stays pending
++  // until the test releases it. It then runs the closure via CheckSuspend and
++  // unregisters.
++  std::thread spinner([state]() {
++    Thread* spinner_thread = Thread::Attach("checkpoint-spinner",
++                                            /*as_daemon=*/true,
++                                            /*thread_group=*/nullptr,
++                                            /*create_peer=*/false,
++                                            /*should_run_callbacks=*/false);
++    if (spinner_thread == nullptr) {
++      return;
++    }
++    state->spinner_attached.store(true, std::memory_order_release);
++    {
++      ScopedObjectAccess spinner_soa(spinner_thread);
++      while (!state->allow_checkpoint.load(std::memory_order_acquire)) {
++        // sched_yield: no ART state change, so no suspend point.
++        std::this_thread::yield();
++      }
++      spinner_thread->CheckSuspend();
++    }
++    if (Runtime::Current() != nullptr) {
++      Runtime::Current()->GetThreadList()->Unregister(spinner_thread,
++                                                      /*should_run_callbacks=*/false);
++    }
++  });
++  if (!wait_for_flag(state->spinner_attached, std::chrono::seconds(5))) {
++    ADD_FAILURE() << "F1: spinner thread did not attach";
++    spinner.join();
++    return;
++  }
++  {
++    // The runtime may have daemon threads of its own in the list; they cannot
++    // complete the countdown early (the spinner checkpoints last), so the
++    // assertion is >= 2, not == 2.
++    MutexLock mu(self, *Locks::thread_list_lock_);
++    EXPECT_TRUE(Runtime::Current()->GetThreadList()->Size() >= 2u)
++        << "F1: expected at least the test thread and the spinner in the thread list";
++  }
++
++  // <clinit> runs here (counter becomes 42) but the class is not yet visible:
++  // the pending callback is only released by a flush. On x86 the class skips
++  // kInitialized and is already visible, so there is nothing to test.
++  if (!class_linker_->EnsureInitialized(self, klass, /*can_init_fields=*/true,
++                                        /*can_init_parents=*/true)) {
++    ADD_FAILURE() << "F1: EnsureInitialized failed for CheckpointTest";
++    state->allow_checkpoint.store(true, std::memory_order_release);
++    spinner.join();
++    return;
++  }
++  if (klass->GetStatus() == ClassStatus::kVisiblyInitialized) {
++    // Release and join the spinner first: GTEST_SKIP() returns from the test,
++    // and a joinable std::thread would terminate the process in its destructor.
++    state->allow_checkpoint.store(true, std::memory_order_release);
++    spinner.join();
++    GTEST_SKIP() << "class is already visibly initialized (x86 skips kInitialized)";
++  }
++  EXPECT_EQ(ClassStatus::kInitialized, klass->GetStatus())
++      << "F1: class must be kInitialized after EnsureInitialized, before any flush";
++  EXPECT_EQ(42, counter->GetInt(klass.Get())) << "F1: <clinit> must have run (counter == 42)";
++
++  // wait=false flush: installs the pending callback, runs MakeVisible
++  // (RunCheckpoint, count = test thread + spinner), and returns without
++  // waiting. The test thread's own closure runs synchronously here.
++  class_linker_->MakeInitializedClassesVisiblyInitialized(self, /*wait=*/false);
++
++  // The helper: attached after the flush (R-2: it is not in the RunCheckpoint
++  // count, which was fixed when the flush captured the thread list), in
++  // kNative so the wait=true flush's AssertNotHeld holds. It blocks in the
++  // Barrier until the last closure runs.
++  std::thread helper([state, this]() {
++    Thread* helper_thread = Thread::Attach("checkpoint-waiter",
++                                           /*as_daemon=*/true,
++                                           /*thread_group=*/nullptr,
++                                           /*create_peer=*/false,
++                                           /*should_run_callbacks=*/false);
++    if (helper_thread == nullptr) {
++      return;
++    }
++    state->helper_waiting.store(true, std::memory_order_release);
++    class_linker_->MakeInitializedClassesVisiblyInitialized(helper_thread, /*wait=*/true);
++    {
++      std::lock_guard<std::mutex> lock(state->flush_mu);
++      state->flush_returned.store(true, std::memory_order_release);
++    }
++    state->flush_cv.notify_all();
++    if (Runtime::Current() != nullptr) {
++      Runtime::Current()->GetThreadList()->Unregister(helper_thread,
++                                                      /*should_run_callbacks=*/false);
++    }
++  });
++  if (!wait_for_flag(state->helper_waiting, std::chrono::seconds(5))) {
++    ADD_FAILURE() << "F1: helper thread did not reach the wait=true flush";
++    state->allow_checkpoint.store(true, std::memory_order_release);
++    spinner.join();
++    helper.join();
++    return;
++  }
++
++  auto wait_for_flush = [&](std::chrono::seconds timeout) {
++    std::unique_lock<std::mutex> lock(state->flush_mu);
++    return state->flush_cv.wait_for(lock, timeout, [&]() {
++      return state->flush_returned.load(std::memory_order_acquire);
++    });
++  };
++
++  if (use_membarrier) {
++    // S5 (Linux control): the wait=false flush already marked the class
++    // visible, even though the spinner has not checkpointed, and the wait=true
++    // flush returns at once (no running callback remains).
++    EXPECT_EQ(ClassStatus::kVisiblyInitialized, klass->GetStatus())
++        << "S5: membarrier path must flip inside the wait=false flush";
++    EXPECT_TRUE(wait_for_flush(std::chrono::seconds(10)))
++        << "S5: wait=true flush must return at once on the membarrier path";
++  } else {
++    // S1: still kInitialized — the spinner has not checkpointed, so the
++    // countdown has not reached zero.
++    EXPECT_EQ(ClassStatus::kInitialized, klass->GetStatus())
++        << "S1: class must stay kInitialized while the spinner has not checkpointed";
++    // S2: the wait=true flush is still blocked after 5 s (F2 if it returned).
++    EXPECT_FALSE(wait_for_flush(std::chrono::seconds(5)))
++        << "S2/F2: wait=true flush returned before the spinner checkpointed";
++    // S3: release the spinner; the wait must return and the class must flip.
++    state->allow_checkpoint.store(true, std::memory_order_release);
++    if (!wait_for_flush(std::chrono::seconds(10))) {
++      ADD_FAILURE() << "S3/F3: wait=true flush did not return within 10 s of releasing "
++                       "the spinner (liveness failure of the checkpoint path)";
++      // The helper is still blocked in the Barrier; detach it rather than
++      // joining (a join would hang the test binary) and report the failure.
++      // The process-level gtest timeout is the backstop; this path is not
++      // expected with the current runtime's thread set (every runtime thread
++      // suspends at waits, so the countdown completes once the spinner
++      // checkpoints).
++      helper.detach();
++      spinner.join();
++      return;
++    }
++    EXPECT_EQ(ClassStatus::kVisiblyInitialized, klass->GetStatus())
++        << "S3: class must be visibly initialized once every thread has checkpointed";
++  }
++
++  // S3/S5, both paths: the field is 42 once the class is visible.
++  EXPECT_EQ(42, counter->GetInt(klass.Get()))
++      << "field must be 42 once the class is visibly initialized";
++  // S4 (both paths): the flip fixed up the static trampoline — getCounter's
++  // entry point moved from the resolution trampoline to the compiled code.
++  const void* entry_after = get_counter->GetEntryPointFromQuickCompiledCode();
++  EXPECT_NE(entry_before, entry_after)
++      << "S4/F4: getCounter entry point must change when the class becomes visible";
++  EXPECT_EQ(entry_after, runtime_->GetInstrumentation()->GetCodeForInvoke(get_counter))
++      << "S4/F4: entry point must be the code GetCodeForInvoke returns after the flip";
++
++  state->allow_checkpoint.store(true, std::memory_order_release);
++  spinner.join();
++  helper.join();
++}
++
++// Degenerate case of the checkpoint path: with no second thread, the
++// RunCheckpoint count is 1 (the test thread only), so the wait=false flush
++// flips the class synchronously inside the flush. On the membarrier path the
++// same assertion holds, for the membarrier reason; the count-arithmetic
++// proof is the checkpoint-path reading.
++TEST_F(ClassLinkerTest, CheckpointPathVisibleInitializationSingleThread) {
++  ScopedObjectAccess soa(Thread::Current());
++  Thread* self = soa.Self();
++  StackHandleScope<2> hs(self);
++  Handle<mirror::ClassLoader> class_loader(
++      hs.NewHandle(soa.Decode<mirror::ClassLoader>(LoadDex("CheckpointTest"))));
++  Handle<mirror::Class> klass = hs.NewHandle(FindClass("LCheckpointTest;", class_loader));
++  ASSERT_TRUE(klass.Get() != nullptr);
++
++  ArtField* counter = klass->FindStaticField("counter", "I");
++  ASSERT_TRUE(counter != nullptr);
++
++  ASSERT_TRUE(class_linker_->EnsureInitialized(self, klass, /*can_init_fields=*/true,
++                                              /*can_init_parents=*/true));
++  if (klass->GetStatus() == ClassStatus::kVisiblyInitialized) {
++    GTEST_SKIP() << "class is already visibly initialized (x86 skips kInitialized)";
++  }
++  EXPECT_EQ(ClassStatus::kInitialized, klass->GetStatus());
++  class_linker_->MakeInitializedClassesVisiblyInitialized(self, /*wait=*/false);
++  EXPECT_EQ(ClassStatus::kVisiblyInitialized, klass->GetStatus())
++      << "with no other thread live, the wait=false flush must flip the class synchronously";
++  EXPECT_EQ(42, counter->GetInt(klass.Get()));
++}
++
+ TEST_F(ClassLinkerTest, LookupResolvedType) {
+   ScopedObjectAccess soa(Thread::Current());
+   StackHandleScope<1> hs(soa.Self());
+diff --git a/test/CheckpointTest/CheckpointTest.java b/test/CheckpointTest/CheckpointTest.java
+new file mode 100644
+index 0000000..37afd64
+--- /dev/null
++++ b/test/CheckpointTest/CheckpointTest.java
+@@ -0,0 +1,29 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// Fixture for ClassLinkerTest.CheckpointPathVisibleInitialization (R3): a class
++// with a static initializer whose effect is observable (counter == 42) and a
++// static method whose entry point the visibility flip must fix up from the
++// resolution trampoline to the compiled code.
++class CheckpointTest {
++    static int counter;
++    static {
++        counter = 42;
++    }
++    static int getCounter() {
++        return counter;
++    }
++}

@@ -1,0 +1,38 @@
+Dear Britney,
+
+A new design job. Repository: adminsh774/gesher-org.
+
+Goal: design the follow-up PR that hosts the S5 control natively:
+a Linux-native configure + build + run leg for art_gtests, so the
+checkpoint-test S5 signatures are read on a native toolchain, not
+inferred from Windows cross binaries.
+
+Decide:
+(a) host workflow — a new job in posix.yml (an ubuntu native leg
+beside the MinGW cross leg) or a new workflow file; name the job
+exactly as PR D's gate will cite it;
+(b) the configure line — native host toolchain flags mirroring
+the ART lane's defines, so the control exercises the same code
+paths D tests;
+(c) the run step — which gtest binaries run, the timeout, and
+the exact PASS/FAIL lines the gate reads.
+
+Done when: the job name, workflow file and configure/build/run
+steps are specified to patch level. Falsification signature: a
+control that passes on cross binaries but cannot run natively is
+a FAIL of the design, stated explicitly. S5 per-pair counting is
+carried verbatim from the Phase 5 ruling (exactly one trace line
+per (library, resolver) pair).
+
+Constraints: design only — no workflow edits land before PR D.
+Hosted CI cannot run ART itself (low-4GiB); this leg runs host
+gtests only. Never average legs.
+
+Output: a design file with the PR sketch (files, steps, gate
+lines), attached to your reply.
+
+Priority 2. Due Tuesday 8 December 2026, 12:00 IST. As always:
+the job ends delivered, or handed back early with a reason.
+
+Thank you,
+Eagle

@@ -1,0 +1,104 @@
+diff --git a/compat/elf/elf_loader.cc b/compat/elf/elf_loader.cc
+index 5524767a6..c778b05d2 100644
+--- a/compat/elf/elf_loader.cc
++++ b/compat/elf/elf_loader.cc
+@@ -27,6 +27,7 @@
+ #include <set>
+ #include <string>
+ #include <string_view>
++#include <unordered_map>
+ #include <vector>
+ 
+ #ifdef _WIN32
+@@ -425,6 +426,23 @@ struct Library {
+   size_t jmprel_count = 0;
+   const Elf64_Relr* relr = nullptr;
+   size_t relr_count = 0;
++  // IRELATIVE resolutions recorded when the relocation is applied,
++  // keyed by resolver address (load_bias + addend, which is also
++  // load_bias + st_value for the STT_GNU_IFUNC symbol). An IFUNC is
++  // resolved once per Library: the first resolution (an IRELATIVE
++  // relocation, or a lookup that precedes it in relocation order)
++  // records the target, and every later resolution — IRELATIVE,
++  // JUMP_SLOT/GLOB_DAT, dlsym, cross-library definition search —
++  // reuses it. This is a deliberate divergence from glibc and
++  // bionic, whose dlsym re-runs the resolver on every call: here a
++  // lookup returns the same target the GOT slot holds, so a
++  // resolver that reads state (TLS) cannot make the dlsym result
++  // differ from the call target, and no guest code re-runs at
++  // lookup time. IRELATIVE relocations carry symbol index 0, so
++  // the resolver address is the only stable key. Mutable:
++  // SymbolAddress records a first resolution through a const
++  // Library*; every caller holds the loader mutex.
++  mutable std::unordered_map<uint64_t, uint64_t> ifunc_resolved;
+   const uint8_t* android_rela = nullptr;  // DT_ANDROID_RELA: packed (APS2)
+   size_t android_rela_size = 0;
+ 
+@@ -871,11 +889,21 @@ void* ResolveIfunc(void* addr) {
+ void* SymbolAddress(const Library* lib, const Elf64_Sym* sym) {
+   void* addr = lib->load_bias + sym->st_value;
+   if (ELF64_ST_TYPE(sym->st_info) == STT_GNU_IFUNC) {
++    // An IFUNC already resolved (by its IRELATIVE relocation, or by
++    // an earlier lookup) keeps that target: the resolver ran once.
++    // Re-running it here would observe later state (e.g. TLS
++    // written since) and can return a different target than the
++    // one the GOT slot holds.
++    const uint64_t resolver = reinterpret_cast<uint64_t>(addr);
++    auto it = lib->ifunc_resolved.find(resolver);
++    if (it != lib->ifunc_resolved.end())
++      return reinterpret_cast<void*>(it->second);
+     if (lib->is_aarch64) {
+       addr = reinterpret_cast<void*>(guest_arm64::CallIfuncResolver(addr));
+     } else {
+       addr = ResolveIfunc(addr);
+     }
++    lib->ifunc_resolved[resolver] = reinterpret_cast<uint64_t>(addr);
+   }
+   return addr;
+ }
+@@ -2421,8 +2449,19 @@ bool ApplyRela(Library* lib, const Elf64_Rela& r, std::string* error) {
+       break;
+     }
+     case R_X86_64_IRELATIVE: {
++      // Consult the cache first: a symbol-resolution relocation for
++      // this IFUNC may precede its IRELATIVE in the rela array and
++      // already have resolved (and recorded) it. Invoking the
++      // resolver again would run guest code twice for one IFUNC.
++      const uint64_t resolver = reinterpret_cast<uint64_t>(lib->load_bias + r.r_addend);
++      auto it = lib->ifunc_resolved.find(resolver);
++      if (it != lib->ifunc_resolved.end()) {
++        *where = it->second;
++        break;
++      }
+       void* addr = ResolveIfunc(lib->load_bias + r.r_addend);
+       *where = reinterpret_cast<uint64_t>(addr);
++      lib->ifunc_resolved[resolver] = *where;
+       break;
+     }
+     case R_X86_64_DTPMOD64: {
+@@ -2579,6 +2618,17 @@ bool ApplyRelaAarch64(Library* lib, const Elf64_Rela& r, std::string* error) {
+       break;
+     }
+     case R_AARCH64_IRELATIVE: {
++      // Consult the cache first: a symbol-resolution relocation for
++      // this IFUNC may precede its IRELATIVE in the rela array (the
++      // packed APS2 stream shares this handler) and already have
++      // resolved (and recorded) it. Invoking the resolver again
++      // would run guest code twice for one IFUNC.
++      const uint64_t resolver = reinterpret_cast<uint64_t>(lib->load_bias + r.r_addend);
++      auto it = lib->ifunc_resolved.find(resolver);
++      if (it != lib->ifunc_resolved.end()) {
++        *where = it->second;
++        break;
++      }
+       // The resolver is guest code; it returns the resolved guest address.
+       // It runs in EXEC mode, outside the write toggle.
+ #ifdef GESHER_ELF_NATIVE_ARM64
+@@ -2592,6 +2642,7 @@ bool ApplyRelaAarch64(Library* lib, const Elf64_Rela& r, std::string* error) {
+ #else
+       *where = guest_arm64::CallIfuncResolver(lib->load_bias + r.r_addend);
+ #endif
++      lib->ifunc_resolved[resolver] = *where;
+       break;
+     }
+     case R_AARCH64_COPY: {

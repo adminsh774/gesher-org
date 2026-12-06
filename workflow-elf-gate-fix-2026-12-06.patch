@@ -1,0 +1,70 @@
+diff --git a/.github/workflows/macos-probe.yml b/.github/workflows/macos-probe.yml
+index 9e9c93894..875f12641 100644
+--- a/.github/workflows/macos-probe.yml
++++ b/.github/workflows/macos-probe.yml
+@@ -115,7 +115,8 @@ jobs:
+           set +e
+           mkdir -p "$RUNNER_TEMP/probe-logs"
+           python3 tests/mac/make_probe_so.py "$RUNNER_TEMP/libprobe.so" 2>&1 | tee "$RUNNER_TEMP/probe-logs/elf-probe.log"
+-          ./out-macos-probe/elf_loader_probe "$RUNNER_TEMP/libprobe.so" > "$RUNNER_TEMP/probe-logs/elf-probe-run.log" 2>&1 &
++          python3 tests/mac/make_probe_so.py "$RUNNER_TEMP/libprobe_null.so" --null 2>&1 | tee -a "$RUNNER_TEMP/probe-logs/elf-probe.log"
++          ./out-macos-probe/elf_loader_probe "$RUNNER_TEMP/libprobe.so" "$RUNNER_TEMP/libprobe_null.so" > "$RUNNER_TEMP/probe-logs/elf-probe-run.log" 2>&1 &
+           probe_pid=$!
+           (
+             sleep 180
+@@ -440,9 +441,20 @@ jobs:
+         run: |
+           echo "build=${capture_build_exit:-unknown} ring=${capture_ring_exit:-unknown} stream=${capture_stream_exit:-unknown} device=${capture_device_exit:-unknown}"
+           echo "routing build=${routing_build_exit:-unknown} router=${routing_router_exit:-unknown} state=${routing_state_exit:-unknown} (hardware=${routing_hardware_exit:-unknown}, recorded only: its no-device result is not gated)"
+-          [ "${capture_build_exit:-1}" = 0 ] && [ "${capture_ring_exit:-1}" = 0 ] && [ "${capture_stream_exit:-1}" = 0 ] && [ "${capture_device_exit:-1}" = 0 ]
++          [ "${capture_build_exit:-1}" = 0 ] || { echo "gate: capture_build failed"; exit 1; }
++          [ "${capture_ring_exit:-1}" = 0 ] || { echo "gate: capture_ring failed"; exit 1; }
++          [ "${capture_stream_exit:-1}" = 0 ] || { echo "gate: capture_stream failed"; exit 1; }
++          [ "${capture_device_exit:-1}" = 0 ] || { echo "gate: capture_device failed"; exit 1; }
+           echo "media_link_exit=${media_link_exit:-unknown}"
+           [ "${media_link_exit:-1}" = 0 ]
++          echo "elf_exit=${elf_exit:-unknown}"
++          [ "${elf_exit:-1}" = 0 ]
++          trace_rc=0
++          awk '/resolver=.*resolved=/ { r=$0; sub(/.*resolver=/,"",r); sub(/^0x/,"",r); sub(/[^0-9a-fA-F].*/,"",r); s=$0; sub(/.*resolved=/,"",s); sub(/^0x/,"",s); sub(/[^0-9a-fA-F].*/,"",s); c[r]++; seq[r]=seq[r] (s ~ /^0+$/ ? "0" : "t"); if (s !~ /^0+$/) { tt[s]++; if (tgt[r] && tgt[r]!=s) bad[r]=1; tgt[r]=s } } END { n=0; for (k in c) { n++; if (bad[k]) { print "trace bound: resolver " k " has distinct non-zero targets"; exit 1 } if (seq[k]!="t" && seq[k]!="0" && seq[k]!="0t") { print "trace bound: resolver " k " pattern [" seq[k] "] not in {[t],[0],[0,t]}"; exit 1 } } for (s in tt) if (tt[s]>2) { print "trace bound: target " s " has " tt[s] " lines across resolvers (>2)"; exit 1 } if (n==0) { print "trace bound: no resolver trace lines"; exit 1 } print "trace bound ok: " n " resolver(s), patterns in {[t],[0],[0,t]}, per-target cap 2" }' "$RUNNER_TEMP/probe-logs/elf-probe-run.log" || trace_rc=1
++          [ "$trace_rc" = 0 ] || { echo "ELF resolver trace bound FAILED"; exit 1; }
+           echo "futex_eintr build=${futex_eintr_build_exit:-unknown} test=${futex_eintr_test_exit:-unknown}"
+-          [ "${futex_eintr_build_exit:-1}" = 0 ] && [ "${futex_eintr_test_exit:-1}" = 0 ]
+-          [ "${routing_build_exit:-1}" = 0 ] && [ "${routing_router_exit:-1}" = 0 ] && [ "${routing_state_exit:-1}" = 0 ]
++          [ "${futex_eintr_build_exit:-1}" = 0 ] || { echo "gate: futex_eintr_build failed"; exit 1; }
++          [ "${futex_eintr_test_exit:-1}" = 0 ] || { echo "gate: futex_eintr_test failed"; exit 1; }
++          [ "${routing_build_exit:-1}" = 0 ] || { echo "gate: routing_build failed"; exit 1; }
++          [ "${routing_router_exit:-1}" = 0 ] || { echo "gate: routing_router failed"; exit 1; }
++          [ "${routing_state_exit:-1}" = 0 ] || { echo "gate: routing_state failed"; exit 1; }
+diff --git a/tests/mac/make_probe_so.py b/tests/mac/make_probe_so.py
+index 9cc60d208..cee74085a 100644
+--- a/tests/mac/make_probe_so.py
++++ b/tests/mac/make_probe_so.py
+@@ -153,12 +153,21 @@ def main():
+     seen_addr = RW_VADDR + 12
+ 
+     # Patch code now that addresses are known.
+-    resolver = struct.pack(
+-        "<III",
+-        adrp(0, resolver_addr, ifunc_target_addr),
+-        add_imm(0, 0, ifunc_target_addr & 0xFFF),
+-        0xD65F03C0,
+-    )
++    if "--null" in sys.argv[2:]:
++        # Null-resolver variant (S12): IRELATIVE resolver returns 0.
++        resolver = struct.pack(
++            "<III",
++            0xD2800000,  # mov x0, #0
++            0xD503201F,  # nop
++            0xD65F03C0,  # ret
++        )
++    else:
++        resolver = struct.pack(
++            "<III",
++            adrp(0, resolver_addr, ifunc_target_addr),
++            add_imm(0, 0, ifunc_target_addr & 0xFFF),
++            0xD65F03C0,
++        )
+     init = struct.pack(
+         "<IIIII",
+         adrp(0, init_addr, flag_addr),
