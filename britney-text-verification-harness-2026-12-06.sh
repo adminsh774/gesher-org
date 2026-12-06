@@ -3,9 +3,8 @@ if [ $# -ne 1 ]; then echo "STOP arg required: usage harness <patch>"; exit 7; f
 # v9 fail-closed; BASE_HEAD parametrised (default 56c63059) + SEQ; rc 11=SEQ2 without SEQ1 staged tree, 12=SEQ2 guard already present; guard scope tests/mac/ + compat/elf/ (Friday texts touch compat/elf/elf_loader.cc + tests/mac/* — covered). rc: 2 size/sha, 3 apply, 4 tree, 5 dirty, 6 guard, 7 missing env, 8 wrong HEAD, 9 cd fail, 10 base-guard-present.
 # add -A disposition: kept deliberately — patch-path staging cannot capture new files a text adds; clean-tree precondition (rc5) bounds what add -A can sweep.
 set -u
-if [ -z "${EXPECT_TREE:-}" ] || [ -z "${GUARDS:-}" ]; then echo "STOP EXPECT_TREE/GUARDS required"; exit 7; fi
+if [ -z "${EXPECT_TREE:-}" ] || [ -z "${GUARDS:-}" ] || [ -z "${EXPECT_SIZE:-}" ] || [ -z "${EXPECT_SHA:-}" ]; then echo "STOP EXPECT_TREE/GUARDS/EXPECT_SIZE/EXPECT_SHA required"; exit 7; fi
 F="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
-EXPECT_SIZE="${EXPECT_SIZE:-4516}"; EXPECT_SHA="${EXPECT_SHA:-23ccc420}"
 SIZE=$(wc -c < "$F"); echo "SIZE=$SIZE"
 SHA=$(sha256sum "$F" | cut -c1-8); echo "SHA=$SHA"
 if [ "$SIZE" != "$EXPECT_SIZE" ] || [ "$SHA" != "$EXPECT_SHA" ]; then echo "STOP size/sha mismatch"; exit 2; fi
