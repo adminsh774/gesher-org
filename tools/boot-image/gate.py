@@ -585,7 +585,8 @@ INSN_WORD_RE = re.compile(r'^\s*0x[0-9a-fA-F]+:\s+([0-9a-fA-F]{8})\b', re.M)
 # load/store unsigned-immediate, unscaled and pre/post-index forms,
 # data-processing register (Rd/Rn/Rm) and immediate (Rd/Rn), and
 # move-wide/PC-relative (Rd only). Out of scope: register-offset
-# loads/stores, LDP/STP pairs, CBZ/CBNZ, BR/BLR, and Rt=19 forms.
+# loads/stores, LDP/STP pairs, CBZ/CBNZ, BR/BLR, and Rt=19 forms
+# (load/store checks test Rn==19 only, not Rt).
 # Encounter mechanism: an out-of-scope instruction decodes as
 # no-touch (a missed touch), never as a touch -- a false pass would
 # require a covered form with register field 19, which out-of-scope
@@ -798,7 +799,7 @@ def image_strings(args, lay):
         for name in os.listdir(args.jars_dir):
             if name.endswith('.jar'):
                 shutil.copy2(os.path.join(args.jars_dir, name), os.path.join(stage, name))
-        imgs = ':'.join(os.path.join(stage, img + '.art') for c in lay.chunks for img in c['images'])
+        imgs = os.pathsep.join(os.path.join(stage, img + '.art') for c in lay.chunks for img in c['images'])
         r, cmd = run_oatdump(args, ['--image=' + imgs, '--no-disassemble', '--no-dump:vmap'])
     finally:
         shutil.rmtree(stage, ignore_errors=True)
