@@ -96,7 +96,7 @@ BAD_STRING_PATTERNS = [
     # Extension, not substring: ".Executor" (java.util.concurrent) is
     # not host state (CI #275).
     ('".exe"', re.compile(r'\.exe(?![A-Za-z0-9])', re.I)),
-    ('"windows"', re.compile(r'\bwindows\b', re.I)),
+    ('"windows"', re.compile(r'\bwindows(?:_nt|10|11)?\b', re.I)),
     ('"x86_64"', re.compile(r'x86_64', re.I)),
 ]
 HOST_ARCH_NAMES = {'amd64', 'x86_64', 'x86', 'i386', 'i686', 'arm64', 'aarch64'}

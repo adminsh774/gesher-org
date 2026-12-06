@@ -421,6 +421,9 @@ def main():
         with open(bad, 'w') as f:
             f.write('String "C:\\Windows\\System32"\n')
         control('real drive path still fails', 'strings', base[:-1] + [bad])
+        with open(bad, 'w') as f:
+            f.write('String "Windows_NT"\nString "windows10"\n')
+        control('Windows_NT/windows10 coverage restored', 'strings', base[:-1] + [bad])
         for text, label in (('String "gesher.exe"\n', '".exe" in the string dump'),
                             ('String "Windows 10"\n', '"windows" in the string dump'),
                             ('String "amd64"\n', 'os.arch amd64 in the string dump')):
