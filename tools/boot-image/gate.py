@@ -788,7 +788,10 @@ def image_strings(args, lay):
     # temp dir so the runtime can find them.
     import shutil
     import tempfile
-    stage = tempfile.mkdtemp(prefix='gate-strings-')
+    # Relative staging dir: oatdump splits --image on ':' (ART's
+    # separator), so an absolute Windows path (drive colon) would
+    # corrupt the list (CI #268 usage error).
+    stage = tempfile.mkdtemp(prefix='gate-strings-', dir='.')
     try:
         for c in lay.chunks:
             for img in c['images']:
@@ -799,7 +802,7 @@ def image_strings(args, lay):
         for name in os.listdir(args.jars_dir):
             if name.endswith('.jar'):
                 shutil.copy2(os.path.join(args.jars_dir, name), os.path.join(stage, name))
-        imgs = os.pathsep.join(os.path.join(stage, img + '.art') for c in lay.chunks for img in c['images'])
+        imgs = ':'.join(os.path.join(stage, img + '.art') for c in lay.chunks for img in c['images'])
         r, cmd = run_oatdump(args, ['--image=' + imgs, '--no-disassemble', '--no-dump:vmap'])
     finally:
         shutil.rmtree(stage, ignore_errors=True)

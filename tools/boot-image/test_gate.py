@@ -278,7 +278,7 @@ elif has('--class-filter='):
         else:
             print('      NO CODE!')
 elif has('--image='):
-    imgs = [x for x in a if x.startswith('--image=')][0].split('=', 1)[1].split(os.pathsep)
+    imgs = [x for x in a if x.startswith('--image=')][0].split('=', 1)[1].split(':')
     if cfg.get('require_jars_beside_image'):
         d = os.path.dirname(imgs[0]) or '.'
         if not any(n.endswith('.jar') for n in os.listdir(d)):
