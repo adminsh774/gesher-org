@@ -92,7 +92,7 @@ CHUNK_STEMS = ['boot', 'boot-framework', 'boot-gesher-app']
 DEFAULT_FILTERS = ['speed-profile', 'speed-profile', 'speed']
 
 BAD_STRING_PATTERNS = [
-    ('Windows drive path', re.compile(r'(?<![A-Za-z])[A-Za-z]:\\')),
+    ('Windows drive path', re.compile(r'(?<![%A-Za-z0-9_])[A-Za-z]:\\')),
     # Extension, not substring: ".Executor" (java.util.concurrent) is
     # not host state (CI #275).
     ('".exe"', re.compile(r'\.exe(?![A-Za-z0-9])', re.I)),

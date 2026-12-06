@@ -419,11 +419,20 @@ def main():
             f.write('String "CredOwner:\\n\\tPrincipal Class = {0}"\n')
         control('CredOwner drive-letter false positive pass', None, base[:-1] + [bad], expect_pass=True)
         with open(bad, 'w') as f:
+            f.write('const-string v4, "%s:\\tintCompact %d %d"\n')
+        control('printf %s drive-letter false positive pass', None, base[:-1] + [bad], expect_pass=True)
+        with open(bad, 'w') as f:
             f.write('String "C:\\Windows\\System32"\n')
         control('real drive path still fails', 'strings', base[:-1] + [bad])
         with open(bad, 'w') as f:
             f.write('String "Windows_NT"\nString "windows10"\n')
         control('Windows_NT/windows10 coverage restored', 'strings', base[:-1] + [bad])
+        with open(bad, 'w') as f:
+            f.write('String "1C:\\foo _C:\\bar"\n')
+        control('digit/underscore before drive letter passes', None, base[:-1] + [bad], expect_pass=True)
+        with open(bad, 'w') as f:
+            f.write('String " C:\\foo"\n')
+        control('drive path after space still fails', 'strings', base[:-1] + [bad])
         for text, label in (('String "gesher.exe"\n', '".exe" in the string dump'),
                             ('String "Windows 10"\n', '"windows" in the string dump'),
                             ('String "amd64"\n', 'os.arch amd64 in the string dump')):
