@@ -446,6 +446,12 @@ def main():
             f.write('const-string v4, "%.s:\\tintCompact"\n')
         control('printf family 7 drive-letter false positive pass', None, base[:-1] + [bad], expect_pass=True)
         with open(bad, 'w') as f:
+            f.write('String "foo-D:\\bar"\n')
+        control('drive path after hyphen still fails', 'strings', base[:-1] + [bad])
+        with open(bad, 'w') as f:
+            f.write('String "100% C:\\foo"\n')
+        control('drive path after percent-space still fails', 'strings', base[:-1] + [bad])
+        with open(bad, 'w') as f:
             f.write('String "C:\\Windows\\System32"\n')
         control('real drive path still fails', 'strings', base[:-1] + [bad])
         with open(bad, 'w') as f:

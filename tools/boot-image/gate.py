@@ -92,7 +92,7 @@ CHUNK_STEMS = ['boot', 'boot-framework', 'boot-gesher-app']
 DEFAULT_FILTERS = ['speed-profile', 'speed-profile', 'speed']
 
 BAD_STRING_PATTERNS = [
-    ('Windows drive path', re.compile(r'(?<![^\s"\x27\(\[{\=;,:])(?<!% )[A-Za-z]:\\')),
+    ('Windows drive path', re.compile(r'(?<![^\s"\x27\(\[{\=;,:\-])[A-Za-z]:\\')),
     # Extension, not substring: ".Executor" (java.util.concurrent) is
     # not host state (CI #275).
     ('".exe"', re.compile(r'\.exe(?![A-Za-z0-9])', re.I)),
@@ -869,8 +869,10 @@ def image_strings(args, lay):
 def check_strings(args, lay):
     text = image_strings(args, lay)
     for lineno, line in enumerate(text.splitlines(), 1):
+        scan = re.sub(r'%\d+\$[#0\- +]*\d*(?:\.\d+)?[diouxXeEfFgGaAcspn]', '', line)
+        scan = re.sub(r'%[#0\- +]*\d*(?:\.\d+)?[diouxXeEfFgGaAcspn%]', '', scan)
         for label, rx in BAD_STRING_PATTERNS:
-            if rx.search(line):
+            if rx.search(scan):
                 fail('strings', 'host state in the image: %s at dump line %d: %s' % (label, lineno, line.strip()[:160]))
         for m in re.finditer(r'"([^"]*)"', line):
             v = m.group(1).strip().lower()
