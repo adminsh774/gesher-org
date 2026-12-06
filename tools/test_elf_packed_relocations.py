@@ -41,9 +41,9 @@ def main() -> int:
     reference = production(args.compare_ref) if args.compare_ref else ""
     fixture = (ROOT / "tests/native/elf_packed_relocations_host.cc.in").read_text()
     fixture = fixture.replace("@CANDIDATE@", candidate).replace("@REFERENCE@", reference)
-    fixture = fixture.replace("@CORRUPTION@", "Corruption(candidate::Relocate);" if
+    fixture = fixture.replace("@CORRUPTION@", "Corruption(CandidateRelocate);" if
                               "template <bool ValidateOnly" in candidate else "(void)Corruption;")
-    fixture = fixture.replace("@RANGE_CHECKS@", "MappedRanges(candidate::Relocate);" if
+    fixture = fixture.replace("@RANGE_CHECKS@", "MappedRanges(CandidateRelocate);" if
                               "bool ReadablePackedRange" in candidate else "(void)MappedRanges;")
     print("packed relocation source SHA256 " + hashlib.sha256(candidate.encode()).hexdigest(), flush=True)
     if reference:
