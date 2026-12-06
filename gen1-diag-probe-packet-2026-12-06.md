@@ -1,0 +1,2 @@
+# Generation-1 diag packet v3 (builder fires only on Chaim's pick + futex=3)
+Commit: GIT_AUTHOR_NAME=Eagle GIT_AUTHOR_EMAIL=eagle@local GIT_COMMITTER_NAME=Eagle GIT_COMMITTER_EMAIL=eagle@local git commit-tree ca1a5dd2 -p [post-noon head] -m gen1. Branch eagle/futex-s1-diag-gen1 from that commit; PR base mac-apple-silicon; dispatch = PR push (probe paths fire) else workflow_dispatch. PR body: "Diag-only futex probe: S1+H3 on stack head. Tree ca1a5dd2. Head [sha], probe run [id]." Verdict: template v10 + R1 v10 + decision-tree. Removal reverse h3/s1 rc0 → 63dabc39.
