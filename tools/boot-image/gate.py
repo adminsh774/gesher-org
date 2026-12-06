@@ -820,7 +820,20 @@ def image_strings(args, lay):
         # with no drive colon for the ':' split to choke on (CI
         # #269). Jar names resolve inside the stage dir.
         imgs = ':'.join('./' + img + '.art' for c in lay.chunks for img in c['images'])
-        r, cmd = run_oatdump(args, ['--image=' + imgs, '--no-disassemble', '--no-dump:vmap'], cwd=os.path.abspath(stage))
+        # Real ART creates a runtime for --image and refuses an empty
+        # boot classpath (CI #271). Pass the staged jars in dex2oat's
+        # bootclasspath order, './'-prefixed like the images.
+        bcp_order = ['core-oj.jar', 'core-libart.jar', 'core-icu4j.jar',
+                     'framework.jar', 'gesher-app.jar']
+        jars = [j for j in bcp_order if os.path.exists(os.path.join(stage, j))]
+        jars += sorted(j for j in os.listdir(stage)
+                       if j.endswith('.jar') and j not in jars)
+        bcp = ':'.join('./' + j for j in jars)
+        r, cmd = run_oatdump(args, ['--image=' + imgs,
+                                    '-Xbootclasspath:' + bcp,
+                                    '-Xbootclasspath-locations:' + ':'.join(jars),
+                                    '--no-disassemble', '--no-dump:vmap'],
+                             cwd=os.path.abspath(stage))
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     if r.returncode != 0:

@@ -279,6 +279,15 @@ elif has('--class-filter='):
             print('      NO CODE!')
 elif has('--image='):
     imgs = [x for x in a if x.startswith('--image=')][0].split('=', 1)[1].split(':')
+    if imgs and '/' not in imgs[0]:
+        # Real ART rejects bare boot-image locations (CI #270).
+        sys.stderr.write('Boot image location must have a / in it\n')
+        sys.exit(1)
+    if not any(x.startswith('-Xbootclasspath:') and len(x) > 16 for x in a):
+        # Real ART creates a runtime and refuses an empty boot
+        # classpath (CI #271).
+        sys.stderr.write('Boot classpath is empty\n')
+        sys.exit(1)
     if cfg.get('require_jars_beside_image'):
         d = os.path.dirname(imgs[0]) or '.'
         if not any(n.endswith('.jar') for n in os.listdir(d)):
