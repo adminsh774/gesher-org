@@ -1,0 +1,16 @@
+diff --git a/compat/posix/src/darwin/futex_darwin.cc b/compat/posix/src/darwin/futex_darwin.cc
+index 3f0cb99f0..0f7d1b91b 100644
+--- a/compat/posix/src/darwin/futex_darwin.cc
++++ b/compat/posix/src/darwin/futex_darwin.cc
+@@ -207,8 +207,11 @@ int UlockWait(volatile int* addr, int expected, const struct timespec* timeout,
+       wait_us = remaining_us > 3600000000LL ? 3600000000u
+                                             : static_cast<uint32_t>(remaining_us);
+     }
++    int64_t diag_t0 = MonotonicNowNs();
+     int result = __ulock_wait(kUlCompareAndWait | kUlNoErrno, const_cast<int*>(addr),
+                               static_cast<uint64_t>(static_cast<uint32_t>(expected)), wait_us);
++    std::fprintf(stderr, "gesher-diag: ulock iter dur_ms=%lld rc=%d\n",
++                 static_cast<long long>((MonotonicNowNs() - diag_t0) / 1000000), result);
+     if (result == 0) {
+       // __ulock_wait reports no wake cause. An interrupt wake leaves the
+       // word unchanged, and so does a legal FUTEX_WAKE without a store —
