@@ -283,13 +283,16 @@ elif has('--image='):
         # Real ART rejects bare boot-image locations (CI #270).
         sys.stderr.write('Boot image location must have a / in it\n')
         sys.exit(1)
-    if any(x.startswith('-Xbootclasspath') for x in a):
-        # Real oatdump rejects runtime -X arguments (CI #272).
+    _bare = [x for i, x in enumerate(a) if not (i > 0 and a[i - 1] == '--runtime-arg')]
+    if any(x.startswith('-Xbootclasspath') for x in _bare):
+        # Real oatdump rejects bare runtime -X arguments (CI #272);
+        # they are only accepted as --runtime-arg values.
         sys.stderr.write('Unknown argument\n')
         sys.exit(1)
-    if not os.environ.get('BOOTCLASSPATH'):
-        # Real ART creates a runtime and refuses an empty boot
-        # classpath (CI #271); oatdump takes it from the environment.
+    _rargs = [a[i + 1] for i, x in enumerate(a[:-1]) if x == '--runtime-arg']
+    if not any(x.startswith('-Xbootclasspath:') and len(x) > 16 for x in _rargs):
+        # StartRuntime passes runtime args verbatim to Runtime::Create;
+        # the BOOTCLASSPATH env var alone leaves it empty (CI #273).
         sys.stderr.write('Boot classpath is empty\n')
         sys.exit(1)
     if cfg.get('require_jars_beside_image'):
@@ -565,6 +568,15 @@ def main():
         shutil.rmtree(root, ignore_errors=True)
 
     failed = [l for l, ok in results if not ok]
+    # _cap pinning control (945be9f0): head+tail preserved.
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location('gate_mod', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gate.py'))
+    _gm = _ilu.module_from_spec(_spec); _spec.loader.exec_module(_gm)
+    _long = 'HEADERR Unknown argument\n' + 'x' * 5000 + '\nTAILERR end'
+    _capped = _gm._cap(_long)
+    assert 'HEADERR' in _capped and 'TAILERR' in _capped and len(_capped) <= 2100, 'cap pinning failed'
+    assert _gm._cap('short') == 'short'
+    print('PASS cap pinning control')
     print('\n%d controls, %d behaved, %d did not' % (len(results), len(results) - len(failed), len(failed)))
     return 1 if failed else 0
 

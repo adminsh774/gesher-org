@@ -833,13 +833,16 @@ def image_strings(args, lay):
         jars += sorted(j for j in os.listdir(stage)
                        if j.endswith('.jar') and j not in jars)
         bcp = ':'.join('./' + j for j in jars)
-        # oatdump rejects -Xbootclasspath as an argument (CI #272);
-        # its runtime takes the boot classpath from the BOOTCLASSPATH
-        # environment variable (the on-device route).
+        # oatdump takes runtime options only via --runtime-arg pairs
+        # (cmdline.h StartRuntime passes them verbatim); a bare
+        # -Xbootclasspath is an unknown argument (CI #272) and the
+        # BOOTCLASSPATH env var does not reach Runtime::Create (#273).
         r, cmd = run_oatdump(args, ['--image=' + imgs,
+                                    '--runtime-arg', '-Xbootclasspath:' + bcp,
+                                    '--runtime-arg',
+                                    '-Xbootclasspath-locations:' + ':'.join(jars),
                                     '--no-disassemble', '--no-dump:vmap'],
-                             cwd=os.path.abspath(stage),
-                             env_extra={'BOOTCLASSPATH': bcp})
+                             cwd=os.path.abspath(stage))
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     if r.returncode != 0:
