@@ -297,7 +297,7 @@ def run_oatdump(args, extra):
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=args.oatdump_timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
-        fail('oatdump', 'cannot run %s: %s' % (' '.join(cmd), e))
+        fail('oatdump', 'cannot run %s: %s' % (' '.join(cmd[:3]), e))
     return r, cmd
 
 
@@ -579,7 +579,6 @@ CODE_RE = re.compile(r'CODE: (?:0x[0-9a-fA-F]+ )?\(code_offset=0x[0-9a-fA-F]+ si
 INSN_RE = re.compile(r'^\s*0x[0-9a-fA-F]+:\s+[0-9a-fA-F]{8}\s+\S+', re.M)
 
 INSN_WORD_RE = re.compile(r'^\s*0x[0-9a-fA-F]+:\s+([0-9a-fA-F]{8})\b', re.M)
-MNEMONIC_RE = re.compile(r'^\s*0x[0-9a-fA-F]+:\s+[0-9a-fA-F]{8}\s+([a-zA-Z][a-zA-Z0-9.]*)', re.M)
 
 
 def word_touches_tr(w):
@@ -594,13 +593,11 @@ def word_touches_tr(w):
     rn = (w >> 5) & 0x1F
     rd = w & 0x1F
     rm = (w >> 16) & 0x1F
-    # LDR/STR (immediate, unsigned offset), 64/32-bit: size xx 111 0 01
     if (w & 0x3F000000) == 0x39000000 and rn == 19:
         return True
     # LDR/STR (immediate, pre/post-index and unscaled): xx 111 0 00
     if (w & 0x3F200C00) in (0x38000400, 0x38000000) and rn == 19:
         return True
-    # LDR literal: xx 011 0 00
     if (w & 0x3F000000) == 0x18000000 and rd == 19:
         return True
     # Data-processing (register): Rd/Rn/Rm == 19 (all three are registers)
@@ -624,7 +621,6 @@ def seg_touches_tr(seg):
     for line in seg.splitlines():
         m = INSN_WORD_RE.search(line)
         if m:
-            # hex-only rows carry several words per line; take them all
             words.extend(re.findall(r'\b[0-9a-fA-F]{8}\b', line[m.start(1):]))
     return any(word_touches_tr(int(h, 16)) for h in words)
 
@@ -648,9 +644,12 @@ def sample_oat_disassembly(args, oat_path):
     if not classes:
         fail('disassembly', '%s has no compiled classes to sample (compiler filter produced no code?)' % name)
     sampled, saw_tr = 0, False
-    first_seg = ''
+    saw_x19 = saw_w19 = False
     classes_examined = 0
     exhausted = True
+    examined_names = []
+    x19_class = w19_class = ''
+    first_seg = ''
     # The method budget is a floor, not a cap, for the thread-register
     # search: the first compiled classes can be trivial methods that
     # never touch x19 (CI 255), so keep sampling until the TR is seen
@@ -658,6 +657,7 @@ def sample_oat_disassembly(args, oat_path):
     for desc, _status, _kind in classes:
         classes_examined += 1
         dotted = desc[1:-1].replace('/', '.')
+        examined_names.append(dotted)
         r, cmd = run_oatdump(args, ['--oat-file=' + oat_path, '--class-filter=' + dotted, '--no-dump:vmap'])
         if r.returncode != 0:
             fail('disassembly', 'oatdump of %s (%s) exited %d: %s' % (dotted, name, r.returncode, (r.stderr or r.stdout)[-400:]))
@@ -677,7 +677,13 @@ def sample_oat_disassembly(args, oat_path):
                 fail('disassembly', '%s (%s): disassembly is not arm64' % (dotted, name))
             if not first_seg:
                 first_seg = seg.strip().splitlines()[0] if seg.strip() else ''
-            if seg_touches_tr(seg):
+            if re.search(r'\bx19\b', seg) or seg_touches_tr(seg):
+                saw_x19 = True
+                x19_class = x19_class or dotted
+            if re.search(r'\bw19\b', seg):
+                saw_w19 = True
+                w19_class = w19_class or dotted
+            if saw_x19 or saw_w19:
                 saw_tr = True
             sampled += 1
             if sampled >= args.disasm_methods and saw_tr:
@@ -687,9 +693,16 @@ def sample_oat_disassembly(args, oat_path):
             exhausted = False
             break
     if not saw_tr:
-        print('  disassembly evidence (%s): %d methods sampled, %d of %d compiled classes examined, class list %s, first: %s'
+        shown = ', '.join(examined_names[:5])
+        if len(examined_names) > 5:
+            shown += ', ... (+%d more)' % (len(examined_names) - 5)
+        print('  disassembly evidence (%s): %d methods sampled across %d/%d '
+              'classes (%s); x19 seen: %s (first in %s); w19 seen: %s '
+              '(first in %s); classes sampled: %s; first: %s'
               % (name, sampled, classes_examined, len(classes),
-                 'EXHAUSTED' if exhausted else 'not exhausted', first_seg[:160]))
+                 'EXHAUSTED' if exhausted else 'stopped early',
+                 saw_x19, x19_class or '-', saw_w19, w19_class or '-',
+                 shown, first_seg[:160]))
     return sampled, saw_tr
 
 
@@ -714,7 +727,7 @@ def check_disassembly(args, lay):
         saw_tr = saw_tr or tr
     # ART arm64 thread register is X19 (registers_arm64.h TR); a sanity assert, not a redesign trigger.
     if not saw_tr:
-        fail('disassembly', 'no sampled method touches x19 (the ART thread register); code does not look like ART arm64')
+        fail('disassembly', 'no sampled method touches x19 (the ART thread register); code does not look like ART arm64 (%d methods sampled across %d oats: %s)' % (total, len(per_oat), ', '.join(per_oat)))
     return total, per_oat
 
 

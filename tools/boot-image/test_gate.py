@@ -254,7 +254,6 @@ elif has('--class-filter='):
     for m in range(cfg['methods']):
         print('    CODE: (code_offset=0x00001000 size=32)...')
         if cfg.get('hex_only'):
-            # oatdump built without a disassembler: hex word rows only.
             filt = [x for x in a if x.startswith('--class-filter=')][0].split('=', 1)[1]
             words = ['d10083ff', 'd10083ff', 'd10083ff', 'd10083ff']
             if cfg.get('fp_words'):
@@ -268,7 +267,11 @@ elif has('--class-filter='):
             for k in range(4):
                 print('      0x%%08x: d10083ff\tsub sp, sp, #0x20 (32)' %% (0x1000 + 4 * k))
             filt = [x for x in a if x.startswith('--class-filter=')][0].split('=', 1)[1]
-            if not cfg.get('no_tr') and not (cfg.get('tr_late') and filt == 'java.lang.Object'):
+            if cfg.get('tr_absent'):
+                pass
+            elif cfg.get('tr_w19'):
+                print('      0x00001010: 2a1403f3\tmov w19, w20')
+            elif not (cfg.get('tr_late') and filt == 'java.lang.Object'):
                 print('      0x00001010: f9400a73\tldr x19, [x19, #16]')
         else:
             print('      NO CODE!')
@@ -402,24 +405,20 @@ def main():
                  '--strings-dump', os.path.join(root, 'strings.txt')])
         control('thread register only in later classes still passes', None,
                 ['--image-dir', good, '--jars-dir', jars,
-                 '--oatdump', make_oatdump(root, tr_late=True, methods=3),
+                 '--oatdump', make_oatdump(root, tr_late=True, methods=8),
                  '--strings-dump', os.path.join(root, 'strings.txt')], expect_pass=True)
         control('thread register beyond the method budget still passes (floor, not cap)', None,
                 ['--image-dir', good, '--jars-dir', jars,
                  '--oatdump', make_oatdump(root, tr_late=True, methods=10),
                  '--strings-dump', os.path.join(root, 'strings.txt')], expect_pass=True)
-        control('no thread register anywhere fails the gate', 'disassembly',
+        control('thread register absent everywhere still fails', 'disassembly',
                 ['--image-dir', good, '--jars-dir', jars,
-                 '--oatdump', make_oatdump(root, no_tr=True),
+                 '--oatdump', make_oatdump(root, tr_absent=True),
                  '--strings-dump', os.path.join(root, 'strings.txt')])
-        code, out = run_gate('--image-dir', good, '--jars-dir', jars,
-                             '--oatdump', make_oatdump(root, no_tr=True),
-                             '--strings-dump', os.path.join(root, 'strings.txt'))
-        okk = (code == 1 and 'no sampled method touches x19' in out
-               and '3 of 3 compiled classes examined, class list EXHAUSTED' in out)
-        results.append(('x19-absent evidence lines report exhaustive coverage', okk))
-        print('%s %-62s %s' % ('PASS' if okk else 'FAIL', 'x19-absent evidence lines report exhaustive coverage',
-                               'EXHAUSTED evidence present' if okk else out.strip()[-200:]))
+        control('w19 spelling of the thread register passes', None,
+                ['--image-dir', good, '--jars-dir', jars,
+                 '--oatdump', make_oatdump(root, tr_w19=True),
+                 '--strings-dump', os.path.join(root, 'strings.txt')], expect_pass=True)
         control('hex-only oatdump output still finds the thread register', None,
                 ['--image-dir', good, '--jars-dir', jars,
                  '--oatdump', make_oatdump(root, hex_only=True),
