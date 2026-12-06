@@ -286,16 +286,29 @@ class Vdex:
 
 # ---------------------------------------------------------------- oatdump
 
-def run_oatdump(args, extra):
+def _cap(text):
+    # Failure evidence: keep head and tail so the actual error line
+    # survives (a 400-char tail hid it in CI #268).
+    if len(text) <= 2000:
+        return text
+    return text[:1000] + '\n...[truncated]...\n' + text[-1000:]
+
+
+def run_oatdump(args, extra, cwd=None):
     # A script oatdump (the test suite's fake, or a wrapper) cannot be
     # exec'd directly on Windows (WinError 193: no shebang support), so
     # run .py oatdumps through this interpreter. A real oatdump binary
     # (oatdump.exe) is unaffected.
-    cmd = [args.oatdump, '--instruction-set=arm64'] + extra
+    oat = args.oatdump
+    if cwd and not os.path.isabs(oat):
+        # A relative oatdump path must still resolve from the
+        # caller's cwd, not from the staging dir.
+        oat = os.path.abspath(oat)
+    cmd = [oat, '--instruction-set=arm64'] + extra
     if args.oatdump.lower().endswith('.py'):
         cmd = [sys.executable] + cmd
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=args.oatdump_timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=args.oatdump_timeout, cwd=cwd)
     except (OSError, subprocess.TimeoutExpired) as e:
         fail('oatdump', 'cannot run %s: %s' % (' '.join(cmd[:3]), e))
     return r, cmd
@@ -566,7 +579,7 @@ def check_oatdump_header(args, lay):
     name = lay.chunks[0]['images'][0] + '.oat'
     r, cmd = run_oatdump(args, ['--oat-file=' + os.path.join(args.image_dir, name), '--header-only', '--no-disassemble'])
     if r.returncode != 0:
-        fail('oatdump', 'header dump of %s exited %d: %s' % (name, r.returncode, (r.stderr or r.stdout)[-400:]))
+        fail('oatdump', 'header dump of %s exited %d: %s' % (name, r.returncode, _cap(r.stderr or r.stdout)))
     m = re.search(r'INSTRUCTION SET:\s*\n(\S+)', r.stdout)
     if not m or m.group(1) != 'Arm64':
         fail('oatdump', '%s: oatdump INSTRUCTION SET %r, expected Arm64' % (name, m and m.group(1)))
@@ -643,7 +656,7 @@ CLASS_RE = re.compile(r'^\d+: (L[^ ]+;) \(offset=0x[0-9a-fA-F]+\) \(type_idx=\d+
 def list_classes(args, oat_path):
     r, cmd = run_oatdump(args, ['--oat-file=' + oat_path, '--list-classes', '--no-disassemble', '--no-dump:vmap'])
     if r.returncode != 0:
-        fail('classes', '%s --list-classes exited %d: %s' % (os.path.basename(oat_path), r.returncode, (r.stderr or r.stdout)[-400:]))
+        fail('classes', '%s --list-classes exited %d: %s' % (os.path.basename(oat_path), r.returncode, _cap(r.stderr or r.stdout)))
     found = CLASS_RE.findall(r.stdout)
     if not found:
         fail('classes', '%s --list-classes printed no classes' % os.path.basename(oat_path))
@@ -673,7 +686,7 @@ def sample_oat_disassembly(args, oat_path):
         examined_names.append(dotted)
         r, cmd = run_oatdump(args, ['--oat-file=' + oat_path, '--class-filter=' + dotted, '--no-dump:vmap'])
         if r.returncode != 0:
-            fail('disassembly', 'oatdump of %s (%s) exited %d: %s' % (dotted, name, r.returncode, (r.stderr or r.stdout)[-400:]))
+            fail('disassembly', 'oatdump of %s (%s) exited %d: %s' % (dotted, name, r.returncode, _cap(r.stderr or r.stdout)))
         text = r.stdout
         blocks = list(CODE_RE.finditer(text))
         for i, m in enumerate(blocks):
@@ -802,12 +815,17 @@ def image_strings(args, lay):
         for name in os.listdir(args.jars_dir):
             if name.endswith('.jar'):
                 shutil.copy2(os.path.join(args.jars_dir, name), os.path.join(stage, name))
-        imgs = ':'.join(os.path.join(stage, img + '.art') for c in lay.chunks for img in c['images'])
-        r, cmd = run_oatdump(args, ['--image=' + imgs, '--no-disassemble', '--no-dump:vmap'])
+        # Bare filenames with cwd=stage: no path separators or drive
+        # letters anywhere in the list, and bootclasspath jar names
+        # resolve inside the stage dir however ART looks them up
+        # (CI #269: relative stage paths still broke the fake's
+        # beside-the-image check on Windows).
+        imgs = ':'.join(img + '.art' for c in lay.chunks for img in c['images'])
+        r, cmd = run_oatdump(args, ['--image=' + imgs, '--no-disassemble', '--no-dump:vmap'], cwd=os.path.abspath(stage))
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     if r.returncode != 0:
-        fail('strings', 'oatdump --image exited %d: %s' % (r.returncode, (r.stderr or r.stdout)[-400:]))
+        fail('strings', 'oatdump --image exited %d: %s' % (r.returncode, _cap(r.stderr or r.stdout)))
     if not r.stdout.strip():
         fail('strings', 'oatdump --image printed nothing')
     return r.stdout
