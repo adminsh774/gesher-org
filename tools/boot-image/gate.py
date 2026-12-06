@@ -815,12 +815,11 @@ def image_strings(args, lay):
         for name in os.listdir(args.jars_dir):
             if name.endswith('.jar'):
                 shutil.copy2(os.path.join(args.jars_dir, name), os.path.join(stage, name))
-        # Bare filenames with cwd=stage: no path separators or drive
-        # letters anywhere in the list, and bootclasspath jar names
-        # resolve inside the stage dir however ART looks them up
-        # (CI #269: relative stage paths still broke the fake's
-        # beside-the-image check on Windows).
-        imgs = ':'.join(img + '.art' for c in lay.chunks for img in c['images'])
+        # './'-prefixed names with cwd=stage: ART requires a '/' in
+        # the boot image location (CI #270), and './' gives it one
+        # with no drive colon for the ':' split to choke on (CI
+        # #269). Jar names resolve inside the stage dir.
+        imgs = ':'.join('./' + img + '.art' for c in lay.chunks for img in c['images'])
         r, cmd = run_oatdump(args, ['--image=' + imgs, '--no-disassemble', '--no-dump:vmap'], cwd=os.path.abspath(stage))
     finally:
         shutil.rmtree(stage, ignore_errors=True)
