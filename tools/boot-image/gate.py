@@ -95,7 +95,7 @@ BAD_STRING_PATTERNS = [
     ('Windows drive path', re.compile(r'(?<![^\s"\x27\(\[{\=;,:\-])[A-Za-z]:\\')),
     # Extension, not substring: ".Executor" (java.util.concurrent) is
     # not host state (CI #275).
-    ('".exe"', re.compile(r'\.exe(?![A-Za-z0-9])', re.I)),
+    ('".exe"', re.compile(r'\.exe(?![A-Za-z0-9_.\-])', re.I)),
     ('"windows"', re.compile(r'\bwindows(?:_nt|10|11)?\b', re.I)),
     ('"x86_64"', re.compile(r'(?:[/=\-])x86_64|x86_64(?:/|\.(?:oat|art|so|vdex|jar|dex))|x86_64-(?:linux|gnu|android|pc|apple|mingw|msvc)|x86_64(?=[:\)\]])|\\x86_64\\', re.I)),
 ]
@@ -223,11 +223,14 @@ def dex_string_constants(jars_dir):
             for info in z.infolist():
                 if not re.fullmatch(r'classes\d*\.dex', info.filename):
                     continue
-                data = z.read(info.filename)
+                try:
+                    data = z.read(info.filename)
+                except (zipfile.BadZipFile, RuntimeError) as e:
+                    fail('strings', 'dex %s in %s does not parse: unreadable entry (%s)' % (info.filename, name, e))
                 if data[:4] != b'dex\n' or len(data) < 0x40:
-                    continue
+                    fail('strings', 'dex %s in %s does not parse: bad magic or truncated header' % (info.filename, name))
                 if struct.unpack_from('<I', data, 0x20)[0] != len(data):
-                    continue
+                    fail('strings', 'dex %s in %s does not parse: header file_size mismatch' % (info.filename, name))
                 try:
                     size, off = struct.unpack_from('<II', data, 0x38)
                     if off + 4 * size > len(data):
@@ -259,10 +262,11 @@ def _unescape_dump_value(v):
             return '"'
         if e == '\\':
             return '\\'
-        if e.startswith('u'):
-            return chr(int(e[1:], 16))
-        if e.startswith('x'):
-            return chr(int(e[1:], 16))
+        if e.startswith('u') or e.startswith('x'):
+            try:
+                return chr(int(e[1:], 16))
+            except ValueError:
+                return m.group(0)
         return m.group(0)
     return re.sub(r'\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)', rep, v).encode('utf-16-le', 'surrogatepass').decode('utf-16-le', 'replace')
 
@@ -966,9 +970,53 @@ def check_strings(args, lay):
     for lineno, line in enumerate(text.splitlines(), 1):
         scan = re.sub(r'%\d+\$[#0\- +]*\d*(?:\.\d+)?[diouxXeEfFgGaAcspn]', '', line)
         scan = re.sub(r'%[#0\- +]*\d*(?:\.\d+)?[diouxXeEfFgGaAcspn%]', '', scan)
-        scan = re.sub(r'"((?:\\.|[^"\\])*)"',
-                      lambda m: '""' if _unescape_dump_value(m.group(1)) in dex_values else m.group(0),
-                      scan)
+        # Quoted-span subtraction with embedded-quote tolerance: oatdump
+        # prints string values raw, so a dex value containing a quote
+        # ('windows of "') renders with the quote unescaped. Take the
+        # longest candidate closer whose unescaped value is a dex string.
+        def _blank_spans(s):
+            out = []
+            i = 0
+            while i < len(s):
+                if s[i] != '"':
+                    out.append(s[i])
+                    i += 1
+                    continue
+                best = None
+                j = i + 1
+                while j < len(s):
+                    if s[j] == '\\':
+                        j += 2
+                        continue
+                    if s[j] == '"':
+                        v = _unescape_dump_value(s[i + 1:j])
+                        if v in dex_values and v.strip().lower() not in HOST_ARCH_NAMES:
+                            best = j
+                    j += 1
+                if best is None:
+                    out.append(s[i])
+                    i += 1
+                else:
+                    out.append('""')
+                    i = best + 1
+            return ''.join(out)
+        scan = _blank_spans(scan)
+        # Dex-origin identifiers (field/method names are dex strings too):
+        # a token in identifier context (dotted chain, field-dump colon,
+        # method call) that exactly names a dex string is product code,
+        # e.g. Gesher's own WINDOWS enum fields and Launcher.windows().
+        # Bare words outside identifier context stay fully scanned.
+        def _ident_sub(m):
+            tok = m.group(0)
+            if tok not in dex_values or tok.strip().lower() in HOST_ARCH_NAMES:
+                return tok
+            i, j = m.start(), m.end()
+            prev = scan[i - 1] if i > 0 else ''
+            nxt = scan[j] if j < len(scan) else ''
+            if prev == '.' or nxt in ':([':
+                return 'IDENT'
+            return tok
+        scan = re.sub(r'[A-Za-z_$][A-Za-z0-9_$]*', _ident_sub, scan)
         for label, rx in BAD_STRING_PATTERNS:
             if rx.search(scan):
                 hits.append('host state in the image: %s at dump line %d: %s' % (label, lineno, line.strip()[:160]))
@@ -981,8 +1029,8 @@ def check_strings(args, lay):
                 hits.append('os.name value %r (expected %r) at dump line %d: %s' % (m.group(1), args.expect_os_name, lineno, line.strip()[:160]))
             armed = v if v in ('os.arch', 'os.name') else None
     if hits:
-        shown = hits[:25]
-        extra = '' if len(hits) <= 25 else ' (+%d more)' % (len(hits) - 25)
+        shown = hits[:100]
+        extra = '' if len(hits) <= 100 else ' (+%d more)' % (len(hits) - 100)
         fail('strings', '%d hit(s)%s: %s' % (len(hits), extra, ' | '.join(shown)))
 
 

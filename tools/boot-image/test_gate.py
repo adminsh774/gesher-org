@@ -55,10 +55,20 @@ def cstr(s):
     return s.encode() + b'\0'
 
 
+def fixture_dex(payload):
+    # valid minimal dex header over the filler bytes: file_size at 0x20 and a
+    # zero-entry string_ids table at 0x38, so the string extractor parses the
+    # fixture dex (yielding no constants) instead of skipping a lying header
+    body = bytearray(payload)
+    struct.pack_into('<I', body, 0x20, len(body))
+    struct.pack_into('<II', body, 0x38, 0, 0x70)
+    return bytes(body)
+
+
 def make_jar(path, seed):
     with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
-        z.writestr('classes.dex', b'dex\n035\0' + bytes(rnd(seed, 40) and [x & 255 for x in rnd(seed, 200)]))
-        z.writestr('classes2.dex', b'dex\n035\0' + bytes([x & 255 for x in rnd(seed + 99, 120)]))
+        z.writestr('classes.dex', fixture_dex(b'dex\n035\0' + bytes(rnd(seed, 40) and [x & 255 for x in rnd(seed, 200)])))
+        z.writestr('classes2.dex', fixture_dex(b'dex\n035\0' + bytes([x & 255 for x in rnd(seed + 99, 120)])))
 
 
 def jar_crcs(path):
@@ -390,11 +400,64 @@ def main():
         okk = got == {'C:\\Windows', '--instruction-set=x86_64', 'Separate windows', 'tab\tsep'}
         results.append(('dex string constants extracted exact', okk))
         print('%s %-62s %s' % ('PASS' if okk else 'FAIL', 'dex string constants extracted exact', sorted(got)))
+        # fail-closed extractor: a classes*.dex that does not parse fails the
+        # gate by name, never silently skipped (missing constants would only
+        # add hits, but the failure must name the dex, not surface as hits)
+        def dex_fails(label, payload):
+            d = os.path.join(root, label)
+            os.makedirs(d)
+            with zipfile.ZipFile(os.path.join(d, 'x.jar'), 'w') as z:
+                z.writestr('classes.dex', payload)
+            try:
+                gate.dex_string_constants(d)
+                return False
+            except gate.GateFail as e:
+                return e.check == 'strings' and 'does not parse' in e.detail
+        okk = dex_fails('badmagic', b'nope' + b'\x00' * 0x70)
+        results.append(('dex bad magic fails closed', okk))
+        print('%s %-62s %s' % ('PASS' if okk else 'FAIL', 'dex bad magic fails closed', ''))
+        badsize = bytearray(make_dex_with_strings(['x']))
+        struct.pack_into('<I', badsize, 0x20, len(badsize) + 4)
+        okk = dex_fails('badsize', bytes(badsize))
+        results.append(('dex file_size mismatch fails closed', okk))
+        print('%s %-62s %s' % ('PASS' if okk else 'FAIL', 'dex file_size mismatch fails closed', ''))
         okk = gate._unescape_dump_value('tab\\tsep') == 'tab\tsep' and gate._unescape_dump_value('C:\\\\Windows') == 'C:\\Windows'
         okk = okk and gate._unescape_dump_value('a\\\\nb') == 'a\\nb' and gate._unescape_dump_value('caf\\u00e9') == 'café' and gate._unescape_dump_value('x\\0y') == 'x\x00y'
         okk = okk and gate._unescape_dump_value('\\ud83d\\ude00') == '\U0001f600'
+        okk = okk and gate._unescape_dump_value('x\\u12') == 'x\\u12' and gate._unescape_dump_value('x\\u') == 'x\\u' and gate._unescape_dump_value('x\\x4') == 'x\\x4'
         results.append(('dump value unescape round-trips', okk))
         print('%s %-62s %s' % ('PASS' if okk else 'FAIL', 'dump value unescape round-trips', ''))
+        # dex-origin identifiers: Gesher's own WINDOWS fields / .windows()
+        # methods are dex strings in identifier context and pass; the bare
+        # word outside identifier context still fails
+        iddir = os.path.join(root, 'idjars')
+        os.makedirs(iddir)
+        with zipfile.ZipFile(os.path.join(iddir, 'x.jar'), 'w') as z:
+            z.writestr('classes.dex', make_dex_with_strings(['WINDOWS', 'windows', 'windows of "', 'Windows power request "']))
+        def strings_verdict(text):
+            p = os.path.join(root, 'idstrings.txt')
+            with open(p, 'w') as f:
+                f.write(text)
+            a = type('A', (), {'strings_dump': p, 'jars_dir': iddir,
+                               'expect_os_arch': 'aarch64', 'expect_os_name': 'linux'})()
+            try:
+                gate.check_strings(a, None)
+                return True
+            except gate.GateFail:
+                return False
+        okk = strings_verdict('WINDOWS: null   com.gesher.server.WifiService$Backend\n'
+                              'int com.gesher.app.Launcher.windows(java.util.List)\n'
+                              'sget-object v0, com.gesher.server.DocumentPicker.WINDOWS // field@1\n')
+        results.append(('dex-origin WINDOWS identifiers pass', okk))
+        print('%s %-62s %s' % ('PASS' if okk else 'FAIL', 'dex-origin WINDOWS identifiers pass', ''))
+        okk = not strings_verdict('host state windows leaked here\n')
+        results.append(('bare windows word still fails', okk))
+        print('%s %-62s %s' % ('PASS' if okk else 'FAIL', 'bare windows word still fails', ''))
+        okk = strings_verdict('00000000653A2E68: java.lang.String "windows of ""\n'
+                              '000000006536EA50: java.lang.String "Windows power request ""\n'
+                              'const-string v4, "windows of "" // string@49473\n')
+        results.append(('embedded-quote dex values pass', okk))
+        print('%s %-62s %s' % ('PASS' if okk else 'FAIL', 'embedded-quote dex values pass', ''))
 
         # (i) the x86_64 image passed as the arm64 image
         x86 = build_image(root, 'x86', machine=62)
@@ -500,6 +563,9 @@ def main():
             with open(bad, 'w') as f:
                 f.write(text)
             control(label, 'strings', base[:-1] + [bad])
+        with open(bad, 'w') as f:
+            f.write('String "foo.exe_ foo.exe.bak x.exe-y java.util.concurrent.Executor"\n')
+        control('.exe mid-filename continuations pass', None, base[:-1] + [bad], expect_pass=True)
         with open(bad, 'w') as f:
             f.write('const-string "x86"\nconst-string "x86_64"\nconst-string "Gesher runs x86_64 and arm64-v8a"\n')
         control('bare arch const-strings pass (string-table entries)', None, base[:-1] + [bad], expect_pass=True)
