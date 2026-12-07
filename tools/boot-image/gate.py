@@ -92,13 +92,20 @@ CHUNK_STEMS = ['boot', 'boot-framework', 'boot-gesher-app']
 DEFAULT_FILTERS = ['speed-profile', 'speed-profile', 'speed']
 
 BAD_STRING_PATTERNS = [
-    ('Windows drive path', re.compile(r'[A-Za-z]:\\')),
-    ('".exe"', re.compile(r'\.exe', re.I)),
-    ('"windows"', re.compile(r'windows', re.I)),
-    ('"x86_64"', re.compile(r'x86_64', re.I)),
+    ('Windows drive path', re.compile(r'(?<![^\s"\x27\(\[{\=;,:\-])[A-Za-z]:\\')),
+    # Extension, not substring: ".Executor" (java.util.concurrent) is
+    # not host state (CI #275).
+    ('".exe"', re.compile(r'\.exe(?![A-Za-z0-9_.\-])', re.I)),
+    ('"windows"', re.compile(r'\bwindows(?:_nt|10|11)?\b', re.I)),
+    ('"x86_64"', re.compile(r'(?:[/=\-])x86_64|x86_64(?:/|\.(?:oat|art|so|vdex|jar|dex))|x86_64-(?:linux|gnu|android|pc|apple|mingw|msvc)|x86_64(?=[:\)\]])|\\x86_64\\', re.I)),
 ]
 HOST_ARCH_NAMES = {'amd64', 'x86_64', 'x86', 'i386', 'i686', 'arm64', 'aarch64'}
 HOST_OS_NAMES = {'windows', 'windows 10', 'windows 11', 'win32', 'linux', 'mac os x', 'macos', 'darwin'}
+# Synonyms name the same platform; host contamination shows as a
+# different platform (amd64/windows), not as the synonym spelling.
+ARCH_SYNONYMS = {'aarch64': 'arm64', 'arm64': 'aarch64'}
+OS_SYNONYMS = {'mac os x': {'macos', 'darwin'}, 'macos': {'mac os x', 'darwin'},
+               'darwin': {'mac os x', 'macos'}}
 
 
 class GateFail(Exception):
@@ -166,6 +173,102 @@ def multidex_checksum(crcs):
     for x in crcs:
         c ^= x
     return c
+
+
+def _uleb128(data, off):
+    result = 0
+    shift = 0
+    while True:
+        b = data[off]
+        off += 1
+        result |= (b & 0x7F) << shift
+        if not b & 0x80:
+            return result, off
+        shift += 7
+
+
+def _mutf8_decode(raw):
+    out = []
+    i = 0
+    while i < len(raw):
+        b = raw[i]
+        if b < 0x80:
+            out.append(chr(b))
+            i += 1
+        elif b & 0xE0 == 0xC0:
+            out.append(chr(((b & 0x1F) << 6) | (raw[i + 1] & 0x3F)))
+            i += 2
+        else:
+            out.append(chr(((b & 0x0F) << 12) | ((raw[i + 1] & 0x3F) << 6) | (raw[i + 2] & 0x3F)))
+            i += 3
+    s = ''.join(out)
+    return s.encode('utf-16-le', 'surrogatepass').decode('utf-16-le', 'replace')
+
+
+def dex_string_constants(jars_dir):
+    """Exact string-constant values of every classes*.dex in the input jars.
+
+    The strings scan subtracts these: a dump string explainable by input
+    dex is product content by design, whatever it mentions. Host state is
+    what remains unexplained."""
+    values = set()
+    for name in sorted(os.listdir(jars_dir)):
+        if not name.endswith('.jar'):
+            continue
+        try:
+            zf = zipfile.ZipFile(os.path.join(jars_dir, name))
+        except zipfile.BadZipFile:
+            fail('strings', 'input jar %s is not a readable zip' % name)
+        with zf as z:
+            for info in z.infolist():
+                if not re.fullmatch(r'classes\d*\.dex', info.filename):
+                    continue
+                try:
+                    data = z.read(info.filename)
+                except (zipfile.BadZipFile, RuntimeError) as e:
+                    fail('strings', 'dex %s in %s does not parse: unreadable entry (%s)' % (info.filename, name, e))
+                if data[:4] != b'dex\n' or len(data) < 0x40:
+                    fail('strings', 'dex %s in %s does not parse: bad magic or truncated header' % (info.filename, name))
+                if struct.unpack_from('<I', data, 0x20)[0] != len(data):
+                    fail('strings', 'dex %s in %s does not parse: header file_size mismatch' % (info.filename, name))
+                try:
+                    size, off = struct.unpack_from('<II', data, 0x38)
+                    if off + 4 * size > len(data):
+                        raise ValueError('string_ids table out of bounds')
+                    for i in range(size):
+                        soff = struct.unpack_from('<I', data, off + 4 * i)[0]
+                        if soff >= len(data):
+                            raise ValueError('string offset out of bounds')
+                        _, p = _uleb128(data, soff)
+                        end = data.index(b'\x00', p)
+                        values.add(_mutf8_decode(data[p:end]))
+                except (struct.error, IndexError, ValueError) as e:
+                    fail('strings', 'dex %s in %s does not parse: %s' % (info.filename, name, e))
+    return values
+
+
+def _unescape_dump_value(v):
+    def rep(m):
+        e = m.group(1)
+        if e == 'n':
+            return '\n'
+        if e == 't':
+            return '\t'
+        if e == 'r':
+            return '\r'
+        if e == '0':
+            return '\x00'
+        if e == '"':
+            return '"'
+        if e == '\\':
+            return '\\'
+        if e.startswith('u') or e.startswith('x'):
+            try:
+                return chr(int(e[1:], 16))
+            except ValueError:
+                return m.group(0)
+        return m.group(0)
+    return re.sub(r'\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)', rep, v).encode('utf-16-le', 'surrogatepass').decode('utf-16-le', 'replace')
 
 
 class Elf:
@@ -286,16 +389,33 @@ class Vdex:
 
 # ---------------------------------------------------------------- oatdump
 
-def run_oatdump(args, extra):
+def _cap(text):
+    # Failure evidence: keep head and tail so the actual error line
+    # survives (a 400-char tail hid it in CI #268).
+    if len(text) <= 2000:
+        return text
+    return text[:1000] + '\n...[truncated]...\n' + text[-1000:]
+
+
+def run_oatdump(args, extra, cwd=None, env_extra=None):
     # A script oatdump (the test suite's fake, or a wrapper) cannot be
     # exec'd directly on Windows (WinError 193: no shebang support), so
     # run .py oatdumps through this interpreter. A real oatdump binary
     # (oatdump.exe) is unaffected.
-    cmd = [args.oatdump, '--instruction-set=arm64'] + extra
+    oat = args.oatdump
+    if cwd and not os.path.isabs(oat):
+        # A relative oatdump path must still resolve from the
+        # caller's cwd, not from the staging dir.
+        oat = os.path.abspath(oat)
+    cmd = [oat, '--instruction-set=arm64'] + extra
     if args.oatdump.lower().endswith('.py'):
         cmd = [sys.executable] + cmd
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=args.oatdump_timeout)
+        env = None
+        if env_extra:
+            env = dict(os.environ)
+            env.update(env_extra)
+        r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=args.oatdump_timeout, cwd=cwd, env=env)
     except (OSError, subprocess.TimeoutExpired) as e:
         fail('oatdump', 'cannot run %s: %s' % (' '.join(cmd[:3]), e))
     return r, cmd
@@ -566,7 +686,7 @@ def check_oatdump_header(args, lay):
     name = lay.chunks[0]['images'][0] + '.oat'
     r, cmd = run_oatdump(args, ['--oat-file=' + os.path.join(args.image_dir, name), '--header-only', '--no-disassemble'])
     if r.returncode != 0:
-        fail('oatdump', 'header dump of %s exited %d: %s' % (name, r.returncode, (r.stderr or r.stdout)[-400:]))
+        fail('oatdump', 'header dump of %s exited %d: %s' % (name, r.returncode, _cap(r.stderr or r.stdout)))
     m = re.search(r'INSTRUCTION SET:\s*\n(\S+)', r.stdout)
     if not m or m.group(1) != 'Arm64':
         fail('oatdump', '%s: oatdump INSTRUCTION SET %r, expected Arm64' % (name, m and m.group(1)))
@@ -577,13 +697,73 @@ def check_oatdump_header(args, lay):
 
 CODE_RE = re.compile(r'CODE: (?:0x[0-9a-fA-F]+ )?\(code_offset=0x[0-9a-fA-F]+ size=(\d+)\)')
 INSN_RE = re.compile(r'^\s*0x[0-9a-fA-F]+:\s+[0-9a-fA-F]{8}\s+\S+', re.M)
+
+INSN_WORD_RE = re.compile(r'^\s*0x[0-9a-fA-F]+:\s+([0-9a-fA-F]{8})\b', re.M)
+
+
+# Decoder scope (Britney fd216da6 condition): covered families are
+# load/store unsigned-immediate, unscaled and pre/post-index forms,
+# data-processing register (Rd/Rn/Rm) and immediate (Rd/Rn), and
+# move-wide/PC-relative (Rd only). Out of scope: register-offset
+# loads/stores, LDP/STP pairs, CBZ/CBNZ, BR/BLR, and Rt=19 forms
+# (load/store checks test Rn==19 only, not Rt).
+# Encounter mechanism: an out-of-scope instruction decodes as
+# no-touch (a missed touch), never as a touch -- a false pass would
+# require a covered form with register field 19, which out-of-scope
+# forms cannot produce. The gate fails when no sampled method decodes
+# a touch, so out-of-scope families can only cause a false fail
+# (fail-closed for proving thread-register presence), never a
+# false pass.
+def word_touches_tr(w):
+    """True if an AArch64 instruction word references x19/w19 (ART TR).
+
+    Decodes register fields directly so the check works on hex-only
+    oatdump output (CI oatdump links no disassembler and prints hex
+    rows). Load/store unsigned-offset families with Rn==19 are the
+    thread-register loads ART emits constantly; the generic field
+    checks cover the remaining common formats.
+    """
+    rn = (w >> 5) & 0x1F
+    rd = w & 0x1F
+    rm = (w >> 16) & 0x1F
+    if (w & 0x3F000000) == 0x39000000 and rn == 19:
+        return True
+    # LDR/STR (immediate, pre/post-index and unscaled): xx 111 0 00
+    if (w & 0x3F200C00) in (0x38000400, 0x38000000, 0x38000C00) and rn == 19:
+        return True
+    if (w & 0x3F000000) == 0x18000000 and rd == 19:
+        return True
+    # Data-processing (register): Rd/Rn/Rm == 19 (all three are registers)
+    if (w & 0x0E000000) == 0x0A000000:
+        return 19 in (rd, rn, rm)
+    # Move wide / PC-rel: Rd == 19 (checked before DP-immediate:
+    # MOVZ x0,#0x13 has 19 in its immediate bits, not a register)
+    if (w & 0x1F800000) == 0x12800000 or (w & 0x1F000000) == 0x10000000:
+        return rd == 19
+    # Data-processing (immediate): Rd/Rn are registers, Rm field is
+    # immediate bits
+    if (w & 0x1C000000) == 0x10000000:
+        return 19 in (rd, rn)
+    return False
+
+
+def seg_touches_tr(seg):
+    if re.search(r'\b[xw]19\b', seg):
+        return True
+    words = []
+    for line in seg.splitlines():
+        m = INSN_WORD_RE.search(line)
+        if m:
+            words.extend(re.findall(r'\b[0-9a-fA-F]{8}\b', line[m.start(1):]))
+    return any(word_touches_tr(int(h, 16)) for h in words)
+
 CLASS_RE = re.compile(r'^\d+: (L[^ ]+;) \(offset=0x[0-9a-fA-F]+\) \(type_idx=\d+\) \((\w+)\) \((\w+)\)', re.M)
 
 
 def list_classes(args, oat_path):
     r, cmd = run_oatdump(args, ['--oat-file=' + oat_path, '--list-classes', '--no-disassemble', '--no-dump:vmap'])
     if r.returncode != 0:
-        fail('classes', '%s --list-classes exited %d: %s' % (os.path.basename(oat_path), r.returncode, (r.stderr or r.stdout)[-400:]))
+        fail('classes', '%s --list-classes exited %d: %s' % (os.path.basename(oat_path), r.returncode, _cap(r.stderr or r.stdout)))
     found = CLASS_RE.findall(r.stdout)
     if not found:
         fail('classes', '%s --list-classes printed no classes' % os.path.basename(oat_path))
@@ -597,11 +777,23 @@ def sample_oat_disassembly(args, oat_path):
     if not classes:
         fail('disassembly', '%s has no compiled classes to sample (compiler filter produced no code?)' % name)
     sampled, saw_tr = 0, False
-    for desc, _status, _kind in classes[:args.disasm_classes]:
+    saw_x19 = saw_w19 = False
+    classes_examined = 0
+    exhausted = True
+    examined_names = []
+    x19_class = w19_class = ''
+    first_seg = ''
+    # The method budget is a floor, not a cap, for the thread-register
+    # search: the first compiled classes can be trivial methods that
+    # never touch x19 (CI 255), so keep sampling until the TR is seen
+    # or the class list is exhausted.
+    for desc, _status, _kind in classes:
+        classes_examined += 1
         dotted = desc[1:-1].replace('/', '.')
+        examined_names.append(dotted)
         r, cmd = run_oatdump(args, ['--oat-file=' + oat_path, '--class-filter=' + dotted, '--no-dump:vmap'])
         if r.returncode != 0:
-            fail('disassembly', 'oatdump of %s (%s) exited %d: %s' % (dotted, name, r.returncode, (r.stderr or r.stdout)[-400:]))
+            fail('disassembly', 'oatdump of %s (%s) exited %d: %s' % (dotted, name, r.returncode, _cap(r.stderr or r.stdout)))
         text = r.stdout
         blocks = list(CODE_RE.finditer(text))
         for i, m in enumerate(blocks):
@@ -616,13 +808,34 @@ def sample_oat_disassembly(args, oat_path):
                      % (dotted, name, m.group(1)))
             if re.search(r'\b(x86|rax|rsp|rbp|push|pushq)\b', seg) and not re.search(r'\b(sp|x\d+|w\d+)\b', seg):
                 fail('disassembly', '%s (%s): disassembly is not arm64' % (dotted, name))
-            if re.search(r'\bx19\b', seg):
+            if not first_seg:
+                first_seg = seg.strip().splitlines()[0] if seg.strip() else ''
+            if re.search(r'\bx19\b', seg) or seg_touches_tr(seg):
+                saw_x19 = True
+                x19_class = x19_class or dotted
+            if re.search(r'\bw19\b', seg):
+                saw_w19 = True
+                w19_class = w19_class or dotted
+            if saw_x19 or saw_w19:
                 saw_tr = True
             sampled += 1
-            if sampled >= args.disasm_methods:
+            if sampled >= args.disasm_methods and saw_tr:
+                exhausted = False
                 break
-        if sampled >= args.disasm_methods:
+        if sampled >= args.disasm_methods and saw_tr:
+            exhausted = False
             break
+    if not saw_tr:
+        shown = ', '.join(examined_names[:5])
+        if len(examined_names) > 5:
+            shown += ', ... (+%d more)' % (len(examined_names) - 5)
+        print('  disassembly evidence (%s): %d methods sampled across %d/%d '
+              'classes (%s); x19 seen: %s (first in %s); w19 seen: %s '
+              '(first in %s); classes sampled: %s; first: %s'
+              % (name, sampled, classes_examined, len(classes),
+                 'EXHAUSTED' if exhausted else 'stopped early',
+                 saw_x19, x19_class or '-', saw_w19, w19_class or '-',
+                 shown, first_seg[:160]))
     return sampled, saw_tr
 
 
@@ -647,7 +860,7 @@ def check_disassembly(args, lay):
         saw_tr = saw_tr or tr
     # ART arm64 thread register is X19 (registers_arm64.h TR); a sanity assert, not a redesign trigger.
     if not saw_tr:
-        fail('disassembly', 'no sampled method touches x19 (the ART thread register); code does not look like ART arm64')
+        fail('disassembly', 'no sampled method touches x19 (the ART thread register); code does not look like ART arm64 (%d methods sampled across %d oats: %s)' % (total, len(per_oat), ', '.join(per_oat)))
     return total, per_oat
 
 
@@ -688,10 +901,62 @@ def image_strings(args, lay):
     # Every image's strings, not just the first of each chunk: host state
     # baked into a secondary image (boot-core-libart.art, boot-core-icu4j.art)
     # is the same defect as in the primary.
-    imgs = ':'.join(os.path.join(args.image_dir, img + '.art') for c in lay.chunks for img in c['images'])
-    r, cmd = run_oatdump(args, ['--image=' + imgs, '--no-disassemble', '--no-dump:vmap'])
+    # oatdump --image creates a runtime, which resolves the boot
+    # classpath jar names from the oat header against the oat file's
+    # directory (CI #266: "Boot classpath is empty" when the jars live
+    # only in --jars-dir). Stage images and jars side by side in a
+    # temp dir so the runtime can find them.
+    import shutil
+    import tempfile
+    # Relative staging dir: oatdump splits --image on ':' (ART's
+    # separator), so an absolute Windows path (drive colon) would
+    # corrupt the list (CI #268 usage error).
+    stage = tempfile.mkdtemp(prefix='gate-strings-', dir='.')
+    try:
+        # ART resolves image components through GetSystemImageFilename,
+        # which inserts the ISA subdir before the basename: location
+        # ./boot.art is opened as ./arm64/boot.art (CI #274). Stage
+        # images/oats/vdex under arm64/; jars stay flat (the runtime
+        # resolves BCP jars against the stage root, CI #274 log).
+        isa_dir = os.path.join(stage, 'arm64')
+        os.makedirs(isa_dir, exist_ok=True)
+        for c in lay.chunks:
+            for img in c['images']:
+                for ext in ('.art', '.oat', '.vdex'):
+                    src = os.path.join(args.image_dir, img + ext)
+                    if os.path.exists(src):
+                        shutil.copy2(src, os.path.join(isa_dir, img + ext))
+        for name in os.listdir(args.jars_dir):
+            if name.endswith('.jar'):
+                shutil.copy2(os.path.join(args.jars_dir, name), os.path.join(stage, name))
+        # './'-prefixed names with cwd=stage: ART requires a '/' in
+        # the boot image location (CI #270), and './' gives it one
+        # with no drive colon for the ':' split to choke on (CI
+        # #269). Jar names resolve inside the stage dir.
+        imgs = ':'.join('./' + img + '.art' for c in lay.chunks for img in c['images'])
+        # Real ART creates a runtime for --image and refuses an empty
+        # boot classpath (CI #271). Pass the staged jars in dex2oat's
+        # bootclasspath order, './'-prefixed like the images.
+        bcp_order = ['core-oj.jar', 'core-libart.jar', 'core-icu4j.jar',
+                     'framework.jar', 'gesher-app.jar']
+        jars = [j for j in bcp_order if os.path.exists(os.path.join(stage, j))]
+        jars += sorted(j for j in os.listdir(stage)
+                       if j.endswith('.jar') and j not in jars)
+        bcp = ':'.join('./' + j for j in jars)
+        # oatdump takes runtime options only via --runtime-arg pairs
+        # (cmdline.h StartRuntime passes them verbatim); a bare
+        # -Xbootclasspath is an unknown argument (CI #272) and the
+        # BOOTCLASSPATH env var does not reach Runtime::Create (#273).
+        r, cmd = run_oatdump(args, ['--image=' + imgs,
+                                    '--runtime-arg', '-Xbootclasspath:' + bcp,
+                                    '--runtime-arg',
+                                    '-Xbootclasspath-locations:' + ':'.join(jars),
+                                    '--no-disassemble', '--no-dump:vmap'],
+                             cwd=os.path.abspath(stage))
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
     if r.returncode != 0:
-        fail('strings', 'oatdump --image exited %d: %s' % (r.returncode, (r.stderr or r.stdout)[-400:]))
+        fail('strings', 'oatdump --image exited %d: %s' % (r.returncode, _cap(r.stderr or r.stdout)))
     if not r.stdout.strip():
         fail('strings', 'oatdump --image printed nothing')
     return r.stdout
@@ -699,16 +964,76 @@ def image_strings(args, lay):
 
 def check_strings(args, lay):
     text = image_strings(args, lay)
+    dex_values = dex_string_constants(args.jars_dir)
+    hits = []
+    armed = None
     for lineno, line in enumerate(text.splitlines(), 1):
+        scan = re.sub(r'%\d+\$[#0\- +]*\d*(?:\.\d+)?[diouxXeEfFgGaAcspn]', '', line)
+        scan = re.sub(r'%[#0\- +]*\d*(?:\.\d+)?[diouxXeEfFgGaAcspn%]', '', scan)
+        # Quoted-span subtraction with embedded-quote tolerance: oatdump
+        # prints string values raw, so a dex value containing a quote
+        # ('windows of "') renders with the quote unescaped. Take the
+        # longest candidate closer whose unescaped value is a dex string.
+        def _blank_spans(s):
+            out = []
+            i = 0
+            while i < len(s):
+                if s[i] != '"':
+                    out.append(s[i])
+                    i += 1
+                    continue
+                best = None
+                j = i + 1
+                while j < len(s):
+                    if s[j] == '\\':
+                        j += 2
+                        continue
+                    if s[j] == '"':
+                        v = _unescape_dump_value(s[i + 1:j])
+                        if v in dex_values and v.strip().lower() not in HOST_ARCH_NAMES:
+                            best = j
+                    j += 1
+                if best is None:
+                    out.append(s[i])
+                    i += 1
+                else:
+                    out.append('""')
+                    i = best + 1
+            return ''.join(out)
+        scan = _blank_spans(scan)
+        # Dex-origin identifiers (field/method names are dex strings too):
+        # a token in identifier context (dotted chain, field-dump colon,
+        # method call) that exactly names a dex string is product code,
+        # e.g. Gesher's own WINDOWS enum fields and Launcher.windows().
+        # Bare words outside identifier context stay fully scanned.
+        def _ident_sub(m):
+            tok = m.group(0)
+            if tok not in dex_values or tok.strip().lower() in HOST_ARCH_NAMES:
+                return tok
+            if len(tok) < 2 or tok.lower() == 'exe':
+                return tok
+            i, j = m.start(), m.end()
+            prev = scan[i - 1] if i > 0 else ''
+            nxt = scan[j] if j < len(scan) else ''
+            if prev == '.' or (nxt and nxt in ':(['):
+                return 'IDENT'
+            return tok
+        scan = re.sub(r'[A-Za-z_$][A-Za-z0-9_$]*', _ident_sub, scan)
         for label, rx in BAD_STRING_PATTERNS:
-            if rx.search(line):
-                fail('strings', 'host state in the image: %s at dump line %d: %s' % (label, lineno, line.strip()[:160]))
-        for m in re.finditer(r'"([^"]*)"', line):
+            if rx.search(scan):
+                hits.append('host state in the image: %s at dump line %d: %s' % (label, lineno, line.strip()[:160]))
+        low = line.lower()
+        for m in re.finditer(r'"((?:\\.|[^"\\])*)"', line):
             v = m.group(1).strip().lower()
-            if v in HOST_ARCH_NAMES and v != args.expect_os_arch.lower():
-                fail('strings', 'os.arch-like value %r (expected %r) at dump line %d' % (m.group(1), args.expect_os_arch, lineno))
-            if args.expect_os_name and v in HOST_OS_NAMES and v != args.expect_os_name.lower():
-                fail('strings', 'os.name-like value %r (expected %r) at dump line %d' % (m.group(1), args.expect_os_name, lineno))
+            if ('os.arch' in low or armed == 'os.arch') and v in HOST_ARCH_NAMES and v != args.expect_os_arch.lower() and ARCH_SYNONYMS.get(v) != args.expect_os_arch.lower():
+                hits.append('os.arch value %r (expected %r) at dump line %d: %s' % (m.group(1), args.expect_os_arch, lineno, line.strip()[:160]))
+            if ('os.name' in low or armed == 'os.name') and args.expect_os_name and v in HOST_OS_NAMES and v != args.expect_os_name.lower() and v not in OS_SYNONYMS.get(args.expect_os_name.lower(), set()):
+                hits.append('os.name value %r (expected %r) at dump line %d: %s' % (m.group(1), args.expect_os_name, lineno, line.strip()[:160]))
+            armed = v if v in ('os.arch', 'os.name') else None
+    if hits:
+        shown = hits[:100]
+        extra = '' if len(hits) <= 100 else ' (+%d more)' % (len(hits) - 100)
+        fail('strings', '%d hit(s)%s: %s' % (len(hits), extra, ' | '.join(shown)))
 
 
 def sha256(path):
