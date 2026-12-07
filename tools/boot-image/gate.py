@@ -1010,10 +1010,12 @@ def check_strings(args, lay):
             tok = m.group(0)
             if tok not in dex_values or tok.strip().lower() in HOST_ARCH_NAMES:
                 return tok
+            if len(tok) < 2 or tok.lower() == 'exe':
+                return tok
             i, j = m.start(), m.end()
             prev = scan[i - 1] if i > 0 else ''
             nxt = scan[j] if j < len(scan) else ''
-            if prev == '.' or nxt in ':([':
+            if prev == '.' or (nxt and nxt in ':(['):
                 return 'IDENT'
             return tok
         scan = re.sub(r'[A-Za-z_$][A-Za-z0-9_$]*', _ident_sub, scan)

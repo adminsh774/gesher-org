@@ -433,7 +433,7 @@ def main():
         iddir = os.path.join(root, 'idjars')
         os.makedirs(iddir)
         with zipfile.ZipFile(os.path.join(iddir, 'x.jar'), 'w') as z:
-            z.writestr('classes.dex', make_dex_with_strings(['WINDOWS', 'windows', 'windows of "', 'Windows power request "']))
+            z.writestr('classes.dex', make_dex_with_strings(['WINDOWS', 'windows', 'windows of "', 'Windows power request "', 'exe', 'C']))
         def strings_verdict(text):
             p = os.path.join(root, 'idstrings.txt')
             with open(p, 'w') as f:
@@ -453,6 +453,15 @@ def main():
         okk = not strings_verdict('host state windows leaked here\n')
         results.append(('bare windows word still fails', okk))
         print('%s %-62s %s' % ('PASS' if okk else 'FAIL', 'bare windows word still fails', ''))
+        okk = not strings_verdict('value WINDOWS\n') and not strings_verdict('WINDOWS\n')
+        results.append(('bare dex token at end of line still fails', okk))
+        print('%s %-62s %s' % ('PASS' if okk else 'FAIL', 'bare dex token at end of line still fails', ''))
+        okk = not strings_verdict('ran gesher.exe today\n')
+        results.append(('dex exe token never masks a .exe hit', okk))
+        print('%s %-62s %s' % ('PASS' if okk else 'FAIL', 'dex exe token never masks a .exe hit', ''))
+        okk = not strings_verdict('path C:\\host\\state\n')
+        results.append(('single-letter dex token never masks a drive path', okk))
+        print('%s %-62s %s' % ('PASS' if okk else 'FAIL', 'single-letter dex token never masks a drive path', ''))
         okk = strings_verdict('00000000653A2E68: java.lang.String "windows of ""\n'
                               '000000006536EA50: java.lang.String "Windows power request ""\n'
                               'const-string v4, "windows of "" // string@49473\n')
